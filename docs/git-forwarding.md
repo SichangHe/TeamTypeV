@@ -1,0 +1,40 @@
+# Git forwarding
+(authored by agents unless marked 🧑)
+
+- 🧑 "Maybe we just intercept all the git stuff and forward them to the server?"
+- `git_forward` owns the local Unix socket and one command queue per daemon
+  - only the sharer executes commands
+  - joiners install `.teamtype/bin/git`, forwarding to `teamtype git`
+  - arguments, relative working directory, and stdin travel over the authenticated peer connection
+  - stdout and stderr use bounded channels and 16 KiB chunks
+  - explicitly requested stdin and the complete request are buffered, limited to 64 MiB
+  - ordinary commands do not wait for stdin EOF
+  - a locked socket is published only after binding privately and setting mode 600
+- the document actor rescans disk before capturing the request's Automerge heads
+  - editor operations already accepted by the actor precede the capture
+  - the sharer waits for those changes before running Git
+  - file writes from Git rescan into the ordinary synchronization path
+  - the exit response includes the sharer's heads; the requesting daemon waits until those changes are written and open buffers flushed before returning
+  - before execution, open buffers are flushed to disk, including files normally saved by an editor
+  - checkout tests keep files closed in editors; outside changes to open buffers depend on the separate editor update fix
+- Git uses the sharer's identity, repository configuration, credentials, and hooks
+  - inherited `GIT_*` environment variables are cleared
+  - global options are allowlisted; configuration, execution, and directory overrides are rejected
+  - pager, automatic colors, terminal credential prompts, and Git editors are disabled
+  - `setsid` removes the controlling terminal; SSH uses batch mode and askpass is disabled
+  - interactive terminal sessions are unsupported
+  - joiners must be trusted; Git subcommands and edited shared files can execute programs
+- a command has a 120 second deadline
+  - a process-group guard kills Git and descendants on completion, cancellation, or timeout
+  - pipes inherited by background children are drained for at most one second after Git exits
+  - peer cancellation closes the worker's response receiver; queued jobs skip closed receivers
+  - the sync actor never awaits a local output queue; a full queue cancels that command
+  - periodic cleanup forwards local disconnections without waiting for more Git output
+- connection loss never retries a command
+  - a command may have executed before its response was lost
+  - inspect status before retrying
+- version-control directories never enter synchronization
+  - old persisted metadata is removed from the document on startup
+  - legacy hooks containing `Installed by teamtype` are removed
+  - existing joiner repositories are left on disk, unused by forwarding
+- `verification/live/git_forward.sh` exercises real daemons and replaces `git_lock.sh`
