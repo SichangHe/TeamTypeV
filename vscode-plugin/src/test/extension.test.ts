@@ -59,7 +59,7 @@ suite("Extension Test Suite", () => {
 
     const spawnDaemon = (dir: string, args: string[]) => {
         const fd = fs.openSync(`${dir}.log`, "a")
-        const child = cp.spawn(bin, args, {cwd: dir, stdio: ["ignore", fd, fd]})
+        const child = cp.spawn(bin, [...args, "--no-sync-vcs"], {cwd: dir, stdio: ["ignore", fd, fd]})
         children.push(child)
         return child
     }
@@ -78,7 +78,18 @@ suite("Extension Test Suite", () => {
         const uid = `${process.getuid?.()}:${process.getgid?.()}`
         const fd = fs.openSync(`${emacsDir}.log`, "a")
         // The work directory keeps its path because the daemon rejects files outside its directory.
-        const args = ["run", "--rm", "--name", emacsContainer(), "--user", uid, "-e", "HOME=/tmp", "-e", `DIR=${emacsDir}`]
+        const args = [
+            "run",
+            "--rm",
+            "--name",
+            emacsContainer(),
+            "--user",
+            uid,
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            `DIR=${emacsDir}`,
+        ]
         args.push("-v", `${bin}:/usr/local/bin/teamtype:ro`, "-v", `${root}:${root}`)
         args.push("-v", `${path.join(repo, "emacs-plugin")}:/plugin:ro`, EMACS_IMAGE)
         args.push("emacs", "--batch", "-L", "/plugin", "-l", "teamtype", "-l", path.join(emacsDir, "driver.el"))
@@ -132,7 +143,9 @@ suite("Extension Test Suite", () => {
         },
         emacs: async (prefix: string) => {
             for (let round = 0; round < N_ROUNDS; round++) {
-                await emacsEval(`(save-excursion (goto-char (point-min)) (forward-line 1) (insert "${prefix}-${round}\\n"))`)
+                await emacsEval(
+                    `(save-excursion (goto-char (point-min)) (forward-line 1) (insert "${prefix}-${round}\\n"))`,
+                )
             }
         },
     }
@@ -144,13 +157,23 @@ suite("Extension Test Suite", () => {
         let texts: string[] = []
         try {
             await waitFor(what, async () => {
-                texts = [doc.getText(), await nvimExpr('join(getline(1, "$"), "\\n") .. "\\n"'), await emacsEval("(buffer-string)")]
+                texts = [
+                    doc.getText(),
+                    await nvimExpr('join(getline(1, "$"), "\\n") .. "\\n"'),
+                    await emacsEval("(buffer-string)"),
+                ]
                 texts.push(...[fileA, fileB, fileC].map((file) => fs.readFileSync(file, "utf8")))
                 return (texts[0].match(pattern) ?? []).length === count && texts.every((text) => text === texts[0])
             })
         } catch (error) {
             const counts = texts.map((text) => (text.match(pattern) ?? []).length)
-            throw new Error(`${error}; lines matching in VS Code, Neovim, Emacs, disk a, b, c: ${counts}`)
+            const diskLines = texts[3]?.split("\n") ?? []
+            const differences = texts.map((text) =>
+                text.split("\n").findIndex((line, index) => line !== diskLines[index]),
+            )
+            throw new Error(
+                `${error}; lines matching in VS Code, Neovim, Emacs, disk a, b, c: ${counts}; first differing line from disk a: ${differences}`,
+            )
         }
     }
 
@@ -213,7 +236,9 @@ suite("Extension Test Suite", () => {
         this.timeout(300000)
         const nvimArgs = ["--headless", "--clean", "-n", "--listen", nvimSocket]
         nvimArgs.push("--cmd", `set runtimepath^=${path.join(repo, "nvim-plugin")}`, "file.txt")
-        children.push(cp.spawn("nvim", nvimArgs, {cwd: dirB, stdio: "ignore", env: {...process.env, TEAMTYPE_BINARY: bin}}))
+        children.push(
+            cp.spawn("nvim", nvimArgs, {cwd: dirB, stdio: "ignore", env: {...process.env, TEAMTYPE_BINARY: bin}}),
+        )
         await waitFor("Neovim starts", () => fs.existsSync(nvimSocket))
         await startEmacs()
         await sleep(2000)
@@ -238,6 +263,54 @@ suite("Extension Test Suite", () => {
         await typeLines.emacs("back-e")
         await editorsAgreeWith("lines typed during the absence reach everyone once", /^away-[vn]-\d+$/gm, 2 * N_ROUNDS)
         await editorsAgreeWith("lines typed after the return reach everyone", /^back-e-\d+$/gm, N_ROUNDS)
+    })
+    test("checkout, fast-forward pull, and outside writes reach every open editor", async function () {
+        this.timeout(360000)
+        for (const [index, dir] of [dirA, dirB, dirC].entries()) {
+            const git = (...args: string[]) => run("git", ["-C", dir, ...args])
+            const upstream = path.join(root, `upstream-${index}`)
+            const upstreamGit = (...args: string[]) => run("git", ["-C", upstream, ...args])
+            await git("init", "-b", "main")
+            await git("add", "file.txt")
+            await git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "seed")
+            await run("git", ["clone", "--quiet", dir, upstream])
+            const upstreamFile = path.join(upstream, "file.txt")
+            fs.appendFileSync(upstreamFile, `checkout-${index}\n`)
+            await upstreamGit("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-am", "checkout")
+            await git("fetch", upstream, "main")
+            await git("checkout", "-b", "outside", "FETCH_HEAD")
+            await editorsAgreeWith(
+                `checkout in editor ${index} reaches everyone`,
+                new RegExp(`^checkout-${index}$`, "gm"),
+                1,
+            )
+
+            fs.appendFileSync(upstreamFile, `pull-${index}\n`)
+            await upstreamGit("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-am", "pull")
+            await git("pull", "--ff-only", upstream, "main")
+            await editorsAgreeWith(`pull in editor ${index} reaches everyone`, new RegExp(`^pull-${index}$`, "gm"), 1)
+
+            const typing = Promise.all([
+                typeLines.vscode(`outside-${index}-v`),
+                typeLines.nvim(`outside-${index}-n`),
+                typeLines.emacs(`outside-${index}-e`),
+            ])
+            fs.appendFileSync(path.join(dir, "file.txt"), `outside-${index}\n`)
+            await typing
+            await editorsAgreeWith(
+                `outside write in editor ${index} reaches everyone`,
+                new RegExp(`^outside-${index}$`, "gm"),
+                1,
+            )
+            await editorsAgreeWith(
+                `typing beside outside write ${index} survives`,
+                new RegExp(`^outside-${index}-[vne]-\\d+$`, "gm"),
+                3 * N_ROUNDS,
+            )
+        }
+        const saving = emacsEval("(save-buffer)")
+        await Promise.all([saving, typeLines.vscode("save-v"), typeLines.nvim("save-n"), typeLines.emacs("save-e")])
+        await editorsAgreeWith("typing during an editor save survives", /^save-[vne]-\d+$/gm, 3 * N_ROUNDS)
     })
     test("an agent edits while Neovim and Emacs type and VS Code watches", async function () {
         this.timeout(300000)
