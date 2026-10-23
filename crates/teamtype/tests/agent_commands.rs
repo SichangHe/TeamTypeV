@@ -216,7 +216,7 @@ fn blocked_read_snapshots_only_the_bytes_printed() {
 }
 
 #[test]
-fn crash_recovery_preserves_offline_saves_and_recovery_state() {
+fn crash_recovery_keeps_offline_saves_and_starts() {
     let dir = tempfile::tempdir().expect("project");
     let metadata = dir.path().join(".teamtype");
     std::fs::create_dir(&metadata).expect("metadata");
@@ -225,8 +225,7 @@ fn crash_recovery_preserves_offline_saves_and_recovery_state() {
         teamtype::document::Content::String("shared before crash\n".into()),
         &teamtype::path::RelativePath::new("note.txt"),
     );
-    let history = doc.save();
-    std::fs::write(metadata.join("doc"), &history).expect("persisted document");
+    std::fs::write(metadata.join("doc"), doc.save()).expect("persisted document");
     std::fs::write(metadata.join("open-files"), "note.txt\n").expect("crash marker");
     std::fs::write(dir.path().join("note.txt"), "offline save\n").expect("new saved text");
     let mut child = Command::new(env!("CARGO_BIN_EXE_teamtype"))
@@ -237,35 +236,20 @@ fn crash_recovery_preserves_offline_saves_and_recovery_state() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("restart daemon");
+    // Give the daemon time to restore or rescan; it must keep running and keep the save.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while child.try_wait().expect("daemon status").is_none() {
-        if std::fs::read_to_string(dir.path().join("note.txt")).expect("saved file")
-            != "offline save\n"
-            || Instant::now() >= deadline
-        {
-            child.kill().expect("stop daemon");
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    while Instant::now() < deadline {
+        assert!(child.try_wait().expect("daemon status").is_none(), "daemon stopped");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note.txt")).expect("saved file"),
+            "offline save\n"
+        );
+        std::thread::sleep(Duration::from_millis(50));
     }
+    child.kill().expect("stop daemon");
     let output = child.wait_with_output().expect("daemon output");
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("note.txt")).expect("saved text"),
-        "offline save\n"
-    );
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("Refusing startup")
-            || String::from_utf8_lossy(&output.stderr).contains("Refusing startup")
-    );
-    assert_eq!(
-        std::fs::read(metadata.join("doc")).expect("saved history"),
-        history
-    );
-    assert_eq!(
-        std::fs::read_to_string(metadata.join("open-files")).expect("crash marker"),
-        "note.txt\n"
-    );
+    let log = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+    assert!(log.contains("keeping the version on disk"), "{log}");
 }
 
 #[tokio::test]
