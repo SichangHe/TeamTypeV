@@ -134,9 +134,13 @@ Returns a cons (LINE . CHARACTER)."
     ;; an edit notification that follows it unread until the daemon sends more data.
     (teamtype--track-changes)
     (jsonrpc-async-request
-     connection 'open `(:uri ,uri :content ,content)
+     connection 'open `(:uri ,uri :content ,content :diskSync t)
      ;; This file is dynamically bound, so the callbacks get `filepath' by backquote.
-     :success-fn `(lambda (_result) (message "Teamtype: tracking %s" ,filepath))
+     :success-fn `(lambda (result)
+                    (when-let ((buffer (find-buffer-visiting ,filepath)))
+                      (with-current-buffer buffer
+                        (setq-local teamtype--disk-sync (equal result "success:diskSync"))))
+                    (message "Teamtype: tracking %s" ,filepath))
      :error-fn `(lambda (err)
                   (message "Teamtype error opening file: %S" err)
                   (when-let ((buffer (find-buffer-visiting ,filepath)))
@@ -269,10 +273,49 @@ later edits don't invalidate positions of earlier edits."
 
 ;;; Setup
 
+(defvar-local teamtype--disk-sync nil
+  "Whether the daemon acknowledged the disk synchronization capability.")
+
+(defun teamtype--before-save (&rest _args)
+  "Identify this buffer's save before its bytes reach the file watcher."
+  (when (and teamtype--disk-sync teamtype--client buffer-file-name (buffer-modified-p))
+    (condition-case nil
+        (progn
+          (jsonrpc-request (plist-get teamtype--client :connection) 'saving
+                           `(:uri ,(teamtype--path-to-uri buffer-file-name)) :timeout 1)
+          (set-visited-file-modtime))
+      (error nil))))
+
+(defun teamtype--after-save ()
+  "Identify the bytes just saved before processing subsequent outside writes."
+  (when (and teamtype--disk-sync teamtype--client buffer-file-name)
+    (condition-case nil
+        (jsonrpc-notify (plist-get teamtype--client :connection) 'saved
+                        `(:uri ,(teamtype--path-to-uri buffer-file-name)
+                          :content ,(decode-coding-string
+                                     (encode-coding-string (teamtype--buffer-content) buffer-file-coding-system)
+                                     'utf-8-unix)))
+      (error nil))))
+
+(defun teamtype--save (original &rest args)
+  "Report failed and cancelled native saves without changing the disk baseline."
+  (let ((completed nil))
+    (unwind-protect
+        (prog1 (apply original args)
+          (setq completed (not (buffer-modified-p))))
+      (when (and (not completed) teamtype--disk-sync teamtype--client buffer-file-name)
+        (condition-case nil
+            (jsonrpc-notify (plist-get teamtype--client :connection) 'saveAborted
+                            `(:uri ,(teamtype--path-to-uri buffer-file-name)))
+          (error nil))))))
+
 (defun teamtype--setup ()
   "Set up Teamtype for the current Emacs session."
   (add-hook 'find-file-hook #'teamtype--file-opened)
   (add-hook 'kill-buffer-hook #'teamtype--close-file)
+  (advice-add 'basic-save-buffer :before #'teamtype--before-save)
+  (advice-add 'basic-save-buffer :around #'teamtype--save)
+  (add-hook 'after-save-hook #'teamtype--after-save)
   (teamtype--prevent-prompt-when-file-changes-on-disk))
 (teamtype--setup)
 

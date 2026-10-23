@@ -118,6 +118,22 @@ impl OTServer {
         &mut self,
         rev_editor_delta: RevisionedEditorTextDelta,
     ) -> Result<(TextDelta, Vec<RevisionedEditorTextDelta>)> {
+        self.apply_editor_change(rev_editor_delta, false)
+    }
+
+    /// Accepts a native disk reload without applying the disk edit a second time.
+    pub fn apply_editor_reload(
+        &mut self,
+        rev_editor_delta: RevisionedEditorTextDelta,
+    ) -> Result<(TextDelta, Vec<RevisionedEditorTextDelta>)> {
+        self.apply_editor_change(rev_editor_delta, true)
+    }
+
+    fn apply_editor_change(
+        &mut self,
+        rev_editor_delta: RevisionedEditorTextDelta,
+        reload: bool,
+    ) -> Result<(TextDelta, Vec<RevisionedEditorTextDelta>)> {
         let daemon_revision = rev_editor_delta.revision;
         self.editor_revision += 1;
 
@@ -175,6 +191,23 @@ impl OTServer {
         );
         self.last_confirmed_editor_content =
             Self::force_apply(&self.last_confirmed_editor_content, op_seq.clone());
+        if reload {
+            let correction: TextDelta =
+                dissimilar::diff(&self.last_confirmed_editor_content, &self.current_content).into();
+            let mut identity = OperationSeq::default();
+            identity.retain(self.last_confirmed_editor_content.chars().count() as u64);
+            self.editor_queue.fill(identity);
+            if let Some(last) = self.editor_queue.last_mut() {
+                *last = correction.into();
+            } else if self.last_confirmed_editor_content != self.current_content {
+                self.editor_queue.push(correction.into());
+                self.daemon_revision += 1;
+            }
+            let mut unchanged = TextDelta::default();
+            unchanged.retain(self.current_content.chars().count());
+            self.operations.push(unchanged.clone().into());
+            return Ok((unchanged, self.deltas_for_editor()));
+        }
         (op_seq, self.editor_queue) = transform_through_operations(op_seq, &self.editor_queue);
         self.operations.push(op_seq.clone());
         self.current_content = Self::force_apply(&self.current_content, op_seq.clone());
@@ -275,6 +308,37 @@ mod tests {
     use super::*;
     use crate::types::factories::*;
 
+    #[test]
+    fn native_reload_is_not_reapplied_and_newer_typing_survives() {
+        let mut server = OTServer::new("old".into());
+        server
+            .apply_crdt_change(&insert(3, " pulled"))
+            .expect("Disk edit");
+        server
+            .apply_crdt_change(&insert(10, " typed"))
+            .expect("Concurrent typing");
+        let (delta, responses) = server
+            .apply_editor_reload(rev_ed_delta_single(0, (0, 3), (0, 3), " pulled"))
+            .expect("Native reload");
+        assert_eq!(server.current_content(), "old pulled typed");
+        assert_eq!(
+            OTServer::force_apply(server.current_content(), delta.into()),
+            "old pulled typed"
+        );
+        let mut editor = "old pulled".to_owned();
+        for response in responses {
+            let delta = TextDelta::try_from_ed_delta(response.delta, &editor)
+                .expect("Correction fits the reloaded text");
+            editor = OTServer::force_apply(&editor, delta.into());
+        }
+        assert_eq!(editor, server.current_content());
+        server
+            .apply_editor_operation(rev_ed_delta_single(0, (0, 10), (0, 10), " user"))
+            .expect("Typing before the correction arrived");
+        assert_eq!(server.current_content().matches("pulled").count(), 1);
+        assert!(server.current_content().contains("typed"));
+        assert!(server.current_content().contains("user"));
+    }
     fn compose(delta1: TextDelta, delta2: TextDelta) -> TextDelta {
         operational_transform_internals::ot_compose(delta1.into(), delta2.into()).into()
     }
