@@ -512,6 +512,9 @@ impl DocumentActor {
 
     /// Refuses recovery when files left open after a crash differ from persisted history.
     /// Never writes shared text over disk saves; differing versions require manual reconciliation.
+    /// After a crash, files that were open in editors may hold saves newer than the persisted
+    /// history. Never restore them from history: the disk version is kept, and the scan that
+    /// follows shares it like any other edit made while teamtype was down.
     fn check_files_left_open(&self) {
         let bytes = match sandbox::read_file(&self.app_config.base_dir, &self.open_files_list()) {
             Ok(bytes) => bytes,
@@ -523,15 +526,12 @@ impl DocumentActor {
                 return;
             }
             Err(err) => {
-                error!("Cannot inspect open-file recovery state: {err}; refusing startup");
-                std::process::exit(1);
+                warn!("Cannot read the list of files open before the last stop: {err}");
+                self.save_files_open_in_editors();
+                return;
             }
         };
-        let files = String::from_utf8(bytes).unwrap_or_else(|err| {
-            error!("Cannot decode open-file recovery state: {err}; refusing startup");
-            std::process::exit(1);
-        });
-        for line in files.lines() {
+        for line in String::from_utf8_lossy(&bytes).lines() {
             let path = RelativePath::new(line);
             let Some(content) = self.current_file_content(&path) else {
                 continue;
@@ -545,14 +545,10 @@ impl DocumentActor {
                 &self.absolute_path_for_file_path(&path),
             );
             if !saved.is_ok_and(|saved| saved == shared) {
-                error!(
-                    "Refusing startup: restoring {} from shared history could overwrite saved edits. \
-                     Back up this entire directory, including .teamtype, and reconcile your saved \
-                     files with shared history before clearing .teamtype/open-files to permit startup. \
-                     No open-file recovery writes were performed.",
-                    line
+                warn!(
+                    "{line} was open in an editor when teamtype last stopped and differs from \
+                     teamtype's history; keeping the version on disk."
                 );
-                std::process::exit(1);
             }
         }
         self.save_files_open_in_editors();

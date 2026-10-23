@@ -199,7 +199,13 @@ fn snapshot_root(directory: &Path, agent: &str) -> Result<PathBuf> {
     }
     let root = directory.join(".teamtype/agent-snapshots-v2");
     let agent_root = root.join(agent);
-    teamtype::sandbox::create_dir_all(directory, &directory.join(".teamtype"))?;
+    // Only Teamtype directories hold snapshots; never create `.teamtype` as a side effect.
+    if !directory.join(".teamtype").is_dir() {
+        bail!(
+            "{} is not a Teamtype directory (no .teamtype); run agent commands inside a shared directory",
+            directory.display()
+        );
+    }
     for path in [&root, &agent_root] {
         match std::fs::DirBuilder::new().mode(0o700).create(path) {
             Ok(()) => {}

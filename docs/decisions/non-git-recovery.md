@@ -3,10 +3,9 @@
 
 crash recovery
 - compare files listed in `.teamtype/open-files` with persisted history before scanning disk
-- refuse startup on different or unreadable bytes or malformed recovery state
-  - preserve working files, saved history, and recovery list
-  - back up the directory including `.teamtype`, reconcile versions, then clear the list
-- matching files need no restoration writes
+- never restore them from history; keep the version on disk and warn when it differs
+  - the following disk scan shares the kept version like any edit made while teamtype was down
+  - an unreadable recovery list only produces a warning
 
 agent baselines
 - count replacement matches at every Unicode character boundary, including overlaps
