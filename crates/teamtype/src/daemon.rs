@@ -708,7 +708,6 @@ impl DocumentActor {
             };
             let delta = disk.changed(text, &shared);
             if let Some(delta) = delta {
-                self.note_git_activity();
                 self.crdt_doc
                     .apply_delta_to_doc(&delta, &path)
                     .expect("Disk edit transformed onto the shared text");
