@@ -123,6 +123,30 @@ impl EditorConnection {
         }
 
         match message {
+            EditorProtocolMessageFromEditor::Saving { uri }
+            | EditorProtocolMessageFromEditor::Saved { uri, .. } => {
+                let uri = FileUri::try_from(uri.clone()).map_err(anyhow_err_to_protocol_err)?;
+                let file_path = RelativePath::try_from_absolute(
+                    &self.app_config.base_dir,
+                    &uri.to_absolute_path(),
+                )
+                .map_err(anyhow_err_to_protocol_err)?;
+                if !self.owns(&file_path) {
+                    return Err(anyhow_err_to_protocol_err(anyhow::anyhow!(
+                        "File is not open"
+                    )));
+                }
+                let message =
+                    if let EditorProtocolMessageFromEditor::Saved { content, .. } = message {
+                        ComponentMessage::Saved {
+                            file_path,
+                            content: content.clone(),
+                        }
+                    } else {
+                        ComponentMessage::Saving { file_path }
+                    };
+                Ok((message, vec![]))
+            }
             EditorProtocolMessageFromEditor::Open {
                 uri,
                 content,
@@ -193,6 +217,11 @@ impl EditorConnection {
                 uri,
                 revision,
                 delta,
+            }
+            | EditorProtocolMessageFromEditor::Reload {
+                uri,
+                revision,
+                delta,
             } => {
                 debug!(
                     "Handling RevDelta from editor: revision {:#?}, delta {:#?}",
@@ -225,9 +254,12 @@ impl EditorConnection {
                     delta: delta.clone(),
                 };
 
-                let Ok((delta_for_crdt, rev_deltas_for_editor)) =
+                let result = if matches!(message, EditorProtocolMessageFromEditor::Reload { .. }) {
+                    ot_server.apply_editor_reload(rev_delta)
+                } else {
                     ot_server.apply_editor_operation(rev_delta)
-                else {
+                };
+                let Ok((delta_for_crdt, rev_deltas_for_editor)) = result else {
                     return Err(EditorProtocolMessageError {
                         code: -1,
                         message: "Invalid edit".into(),

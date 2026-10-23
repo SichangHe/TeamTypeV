@@ -269,10 +269,26 @@ later edits don't invalidate positions of earlier edits."
 
 ;;; Setup
 
+(defun teamtype--before-save (&rest _args)
+  "Identify this buffer's save before its bytes reach the file watcher."
+  (when (and teamtype--client buffer-file-name (buffer-modified-p))
+    (jsonrpc-request (plist-get teamtype--client :connection) 'saving
+                     `(:uri ,(teamtype--path-to-uri buffer-file-name)))
+    (set-visited-file-modtime)))
+
+(defun teamtype--after-save ()
+  "Identify the bytes just saved before processing subsequent outside writes."
+  (when (and teamtype--client buffer-file-name)
+    (jsonrpc-notify (plist-get teamtype--client :connection) 'saved
+                    `(:uri ,(teamtype--path-to-uri buffer-file-name)
+                      :content ,(teamtype--buffer-content)))))
+
 (defun teamtype--setup ()
   "Set up Teamtype for the current Emacs session."
   (add-hook 'find-file-hook #'teamtype--file-opened)
   (add-hook 'kill-buffer-hook #'teamtype--close-file)
+  (advice-add 'basic-save-buffer :before #'teamtype--before-save)
+  (add-hook 'after-save-hook #'teamtype--after-save)
   (teamtype--prevent-prompt-when-file-changes-on-disk))
 (teamtype--setup)
 

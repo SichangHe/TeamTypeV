@@ -199,6 +199,13 @@ impl PatchEffect {
 /// namely, the connected editors and the CRDT document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComponentMessage {
+    Saving {
+        file_path: RelativePath,
+    },
+    Saved {
+        file_path: RelativePath,
+        content: String,
+    },
     Open {
         file_path: RelativePath,
         content: String,

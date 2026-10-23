@@ -116,6 +116,21 @@ pub struct EditorProtocolMessageError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
 pub enum EditorProtocolMessageFromEditor {
+    /// The editor reloaded disk text; the daemon already reconciles that disk version.
+    Reload {
+        uri: DocumentUri,
+        revision: usize,
+        delta: EditorTextDelta,
+    },
+    /// Begin an editor save; wait for the response before writing.
+    Saving {
+        uri: DocumentUri,
+    },
+    /// Complete the save with the bytes actually written, which may precede newer typing.
+    Saved {
+        uri: DocumentUri,
+        content: String,
+    },
     Open {
         uri: DocumentUri,
         content: String,

@@ -147,6 +147,7 @@ pub struct DocumentActor {
     /// Files an editor has open. Kept on disk too: after a crash, files an editor saved itself may
     /// be ahead of the saved document on disk.
     files_open_in_editors: HashSet<RelativePath>,
+    disk_text: HashMap<RelativePath, crate::disk::DiskText>,
 }
 
 impl DocumentActor {
@@ -190,6 +191,7 @@ impl DocumentActor {
             save_fully: true,
             persist,
             files_open_in_editors: HashSet::default(),
+            disk_text: HashMap::default(),
         };
         git_forward::remove_old_hook(&s.app_config.base_dir);
         for path in s.crdt_doc.files() {
@@ -242,6 +244,23 @@ impl DocumentActor {
     }
 
     async fn handle_message(&mut self, message: DocMessage) {
+        if let DocMessage::FromEditor(editor_id, ref incoming) = message
+            && matches!(
+                incoming,
+                IncomingMessage::Request {
+                    payload: EditorProtocolMessageFromEditor::Saved { .. },
+                    ..
+                } | IncomingMessage::Notification {
+                    payload: EditorProtocolMessageFromEditor::Saved { .. }
+                }
+            )
+        {
+            self.handle_message_from_editor(editor_id, incoming.clone())
+                .await;
+            self.read_open_files().await;
+            return;
+        }
+        self.read_open_files().await;
         debug!("Handling doc message: {message:?}");
         match message {
             DocMessage::GetContent { response_tx } => {
@@ -495,6 +514,9 @@ impl DocumentActor {
         let files: Vec<RelativePath> = self.files_open_in_editors.iter().cloned().collect();
         let mut changed = false;
         for file_path in &files {
+            if self.owns(file_path) {
+                self.disk_text.remove(file_path);
+            }
             self.write_file(file_path);
             if self.owns(file_path) {
                 self.files_open_in_editors.remove(file_path);
@@ -632,6 +654,47 @@ impl DocumentActor {
         }
     }
 
+    /// Read before processing queued edits: the debounced watcher may arrive after a keystroke
+    /// would otherwise write the old buffer over an outside change.
+    async fn read_open_files(&mut self) {
+        let paths: Vec<_> = self.disk_text.keys().cloned().collect();
+        for path in paths {
+            let Ok(bytes) = sandbox::read_file(
+                &self.app_config.base_dir,
+                &self.absolute_path_for_file_path(&path),
+            ) else {
+                continue;
+            };
+            let Ok(text) = String::from_utf8(bytes) else {
+                continue;
+            };
+            let Some(document::Content::String(shared)) = self.current_file_content(&path) else {
+                continue;
+            };
+            let shared = shared.clone();
+            let Some(disk) = self.disk_text.get_mut(&path) else {
+                continue;
+            };
+            let delta = disk.changed(text, &shared);
+            if let Some(delta) = delta {
+                self.note_git_activity();
+                self.crdt_doc
+                    .apply_delta_to_doc(&delta, &path)
+                    .expect("Disk edit transformed onto the shared text");
+                let _ = self.doc_changed_ping_tx.send(());
+                self.broadcast_to_editors(
+                    None,
+                    &ComponentMessage::Edit {
+                        file_path: path.clone(),
+                        delta,
+                    },
+                )
+                .await;
+            }
+            self.write_file(&path);
+        }
+    }
+
     fn file_removed(&mut self, relative_file_path: &RelativePath) {
         self.remove_file(relative_file_path);
         let _ = self.doc_changed_ping_tx.send(());
@@ -654,8 +717,6 @@ impl DocumentActor {
         };
         if let Ok(new_content) = String::from_utf8(new_content.clone()) {
             self.crdt_doc.update_text(&new_content, relative_file_path);
-            // TODO: Once we get back to processing file changes while editors have it
-            // open, send the delta returned by update_text to editors.
         } else {
             self.crdt_doc
                 .set_file(document::Content::Bytes(new_content), relative_file_path);
@@ -742,7 +803,12 @@ impl DocumentActor {
     /// Code's saves fail with "File Modified Since" in a live trial. Other open files are written,
     /// so that tools reading the disk, such as agents, see the shared text.
     fn write_file(&mut self, file_path: &RelativePath) {
-        if self.editor_saves(file_path) {
+        if self.editor_saves(file_path)
+            || self
+                .disk_text
+                .get(file_path)
+                .is_some_and(crate::disk::DiskText::is_saving)
+        {
             return;
         }
         if let Some(document::Content::String(text)) = self.current_file_content(file_path) {
@@ -758,6 +824,11 @@ impl DocumentActor {
     fn ensure_file_has_bytes(&mut self, file_path: &RelativePath, bytes: &[u8]) {
         if git_forward::excluded(file_path) {
             return;
+        }
+        if let Some(disk) = self.disk_text.get_mut(file_path)
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            text.clone_into(&mut disk.content);
         }
         let abs_path = self.absolute_path_for_file_path(file_path);
         if sandbox::exists(&self.app_config.base_dir, &abs_path)
@@ -882,7 +953,27 @@ impl DocumentActor {
         let mut to_editor = vec![];
 
         match message {
+            ComponentMessage::Saved { file_path, content } => {
+                if let Some(disk) = self.disk_text.get_mut(file_path) {
+                    disk.saved(content);
+                }
+                return to_editor;
+            }
+            ComponentMessage::Saving { file_path } => {
+                if let Some(disk) = self.disk_text.get_mut(file_path) {
+                    disk.saving();
+                }
+                return to_editor;
+            }
             ComponentMessage::Open { file_path, content } => {
+                if !self.disk_text.contains_key(file_path) {
+                    let initial = match self.current_file_content(file_path) {
+                        Some(document::Content::String(text)) => text.clone(),
+                        _ => content.clone(),
+                    };
+                    self.disk_text
+                        .insert(file_path.clone(), crate::disk::DiskText::new(initial));
+                }
                 if self.files_open_in_editors.insert(file_path.clone()) {
                     self.save_files_open_in_editors();
                 }
@@ -1364,6 +1455,7 @@ mod tests {
     //use crate::types::factories::*;
 
     mod document_actor {
+        use futures::StreamExt;
         use tempfile::{TempDir, tempdir};
 
         use super::*;
@@ -1429,6 +1521,66 @@ mod tests {
             actor.assert_file_content(&RelativePath::new("file1"), "content1");
             actor.assert_file_content(&RelativePath::new("file2"), "content2");
             actor.assert_file_content(&RelativePath::new("sub/file3"), "content3");
+        }
+
+        #[tokio::test]
+        async fn outside_write_before_queued_typing_reaches_the_editor() {
+            for saves_file in [false, true] {
+                let dir = setup_filesystem_for_testing();
+                let mut actor = DocumentActor::setup_for_testing(&dir);
+                let path = RelativePath::new("file1");
+                let uri = actor
+                    .absolute_path_for_file_path(&path)
+                    .to_file_uri()
+                    .to_string();
+                let (stream, peer) = tokio::net::UnixStream::pair().expect("Editor socket");
+                let (_, writer) = tokio::io::split(stream);
+                actor
+                    .handle_message(DocMessage::NewEditorConnection(
+                        1,
+                        tokio_util::codec::FramedWrite::new(writer, editor::OutgoingProtocolCodec),
+                    ))
+                    .await;
+                actor
+                    .react_to_message_from_editor(
+                        1,
+                        &EditorProtocolMessageFromEditor::Open {
+                            uri: uri.clone(),
+                            content: "content1".into(),
+                            saves_file,
+                        },
+                    )
+                    .await
+                    .expect("Open file");
+                std::fs::write(dir.path().join("file1"), "pulled").expect("Outside write");
+                let delta = serde_json::from_value(serde_json::json!([{
+                    "range": {"start": {"line": 0, "character": 8},
+                              "end": {"line": 0, "character": 8}},
+                    "replacement": " typed"
+                }]))
+                .expect("Editor delta");
+                actor
+                    .handle_message(DocMessage::FromEditor(
+                        1,
+                        IncomingMessage::Notification {
+                            payload: EditorProtocolMessageFromEditor::Edit {
+                                uri,
+                                revision: 0,
+                                delta,
+                            },
+                        },
+                    ))
+                    .await;
+                actor.assert_file_content(&path, "pulled typed");
+                let mut reader =
+                    tokio_util::codec::FramedRead::new(peer, tokio_util::codec::LinesCodec::new());
+                let message = tokio::time::timeout(Duration::from_secs(1), reader.next())
+                    .await
+                    .expect("Outside edit sent to editor")
+                    .expect("Editor connection open")
+                    .expect("Editor message");
+                assert!(message.contains("\"method\":\"edit\""), "{message}");
+            }
         }
     }
 }
