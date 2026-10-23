@@ -8,7 +8,9 @@ import * as cp from "child_process"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
+import * as net from "net"
 import * as vscode from "vscode"
+import {saveDocument} from "../extension"
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -23,6 +25,29 @@ async function waitFor(what: string, check: () => boolean | Promise<boolean>, ti
 
 const N_ROUNDS = 20
 const EMACS_IMAGE = "silex/emacs:29"
+
+/** Sends real X11 keystrokes to whichever control has keyboard focus. */
+const X11_TYPE = `
+import ctypes, sys, time
+x = ctypes.CDLL('libX11.so.6')
+t = ctypes.CDLL('libXtst.so.6')
+x.XOpenDisplay.restype = ctypes.c_void_p
+x.XStringToKeysym.argtypes = [ctypes.c_char_p]
+x.XStringToKeysym.restype = ctypes.c_ulong
+x.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+t.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+x.XFlush.argtypes = [ctypes.c_void_p]
+d = x.XOpenDisplay(None)
+assert d
+for c in sys.argv[1]:
+    sym = 0xff0d if c == '\\n' else ord(c)
+    key = x.XKeysymToKeycode(d, sym)
+    assert key
+    t.XTestFakeKeyEvent(d, key, 1, 0)
+    t.XTestFakeKeyEvent(d, key, 0, 0)
+    x.XFlush(d)
+    time.sleep(.02)
+`
 /** Evaluates one expression per `cmd.N` file in `DIR` and writes its value to `out.N`. */
 const EMACS_DRIVER = `
 (let ((n 0) (dir (getenv "DIR")))
@@ -59,7 +84,7 @@ suite("Extension Test Suite", () => {
 
     const spawnDaemon = (dir: string, args: string[]) => {
         const fd = fs.openSync(`${dir}.log`, "a")
-        const child = cp.spawn(bin, args, {cwd: dir, stdio: ["ignore", fd, fd]})
+        const child = cp.spawn(bin, [...args, "--no-sync-vcs"], {cwd: dir, stdio: ["ignore", fd, fd]})
         children.push(child)
         return child
     }
@@ -78,7 +103,18 @@ suite("Extension Test Suite", () => {
         const uid = `${process.getuid?.()}:${process.getgid?.()}`
         const fd = fs.openSync(`${emacsDir}.log`, "a")
         // The work directory keeps its path because the daemon rejects files outside its directory.
-        const args = ["run", "--rm", "--name", emacsContainer(), "--user", uid, "-e", "HOME=/tmp", "-e", `DIR=${emacsDir}`]
+        const args = [
+            "run",
+            "--rm",
+            "--name",
+            emacsContainer(),
+            "--user",
+            uid,
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            `DIR=${emacsDir}`,
+        ]
         args.push("-v", `${bin}:/usr/local/bin/teamtype:ro`, "-v", `${root}:${root}`)
         args.push("-v", `${path.join(repo, "emacs-plugin")}:/plugin:ro`, EMACS_IMAGE)
         args.push("emacs", "--batch", "-L", "/plugin", "-l", "teamtype", "-l", path.join(emacsDir, "driver.el"))
@@ -132,7 +168,9 @@ suite("Extension Test Suite", () => {
         },
         emacs: async (prefix: string) => {
             for (let round = 0; round < N_ROUNDS; round++) {
-                await emacsEval(`(save-excursion (goto-char (point-min)) (forward-line 1) (insert "${prefix}-${round}\\n"))`)
+                await emacsEval(
+                    `(save-excursion (goto-char (point-min)) (forward-line 1) (insert "${prefix}-${round}\\n"))`,
+                )
             }
         },
     }
@@ -144,13 +182,23 @@ suite("Extension Test Suite", () => {
         let texts: string[] = []
         try {
             await waitFor(what, async () => {
-                texts = [doc.getText(), await nvimExpr('join(getline(1, "$"), "\\n") .. "\\n"'), await emacsEval("(buffer-string)")]
+                texts = [
+                    doc.getText(),
+                    await nvimExpr('join(getline(1, "$"), "\\n") .. "\\n"'),
+                    await emacsEval("(buffer-string)"),
+                ]
                 texts.push(...[fileA, fileB, fileC].map((file) => fs.readFileSync(file, "utf8")))
                 return (texts[0].match(pattern) ?? []).length === count && texts.every((text) => text === texts[0])
             })
         } catch (error) {
             const counts = texts.map((text) => (text.match(pattern) ?? []).length)
-            throw new Error(`${error}; lines matching in VS Code, Neovim, Emacs, disk a, b, c: ${counts}`)
+            const diskLines = texts[3]?.split("\n") ?? []
+            const differences = texts.map((text) =>
+                text.split("\n").findIndex((line, index) => line !== diskLines[index]),
+            )
+            throw new Error(
+                `${error}; lines matching in VS Code, Neovim, Emacs, disk a, b, c: ${counts}; first differing line from disk a: ${differences}`,
+            )
         }
     }
 
@@ -213,7 +261,9 @@ suite("Extension Test Suite", () => {
         this.timeout(300000)
         const nvimArgs = ["--headless", "--clean", "-n", "--listen", nvimSocket]
         nvimArgs.push("--cmd", `set runtimepath^=${path.join(repo, "nvim-plugin")}`, "file.txt")
-        children.push(cp.spawn("nvim", nvimArgs, {cwd: dirB, stdio: "ignore", env: {...process.env, TEAMTYPE_BINARY: bin}}))
+        children.push(
+            cp.spawn("nvim", nvimArgs, {cwd: dirB, stdio: "ignore", env: {...process.env, TEAMTYPE_BINARY: bin}}),
+        )
         await waitFor("Neovim starts", () => fs.existsSync(nvimSocket))
         await startEmacs()
         await sleep(2000)
@@ -239,6 +289,54 @@ suite("Extension Test Suite", () => {
         await editorsAgreeWith("lines typed during the absence reach everyone once", /^away-[vn]-\d+$/gm, 2 * N_ROUNDS)
         await editorsAgreeWith("lines typed after the return reach everyone", /^back-e-\d+$/gm, N_ROUNDS)
     })
+    test("checkout, fast-forward pull, and outside writes reach every open editor", async function () {
+        this.timeout(360000)
+        for (const [index, dir] of [dirA, dirB, dirC].entries()) {
+            const git = (...args: string[]) => run("git", ["-C", dir, ...args])
+            const upstream = path.join(root, `upstream-${index}`)
+            const upstreamGit = (...args: string[]) => run("git", ["-C", upstream, ...args])
+            await git("init", "-b", "main")
+            await git("add", "file.txt")
+            await git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "seed")
+            await run("git", ["clone", "--quiet", dir, upstream])
+            const upstreamFile = path.join(upstream, "file.txt")
+            fs.appendFileSync(upstreamFile, `checkout-${index}\n`)
+            await upstreamGit("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-am", "checkout")
+            await git("fetch", upstream, "main")
+            await git("checkout", "-b", "outside", "FETCH_HEAD")
+            await editorsAgreeWith(
+                `checkout in editor ${index} reaches everyone`,
+                new RegExp(`^checkout-${index}$`, "gm"),
+                1,
+            )
+
+            fs.appendFileSync(upstreamFile, `pull-${index}\n`)
+            await upstreamGit("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-am", "pull")
+            await git("pull", "--ff-only", upstream, "main")
+            await editorsAgreeWith(`pull in editor ${index} reaches everyone`, new RegExp(`^pull-${index}$`, "gm"), 1)
+
+            const typing = Promise.all([
+                typeLines.vscode(`outside-${index}-v`),
+                typeLines.nvim(`outside-${index}-n`),
+                typeLines.emacs(`outside-${index}-e`),
+            ])
+            fs.appendFileSync(path.join(dir, "file.txt"), `outside-${index}\n`)
+            await typing
+            await editorsAgreeWith(
+                `outside write in editor ${index} reaches everyone`,
+                new RegExp(`^outside-${index}$`, "gm"),
+                1,
+            )
+            await editorsAgreeWith(
+                `typing beside outside write ${index} survives`,
+                new RegExp(`^outside-${index}-[vne]-\\d+$`, "gm"),
+                3 * N_ROUNDS,
+            )
+        }
+        const saving = emacsEval("(save-buffer)")
+        await Promise.all([saving, typeLines.vscode("save-v"), typeLines.nvim("save-n"), typeLines.emacs("save-e")])
+        await editorsAgreeWith("typing during an editor save survives", /^save-[vne]-\d+$/gm, 3 * N_ROUNDS)
+    })
     test("an agent edits while Neovim and Emacs type and VS Code watches", async function () {
         this.timeout(300000)
         const typing = Promise.all([typeLines.nvim("agent-n"), typeLines.emacs("agent-e")])
@@ -256,5 +354,116 @@ suite("Extension Test Suite", () => {
         await typing
         await editorsAgreeWith("the agent line reaches every editor", /^agent-line$/gm, 1)
         await editorsAgreeWith("lines typed next to the agent reach everyone", /^agent-[ne]-\d+$/gm, 2 * N_ROUNDS)
+    })
+
+    test("outside writes keep integrated terminal keyboard focus", async function () {
+        this.timeout(90000)
+        const marker = `/tmp/teamtypefocus${process.pid}`
+        const terminal = vscode.window.createTerminal({name: "focus regression", shellPath: "/bin/sh"})
+        try {
+            terminal.show(false)
+            await vscode.commands.executeCommand("workbench.action.terminal.focus")
+            await sleep(1000)
+            fs.appendFileSync(fileA, "terminal-outside\n")
+            saveDocument(doc)
+            await waitFor("outside text arrives with terminal focused", () => {
+                const text = doc.getText()
+                return (
+                    text.includes("terminal-outside\n") &&
+                    [fileA, fileB, fileC].every((file) => fs.readFileSync(file, "utf8") === text)
+                )
+            })
+            await run("python3", ["-c", X11_TYPE, `touch ${marker}\n`])
+            await waitFor("keystrokes reach the terminal shell", () => fs.existsSync(marker), 10000)
+            assert.ok(!doc.getText().includes(`touch ${marker}`))
+        } finally {
+            terminal.dispose()
+            fs.rmSync(marker, {force: true})
+        }
+    })
+
+    test("outside writes preserve earlier undo history", async function () {
+        this.timeout(90000)
+        await vscode.window.showTextDocument(doc)
+        await vscode.commands.executeCommand("workbench.action.focusActiveEditorGroup")
+        await editor.edit((edit) => edit.insert(new vscode.Position(0, 0), "undo-anchor\n"))
+        await editorsAgreeWith("undo anchor is saved everywhere", /^undo-anchor$/gm, 1)
+        await sleep(100)
+        editor.selection = new vscode.Selection(1, 0, 1, 0)
+        fs.appendFileSync(fileA, "undo-outside\n")
+        saveDocument(doc)
+        await editorsAgreeWith("outside edit settles before undo", /^undo-outside$/gm, 1)
+        assert.equal(editor.selection.active.line, 1)
+        assert.equal(editor.selection.active.character, 0)
+        for (let n = 0; n < 12 && doc.getText().includes("undo-anchor\n"); n++) {
+            await vscode.commands.executeCommand("undo")
+            await sleep(200)
+        }
+        assert.ok(!doc.getText().includes("undo-anchor\n"), "The preexisting edit remains reachable through undo")
+    })
+
+    test("a legacy daemon receives only its supported methods and saving still works", async function () {
+        this.timeout(30000)
+        const directory = path.join(root, "legacy")
+        fs.mkdirSync(path.join(directory, ".teamtype"), {recursive: true})
+        const file = path.join(directory, "legacy.txt")
+        fs.writeFileSync(file, "legacy\n")
+        const methods: string[] = []
+        const sockets = new Set<net.Socket>()
+        const server = net.createServer((socket) => {
+            sockets.add(socket)
+            socket.on("close", () => sockets.delete(socket))
+            let pending = ""
+            socket.on("data", (data) => {
+                pending += data.toString()
+                while (pending.includes("\n")) {
+                    const end = pending.indexOf("\n")
+                    const message = JSON.parse(pending.slice(0, end))
+                    pending = pending.slice(end + 1)
+                    methods.push(message.method)
+                    if (message.id === undefined) continue
+                    const supported = ["open", "edit", "cursor", "close"].includes(message.method)
+                    const response = supported
+                        ? {id: message.id, result: "success"}
+                        : {id: null, error: {code: -32601, message: "Unknown method"}}
+                    socket.write(JSON.stringify({jsonrpc: "2.0", ...response}) + "\n")
+                }
+            })
+        })
+        await new Promise<void>((resolve) => server.listen(path.join(directory, ".teamtype", "socket"), resolve))
+        try {
+            const legacy = await vscode.workspace.openTextDocument(file)
+            const legacyEditor = await vscode.window.showTextDocument(legacy)
+            await waitFor("legacy open succeeds", () => methods.includes("open"))
+            await sleep(200)
+            await legacyEditor.edit((edit) => edit.insert(new vscode.Position(0, 0), "typed\n"))
+            await waitFor(
+                "legacy save writes the buffer",
+                async () => {
+                    await legacy.save()
+                    return fs.readFileSync(file, "utf8") === legacy.getText() && !legacy.isDirty
+                },
+                10000,
+            )
+            fs.appendFileSync(file, "outside\n")
+            await waitFor("native reload uses a legacy edit", () => legacy.getText().includes("outside\n"))
+            await sleep(300)
+            await legacyEditor.edit((edit) => edit.insert(new vscode.Position(0, 0), "after-reload\n"))
+            await waitFor(
+                "legacy autosave works after native reload",
+                () => fs.readFileSync(file, "utf8") === legacy.getText() && !legacy.isDirty,
+                10000,
+            )
+            assert.ok(methods.includes("edit"))
+            assert.ok(
+                methods.every((method) => ["open", "edit", "cursor", "close"].includes(method)),
+                methods.join(", "),
+            )
+            await vscode.commands.executeCommand("workbench.action.closeActiveEditor")
+        } finally {
+            for (const socket of sockets) socket.destroy()
+            await new Promise<void>((resolve) => server.close(() => resolve()))
+            editor = await vscode.window.showTextDocument(doc)
+        }
     })
 })

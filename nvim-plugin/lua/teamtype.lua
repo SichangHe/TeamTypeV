@@ -239,7 +239,7 @@ local function activate_config_for_buffer(config_name, buf_nr, root_dir)
         vim.cmd("silent write")
     end
 
-    client.connection:send_request("open", { uri = uri, content = content }, function()
+    client.connection:send_request("open", { uri = uri, content = content, diskSync = true }, function()
         debug("Tracking Edits")
         ensure_autoread_is_off()
         disable_writing()

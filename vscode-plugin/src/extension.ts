@@ -78,6 +78,7 @@ interface DocumentOTState {
 class Client {
     name: string
     ot_states: {[uri: string]: DocumentOTState} = {}
+    diskSync = new Set<string>()
     process: cp.ChildProcess
     connection: rpc.MessageConnection
     directory: string
@@ -119,14 +120,24 @@ class Client {
 
 let configurations: {[key: string]: Configuration} = {}
 let clients: Client[] = []
+const knownDiskContents = new Map<string, string>()
+const reloadingFiles = new Set<string>()
+const pendingSaves = new Set<string>()
 
 // TODO: if we load from disk, this will also cause edits :-/
 let t0 = Date.now()
 const mutex = new Mutex()
 let expectedContentAfterRemoteEdit: string | null = null
 
-const openType = new rpc.RequestType<{uri: string; content: string; savesFile: boolean}, string, void>("open")
+const openType = new rpc.RequestType<
+    {uri: string; content: string; savesFile: boolean; diskSync: boolean},
+    string,
+    void
+>("open")
 const closeType = new rpc.RequestType<{uri: string}, string, void>("close")
+const savingType = new rpc.RequestType<{uri: string}, string, void>("saving")
+const savedType = new rpc.RequestType<{uri: string; content: string}, string, void>("saved")
+const reloadType = new rpc.RequestType<Edit, string, void>("reload")
 const editType = new rpc.RequestType<Edit, string, void>("edit")
 const cursorType = new rpc.NotificationType<Cursor>("cursor")
 
@@ -244,6 +255,11 @@ async function processEditFromDaemon(client: Client, edit: Edit) {
 
             debug(`Received edit ${edit.revision}`)
 
+            if (edit.delta.length === 0) {
+                revision.daemon += 1
+                return
+            }
+
             const uri = edit.uri
 
             const document = documentForUri(uri)
@@ -255,7 +271,7 @@ async function processEditFromDaemon(client: Client, edit: Edit) {
                     revision.daemon += 1
                     // Attempt auto-save to avoid the situation where one user closes a modified
                     // document without saving, which will cause VS Code to undo the dirty changes.
-                    document.save()
+                    saveDocument(document)
                 } else {
                     debug("rejected an applyEdit, sending empty delta")
 
@@ -354,10 +370,13 @@ function activateConfigForTextDocument(name: string, document: vscode.TextDocume
     const uri = document.uri.toString()
     debug("OPEN " + decodeURI(uri))
     const content = document.getText()
+    const disk = readDisk(document)
+    if (disk !== undefined) knownDiskContents.set(uri, disk)
     client.connection
         // This plugin saves the document after each change, so the daemon leaves the file to it.
-        .sendRequest(openType, {uri, content, savesFile: true})
-        .then(() => {
+        .sendRequest(openType, {uri, content, savesFile: true, diskSync: true})
+        .then((result) => {
+            if (result === "success:diskSync") client.diskSync.add(uri)
             client.ot_states[uri] = {
                 revision: new Revision(),
                 content: getLines(document),
@@ -404,6 +423,9 @@ function processUserClose(document: vscode.TextDocument) {
 
         delete client.ot_states[uri]
     }
+    knownDiskContents.delete(document.uri.toString())
+    reloadingFiles.delete(document.uri.toString())
+    pendingSaves.delete(document.uri.toString())
 }
 
 function isRemoteEdit(event: vscode.TextDocumentChangeEvent): boolean {
@@ -411,16 +433,88 @@ function isRemoteEdit(event: vscode.TextDocumentChangeEvent): boolean {
     return actualContent === expectedContentAfterRemoteEdit
 }
 
+function isDiskReload(event: vscode.TextDocumentChangeEvent): boolean {
+    if (
+        event.contentChanges.length === 0 ||
+        event.document.isDirty ||
+        pendingSaves.has(event.document.uri.toString()) ||
+        event.reason !== undefined ||
+        event.document.uri.scheme !== "file"
+    )
+        return false
+    const disk = readDisk(event.document)
+    return disk === event.document.getText() && disk !== knownDiskContents.get(event.document.uri.toString())
+}
+
+function readDisk(document: vscode.TextDocument): string | undefined {
+    try {
+        const text = new TextDecoder("utf-8", {fatal: true}).decode(fs.readFileSync(document.uri.fsPath))
+        return text.includes("\0") ? undefined : text
+    } catch {
+        return undefined
+    }
+}
+
+/** Refreshes VS Code's file timestamp through a reload; the daemon restores shared typing. */
+export function saveDocument(document: vscode.TextDocument) {
+    const uri = document.uri.toString()
+    if (
+        document.isClosed ||
+        reloadingFiles.has(uri) ||
+        pendingSaves.has(uri) ||
+        clientsForDocument(document).length === 0
+    )
+        return
+    const disk = readDisk(document)
+    if (disk === undefined) return
+    const previous = knownDiskContents.get(uri)
+    if (disk !== undefined && previous !== undefined && disk !== previous) {
+        debug(`Disk differs before save: disk=${disk.length} baseline=${previous.length}`)
+        if (vscode.window.activeTextEditor?.document !== document) return
+        if (!clientsForDocument(document).every((client) => client.diskSync.has(uri))) return
+        reloadingFiles.add(uri)
+        const editor = vscode.window.activeTextEditor
+        const selections = editor?.selections
+        const visibleRanges = editor?.visibleRanges
+        knownDiskContents.set(uri, disk)
+        void vscode.commands.executeCommand("workbench.action.files.revert").then(
+            () => {
+                if (editor && selections) editor.selections = selections
+                if (editor && visibleRanges?.length) editor.revealRange(visibleRanges[0])
+                reloadingFiles.delete(uri)
+                saveDocument(document)
+            },
+            () => reloadingFiles.delete(uri),
+        )
+        return
+    }
+    pendingSaves.add(uri)
+    void document.save().then(
+        (saved) => {
+            pendingSaves.delete(uri)
+            if ((saved && document.isDirty) || (!saved && readDisk(document) !== disk)) saveDocument(document)
+        },
+        () => pendingSaves.delete(uri),
+    )
+}
+
 // NOTE: We might get multiple events per document.version,
 // as the _state_ of the document might change (like isDirty).
 function processUserEdit(event: vscode.TextDocumentChangeEvent) {
+    const documentClients = clientsForDocument(event.document)
+    if (documentClients.length === 0) return
     if (isRemoteEdit(event)) {
         expectedContentAfterRemoteEdit = null
         debug("Ignoring remote event (we have caused it)")
         return
     }
+    const uri = event.document.uri.toString()
+    const diskReload =
+        isDiskReload(event) || (reloadingFiles.has(uri) && readDisk(event.document) === event.document.getText())
+    if (diskReload) knownDiskContents.set(uri, event.document.getText())
+    const reload = documentClients.every((client) => client.diskSync.has(uri)) && diskReload
 
-    for (let client of clientsForDocument(event.document)) {
+    for (let client of documentClients) {
         mutex
             .runExclusive(() => {
                 let document = event.document
@@ -442,7 +536,7 @@ function processUserEdit(event: vscode.TextDocumentChangeEvent) {
 
                 for (const theEdit of edits) {
                     // interestingly this seems to block when it can't send
-                    client.connection.sendRequest(editType, theEdit).catch((e) => {
+                    client.connection.sendRequest(reload ? reloadType : editType, theEdit).catch((e) => {
                         vscode.window.showErrorMessage(
                             `Error while sending edit to Teamtype daemon: ${e}. This is probably a bug in the VS Code plugin.`,
                         )
@@ -462,7 +556,7 @@ function processUserEdit(event: vscode.TextDocumentChangeEvent) {
                 // If the document is empty, don't save - this will trigger a
                 // "The content of the file is newer." warning.
                 if (document.getText() !== "") {
-                    document.save()
+                    saveDocument(document)
                 }
             })
             .catch((e: Error) => {
@@ -517,11 +611,45 @@ export function activate(context: vscode.ExtensionContext) {
     configurations = vscode.workspace.getConfiguration("teamtype").get<{[key: string]: Configuration}>("configs", {})
 
     context.subscriptions.push(
+        vscode.workspace.onDidSaveTextDocument((document) => {
+            const documentClients = clientsForDocument(document)
+            if (documentClients.length === 0) return
+            const content = readDisk(document)
+            if (content === undefined) return
+            knownDiskContents.set(document.uri.toString(), content)
+            for (const client of documentClients) {
+                if (!client.diskSync.has(document.uri.toString())) continue
+                void client.connection
+                    .sendRequest(savedType, {
+                        uri: document.uri.toString(),
+                        content,
+                    })
+                    .catch(debug)
+            }
+        }),
+        vscode.workspace.onWillSaveTextDocument((event) => {
+            event.waitUntil(
+                Promise.all(
+                    clientsForDocument(event.document)
+                        .filter((client) => client.diskSync.has(event.document.uri.toString()))
+                        .map((client) =>
+                            client.connection
+                                .sendRequest(savingType, {
+                                    uri: event.document.uri.toString(),
+                                })
+                                .catch(debug),
+                        ),
+                ).then(() => mutex.runExclusive(() => {})),
+            )
+        }),
         vscode.workspace.onDidChangeTextDocument(processUserEdit),
         vscode.workspace.onDidOpenTextDocument(processUserOpen),
         vscode.workspace.onDidCloseTextDocument(processUserClose),
         vscode.window.onDidChangeTextEditorSelection(processSelection),
         vscode.window.onDidChangeActiveTextEditor(drawCursors),
+        vscode.window.onDidChangeActiveTextEditor((editor) => {
+            if (editor) saveDocument(editor.document)
+        }),
         vscode.commands.registerCommand("teamtype.showCursors", showCursorNotification),
     )
 
@@ -536,11 +664,13 @@ export function deactivate() {
         client.process.kill()
     })
     clients = []
+    knownDiskContents.clear()
+    reloadingFiles.clear()
+    pendingSaves.clear()
 }
 
 function debug(text: string) {
-    // Disabled because we don't need it right now.
-    // console.log(Date.now() - t0 + " " + text)
+    if (process.env.TEAMTYPE_DEBUG) console.log(Date.now() - t0 + " " + text)
 }
 
 function die(text: string): never {
