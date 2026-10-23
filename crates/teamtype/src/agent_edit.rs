@@ -359,8 +359,16 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_need_a_teamtype_directory_and_never_create_one() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(snapshot_path(dir.path(), "ann", Path::new("f.txt")).is_err());
+        assert!(!dir.path().join(".teamtype").exists());
+    }
+
+    #[test]
     fn snapshots_follow_reads() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".teamtype")).unwrap();
         let file = Path::new("sub/f.txt");
         std::fs::create_dir_all(dir.path().join("sub")).unwrap();
         std::fs::write(dir.path().join(file), "one\n").unwrap();
@@ -393,6 +401,7 @@ mod tests {
     #[test]
     fn snapshot_names_cannot_escape_or_collide_after_file_directory_changes() {
         let dir = tempfile::tempdir().expect("project");
+        std::fs::create_dir(dir.path().join(".teamtype")).expect("metadata");
         assert!(snapshot_path(dir.path(), "..", Path::new("config")).is_err());
         assert!(snapshot_path(dir.path(), "ann", Path::new("/tmp/source")).is_err());
         assert!(snapshot_path(dir.path(), "ann", Path::new("../config")).is_err());

@@ -239,7 +239,10 @@ fn crash_recovery_keeps_offline_saves_and_starts() {
     // Give the daemon time to restore or rescan; it must keep running and keep the save.
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        assert!(child.try_wait().expect("daemon status").is_none(), "daemon stopped");
+        assert!(
+            child.try_wait().expect("daemon status").is_none(),
+            "daemon stopped"
+        );
         assert_eq!(
             std::fs::read_to_string(dir.path().join("note.txt")).expect("saved file"),
             "offline save\n"

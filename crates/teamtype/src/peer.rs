@@ -1129,14 +1129,22 @@ mod tests {
                 previous_attempts: 0,
                 generation: None,
             };
-            let (connected, incoming) = tokio::join!(actor.handle_message(initial), async {
-                server
-                    .accept()
-                    .await
-                    .context("No initial connection")?
-                    .await
-                    .context("Initial accept failed")
-            });
+            // Connects run in a task that reports back through the actor's own channel.
+            let (connected, incoming) = tokio::join!(
+                async {
+                    actor.handle_message(initial).await?;
+                    let finished = actor.message_rx.recv().await.context("No connect result")?;
+                    actor.handle_message(finished).await
+                },
+                async {
+                    server
+                        .accept()
+                        .await
+                        .context("No initial connection")?
+                        .await
+                        .context("Initial accept failed")
+                }
+            );
             connected?;
             response_rx.await??;
             let incoming = incoming?;
@@ -1154,14 +1162,25 @@ mod tests {
             assert!(matches!(&reconnect, EndpointMessage::Connect {
                 previous_attempts: 1, generation: Some(previous), ..
             } if *previous == generation));
-            let (connected, replacement) = tokio::join!(actor.handle_message(reconnect), async {
-                server
-                    .accept()
-                    .await
-                    .context("No replacement connection")?
-                    .await
-                    .context("Replacement accept failed")
-            });
+            let (connected, replacement) = tokio::join!(
+                async {
+                    actor.handle_message(reconnect).await?;
+                    let finished = actor
+                        .message_rx
+                        .recv()
+                        .await
+                        .context("No reconnect result")?;
+                    actor.handle_message(finished).await
+                },
+                async {
+                    server
+                        .accept()
+                        .await
+                        .context("No replacement connection")?
+                        .await
+                        .context("Replacement accept failed")
+                }
+            );
             connected?;
             let replacement = replacement?;
             assert!(actor.peer_generations[&server.id()] > generation);
