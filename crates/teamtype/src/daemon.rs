@@ -792,7 +792,6 @@ impl DocumentActor {
             disk.observed();
             let delta = disk.changed(text, &shared);
             if let Some(delta) = delta {
-                self.note_git_activity();
                 if let Err(err) = self.crdt_doc.apply_delta_to_doc(&delta, &path) {
                     if let Some(disk) = self.disk_text.get_mut(&path) {
                         disk.unavailable();
