@@ -147,6 +147,8 @@ pub struct DocumentActor {
     /// Files an editor has open. Kept on disk too: after a crash, files an editor saved itself may
     /// be ahead of the saved document on disk.
     files_open_in_editors: HashSet<RelativePath>,
+    disk_text: HashMap<RelativePath, crate::disk::DiskText>,
+    deferred_disk_messages: Vec<(RelativePath, DocMessage)>,
 }
 
 impl DocumentActor {
@@ -190,6 +192,8 @@ impl DocumentActor {
             save_fully: true,
             persist,
             files_open_in_editors: HashSet::default(),
+            disk_text: HashMap::default(),
+            deferred_disk_messages: Vec::new(),
         };
         git_forward::remove_old_hook(&s.app_config.base_dir);
         for path in s.crdt_doc.files() {
@@ -242,6 +246,59 @@ impl DocumentActor {
     }
 
     async fn handle_message(&mut self, message: DocMessage) {
+        if let DocMessage::FromEditor(editor_id, ref incoming) = message
+            && matches!(
+                incoming,
+                IncomingMessage::Request {
+                    payload: EditorProtocolMessageFromEditor::Saved { .. },
+                    ..
+                } | IncomingMessage::Notification {
+                    payload: EditorProtocolMessageFromEditor::Saved { .. }
+                }
+            )
+        {
+            let (IncomingMessage::Request { payload, .. }
+            | IncomingMessage::Notification { payload }) = incoming;
+            if let EditorProtocolMessageFromEditor::Saved { uri: saved_uri, .. } = payload {
+                for (path, pending) in std::mem::take(&mut self.deferred_disk_messages) {
+                    if matches!(&pending,
+                        DocMessage::FromEditor(id,
+                            IncomingMessage::Request { payload: EditorProtocolMessageFromEditor::Saving { uri }, .. }
+                            | IncomingMessage::Notification { payload: EditorProtocolMessageFromEditor::Saving { uri } })
+                            if *id == editor_id && uri == saved_uri)
+                    {
+                        if let DocMessage::FromEditor(id, message) = pending {
+                            self.handle_message_from_editor(id, message).await;
+                        }
+                    } else {
+                        self.deferred_disk_messages.push((path, pending));
+                    }
+                }
+            }
+            self.handle_message_from_editor(editor_id, incoming.clone())
+                .await;
+            self.read_open_files().await;
+            return;
+        }
+        self.read_open_files().await;
+        if let DocMessage::FromEditor(_, ref incoming) = message {
+            let (IncomingMessage::Request { payload, .. }
+            | IncomingMessage::Notification { payload }) = incoming;
+            if let EditorProtocolMessageFromEditor::Saving { uri } = payload
+                && let Ok(uri) = crate::path::FileUri::try_from(uri.clone())
+                && let Ok(path) = RelativePath::try_from_absolute(
+                    &self.app_config.base_dir,
+                    &uri.to_absolute_path(),
+                )
+                && self
+                    .disk_text
+                    .get(&path)
+                    .is_some_and(crate::disk::DiskText::settling)
+            {
+                self.deferred_disk_messages.push((path, message));
+                return;
+            }
+        }
         debug!("Handling doc message: {message:?}");
         match message {
             DocMessage::GetContent { response_tx } => {
@@ -497,6 +554,13 @@ impl DocumentActor {
         for file_path in &files {
             self.write_file(file_path);
             if self.owns(file_path) {
+                if self
+                    .disk_text
+                    .get(file_path)
+                    .is_some_and(|disk| !disk.blocked && !disk.is_saving())
+                {
+                    self.disk_text.remove(file_path);
+                }
                 self.files_open_in_editors.remove(file_path);
                 changed = true;
             }
@@ -592,7 +656,17 @@ impl DocumentActor {
                             &editor_id,
                             OutgoingMessage::Response(JSONRPCResponse::RequestSuccess {
                                 id,
-                                result: "success".into(),
+                                result: if matches!(
+                                    payload,
+                                    EditorProtocolMessageFromEditor::Open {
+                                        disk_sync: true,
+                                        ..
+                                    }
+                                ) {
+                                    "success:diskSync".into()
+                                } else {
+                                    "success".into()
+                                },
                             }),
                         )
                         .await;
@@ -629,6 +703,116 @@ impl DocumentActor {
                     self.file_removed(&relative_file_path);
                 }
             }
+            self.disk_text.remove(&relative_file_path);
+        }
+    }
+
+    /// Read before processing queued edits: the debounced watcher may arrive after a keystroke
+    /// would otherwise write the old buffer over an outside change.
+    async fn read_open_files(&mut self) {
+        let paths: Vec<_> = self.disk_text.keys().cloned().collect();
+        for path in paths {
+            if self
+                .editor_connections
+                .values()
+                .any(|connection| connection.0.owns(&path) && !connection.0.reconciles_disk(&path))
+            {
+                self.disk_text.remove(&path);
+                continue;
+            }
+            let abs_path = self.absolute_path_for_file_path(&path);
+            let stamp = crate::disk::stamp(abs_path.as_ref());
+            let closed = !self.files_open_in_editors.contains(&path);
+            if closed
+                && stamp.is_some()
+                && self.disk_text.get(&path).is_some_and(|disk| {
+                    disk.blocked && disk.stamp == stamp && !disk.settling() && !disk.is_saving()
+                })
+            {
+                self.file_created_or_changed(&path);
+                self.disk_text.remove(&path);
+                continue;
+            }
+            if closed && stamp.is_none() {
+                self.file_removed(&path);
+                self.disk_text.remove(&path);
+                continue;
+            }
+            if !self
+                .disk_text
+                .get_mut(&path)
+                .is_some_and(|disk| disk.ready(stamp))
+            {
+                continue;
+            }
+            let Ok(bytes) = sandbox::read_file(&self.app_config.base_dir, &abs_path) else {
+                if let Some(disk) = self.disk_text.get_mut(&path) {
+                    disk.unavailable();
+                }
+                continue;
+            };
+            let Ok(text) = String::from_utf8(bytes) else {
+                if closed {
+                    self.file_created_or_changed(&path);
+                    self.disk_text.remove(&path);
+                    continue;
+                }
+                if let Some(disk) = self.disk_text.get_mut(&path) {
+                    disk.unavailable();
+                }
+                continue;
+            };
+            if text.contains('\0') {
+                if closed {
+                    self.file_created_or_changed(&path);
+                    self.disk_text.remove(&path);
+                    continue;
+                }
+                if let Some(disk) = self.disk_text.get_mut(&path) {
+                    disk.unavailable();
+                }
+                continue;
+            }
+            if stamp != crate::disk::stamp(abs_path.as_ref()) {
+                continue;
+            }
+            let Some(document::Content::String(shared)) = self.current_file_content(&path) else {
+                if closed {
+                    self.file_created_or_changed(&path);
+                    self.disk_text.remove(&path);
+                } else if let Some(disk) = self.disk_text.get_mut(&path) {
+                    disk.unavailable();
+                }
+                continue;
+            };
+            let shared = shared.clone();
+            let Some(disk) = self.disk_text.get_mut(&path) else {
+                continue;
+            };
+            disk.observed();
+            let delta = disk.changed(text, &shared);
+            if let Some(delta) = delta {
+                if let Err(err) = self.crdt_doc.apply_delta_to_doc(&delta, &path) {
+                    if let Some(disk) = self.disk_text.get_mut(&path) {
+                        disk.unavailable();
+                    }
+                    warn!("Unable to apply outside edit for {path}: {err}");
+                    continue;
+                }
+                let _ = self.doc_changed_ping_tx.send(());
+                self.broadcast_to_editors(
+                    None,
+                    &ComponentMessage::Edit {
+                        file_path: path.clone(),
+                        delta,
+                    },
+                )
+                .await;
+            }
+            self.write_file(&path);
+            if closed {
+                self.disk_text.remove(&path);
+            }
         }
     }
 
@@ -654,8 +838,6 @@ impl DocumentActor {
         };
         if let Ok(new_content) = String::from_utf8(new_content.clone()) {
             self.crdt_doc.update_text(&new_content, relative_file_path);
-            // TODO: Once we get back to processing file changes while editors have it
-            // open, send the delta returned by update_text to editors.
         } else {
             self.crdt_doc
                 .set_file(document::Content::Bytes(new_content), relative_file_path);
@@ -742,7 +924,12 @@ impl DocumentActor {
     /// Code's saves fail with "File Modified Since" in a live trial. Other open files are written,
     /// so that tools reading the disk, such as agents, see the shared text.
     fn write_file(&mut self, file_path: &RelativePath) {
-        if self.editor_saves(file_path) {
+        if self.editor_saves(file_path)
+            || self
+                .disk_text
+                .get(file_path)
+                .is_some_and(|disk| disk.is_saving() || disk.blocked)
+        {
             return;
         }
         if let Some(document::Content::String(text)) = self.current_file_content(file_path) {
@@ -760,16 +947,31 @@ impl DocumentActor {
             return;
         }
         let abs_path = self.absolute_path_for_file_path(file_path);
+        if let Some(disk) = self.disk_text.get_mut(file_path) {
+            if disk.blocked || disk.is_saving() {
+                return;
+            }
+            if disk.stamp.is_none() || crate::disk::stamp(abs_path.as_ref()) != disk.stamp {
+                disk.blocked = true;
+                return;
+            }
+            if bytes == disk.content.as_bytes() {
+                return;
+            }
+        }
         if sandbox::exists(&self.app_config.base_dir, &abs_path)
             .expect("Failed to check for file existence before writing to it")
         {
-            if let Ok(current_bytes) = sandbox::read_file(&self.app_config.base_dir, &abs_path) {
-                if bytes == current_bytes {
-                    debug!("File content is already the desired one, not writing.");
-                    return;
+            if !self.disk_text.contains_key(file_path) {
+                if let Ok(current_bytes) = sandbox::read_file(&self.app_config.base_dir, &abs_path)
+                {
+                    if bytes == current_bytes {
+                        debug!("File content is already the desired one, not writing.");
+                        return;
+                    }
+                } else {
+                    debug!("Failed to read {abs_path} to check for equal content before writing.");
                 }
-            } else {
-                debug!("Failed to read {abs_path} to check for equal content before writing.");
             }
         } else {
             info!("Creating file {file_path}.");
@@ -780,6 +982,14 @@ impl DocumentActor {
         }
         sandbox::write_file(&self.app_config.base_dir, &abs_path, bytes)
             .unwrap_or_else(|err| panic!("Failed to write to file {abs_path}: {err}"));
+        let stamp = crate::disk::stamp(abs_path.as_ref());
+        if let Some(disk) = self.disk_text.get_mut(file_path)
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            text.clone_into(&mut disk.content);
+            disk.stamp = stamp;
+            disk.blocked = stamp.is_none();
+        }
     }
 
     fn read_current_content_from_dir(&mut self, init: bool) {
@@ -892,7 +1102,62 @@ impl DocumentActor {
         let mut to_editor = vec![];
 
         match message {
+            ComponentMessage::SaveAborted { file_path } => {
+                if let Some(disk) = self.disk_text.get_mut(file_path)
+                    && let Some(editor) = from_editor
+                {
+                    disk.aborted(editor);
+                }
+                return to_editor;
+            }
+            ComponentMessage::Saved { file_path, content } => {
+                if !self.disk_text.contains_key(file_path) {
+                    return to_editor;
+                }
+                let abs_path = self.absolute_path_for_file_path(file_path);
+                let stamp = crate::disk::stamp(abs_path.as_ref());
+                let matches = stamp.is_some_and(|(_, len)| len == content.len() as u64)
+                    && ((!self.disk_text[file_path].blocked
+                        && self.disk_text[file_path].stamp == stamp)
+                        || (sandbox::read_file(&self.app_config.base_dir, &abs_path)
+                            .is_ok_and(|bytes| bytes == content.as_bytes())
+                            && stamp == crate::disk::stamp(abs_path.as_ref())));
+                if let Some(disk) = self.disk_text.get_mut(file_path) {
+                    if let Some(editor) = from_editor {
+                        disk.saved(editor, content);
+                    }
+                    if matches {
+                        disk.stamp = stamp;
+                        disk.observed();
+                    }
+                }
+                return to_editor;
+            }
+            ComponentMessage::Saving { file_path } => {
+                if let Some(disk) = self.disk_text.get_mut(file_path)
+                    && let Some(editor) = from_editor
+                {
+                    disk.saving(editor);
+                }
+                return to_editor;
+            }
             ComponentMessage::Open { file_path, content } => {
+                if !self.disk_text.contains_key(file_path)
+                    && from_editor.is_some_and(|id| {
+                        self.editor_connections
+                            .get(&id)
+                            .is_some_and(|connection| connection.0.reconciles_disk(file_path))
+                    })
+                {
+                    let abs_path = self.absolute_path_for_file_path(file_path);
+                    let initial = sandbox::read_file(&self.app_config.base_dir, &abs_path)
+                        .ok()
+                        .and_then(|bytes| String::from_utf8(bytes).ok());
+                    let mut disk = crate::disk::DiskText::new(initial.clone().unwrap_or_default());
+                    disk.stamp = crate::disk::stamp(abs_path.as_ref());
+                    disk.blocked = initial.is_none();
+                    self.disk_text.insert(file_path.clone(), disk);
+                }
                 if self.files_open_in_editors.insert(file_path.clone()) {
                     self.save_files_open_in_editors();
                 }
@@ -925,6 +1190,13 @@ impl DocumentActor {
             }
             ComponentMessage::Close { .. } => self.release_files(),
             ComponentMessage::Edit { file_path, delta } => {
+                if delta
+                    .0
+                    .iter()
+                    .all(|op| matches!(op, crate::types::TextOp::Retain(_)))
+                {
+                    return to_editor;
+                }
                 self.crdt_doc.apply_delta_to_doc(delta, file_path).expect("Failed to apply delta to document while handling edit ComponentMessage. Probably the delta doesn't fit the document content.");
                 let _ = self.doc_changed_ping_tx.send(());
                 self.write_file(file_path);
@@ -1054,8 +1326,25 @@ impl DocumentActor {
     }
 
     async fn run(&mut self) {
-        while let Some(message) = self.doc_message_rx.recv().await {
-            self.handle_message(message).await;
+        let mut poll = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tokio::select! {
+                message = self.doc_message_rx.recv() => {
+                    let Some(message) = message else { break };
+                    self.handle_message(message).await;
+                }
+                _ = poll.tick(), if !self.disk_text.is_empty() || !self.deferred_disk_messages.is_empty() => {
+                    self.read_open_files().await;
+                    let deferred = std::mem::take(&mut self.deferred_disk_messages);
+                    for (path, message) in deferred {
+                        if self.disk_text.get(&path).is_some_and(crate::disk::DiskText::settling) {
+                            self.deferred_disk_messages.push((path, message));
+                        } else {
+                            self.handle_message(message).await;
+                        }
+                    }
+                }
+            }
         }
         debug!("Channel towards document handle has been closed (probably shutting down).");
     }
@@ -1374,6 +1663,7 @@ mod tests {
     //use crate::types::factories::*;
 
     mod document_actor {
+        use futures::StreamExt;
         use tempfile::{TempDir, tempdir};
 
         use super::*;
@@ -1413,6 +1703,40 @@ mod tests {
                     Some(document::Content::String(content.to_string())).as_ref()
                 );
             }
+
+            async fn open_test_editor(
+                &mut self,
+                id: EditorId,
+                path: &RelativePath,
+            ) -> tokio::net::UnixStream {
+                let (stream, peer) = tokio::net::UnixStream::pair().expect("Editor socket");
+                let (_, writer) = tokio::io::split(stream);
+                self.handle_message(DocMessage::NewEditorConnection(
+                    id,
+                    tokio_util::codec::FramedWrite::new(writer, editor::OutgoingProtocolCodec),
+                ))
+                .await;
+                let document::Content::String(content) =
+                    self.current_file_content(path).expect("File exists")
+                else {
+                    panic!("Expected text file");
+                };
+                self.react_to_message_from_editor(
+                    id,
+                    &EditorProtocolMessageFromEditor::Open {
+                        uri: self
+                            .absolute_path_for_file_path(path)
+                            .to_file_uri()
+                            .to_string(),
+                        content: content.clone(),
+                        saves_file: false,
+                        disk_sync: true,
+                    },
+                )
+                .await
+                .expect("Open editor");
+                peer
+            }
         }
 
         fn setup_filesystem_for_testing() -> TempDir {
@@ -1439,6 +1763,568 @@ mod tests {
             actor.assert_file_content(&RelativePath::new("file1"), "content1");
             actor.assert_file_content(&RelativePath::new("file2"), "content2");
             actor.assert_file_content(&RelativePath::new("sub/file3"), "content3");
+        }
+
+        #[tokio::test]
+        async fn idle_outside_write_wakes_the_actor_and_peer_sync() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let path = RelativePath::new("file1");
+            let file = dir.path().join("file1");
+            let peer = actor.open_test_editor(1, &path).await;
+            let mut reader =
+                tokio_util::codec::FramedRead::new(peer, tokio_util::codec::LinesCodec::new());
+            let (_tx, rx) = mpsc::channel(1);
+            actor.doc_message_rx = rx;
+            let mut changes = actor.doc_changed_ping_tx.subscribe();
+            std::fs::write(&file, "idle pull").expect("Outside write");
+            tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::select! {
+                    () = actor.run() => panic!("Actor stopped"),
+                    result = reader.next() => {
+                        let message = result.expect("Editor connected").expect("Editor message");
+                        assert!(message.contains("\"method\":\"edit\""), "{message}");
+                    }
+                }
+            })
+            .await
+            .expect("Idle pull arrives within one second");
+            changes.try_recv().expect("Peer sync notified");
+            actor.assert_file_content(&path, "idle pull");
+        }
+
+        #[tokio::test]
+        async fn settling_file_does_not_delay_another_files_save() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let path = RelativePath::new("file1");
+            actor.files_open_in_editors.insert(path.clone());
+            actor
+                .disk_text
+                .insert(path, crate::disk::DiskText::new("content1".into()));
+            let saving_path = RelativePath::new("file2");
+            let _peer = actor.open_test_editor(42, &saving_path).await;
+            let incoming = IncomingMessage::Request {
+                id: 1.into(),
+                payload: EditorProtocolMessageFromEditor::Saving {
+                    uri: actor
+                        .absolute_path_for_file_path(&RelativePath::new("file2"))
+                        .to_file_uri()
+                        .to_string(),
+                },
+            };
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                actor.handle_message(DocMessage::FromEditor(42, incoming)),
+            )
+            .await
+            .expect("Other files must remain responsive");
+            assert!(actor.disk_text[&saving_path].is_saving());
+        }
+
+        #[tokio::test]
+        async fn abandoned_save_does_not_hide_outside_write_or_allow_next_save() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let path = RelativePath::new("file1");
+            let peer = actor.open_test_editor(1, &path).await;
+            let mut reader =
+                tokio_util::codec::FramedRead::new(peer, tokio_util::codec::LinesCodec::new());
+            actor.disk_text.get_mut(&path).expect("Tracked").saving(1);
+            let mut changes = actor.doc_changed_ping_tx.subscribe();
+            std::fs::write(dir.path().join("file1"), "outside after failed save")
+                .expect("Outside write");
+            actor
+                .handle_message(DocMessage::FromEditor(
+                    1,
+                    IncomingMessage::Request {
+                        id: 1.into(),
+                        payload: EditorProtocolMessageFromEditor::Saving {
+                            uri: actor
+                                .absolute_path_for_file_path(&path)
+                                .to_file_uri()
+                                .to_string(),
+                        },
+                    },
+                ))
+                .await;
+            assert_eq!(actor.deferred_disk_messages.len(), 1);
+            sleep(Duration::from_millis(350)).await;
+            actor.read_open_files().await;
+            actor.assert_file_content(&path, "outside after failed save");
+            changes.try_recv().expect("Peer sync notified");
+            let message = reader
+                .next()
+                .await
+                .expect("Editor connected")
+                .expect("Edit received");
+            assert!(message.contains("\"method\":\"edit\""), "{message}");
+            assert!(!actor.disk_text[&path].is_saving());
+        }
+
+        #[tokio::test]
+        async fn saved_metadata_avoids_reads_for_unchanged_or_different_length_files() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let path = RelativePath::new("file1");
+            let _peer = actor.open_test_editor(1, &path).await;
+            let before = sandbox::READ_COUNT.with(std::cell::Cell::get);
+            for content in ["content1", "different length"] {
+                actor
+                    .process_component_message(
+                        Some(1),
+                        &ComponentMessage::Saved {
+                            file_path: path.clone(),
+                            content: content.into(),
+                        },
+                    )
+                    .await;
+            }
+            assert_eq!(sandbox::READ_COUNT.with(std::cell::Cell::get), before);
+        }
+
+        #[tokio::test]
+        async fn saving_a_settling_file_is_queued_until_its_outside_edit_arrives() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let path = RelativePath::new("file1");
+            let peer = actor.open_test_editor(1, &path).await;
+            let mut reader =
+                tokio_util::codec::FramedRead::new(peer, tokio_util::codec::LinesCodec::new());
+            std::fs::write(dir.path().join("file1"), "outside").expect("Outside write");
+            let message = DocMessage::FromEditor(
+                1,
+                IncomingMessage::Request {
+                    id: 1.into(),
+                    payload: EditorProtocolMessageFromEditor::Saving {
+                        uri: actor
+                            .absolute_path_for_file_path(&path)
+                            .to_file_uri()
+                            .to_string(),
+                    },
+                },
+            );
+            tokio::time::timeout(Duration::from_millis(100), actor.handle_message(message))
+                .await
+                .expect("Actor must not wait for disk");
+            assert_eq!(actor.deferred_disk_messages.len(), 1);
+            assert!(!actor.disk_text[&path].is_saving());
+            let (_tx, rx) = mpsc::channel(1);
+            actor.doc_message_rx = rx;
+            tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::select! {
+                    () = actor.run() => panic!("Actor stopped"),
+                    () = async {
+                        while let Some(message) = reader.next().await {
+                            if message.expect("Editor message").contains("\"id\":1") { return; }
+                        }
+                        panic!("Editor disconnected");
+                    } => {}
+                }
+            })
+            .await
+            .expect("Save acknowledged after file settles");
+            actor.assert_file_content(&path, "outside");
+            assert!(actor.disk_text[&path].is_saving());
+        }
+
+        #[tokio::test]
+        async fn native_reload_precedes_typing_while_disk_is_settling() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let path = RelativePath::new("file1");
+            let peer = actor.open_test_editor(1, &path).await;
+            let mut reader =
+                tokio_util::codec::FramedRead::new(peer, tokio_util::codec::LinesCodec::new());
+            let uri = actor
+                .absolute_path_for_file_path(&path)
+                .to_file_uri()
+                .to_string();
+            std::fs::write(dir.path().join("file1"), "outside").expect("Outside write");
+            let delta = serde_json::from_value(serde_json::json!([{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 8}},
+                "replacement": "outside"
+            }]))
+            .expect("Native reload delta");
+            actor
+                .handle_message(DocMessage::FromEditor(
+                    1,
+                    IncomingMessage::Request {
+                        id: 1.into(),
+                        payload: EditorProtocolMessageFromEditor::Reload {
+                            uri: uri.clone(),
+                            revision: 0,
+                            delta,
+                        },
+                    },
+                ))
+                .await;
+            let response = tokio::time::timeout(Duration::from_millis(100), reader.next())
+                .await
+                .expect("Reload must be accepted before later typing")
+                .expect("Editor connected")
+                .expect("Editor response");
+            assert!(response.contains("\"id\":1"), "{response}");
+            let delta = serde_json::from_value(serde_json::json!([{
+                "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 7}},
+                "replacement": " typed"
+            }]))
+            .expect("Typing before correction arrived");
+            actor
+                .handle_message(DocMessage::FromEditor(
+                    1,
+                    IncomingMessage::Notification {
+                        payload: EditorProtocolMessageFromEditor::Edit {
+                            uri,
+                            revision: 0,
+                            delta,
+                        },
+                    },
+                ))
+                .await;
+            sleep(Duration::from_millis(350)).await;
+            actor.read_open_files().await;
+            actor.assert_file_content(&path, "outside typed");
+        }
+
+        #[tokio::test]
+        async fn save_completion_releases_preparation_that_timed_out_while_settling() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let path = RelativePath::new("file1");
+            let _peer = actor.open_test_editor(1, &path).await;
+            let uri = actor
+                .absolute_path_for_file_path(&path)
+                .to_file_uri()
+                .to_string();
+            std::fs::write(dir.path().join("file1"), "outside").expect("Outside write");
+            actor
+                .handle_message(DocMessage::FromEditor(
+                    1,
+                    IncomingMessage::Request {
+                        id: 1.into(),
+                        payload: EditorProtocolMessageFromEditor::Saving { uri: uri.clone() },
+                    },
+                ))
+                .await;
+            assert_eq!(actor.deferred_disk_messages.len(), 1);
+            std::fs::write(dir.path().join("file1"), "editor save")
+                .expect("Native save after timeout");
+            actor
+                .handle_message(DocMessage::FromEditor(
+                    1,
+                    IncomingMessage::Notification {
+                        payload: EditorProtocolMessageFromEditor::Saved {
+                            uri,
+                            content: "editor save".into(),
+                        },
+                    },
+                ))
+                .await;
+            assert!(actor.deferred_disk_messages.is_empty());
+            assert!(!actor.disk_text[&path].is_saving());
+        }
+
+        #[tokio::test]
+        async fn skipped_write_is_retried_after_unchanged_disk_settles_and_closes() {
+            for close in [false, true] {
+                let dir = setup_filesystem_for_testing();
+                let mut actor = DocumentActor::setup_for_testing(&dir);
+                let path = RelativePath::new("file1");
+                let file = dir.path().join("file1");
+                actor.files_open_in_editors.insert(path.clone());
+                actor
+                    .disk_text
+                    .insert(path.clone(), crate::disk::DiskText::new("content1".into()));
+                actor.read_open_files().await;
+                actor
+                    .crdt_doc
+                    .set_file(document::Content::String("peer typing".into()), &path);
+                actor.write_file(&path);
+                if close {
+                    actor.release_files();
+                }
+                sleep(Duration::from_millis(350)).await;
+                actor.read_open_files().await;
+                assert_eq!(std::fs::read_to_string(file).expect("Disk"), "peer typing");
+                assert_eq!(actor.disk_text.contains_key(&path), !close);
+            }
+        }
+
+        #[tokio::test]
+        async fn closing_initially_binary_file_releases_disk_state() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let path = RelativePath::new("file1");
+            let file = dir.path().join("file1");
+            std::fs::write(&file, [0xff]).expect("Binary file");
+            let mut disk = crate::disk::DiskText::new(String::new());
+            disk.stamp = crate::disk::stamp(&file);
+            disk.unavailable();
+            actor.disk_text.insert(path.clone(), disk);
+            actor.files_open_in_editors.insert(path.clone());
+            actor.release_files();
+            actor.read_open_files().await;
+            assert!(!actor.disk_text.contains_key(&path));
+            assert_eq!(std::fs::read(file).expect("Binary bytes"), [0xff]);
+        }
+
+        #[test]
+        fn daemon_writes_do_not_read_the_file_back() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let path = RelativePath::new("file1");
+            let mut disk = crate::disk::DiskText::new("content1".into());
+            disk.stamp = crate::disk::stamp(&dir.path().join("file1"));
+            actor.disk_text.insert(path.clone(), disk);
+            let before = sandbox::READ_COUNT.with(std::cell::Cell::get);
+            actor.ensure_file_has_bytes(&path, b"new content");
+            assert_eq!(sandbox::READ_COUNT.with(std::cell::Cell::get), before);
+            assert_eq!(
+                std::fs::read(dir.path().join("file1")).expect("Written bytes"),
+                b"new content"
+            );
+        }
+
+        #[tokio::test]
+        async fn reload_identity_does_not_notify_peers_or_other_editors() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let mut changes = actor.doc_changed_ping_tx.subscribe();
+            let mut delta = TextDelta::default();
+            delta.retain(8);
+            actor
+                .process_component_message(
+                    Some(1),
+                    &ComponentMessage::Edit {
+                        file_path: RelativePath::new("file1"),
+                        delta,
+                    },
+                )
+                .await;
+            assert!(changes.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn outside_write_before_queued_typing_reaches_the_editor() {
+            for saves_file in [false, true] {
+                let dir = setup_filesystem_for_testing();
+                let mut actor = DocumentActor::setup_for_testing(&dir);
+                let path = RelativePath::new("file1");
+                let uri = actor
+                    .absolute_path_for_file_path(&path)
+                    .to_file_uri()
+                    .to_string();
+                let (stream, peer) = tokio::net::UnixStream::pair().expect("Editor socket");
+                let (_, writer) = tokio::io::split(stream);
+                actor
+                    .handle_message(DocMessage::NewEditorConnection(
+                        1,
+                        tokio_util::codec::FramedWrite::new(writer, editor::OutgoingProtocolCodec),
+                    ))
+                    .await;
+                actor
+                    .react_to_message_from_editor(
+                        1,
+                        &EditorProtocolMessageFromEditor::Open {
+                            uri: uri.clone(),
+                            content: "content1".into(),
+                            saves_file,
+                            disk_sync: true,
+                        },
+                    )
+                    .await
+                    .expect("Open file");
+                std::fs::write(dir.path().join("file1"), "pulled").expect("Outside write");
+                let delta = serde_json::from_value(serde_json::json!([{
+                    "range": {"start": {"line": 0, "character": 8},
+                              "end": {"line": 0, "character": 8}},
+                    "replacement": " typed"
+                }]))
+                .expect("Editor delta");
+                actor
+                    .handle_message(DocMessage::FromEditor(
+                        1,
+                        IncomingMessage::Notification {
+                            payload: EditorProtocolMessageFromEditor::Edit {
+                                uri,
+                                revision: 0,
+                                delta,
+                            },
+                        },
+                    ))
+                    .await;
+                actor.read_open_files().await;
+                sleep(Duration::from_millis(350)).await;
+                actor.read_open_files().await;
+                actor.assert_file_content(&path, "pulled typed");
+                let mut reader =
+                    tokio_util::codec::FramedRead::new(peer, tokio_util::codec::LinesCodec::new());
+                let message = tokio::time::timeout(Duration::from_secs(1), reader.next())
+                    .await
+                    .expect("Outside edit sent to editor")
+                    .expect("Editor connection open")
+                    .expect("Editor message");
+                assert!(message.contains("\"method\":\"edit\""), "{message}");
+            }
+        }
+
+        #[tokio::test]
+        async fn unchanged_large_open_file_needs_no_content_reads_per_message() {
+            let dir = setup_filesystem_for_testing();
+            let content = "large file\n".repeat(100_000);
+            let file = dir.path().join("file1");
+            std::fs::write(&file, &content).expect("Large file");
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let path = RelativePath::new("file1");
+            let mut disk = crate::disk::DiskText::new(content);
+            disk.stamp = crate::disk::stamp(&file);
+            actor.disk_text.insert(path.clone(), disk);
+            actor.files_open_in_editors.insert(path.clone());
+            let before = sandbox::READ_COUNT.with(std::cell::Cell::get);
+            for _ in 0..5 {
+                actor.read_open_files().await;
+            }
+            assert_eq!(sandbox::READ_COUNT.with(std::cell::Cell::get), before);
+        }
+
+        #[tokio::test]
+        async fn legacy_autosave_before_queued_edit_does_not_duplicate_text() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let path = RelativePath::new("file1");
+            let uri = actor
+                .absolute_path_for_file_path(&path)
+                .to_file_uri()
+                .to_string();
+            let (stream, _peer) = tokio::net::UnixStream::pair().expect("Editor socket");
+            let (_, writer) = tokio::io::split(stream);
+            actor
+                .handle_message(DocMessage::NewEditorConnection(
+                    1,
+                    tokio_util::codec::FramedWrite::new(writer, editor::OutgoingProtocolCodec),
+                ))
+                .await;
+            let open = IncomingMessage::from_jsonrpc(
+                &serde_json::json!({
+                    "jsonrpc": "2.0", "method": "open", "params": {
+                        "uri": uri, "content": "content1", "savesFile": true
+                    }
+                })
+                .to_string(),
+            )
+            .expect("Legacy open without capabilities");
+            actor.handle_message(DocMessage::FromEditor(1, open)).await;
+            for (n, text) in [(8, "content1a"), (9, "content1ab")] {
+                std::fs::write(dir.path().join("file1"), text).expect("Legacy autosave");
+                let delta = serde_json::from_value(serde_json::json!([{
+                    "range": {"start": {"line": 0, "character": n},
+                              "end": {"line": 0, "character": n}},
+                    "replacement": if n == 8 { "a" } else { "b" }
+                }]))
+                .expect("Editor delta");
+                actor
+                    .handle_message(DocMessage::FromEditor(
+                        1,
+                        IncomingMessage::Notification {
+                            payload: EditorProtocolMessageFromEditor::Edit {
+                                uri: uri.clone(),
+                                revision: 0,
+                                delta,
+                            },
+                        },
+                    ))
+                    .await;
+            }
+            actor.assert_file_content(&path, "content1ab");
+            assert_eq!(
+                std::fs::read(dir.path().join("file1")).expect("Saved bytes"),
+                b"content1ab"
+            );
+        }
+
+        #[tokio::test]
+        async fn partial_outside_write_is_not_shared_or_overwritten() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let path = RelativePath::new("file1");
+            actor.files_open_in_editors.insert(path.clone());
+            actor
+                .disk_text
+                .insert(path.clone(), crate::disk::DiskText::new("content1".into()));
+            std::fs::write(dir.path().join("file1"), "").expect("Truncate");
+            actor.read_open_files().await;
+            actor.assert_file_content(&path, "content1");
+            actor.write_file(&path);
+            assert_eq!(std::fs::read(dir.path().join("file1")).expect("Read"), b"");
+            std::fs::write(dir.path().join("file1"), "complete").expect("Finish write");
+            actor.read_open_files().await;
+            sleep(Duration::from_millis(350)).await;
+            actor.read_open_files().await;
+            actor.assert_file_content(&path, "complete");
+        }
+
+        #[test]
+        fn unobserved_write_is_not_overwritten_or_absorbed_as_baseline() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let path = RelativePath::new("file1");
+            actor
+                .disk_text
+                .insert(path.clone(), crate::disk::DiskText::new("content1".into()));
+            std::fs::write(dir.path().join("file1"), "outside").expect("Outside write");
+            actor.ensure_file_has_bytes(&path, b"content1 typed");
+            assert_eq!(
+                std::fs::read(dir.path().join("file1")).expect("Read"),
+                b"outside"
+            );
+            assert_eq!(actor.disk_text[&path].content, "content1");
+        }
+
+        #[tokio::test]
+        async fn deleted_renamed_and_binary_open_files_are_not_recreated() {
+            for replacement in [None, Some(vec![0xff, 0xfe]), Some(vec![0])] {
+                let dir = setup_filesystem_for_testing();
+                let mut actor = DocumentActor::setup_for_testing(&dir);
+                let path = RelativePath::new("file1");
+                actor.files_open_in_editors.insert(path.clone());
+                actor
+                    .disk_text
+                    .insert(path.clone(), crate::disk::DiskText::new("content1".into()));
+                std::fs::rename(dir.path().join("file1"), dir.path().join("moved"))
+                    .expect("Rename");
+                if let Some(bytes) = &replacement {
+                    std::fs::write(dir.path().join("file1"), bytes).expect("Binary replacement");
+                }
+                actor.read_open_files().await;
+                sleep(Duration::from_millis(350)).await;
+                actor.read_open_files().await;
+                actor.ensure_file_has_bytes(&path, b"content1 typed");
+                assert_eq!(std::fs::read(dir.path().join("file1")).ok(), replacement);
+                assert_eq!(
+                    std::fs::read(dir.path().join("moved")).expect("Renamed file"),
+                    b"content1"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn closing_a_deleted_open_file_does_not_recreate_it() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let path = RelativePath::new("file1");
+            let file = dir.path().join("file1");
+            let mut disk = crate::disk::DiskText::new("content1".into());
+            disk.stamp = crate::disk::stamp(&file);
+            actor.disk_text.insert(path.clone(), disk);
+            actor.files_open_in_editors.insert(path.clone());
+            std::fs::remove_file(&file).expect("Delete outside");
+            actor.release_files();
+            assert!(!file.exists());
+            actor.read_open_files().await;
+            assert!(!file.exists());
+            assert!(!actor.crdt_doc.file_exists(&path));
+            assert!(!actor.disk_text.contains_key(&path));
         }
     }
 }

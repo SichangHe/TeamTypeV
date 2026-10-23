@@ -116,12 +116,32 @@ pub struct EditorProtocolMessageError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
 pub enum EditorProtocolMessageFromEditor {
+    /// The editor reloaded disk text; the daemon already reconciles that disk version.
+    Reload {
+        uri: DocumentUri,
+        revision: usize,
+        delta: EditorTextDelta,
+    },
+    /// Begin an editor save; wait for the response before writing.
+    Saving {
+        uri: DocumentUri,
+    },
+    SaveAborted {
+        uri: DocumentUri,
+    },
+    /// Complete the save with the bytes actually written, which may precede newer typing.
+    Saved {
+        uri: DocumentUri,
+        content: String,
+    },
     Open {
         uri: DocumentUri,
         content: String,
         /// The editor saves the file after each change, so the daemon must not also write it.
         #[serde(default, rename = "savesFile")]
         saves_file: bool,
+        #[serde(default, rename = "diskSync")]
+        disk_sync: bool,
     },
     Close {
         uri: DocumentUri,
@@ -157,6 +177,7 @@ mod test_serde {
                     uri: "file:///tmp/file".into(),
                     content: "initial content".to_string(),
                     saves_file: false,
+                    disk_sync: false,
                 }
             }
         );
@@ -175,6 +196,7 @@ mod test_serde {
                     uri: "file:///tmp/file".into(),
                     content: "initial content".to_string(),
                     saves_file: false,
+                    disk_sync: false,
                 }
             }
         );
