@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
+use std::future::IntoFuture;
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -17,12 +18,14 @@ use std::time::Duration;
 use anyhow::bail;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures::{StreamExt, stream::FuturesUnordered};
 use iroh::address_lookup::DnsAddressLookup;
 use iroh::address_lookup::pkarr::PkarrPublisher;
 use iroh::endpoint::{
-    Connection as IrohEndpointConnection, RecvStream, RelayMode, SendStream, presets,
+    Connection as IrohEndpointConnection, RecvStream, RelayMode, RelayStatus, SendStream,
+    TransportAddrInfo, presets,
 };
-use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMap, RelayUrl, SecretKey};
+use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMap, RelayUrl, SecretKey, Watcher};
 use postcard::{from_bytes, to_allocvec};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -44,6 +47,7 @@ pub use tunnel::run as run_tunnel;
 const ALPN: &[u8] = b"/teamtype-fork/2";
 
 const PEER_TIMEOUT: Duration = Duration::from_secs(6);
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct SecretAddress {
     endpoint_addr: EndpointAddr,
@@ -151,7 +155,12 @@ impl ConnectionManager {
     async fn bind_endpoint(app_config: &AppConfig, secret_key: SecretKey) -> Result<Endpoint> {
         let mut builder = Endpoint::builder(presets::N0)
             .secret_key(secret_key)
-            .alpns(vec![ALPN.to_vec(), tunnel::ALPN.to_vec()]);
+            .alpns(vec![ALPN.to_vec(), tunnel::ALPN.to_vec()])
+            .transport_config(
+                iroh::endpoint::QuicTransportConfig::builder()
+                    .enable_segmentation_offload(false)
+                    .build(),
+            );
 
         let relay_mode = match &app_config.iroh_relay {
             Some(iroh_relay) => {
@@ -318,7 +327,7 @@ impl EndpointActor {
     async fn handle_message(&mut self, message: EndpointMessage) -> Result<()> {
         match message {
             EndpointMessage::Connect {
-                secret_address,
+                mut secret_address,
                 response_tx,
                 previous_attempts,
                 generation,
@@ -331,33 +340,21 @@ impl EndpointActor {
                     return Ok(());
                 }
                 let generation = self.start_peer_generation(peer_id);
-                if previous_attempts > 1
-                    && !self.app_config.is_host()
-                    && self.peer_tasks.values().all(JoinHandle::is_finished)
-                {
-                    match ConnectionManager::bind_endpoint(
-                        &self.app_config,
-                        self.endpoint.secret_key().clone(),
-                    )
-                    .await
-                    {
-                        Ok(endpoint) => {
-                            let previous_endpoint = std::mem::replace(&mut self.endpoint, endpoint);
-                            tokio::spawn(async move { previous_endpoint.close().await });
-                        }
-                        Err(err) => warn!("Could not refresh the disconnected endpoint: {err:#}"),
-                    }
-                }
                 if response_tx.is_none() {
                     self.endpoint.dns_resolver()?.reset();
                     self.endpoint.network_change().await;
                 }
-                let endpoint_addr = secret_address.endpoint_addr.clone();
+                let endpoint_addr = if previous_attempts > 0 && previous_attempts.is_multiple_of(3)
+                {
+                    EndpointAddr::new(peer_id)
+                } else {
+                    secret_address.endpoint_addr.clone()
+                };
                 let connect = self.endpoint.connect(endpoint_addr, ALPN);
                 let connect_result = if response_tx.is_some() {
                     connect.await.map_err(anyhow::Error::from)
                 } else {
-                    timeout(Duration::from_secs(8), connect)
+                    timeout(RECONNECT_TIMEOUT, connect)
                         .await
                         .map_err(anyhow::Error::from)
                         .and_then(|result| result.map_err(anyhow::Error::from))
@@ -396,6 +393,13 @@ impl EndpointActor {
                     "Connected to peer: {}. Teamtype keeps syncing while it runs; press Ctrl+C to stop.",
                     conn.remote_id()
                 );
+
+                if let Some(remote) = self.endpoint.remote_info(peer_id).await {
+                    secret_address.endpoint_addr = EndpointAddr::from_parts(
+                        peer_id,
+                        remote.into_addrs().map(TransportAddrInfo::into_addr),
+                    );
+                }
 
                 if let Some(response_tx) = response_tx {
                     response_tx.send(Ok(())).expect("Connect receiver dropped");
@@ -492,25 +496,50 @@ impl EndpointActor {
         Ok(())
     }
 
+    // 🧑 "Also not syncing after a while"
+    /// Clears relay backoff while disconnected, including at the sharer. Handshakes run
+    /// concurrently so a stalled incoming connection cannot delay the relay check.
     async fn run(&mut self) {
+        let mut relay_check = tokio::time::interval(RECONNECT_TIMEOUT);
+        relay_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut incoming_connections = FuturesUnordered::new();
         loop {
             tokio::select! {
+                biased;
+                _ = relay_check.tick() => {
+                    if !self.peer_generations.is_empty()
+                        && self.peer_tasks.values().all(JoinHandle::is_finished)
+                        && !self.endpoint.home_relay_status().get().iter().any(RelayStatus::is_connected)
+                    {
+                        match ConnectionManager::bind_endpoint(
+                            &self.app_config,
+                            self.endpoint.secret_key().clone(),
+                        ).await {
+                            Ok(endpoint) => {
+                                debug!("Refreshing the disconnected relay endpoint.");
+                                incoming_connections.clear();
+                                let previous_endpoint = std::mem::replace(&mut self.endpoint, endpoint);
+                                tokio::spawn(async move { previous_endpoint.close().await });
+                            }
+                            Err(err) => warn!("Could not refresh the disconnected endpoint: {err:#}"),
+                        }
+                    }
+                }
                 maybe_incoming = self.endpoint.accept() => {
                     match maybe_incoming {
                         Some(incoming) => {
-                            match incoming.await {
-                                Ok(conn) => {
-                                    self.handle_incoming_connection(conn);
-                                }
-                                Err(err) => {
-                                    debug!("Error while accepting peer connection: {err}");
-                                }
-                            }
+                            incoming_connections.push(incoming.into_future());
                         }
                         None => {
                             // Endpoint was closed. Let's shut down.
                             break
                         }
+                    }
+                }
+                Some(result) = incoming_connections.next() => {
+                    match result {
+                        Ok(conn) => self.handle_incoming_connection(conn),
+                        Err(err) => debug!("Error while accepting peer connection: {err}"),
                     }
                 }
                 maybe_message = self.message_rx.recv() => {
