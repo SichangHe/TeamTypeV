@@ -217,7 +217,7 @@ impl DocumentActor {
 
         if persistence_file_exists && persist {
             if !init {
-                s.restore_files_left_open();
+                s.check_files_left_open();
             }
             s.read_current_content_from_dir(init);
         } else if is_host {
@@ -528,18 +528,49 @@ impl DocumentActor {
         }
     }
 
-    /// After a crash, files that were open in an editor may differ from the saved document on disk,
-    /// which holds what was shared. Reading them from disk instead shared their text again, which
-    /// a live trial showed as duplicated lines for everyone.
-    fn restore_files_left_open(&mut self) {
-        let Ok(bytes) = sandbox::read_file(&self.app_config.base_dir, &self.open_files_list())
-        else {
-            return;
+    /// Refuses recovery when files left open after a crash differ from persisted history.
+    /// Never writes shared text over disk saves; differing versions require manual reconciliation.
+    fn check_files_left_open(&self) {
+        let bytes = match sandbox::read_file(&self.app_config.base_dir, &self.open_files_list()) {
+            Ok(bytes) => bytes,
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return;
+            }
+            Err(err) => {
+                error!("Cannot inspect open-file recovery state: {err}; refusing startup");
+                std::process::exit(1);
+            }
         };
-        for line in String::from_utf8_lossy(&bytes).lines() {
-            let file_path = RelativePath::new(line);
-            if self.crdt_doc.file_exists(&file_path) {
-                self.write_file(&file_path);
+        let files = String::from_utf8(bytes).unwrap_or_else(|err| {
+            error!("Cannot decode open-file recovery state: {err}; refusing startup");
+            std::process::exit(1);
+        });
+        for line in files.lines() {
+            let path = RelativePath::new(line);
+            let Some(content) = self.current_file_content(&path) else {
+                continue;
+            };
+            let shared = match content {
+                document::Content::String(text) => text.as_bytes(),
+                document::Content::Bytes(bytes) => bytes.as_slice(),
+            };
+            let saved = sandbox::read_file(
+                &self.app_config.base_dir,
+                &self.absolute_path_for_file_path(&path),
+            );
+            if !saved.is_ok_and(|saved| saved == shared) {
+                error!(
+                    "Refusing startup: restoring {} from shared history could overwrite saved edits. \
+                     Back up this entire directory, including .teamtype, and reconcile your saved \
+                     files with shared history before clearing .teamtype/open-files to permit startup. \
+                     No open-file recovery writes were performed.",
+                    line
+                );
+                std::process::exit(1);
             }
         }
         self.save_files_open_in_editors();
