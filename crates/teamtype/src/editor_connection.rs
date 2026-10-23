@@ -30,6 +30,7 @@ pub struct EditorConnection {
     ot_servers: HashMap<RelativePath, OTServer>,
     /// Open files this editor saves itself after each change.
     files_it_saves: HashSet<RelativePath>,
+    disk_sync: HashSet<RelativePath>,
     /// The name other people see.
     username: Option<String>,
 }
@@ -42,6 +43,7 @@ impl EditorConnection {
             app_config,
             ot_servers: HashMap::new(),
             files_it_saves: HashSet::new(),
+            disk_sync: HashSet::new(),
         }
     }
 
@@ -53,6 +55,10 @@ impl EditorConnection {
     #[must_use]
     pub fn saves(&self, file_path: &RelativePath) -> bool {
         self.files_it_saves.contains(file_path)
+    }
+
+    pub fn reconciles_disk(&self, file_path: &RelativePath) -> bool {
+        self.disk_sync.contains(file_path)
     }
 
     /// A message from inside is either an edit from another local editor or an edit that came
@@ -123,10 +129,35 @@ impl EditorConnection {
         }
 
         match message {
+            EditorProtocolMessageFromEditor::Saving { uri }
+            | EditorProtocolMessageFromEditor::Saved { uri, .. } => {
+                let uri = FileUri::try_from(uri.clone()).map_err(anyhow_err_to_protocol_err)?;
+                let file_path = RelativePath::try_from_absolute(
+                    &self.app_config.base_dir,
+                    &uri.to_absolute_path(),
+                )
+                .map_err(anyhow_err_to_protocol_err)?;
+                if !self.owns(&file_path) {
+                    return Err(anyhow_err_to_protocol_err(anyhow::anyhow!(
+                        "File is not open"
+                    )));
+                }
+                let message =
+                    if let EditorProtocolMessageFromEditor::Saved { content, .. } = message {
+                        ComponentMessage::Saved {
+                            file_path,
+                            content: content.clone(),
+                        }
+                    } else {
+                        ComponentMessage::Saving { file_path }
+                    };
+                Ok((message, vec![]))
+            }
             EditorProtocolMessageFromEditor::Open {
                 uri,
                 content,
                 saves_file,
+                disk_sync,
             } => {
                 let uri = FileUri::try_from(uri.clone()).map_err(anyhow_err_to_protocol_err)?;
                 let absolute_path = uri.to_absolute_path();
@@ -157,6 +188,11 @@ impl EditorConnection {
 
                 let ot_server = OTServer::new(content.clone());
                 self.ot_servers.insert(relative_path.clone(), ot_server);
+                if *disk_sync {
+                    self.disk_sync.insert(relative_path.clone());
+                } else {
+                    self.disk_sync.remove(&relative_path);
+                }
                 if *saves_file {
                     self.files_it_saves.insert(relative_path.clone());
                 } else {
@@ -181,6 +217,7 @@ impl EditorConnection {
                 debug!("Got a 'close' message for {relative_path}");
                 self.ot_servers.remove(&relative_path);
                 self.files_it_saves.remove(&relative_path);
+                self.disk_sync.remove(&relative_path);
 
                 Ok((
                     ComponentMessage::Close {
@@ -190,6 +227,11 @@ impl EditorConnection {
                 ))
             }
             EditorProtocolMessageFromEditor::Edit {
+                uri,
+                revision,
+                delta,
+            }
+            | EditorProtocolMessageFromEditor::Reload {
                 uri,
                 revision,
                 delta,
@@ -225,9 +267,12 @@ impl EditorConnection {
                     delta: delta.clone(),
                 };
 
-                let Ok((delta_for_crdt, rev_deltas_for_editor)) =
+                let result = if matches!(message, EditorProtocolMessageFromEditor::Reload { .. }) {
+                    ot_server.apply_editor_reload(rev_delta)
+                } else {
                     ot_server.apply_editor_operation(rev_delta)
-                else {
+                };
+                let Ok((delta_for_crdt, rev_deltas_for_editor)) = result else {
                     return Err(EditorProtocolMessageError {
                         code: -1,
                         message: "Invalid edit".into(),
@@ -307,6 +352,7 @@ mod tests {
                 uri: "file:///foobar/file".to_string(),
                 content: String::new(),
                 saves_file: false,
+                disk_sync: false,
             });
 
         assert!(result.is_err());
@@ -331,6 +377,7 @@ mod tests {
                 uri: format!("file://{}", file.display()),
                 content: "initial content".to_string(),
                 saves_file: false,
+                disk_sync: false,
             });
         assert_eq!(
             result,

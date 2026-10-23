@@ -22,7 +22,14 @@ use path_clean::PathClean;
 
 use crate::config::AppConfig;
 
+#[cfg(test)]
+thread_local! {
+    pub static READ_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn read_file(absolute_base_dir: &Path, absolute_file_path: &Path) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    READ_COUNT.with(|count| count.set(count.get() + 1));
     let canonical_file_path =
         check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
     let bytes = fs::read(canonical_file_path)?;
