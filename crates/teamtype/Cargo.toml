@@ -68,6 +68,7 @@ nix = { version = "0.29", features = ["signal", "process", "poll"] }
 iroh = "1"
 magic-wormhole = "0.8"
 microxdg = "0.2"
+netwatch = "0.19"
 operational-transform = "0.6"
 path-clean = "1"
 rand = "0.10"

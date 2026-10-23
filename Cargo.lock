@@ -4468,6 +4468,7 @@ dependencies = [
  "iroh",
  "magic-wormhole",
  "microxdg",
+ "netwatch",
  "nix",
  "notify",
  "nu-ansi-term",
