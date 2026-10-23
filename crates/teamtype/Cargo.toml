@@ -114,7 +114,7 @@ features = ["formatting", "macros"]
 
 [dependencies.tokio]
 version = "1"
-features = ["rt", "io-std", "io-util", "macros", "net", "time"]
+features = ["rt", "io-std", "io-util", "macros", "net", "time", "process"]
 
 [dependencies.tokio-util]
 version = "0.7"

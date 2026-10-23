@@ -4,18 +4,18 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::mem;
+use std::{collections::HashMap, mem};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use automerge::sync::{Message as AutomergeSyncMessage, State as AutomergeSyncState};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast::error::RecvError, oneshot};
-use tracing::{debug, error, warn};
+use tracing::{debug, error};
 
 use crate::daemon::{DocMessage, DocumentActorHandle};
+use crate::git_forward::{Request, Response};
 use crate::types::EphemeralMessage;
-use crate::vcs_files::VcsMessage;
 
 #[derive(Deserialize, Serialize)]
 /// The `PeerMessage` is used for peer to peer data exchange.
@@ -25,8 +25,8 @@ pub enum PeerMessage {
     /// The Ephemeral message currently is used for cursor messages, but can later be used for
     /// other things that should not be persisted.
     Ephemeral(EphemeralMessage),
-    /// Version-control files, which are not in the CRDT; see `vcs_files`.
-    Vcs(VcsMessage),
+    GitRequest(Request),
+    GitResponse(u64, Response),
     /// Sent first: the sender's history ID, or an empty string.
     Hello(String),
     /// Keeps the ordered sync stream active so stalled reads cause a reconnect.
@@ -46,6 +46,9 @@ pub struct SyncActor {
     peer_state: AutomergeSyncState,
     document_handle: DocumentActorHandle,
     connection: Box<dyn Connection<PeerMessage>>,
+    pending_git: HashMap<u64, tokio::sync::mpsc::Sender<Response>>,
+    git_output: tokio::sync::mpsc::Sender<(u64, Response)>,
+    git_output_rx: tokio::sync::mpsc::Receiver<(u64, Response)>,
 }
 
 impl SyncActor {
@@ -53,7 +56,11 @@ impl SyncActor {
         document_handle: DocumentActorHandle,
         connection: Box<dyn Connection<PeerMessage>>,
     ) -> Self {
+        let (git_output, git_output_rx) = tokio::sync::mpsc::channel(8);
         Self {
+            pending_git: HashMap::new(),
+            git_output,
+            git_output_rx,
             peer_state: AutomergeSyncState::new(),
             document_handle,
             connection,
@@ -83,10 +90,51 @@ impl SyncActor {
             }
             PeerMessage::Hello(theirs) => self.check_history(&theirs).await,
             PeerMessage::Heartbeat => {}
-            PeerMessage::Vcs(message) => {
-                self.document_handle
-                    .send_message(DocMessage::ReceiveVcs(message))
-                    .await;
+            PeerMessage::GitRequest(request) => {
+                if !self.document_handle.is_host() {
+                    bail!("Only the sharer accepts Git requests");
+                }
+                let id = request.id;
+                self.connection
+                    .send(PeerMessage::GitResponse(id, Response::Accepted))
+                    .await?;
+                let (response, mut responses) = tokio::sync::mpsc::channel(8);
+                let git = self.document_handle.git.clone();
+                let output = self.git_output.clone();
+                tokio::spawn(async move {
+                    if git
+                        .enqueue(crate::git_forward::Job { request, response })
+                        .await
+                        .is_err()
+                    {
+                        let _ = output
+                            .send((id, Response::Error("Git worker stopped".into())))
+                            .await;
+                        return;
+                    }
+                    loop {
+                        tokio::select! {
+                            response = responses.recv() => {
+                                let Some(response) = response else { break; };
+                                let finished = response.finished();
+                                if output.send((id, response)).await.is_err() || finished { break; }
+                            }
+                            () = output.closed() => break,
+                        }
+                    }
+                });
+            }
+            PeerMessage::GitResponse(id, response) => {
+                if self.document_handle.is_host() {
+                    bail!("Unexpected Git response on the sharer");
+                }
+                let finished = response.finished();
+                if let Some(sender) = self.pending_git.get(&id) {
+                    let _ = sender.send(response).await;
+                }
+                if finished {
+                    self.pending_git.remove(&id);
+                }
             }
         }
         Ok(())
@@ -140,8 +188,7 @@ impl SyncActor {
     pub async fn run(mut self) -> Result<()> {
         let mut doc_changed_ping_rx = self.document_handle.subscribe_document_changes();
         let mut ephemeral_messages_rx = self.document_handle.subscribe_ephemeral_messages();
-        // Subscribed before taking the snapshot, so that no change is missed.
-        let mut vcs_messages_rx = self.document_handle.subscribe_vcs_messages();
+        let mut git_requests = self.document_handle.git.outgoing.subscribe();
 
         let (history, _) = self.document_handle.history_id().await;
         self.connection
@@ -150,9 +197,6 @@ impl SyncActor {
 
         // Kick off initial synchronization with peer.
         self.generate_sync_message().await?;
-        for message in self.document_handle.vcs_snapshot().await {
-            self.connection.send(PeerMessage::Vcs(message)).await?;
-        }
 
         loop {
             tokio::select! {
@@ -187,15 +231,14 @@ impl SyncActor {
                         }
                     }
                 }
-                vcs_message = vcs_messages_rx.recv() => {
-                    match vcs_message {
-                        Ok(message) => self.connection.send(PeerMessage::Vcs(message)).await?,
-                        Err(RecvError::Closed) => panic!("Version-control channel has been closed"),
-                        Err(RecvError::Lagged(n)) => {
-                            warn!("Missed {n} version-control changes for a peer; it reconnects to resync.");
-                            bail!("Version-control channel lagged");
-                        }
-                    }
+                request = git_requests.recv(), if !self.document_handle.is_host() => {
+                    let job = request.context("Git request channel lagged; reconnect")?;
+                    self.pending_git.insert(job.request.id, job.response);
+                    self.generate_sync_message().await?;
+                    self.connection.send(PeerMessage::GitRequest(job.request)).await?;
+                }
+                Some((id, response)) = self.git_output_rx.recv() => {
+                    self.connection.send(PeerMessage::GitResponse(id, response)).await?;
                 }
                 message = self.connection.next() => {
                     self.receive_peer_message(message?).await?;
