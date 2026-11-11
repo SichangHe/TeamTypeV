@@ -86,6 +86,11 @@ fn base_marker(path: &RelativePath) -> RelativePath {
 fn merged_marker(token: &str) -> RelativePath {
     RelativePath::new(&format!("{MERGED_DIR}{token}"))
 }
+#[cfg(test)]
+thread_local! {
+    /// Test fault injection: pretend the process is killed after the save that precedes a swap.
+    static KILL_BEFORE_SWAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 const INITIAL_CONNECT_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 pub const TEST_FILE_PATH: &str = "text";
@@ -1280,6 +1285,10 @@ impl DocumentActor {
         if self.persist {
             self.persist()?;
         }
+        #[cfg(test)]
+        if KILL_BEFORE_SWAP.with(std::cell::Cell::get) {
+            anyhow::bail!("injected kill before the swap");
+        }
         // The displaced file stays in `.teamtypev` until the document holds its bytes on disk,
         // so a kill right after the swap cannot lose an outside write made since our last read.
         let prefix = self.persist.then(|| displaced_prefix(file_path));
@@ -1423,6 +1432,9 @@ impl DocumentActor {
                     self.disk_content
                         .insert(path.clone(), base.clone().unwrap_or_default());
                     self.merge_disk_content(&path, bytes);
+                    // A kill after the next save and before the write must not read the
+                    // disk as newer than the document (no record would make the disk win).
+                    self.rebase_pending(&path, &on_disk);
                     self.disk_content.insert(path.clone(), on_disk);
                     self.crdt_doc.set_file(
                         document::Content::String(String::new()),

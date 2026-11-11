@@ -701,3 +701,41 @@ fn kill_after_scanning_git_changes_before_the_pending_write_does_not_apply_them_
     assert_eq!(std::fs::read_to_string(dir.path().join("shared"))?, *text);
     Ok(())
 }
+
+#[test]
+fn kill_while_recovering_a_displaced_edit_after_its_save_keeps_it() -> Result<()> {
+    let dir = setup_filesystem_for_testing();
+    let path = RelativePath::new("shared");
+    std::fs::write(dir.path().join("shared"), "line1\n")?;
+    let mut actor = DocumentActor::setup_for_testing(&dir);
+    actor.persist = true;
+    actor.read_current_content_from_dir(true);
+    actor.crdt_doc.update_text("line1\nlocal\n", &path);
+    actor.persist()?;
+    drop(actor);
+    // Left by a kill right after a swap: our bytes on disk, no pending record, the outside
+    // version and the base the daemon had read kept in `.teamtypev`.
+    std::fs::write(dir.path().join("shared"), "line1\nlocal\n")?;
+    let kept = dir
+        .path()
+        .join(".teamtypev")
+        .join(format!("{}abc", displaced_prefix(&path)));
+    std::fs::write(&kept, "outside\nline1\n")?;
+    let mut base = kept.into_os_string();
+    base.push(".base");
+    std::fs::write(base, "line1\n")?;
+    // Recovery merges and saves, then is killed before its write.
+    KILL_BEFORE_SWAP.with(|kill| kill.set(true));
+    let first = restarted_actor(&dir);
+    KILL_BEFORE_SWAP.with(|kill| kill.set(false));
+    drop(first);
+    let restarted = restarted_actor(&dir);
+    let Some(document::Content::String(text)) = restarted.current_file_content(&path) else {
+        panic!("text file")
+    };
+    assert_eq!(text, "outside\nline1\nlocal\n");
+    let text = text.clone();
+    assert_eq!(std::fs::read_to_string(dir.path().join("shared"))?, text);
+    assert_eq!(displaced_files(&dir), Vec::<String>::new());
+    Ok(())
+}
