@@ -841,82 +841,86 @@ mod tests {
             let mut wire: Vec<Vec<Vec<AutomergeSyncMessage>>> = vec![vec![vec![]; 3]; 3];
             let mut log = vec![];
             for _ in 0..40 {
-                let p = rng.random_range(0..3);
-                let q = rng.random_range(0..3);
-                let t = texts[rng.random_range(0..texts.len())];
+                let peer = rng.random_range(0..3);
+                let other = rng.random_range(0..3);
+                let txt = texts[rng.random_range(0..texts.len())];
                 match rng.random_range(0..10) {
                     0 => {
-                        log.push(format!("{p}: update_text {t:?}"));
-                        editors[p] = None;
-                        let _ = docs[p].update_text(t, &file);
+                        log.push(format!("{peer}: update_text {txt:?}"));
+                        editors[peer] = None;
+                        let _ = docs[peer].update_text(txt, &file);
                     }
                     1 => {
-                        log.push(format!("{p}: remove"));
-                        editors[p] = None;
-                        docs[p].remove_file(&file);
+                        log.push(format!("{peer}: remove"));
+                        editors[peer] = None;
+                        docs[peer].remove_file(&file);
                     }
                     2 | 3 => {
-                        log.push(format!("{p}: set_file {t:?}"));
-                        editors[p] = None;
-                        docs[p].set_file(Content::String(t.into()), &file);
+                        log.push(format!("{peer}: set_file {txt:?}"));
+                        editors[peer] = None;
+                        docs[peer].set_file(Content::String(txt.into()), &file);
                     }
                     4 => {
-                        log.push(format!("{p}: set_file bytes {}", t.len()));
-                        editors[p] = None;
-                        docs[p].set_file(Content::Bytes(t.as_bytes().to_vec()), &file);
+                        log.push(format!("{peer}: set_file bytes {}", txt.len()));
+                        editors[peer] = None;
+                        docs[peer].set_file(Content::Bytes(txt.as_bytes().to_vec()), &file);
                     }
                     5 => {
-                        if let Some(Content::String(text)) = docs[p].current_file_content(&file) {
-                            log.push(format!("{p}: open editor on {text:?}"));
-                            editors[p] = Some(OTServer::new(text.clone()));
+                        if let Some(Content::String(text)) = docs[peer].current_file_content(&file)
+                        {
+                            log.push(format!("{peer}: open editor on {text:?}"));
+                            editors[peer] = Some(OTServer::new(text.clone()));
                         }
                     }
-                    6 if p != q => {
-                        if let Some(m) = docs[p].generate_sync_message(&mut states[p][q]) {
-                            wire[p][q].push(m);
+                    6 if peer != other => {
+                        if let Some(msg) =
+                            docs[peer].generate_sync_message(&mut states[peer][other])
+                        {
+                            wire[peer][other].push(msg);
                         }
                     }
-                    _ if p != q && !wire[p][q].is_empty() => {
-                        let m = wire[p][q].remove(0);
-                        log.push(format!("{q}: receive from {p}"));
-                        let heads = docs[q].get_heads();
-                        let patches =
-                            docs[q].receive_sync_message_log_patches(m, &mut states[q][p]);
+                    _ if peer != other && !wire[peer][other].is_empty() => {
+                        let msg = wire[peer][other].remove(0);
+                        log.push(format!("{other}: receive from {peer}"));
+                        let heads = docs[other].get_heads();
+                        let patches = docs[other]
+                            .receive_sync_message_log_patches(msg, &mut states[other][peer]);
                         let mut deltas = vec![];
                         for effect in PatchEffect::from_crdt_patches(&patches) {
                             match effect {
-                                PatchEffect::FileChange(d) if d.file_path == file => {
-                                    deltas.push(d.delta)
+                                PatchEffect::FileChange(delta) if delta.file_path == file => {
+                                    deltas.push(delta.delta);
                                 }
-                                PatchEffect::FileRemoval(_) if editors[q].is_some() => {
+                                PatchEffect::FileRemoval(_) if editors[other].is_some() => {
                                     deltas.clear();
-                                    let before =
-                                        docs[q].file_content_at(&file, &heads).unwrap_or_default();
-                                    let mut d = TextDelta::default();
-                                    d.delete(before.chars().count());
-                                    deltas.push(d);
-                                    if !docs[q].file_exists(&file) {
-                                        docs[q].update_text("", &file);
+                                    let before = docs[other]
+                                        .file_content_at(&file, &heads)
+                                        .unwrap_or_default();
+                                    let mut delta = TextDelta::default();
+                                    delta.delete(before.chars().count());
+                                    deltas.push(delta);
+                                    if !docs[other].file_exists(&file) {
+                                        docs[other].update_text("", &file);
                                     }
                                 }
-                                PatchEffect::FileBytes(..) => editors[q] = None,
+                                PatchEffect::FileBytes(..) => editors[other] = None,
                                 _ => {}
                             }
                         }
-                        if let Some(ot) = &mut editors[q] {
-                            for d in &deltas {
-                                ot.apply_crdt_change(d)
+                        if let Some(ot) = &mut editors[other] {
+                            for delta in &deltas {
+                                ot.apply_crdt_change(delta)
                                     .unwrap_or_else(|e| panic!("seed {seed}: {e:#}: {log:#?}"));
                             }
                             assert_eq!(
-                                docs[q].current_file_content(&file),
+                                docs[other].current_file_content(&file),
                                 Some(&Content::String(ot.current_text().to_owned())),
                                 "seed {seed}: editor differs from CRDT: {log:#?}"
                             );
                         }
-                        let reloaded = Document::load(&docs[q].save());
+                        let reloaded = Document::load(&docs[other].save());
                         assert_eq!(
-                            docs[q].current_file_content(&file),
+                            docs[other].current_file_content(&file),
                             reloaded.current_file_content(&file),
                             "seed {seed}: cache differs from reload: {log:#?}"
                         );
@@ -925,18 +929,18 @@ mod tests {
                 }
             }
             let mut all = Document::default();
-            for d in &mut docs {
-                let _ = sync(d, &mut all);
+            for delta in &mut docs {
+                let _ = sync(delta, &mut all);
             }
-            for d in &mut docs {
-                let _ = sync(d, &mut all);
-                let reloaded = Document::load(&d.save());
+            for delta in &mut docs {
+                let _ = sync(delta, &mut all);
+                let reloaded = Document::load(&delta.save());
                 assert_eq!(
-                    d.current_file_content(&file),
+                    delta.current_file_content(&file),
                     reloaded.current_file_content(&file)
                 );
                 assert_eq!(
-                    d.current_file_content(&file),
+                    delta.current_file_content(&file),
                     all.current_file_content(&file)
                 );
             }
