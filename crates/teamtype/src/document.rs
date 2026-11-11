@@ -173,6 +173,17 @@ impl Document {
         patches
     }
 
+    fn visible_bytes(&self, key: &str) -> Option<Vec<u8>> {
+        let files = self.top_level_map_obj("files").ok()?;
+        match self.doc.get(files, key).ok()? {
+            Some((Value::Scalar(scalar), _)) => match scalar.as_ref() {
+                ScalarValue::Bytes(bytes) => Some(bytes.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn visible_text_objects(&self) -> HashMap<RelativePath, ObjId> {
         self.files
             .keys()
@@ -207,6 +218,21 @@ impl Document {
                     patch.action = PatchAction::PutMap {
                         key: key.clone(),
                         value: (Value::Object(ObjType::Text), now),
+                        conflict: true,
+                    };
+                }
+                PatchAction::Conflict {
+                    prop: Prop::Map(key),
+                } if patch.path.len() == 1
+                    && let Some(bytes) = self.visible_bytes(key) =>
+                {
+                    // The visible bytes changed hands without a put being reported.
+                    patch.action = PatchAction::PutMap {
+                        key: key.clone(),
+                        value: (
+                            Value::Scalar(Cow::Owned(ScalarValue::Bytes(bytes))),
+                            ObjId::Root,
+                        ),
                         conflict: true,
                     };
                 }
