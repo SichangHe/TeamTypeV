@@ -176,15 +176,19 @@ impl TryFrom<String> for FileUri {
         // TODO: Could be written simpler?
         if string.starts_with("file:///") {
             // A bare `#` or `?` would silently drop the rest of the path: a different file.
-            if string.contains(['#', '?']) {
-                bail!("File URI '{string}' contains an unencoded `#` or `?`");
+            // A raw `\` would be read as `/`.
+            if string.contains(['#', '?', '\\']) {
+                bail!("File URI '{string}' contains an unencoded `#`, `?` or `\\`");
             }
             // Use the url crate to properly URL encode the path (spaces should be "%20", for example).
-            Ok(Self(
-                Url::parse(&string)
-                    .with_context(|| format!("Invalid file URI '{string}'"))?
-                    .to_string(),
-            ))
+            let url =
+                Url::parse(&string).with_context(|| format!("Invalid file URI '{string}'"))?;
+            // `to_absolute_path` relies on this succeeding.
+            let path = url
+                .to_file_path()
+                .map_err(|()| anyhow::anyhow!("File URI '{string}' is not a local path"))?;
+            let _ = AbsolutePath::try_from(path)?;
+            Ok(Self(url.to_string()))
         } else {
             bail!("File URI '{string}' does not start with 'file:///'");
         }
@@ -358,5 +362,28 @@ mod test {
         for path in ["/a/../b", "/a/b/..", "/.."] {
             assert!(AbsolutePath::try_from(path).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn test_malformed_file_uris_are_errors_not_panics() {
+        for uri in [
+            "file:///a\\b",
+            "file://host/a",
+            "file:///[",
+            "file:///a/%",
+            "file://///",
+            "file:///a/%2e%2e/b",
+            "file:///..",
+            "file://[::1]/a",
+            "file:///a b\\",
+        ] {
+            let result = std::panic::catch_unwind(|| {
+                FileUri::try_from(uri.to_string()).map(|uri| uri.to_absolute_path())
+            });
+            assert!(result.is_ok(), "panicked on {uri}");
+            println!("{uri} -> {:?}", result.ok());
+        }
+        assert!(FileUri::try_from("file:///a\\b".to_string()).is_err());
+        assert!(FileUri::try_from("file://host/a".to_string()).is_err());
     }
 }
