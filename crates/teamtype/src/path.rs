@@ -128,7 +128,9 @@ impl RelativePath {
 
 impl RelativePath {
     fn checked(path: &Path) -> Result<&Path, anyhow::Error> {
+        // `a/./b`, `a//b` and `a/` are other spellings of `a/b`: one key per file.
         if path.as_os_str().is_empty()
+            || path.components().collect::<PathBuf>().as_os_str() != path.as_os_str()
             || path
                 .components()
                 .any(|component| !matches!(component, path::Component::Normal(_)))
@@ -174,7 +176,16 @@ impl TryFrom<String> for FileUri {
 
     fn try_from(string: String) -> Result<Self, Self::Error> {
         // TODO: Could be written simpler?
-        if string.starts_with("file:///") {
+        if let Some(rest) = string.strip_prefix("file:///") {
+            // The parser resolves dot segments, also as `%2e`, before we could see them.
+            if rest.split('/').any(|segment| {
+                matches!(
+                    segment.to_ascii_lowercase().as_str(),
+                    "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."
+                )
+            }) {
+                bail!("File URI '{string}' contains a dot segment");
+            }
             // A bare `#` or `?` would silently drop the rest of the path: a different file.
             // A raw `\` would be read as `/`.
             if string.contains(['#', '?', '\\']) {
@@ -288,13 +299,17 @@ mod test {
 
     use std::{ffi::OsString, os::unix::ffi::OsStringExt};
 
-    /// `/d/<name>` roundtrips through a URI, for every name `AbsolutePath` accepts.
+    /// `/d/<name>` roundtrips through a URI, and is rejected exactly when it has a `..` component.
     fn roundtrips(name: &[u8]) -> bool {
+        let has_dotdot = name.split(|b| *b == b'/').any(|segment| segment == b"..");
         let mut bytes = b"/d/".to_vec();
         bytes.extend_from_slice(name);
         let Ok(path) = AbsolutePath::try_from(PathBuf::from(OsString::from_vec(bytes))) else {
-            return true;
+            return has_dotdot;
         };
+        if has_dotdot {
+            return false;
+        }
         path.to_file_uri().to_absolute_path() == path
     }
 
@@ -337,7 +352,17 @@ mod test {
     fn test_untrusted_paths_are_checked() {
         assert!(serde_json::from_str::<AbsolutePath>("\"relative\"").is_err());
         assert!(serde_json::from_str::<AbsolutePath>("\"/a/../b\"").is_err());
-        for bad in ["/outside", "../x", "a/../../x", "", "."] {
+        for bad in [
+            "/outside",
+            "../x",
+            "a/../../x",
+            "",
+            ".",
+            "a/./b",
+            "a//b",
+            "a/",
+            "a/.",
+        ] {
             assert!(RelativePath::try_new(bad).is_err(), "{bad}");
             assert!(serde_json::from_str::<RelativePath>(&format!("{bad:?}")).is_err());
             let unchecked = RelativePath::new(bad);
@@ -374,6 +399,7 @@ mod test {
             "file://///",
             "file:///a/%2e%2e/b",
             "file:///..",
+            "file:///d/a/./b",
             "file://[::1]/a",
             "file:///a b\\",
         ] {
@@ -385,5 +411,13 @@ mod test {
         }
         assert!(FileUri::try_from("file:///a\\b".to_string()).is_err());
         assert!(FileUri::try_from("file://host/a".to_string()).is_err());
+        for uri in [
+            "file:///a/%2e%2e/b",
+            "file:///..",
+            "file:///d/a/./b",
+            "file:///d/%2E./x",
+        ] {
+            assert!(FileUri::try_from(uri.to_string()).is_err(), "{uri}");
+        }
     }
 }
