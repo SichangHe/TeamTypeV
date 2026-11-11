@@ -35,6 +35,23 @@ fn apply_editor_delta(text: &str, delta: &EditorTextDelta) -> String {
     out
 }
 
+/// The URI an editor plugin sends: every byte but `/` and unreserved characters percent-escaped
+/// (what Neovim's `vim.uri_from_bufnr` gives, with lowercase hex).
+fn plugin_uri(path: &AbsolutePath) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let escaped: String = Path::new(path.as_ref() as &Path)
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .map(|&b| match b {
+            b'/' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            _ if b.is_ascii_alphanumeric() => (b as char).to_string(),
+            _ => format!("%{b:02x}"),
+        })
+        .collect();
+    format!("file://{escaped}")
+}
+
 struct EditorClient {
     uri: String,
     reader: tokio::net::UnixStream,
@@ -62,6 +79,7 @@ struct World {
     wire: Vec<Vec<VecDeque<AutomergeSyncMessage>>>,
     rng: StdRng,
     path: RelativePath,
+    name: String,
     trace: Vec<String>,
     disk_writes: bool,
     unsettled: bool,
@@ -89,12 +107,17 @@ fn peer_actor(dir: &TempDir, is_host: bool) -> DocumentActor {
 
 impl World {
     async fn new(seed: u64, peers: usize) -> Self {
-        let path = RelativePath::new("a");
+        Self::named(seed, peers, "a").await
+    }
+
+    /// Like `new`, with the one shared file called `name`.
+    async fn named(seed: u64, peers: usize, name: &str) -> Self {
+        let path = RelativePath::new(name);
         let mut ps = vec![];
         for i in 0..peers {
             let dir = tempdir().unwrap();
             if i == 0 {
-                std::fs::write(dir.path().join("a"), "one\ntwo\nthree\n").unwrap();
+                std::fs::write(dir.path().join(name), "one\ntwo\nthree\n").unwrap();
             }
             let actor = peer_actor(&dir, i == 0);
             ps.push(Peer {
@@ -110,6 +133,7 @@ impl World {
             peers: ps,
             rng: StdRng::seed_from_u64(seed),
             path,
+            name: name.to_string(),
             trace: vec![],
             disk_writes: false,
             unsettled: false,
@@ -242,15 +266,12 @@ impl World {
     }
 
     async fn open_editor(&mut self, p: usize, e: usize) {
-        if self.peers[p].editors[e].is_some() || !self.peers[p].dir.path().join("a").exists() {
+        if self.peers[p].editors[e].is_some() || !self.peers[p].dir.path().join(&self.name).exists() {
             return;
         }
         let path = self.path.clone();
         let actor = &mut self.peers[p].actor;
-        let uri = actor
-            .absolute_path_for_file_path(&path)
-            .to_file_uri()
-            .to_string();
+        let uri = plugin_uri(&actor.absolute_path_for_file_path(&path));
         let (stream, reader) = tokio::net::UnixStream::pair().unwrap();
         let (_, writer) = tokio::io::split(stream);
         actor.editor_connections.insert(
@@ -262,7 +283,7 @@ impl World {
         );
         // The editor reads the file, then opens it. As in the plugin, it opens with the content
         // it read.
-        let content = std::fs::read_to_string(self.peers[p].dir.path().join("a"))
+        let content = std::fs::read_to_string(self.peers[p].dir.path().join(&self.name))
             .unwrap_or_default();
         self.trace.push(format!("open {p} with {content:?}"));
         let id = 0;
@@ -382,7 +403,7 @@ impl World {
 
     async fn disk_write(&mut self, p: usize) {
         let text = self.random_text();
-        let file = self.peers[p].dir.path().join("a");
+        let file = self.peers[p].dir.path().join(&self.name);
         let old = std::fs::read_to_string(&file).unwrap_or_default();
         let new = if self.rng.random_bool(0.5) {
             format!("{old}{text}")
@@ -395,7 +416,7 @@ impl World {
     }
 
     fn disk_remove(&mut self, p: usize) {
-        let file = self.peers[p].dir.path().join("a");
+        let file = self.peers[p].dir.path().join(&self.name);
         if std::fs::remove_file(&file).is_ok() {
             self.trace.push(format!("disk remove {p}"));
             self.peers[p].watcher.push_back(WatcherEventType::Removed);
@@ -403,7 +424,7 @@ impl World {
     }
 
     fn disk_create(&mut self, p: usize) {
-        let file = self.peers[p].dir.path().join("a");
+        let file = self.peers[p].dir.path().join(&self.name);
         if !file.exists() {
             let text = self.random_text();
             self.trace.push(format!("disk create {p}: {text:?}"));
@@ -434,7 +455,7 @@ impl World {
         let Some(kind) = self.peers[p].watcher.pop_front() else {
             return;
         };
-        let file_path = self.peers[p].dir.path().join("a");
+        let file_path = self.peers[p].dir.path().join(&self.name);
         self.trace.push(format!("watcher {p}"));
         self.peers[p]
             .actor
@@ -569,7 +590,7 @@ impl World {
                 return Err(format!("peer {p}: {cache:?} != peer 0 {reference:?}"));
             }
             if cache.is_none()
-                && self.peers[p].dir.path().join("a").exists() {
+                && self.peers[p].dir.path().join(&self.name).exists() {
                     return Err(format!("peer {p}: file removed in crdt but on disk"));
                 }
             if let Some(Content::String(text)) = &cache {
@@ -587,7 +608,7 @@ impl World {
                 if self.peers[p].editors.iter().any(Option::is_some) {
                     continue;
                 }
-                let disk = std::fs::read_to_string(self.peers[p].dir.path().join("a"))
+                let disk = std::fs::read_to_string(self.peers[p].dir.path().join(&self.name))
                     .map_err(|e| format!("peer {p}: disk: {e}"))?;
                 if &disk != text {
                     return Err(format!("peer {p}: disk {disk:?} != crdt {text:?}"));
@@ -625,7 +646,7 @@ async fn run_seed(seed: u64, peers: usize, steps: usize, disk_writes: bool) -> R
             w.sync_all_rounds(1).await;
             for p in 0..peers {
                 let c = w.peers[p].actor.current_file_content(&w.path).cloned();
-                let d = std::fs::read_to_string(w.peers[p].dir.path().join("a")).ok();
+                let d = std::fs::read_to_string(w.peers[p].dir.path().join(&w.name)).ok();
                 let heads = w.peers[p].actor.crdt_doc.get_heads();
                 let files = w.peers[p].actor.crdt_doc.files();
                 w.trace.push(format!("round {round} peer {p}: crdt {c:?} disk {d:?} editor {} heads {heads:?} files {files:?}", w.peers[p].editors.iter().any(Option::is_some)));
@@ -769,5 +790,32 @@ fn merging_an_outside_change_into_unchanged_shared_text_gives_the_outside_text()
             Some(&Content::String(outside.clone())),
             "base {base:?} outside {outside:?}"
         );
+    }
+}
+
+// File names with URI-reserved characters: the editor's `open` and `edit` must land in that very
+// file, the shared document must key it by that name, and the other peer must write that file.
+#[tokio::test]
+async fn reserved_character_file_names_survive_editor_to_daemon_to_peer() {
+    for name in ["a#b?c%20d e", "x?y", "100%", "back\\slash", "caf\u{e9} #1", "%2e%2e", "q#"] {
+        let mut w = World::named(0, 2, name).await;
+        let (a, b) = (w.peers[0].dir.path().join(name), w.peers[1].dir.path().join(name));
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "one\ntwo\nthree\n", "{name}");
+        w.open_editor(0, 0).await;
+        w.local_edit(0, 0);
+        w.send_to_daemon(0, 0).await;
+        w.sync_all().await;
+        let expected = w.peers[0].editors[0].as_ref().unwrap().buffer.clone();
+        w.check().unwrap();
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), expected, "{name}");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), expected, "{name}");
+        for p in &w.peers {
+            let listed: Vec<_> = std::fs::read_dir(p.dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name() != ".teamtypev")
+                .collect();
+            assert_eq!(listed.len(), 1, "{name}: stray files {listed:?}");
+        }
     }
 }
