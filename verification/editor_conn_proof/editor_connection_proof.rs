@@ -2363,6 +2363,7 @@ impl PcmActor {
 
     // corr-shaped: daemon.rs :: DocumentActor::remove_file. NOTE: `owns(path)` in the Rust is true when NO editor
     // owns the file ("If any editor owns the file, it means that the daemon doesn't have ownership").
+    // corr: crates/teamtype/src/daemon.rs :: DocumentActor::remove_file
     pub fn remove_file(&mut self, p: &RelativePath)
         ensures
             // no editor has it open: the document loses the file (= model FreeDoc { f, None }, enabled)
@@ -2380,9 +2381,11 @@ impl PcmActor {
             self.merge_empty(p);
         }
     }
+    // corr-end
 
     // corr-shaped: daemon.rs :: process_component_message, `ComponentMessage::Edit` branch (the `.expect` is
     // `match .. Err => panic`, so verifying it shows the expect cannot fire under the precondition)
+    // corr: crates/teamtype/src/daemon.rs :: DocumentActor::process_component_message
     pub fn pcm_edit(&mut self, p: &RelativePath, d: &TextDelta)
         requires
             old(self).crdt_doc@.contains_key(p@), old(self).crdt_doc@[p@] is Text,
@@ -2434,6 +2437,7 @@ impl PcmActor {
         }
         to_editor
     }
+    // corr-end
 }
 
 // ---- tie the bodies to the model steps ----
