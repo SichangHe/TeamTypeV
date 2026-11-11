@@ -82,6 +82,7 @@ struct World {
     name: String,
     trace: Vec<String>,
     disk_writes: bool,
+    replace: bool,
     unsettled: bool,
     verbose: bool,
     violation: Option<String>,
@@ -136,6 +137,7 @@ impl World {
             name: name.to_string(),
             trace: vec![],
             disk_writes: false,
+            replace: false,
             unsettled: false,
             verbose: false,
             violation: None,
@@ -433,6 +435,39 @@ impl World {
         }
     }
 
+    /// The file is deleted and written again, as an editor-less tool or `git checkout` does:
+    /// the daemon sees the removal first, so the shared file gets a new text (or bytes) object.
+    async fn disk_replace(&mut self, p: usize, binary: bool) {
+        let file = self.peers[p].dir.path().join("a");
+        if std::fs::remove_file(&file).is_ok() {
+            self.fire(p, WatcherEventType::Removed).await;
+        }
+        let content: Vec<u8> = if binary {
+            vec![0xff, 0xfe, self.rng.random_range(0..=255)]
+        } else {
+            self.random_text().into_bytes()
+        };
+        self.trace.push(format!("replace {p} with {content:?}"));
+        std::fs::write(&file, content).unwrap();
+        if self.rng.random_bool(0.7) {
+            self.fire(p, WatcherEventType::Created).await;
+        } else {
+            self.peers[p].watcher.push_back(WatcherEventType::Created);
+        }
+    }
+
+    async fn fire(&mut self, p: usize, event_type: WatcherEventType) {
+        let file_path = self.peers[p].dir.path().join("a");
+        self.peers[p]
+            .actor
+            .handle_message(DocMessage::FromWatcher(WatcherEvent {
+                file_path,
+                event_type,
+            }))
+            .await;
+        self.verify_cache("fire");
+    }
+
     async fn close_editor(&mut self, p: usize, e: usize) {
         let Some(ed) = self.peers[p].editors[e].take() else {
             return;
@@ -471,7 +506,7 @@ impl World {
         let n = self.peers.len();
         let p = self.rng.random_range(0..n);
         let e = self.rng.random_range(0..2);
-        match self.rng.random_range(0..16) {
+        match self.rng.random_range(0..18) {
             0 => self.open_editor(p, e).await,
             1..=3 => self.local_edit(p, e),
             4 => self.send_to_daemon(p, e).await,
@@ -497,8 +532,13 @@ impl World {
             12 if self.disk_writes => self.disk_remove(p),
             13 if self.disk_writes => self.disk_create(p),
             14 if self.disk_writes => self.close_editor(p, e).await,
+            15 | 16 if self.replace => {
+                let binary = self.rng.random_range(0..4) == 0;
+                self.disk_replace(p, binary).await;
+            }
             _ => {}
         }
+        self.verify_cache(&format!("step {}", self.trace.last().cloned().unwrap_or_default()));
         self.check_inside();
     }
 
@@ -593,9 +633,19 @@ impl World {
                 && self.peers[p].dir.path().join(&self.name).exists() {
                     return Err(format!("peer {p}: file removed in crdt but on disk"));
                 }
+            if self.replace
+                && let Some(Content::Bytes(bytes)) = &cache
+                && self.peers[p].editors.iter().all(Option::is_none)
+            {
+                let disk = std::fs::read(self.peers[p].dir.path().join("a")).unwrap_or_default();
+                if &disk != bytes {
+                    return Err(format!("peer {p}: disk {disk:?} != crdt bytes {bytes:?}"));
+                }
+            }
             if let Some(Content::String(text)) = &cache {
                 for e in 0..2 {
                     if let Some(ed) = &self.peers[p].editors[e]
+                        && self.peers[p].actor.editor_connections[&(e + 1)].0.owns(&self.path)
                         && &ed.buffer != text
                     {
                         let ot = self.peers[p].actor.editor_connections[&(e + 1)]
@@ -605,10 +655,12 @@ impl World {
                     }
                 }
                 // The daemon only keeps the disk of files no editor owns in step.
-                if self.peers[p].editors.iter().any(Option::is_some) {
+                if !self.replace && self.peers[p].editors.iter().any(Option::is_some) {
                     continue;
                 }
+                // A file the user deleted under an open editor stays deleted while its text is empty.
                 let disk = std::fs::read_to_string(self.peers[p].dir.path().join(&self.name))
+                    .or_else(|e| if text.is_empty() { Ok(String::new()) } else { Err(e) })
                     .map_err(|e| format!("peer {p}: disk: {e}"))?;
                 if &disk != text {
                     return Err(format!("peer {p}: disk {disk:?} != crdt {text:?}"));
@@ -620,8 +672,13 @@ impl World {
 }
 
 async fn run_seed(seed: u64, peers: usize, steps: usize, disk_writes: bool) -> Result<(), String> {
+    run_seed_with(seed, peers, steps, disk_writes, false).await
+}
+
+async fn run_seed_with(seed: u64, peers: usize, steps: usize, disk_writes: bool, replace: bool) -> Result<(), String> {
     let mut w = World::new(seed, peers).await;
     w.disk_writes = disk_writes;
+    w.replace = replace;
     for _ in 0..steps {
         w.step().await;
         if std::env::var("RACE_STEPCHECK").is_ok() {
@@ -670,6 +727,38 @@ async fn random_interleavings_converge_two_peers() {
 async fn random_interleavings_converge_three_peers() {
     for seed in 0..seed_count(40) {
         if let Err(e) = run_seed(1000 + seed, 3, 80, true).await {
+            panic!("{e}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn random_replacements_converge_two_peers() {
+    for seed in 0..seed_count(150) {
+        if let Err(e) = run_seed_with(5000 + seed, 2, 70, true, true).await {
+            panic!("{e}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn random_replacements_converge_three_peers() {
+    for seed in 0..seed_count(100) {
+        if let Err(e) = run_seed_with(8000 + seed, 3, 90, true, true).await {
+            panic!("{e}");
+        }
+    }
+}
+
+// Seeds that failed before the fixes: 8067 (a text object that lost a concurrent replacement
+// becomes visible when the winner is deleted, with none of its text reported as patches, so
+// the cache stayed empty) and 8189 (a deletion under an open editor lost against a peer's
+// text and the surviving text was never written back to disk), 8789 (concurrent binary
+// replacements: the cache took the losing value).
+#[tokio::test]
+async fn replacement_regression_seeds() {
+    for seed in [8067, 8189, 8789] {
+        if let Err(e) = run_seed_with(seed, 3, 90, true, true).await {
             panic!("{e}");
         }
     }

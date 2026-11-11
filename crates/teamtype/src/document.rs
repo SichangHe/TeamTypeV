@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use anyhow::bail;
 use anyhow::{Context, Result};
 use automerge::{
-    AutoCommit, ChangeHash, ObjId, ObjType, Patch, PatchAction, PatchLog, Prop, ReadDoc,
-    ScalarValue, Value,
+    AutoCommit, ChangeHash, ConcreteTextValue, ObjId, ObjType, Patch, PatchAction, PatchLog, Prop,
+    ReadDoc, ScalarValue, TextEncoding, Value,
     sync::{Message as AutomergeSyncMessage, State as AutomergeSyncState, SyncDoc},
     transaction::Transactable,
 };
@@ -146,8 +146,23 @@ impl Document {
                         self.files.remove(&path);
                     }
                 }
-                PatchEffect::FileBytes(path, bytes) => {
-                    self.files.insert(path, Content::Bytes(bytes));
+                PatchEffect::FileBytes(path, patch_bytes) => {
+                    // Concurrent puts at one path are reported one by one, the loser's too;
+                    // the visible value is what the document holds now.
+                    let visible = self
+                        .top_level_map_obj("files")
+                        .ok()
+                        .and_then(|files| match self.doc.get(files, &path).ok()? {
+                            Some((Value::Scalar(scalar), _)) => match scalar.as_ref() {
+                                ScalarValue::Bytes(bytes) => Some(bytes.clone()),
+                                _ => None,
+                            },
+                            _ => None,
+                        });
+                    match visible {
+                        Some(bytes) => self.files.insert(path, Content::Bytes(bytes)),
+                        None => self.files.insert(path, Content::Bytes(patch_bytes)),
+                    };
                 }
                 PatchEffect::NoEffect => {
                     // Nothing to do.
@@ -166,34 +181,83 @@ impl Document {
     }
 
     /// When peers concurrently create the same path, Automerge may switch the visible text object
-    /// but report only `Conflict` followed by the new object's text as edits of the old one.
-    /// A receiver would insert that text into the old text. Report the switch as what it is: a
-    /// new text object at that path, like `PutMap`.
+    /// but report only `Conflict`, followed by the new object's text as edits of the old one, or
+    /// nothing at all when the object's text was already in the document (it lost an earlier
+    /// conflict, or the winner was deleted). A receiver would insert that text into the old
+    /// text or never learn it. Report the switch as what it is: a new text object at that path,
+    /// like `PutMap`, followed by exactly that object's current text.
     fn replaced_text_objects_as_puts(
         &self,
         patches: Vec<Patch>,
         before: &HashMap<RelativePath, ObjId>,
     ) -> Vec<Patch> {
-        patches
-            .into_iter()
-            .map(|mut patch| {
-                if let PatchAction::Conflict {
+        let mut out = vec![];
+        let mut switched: Vec<(String, ObjId)> = vec![];
+        for mut patch in patches {
+            match &patch.action {
+                PatchAction::Conflict {
                     prop: Prop::Map(key),
-                } = &patch.action
+                } if patch.path.len() == 1
                     && let Ok(now) = self.text_obj(&RelativePath::new(key))
                     && before
                         .get(&RelativePath::new(key))
-                        .is_some_and(|was| *was != now)
+                        .is_some_and(|was| *was != now) =>
                 {
+                    switched.push((key.clone(), now.clone()));
                     patch.action = PatchAction::PutMap {
                         key: key.clone(),
                         value: (Value::Object(ObjType::Text), now),
                         conflict: true,
                     };
                 }
-                patch
-            })
-            .collect()
+                PatchAction::PutMap {
+                    key,
+                    value: (Value::Object(ObjType::Text), now),
+                    ..
+                } if patch.path.len() == 1 => switched.push((key.clone(), now.clone())),
+                _ => {}
+            }
+            out.push(patch);
+        }
+        for (key, now) in switched {
+            let is_edit_of_key = |patch: &Patch| {
+                patch.path.len() == 2 && matches!(&patch.path[1].1, Prop::Map(k) if *k == key)
+            };
+            let Some(put_at) = out.iter().position(|patch| {
+                matches!(&patch.action, PatchAction::PutMap { key: k, .. } if *k == key)
+                    && patch.path.len() == 1
+            }) else {
+                continue;
+            };
+            let text = self.doc.text(&now).unwrap_or_default();
+            let mut content = None;
+            if !text.is_empty() {
+                let put = &out[put_at];
+                let mut path = put.path.clone();
+                path.push((put.obj.clone(), Prop::Map(key.clone())));
+                content = Some(Patch {
+                    obj: now.clone(),
+                    path,
+                    action: PatchAction::SpliceText {
+                        index: 0,
+                        value: ConcreteTextValue::new(&text, TextEncoding::UnicodeCodePoint),
+                        marks: None,
+                    },
+                });
+            }
+            let mut rebuilt = vec![];
+            for (i, patch) in out.into_iter().enumerate() {
+                if is_edit_of_key(&patch) {
+                    continue;
+                }
+                rebuilt.push(patch);
+                if i == put_at {
+                    rebuilt.extend(content.take());
+                }
+            }
+            out = rebuilt;
+        }
+        out
     }
 
     #[must_use]

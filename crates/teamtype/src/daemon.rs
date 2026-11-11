@@ -929,6 +929,14 @@ impl DocumentActor {
                         self.file_created_or_changed(&relative_file_path);
                     } else {
                         self.file_removed(&relative_file_path);
+                        // With an editor open, the deletion is merged as an outside edit to
+                        // empty text; text that survives it (a concurrent peer's) belongs on disk.
+                        if matches!(
+                            self.current_file_content(&relative_file_path),
+                            Some(document::Content::String(text)) if !text.is_empty()
+                        ) {
+                            self.write_file(&relative_file_path);
+                        }
                     }
                 }
             }
