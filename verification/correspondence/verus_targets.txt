@@ -7,3 +7,4 @@
 ../round2_deltas/refinement.rs --num-threads 4
 ../convert_proof/apply_proof.rs
 ../liveness_proof/teamtype_liveness.rs
+../git_persist_proof/crash/model.rs

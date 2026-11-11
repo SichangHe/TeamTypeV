@@ -620,33 +620,44 @@ impl DocumentActor {
             let absolute = self.absolute_path_for_file_path(&path);
             let on_disk = sandbox::read_file(&self.app_config.base_dir, &absolute).ok();
             let in_document = self.crdt_doc.file_exists(&path);
-            match (on_disk, in_document) {
-                (Some(bytes), true)
-                    if self
-                        .current_file_content(&path)
+            let matches_document = in_document
+                && on_disk.as_ref().is_some_and(|bytes| {
+                    self.current_file_content(&path)
                         .is_some_and(|content| match content {
                             document::Content::String(text) => text.as_bytes() == bytes.as_slice(),
-                            document::Content::Bytes(shared) => shared == &bytes,
-                        }) =>
-                {
+                            document::Content::Bytes(shared) => shared == bytes,
+                        })
+                });
+            let matches_base = on_disk.is_some() && base == on_disk;
+            match pending_recovery(
+                on_disk.is_some(),
+                in_document,
+                matches_document,
+                matches_base,
+            ) {
+                PendingRecovery::Finished => {
                     // The write finished; only clearing the record was interrupted. Merging
                     // would apply the document's own change to itself a second time.
-                    self.disk_content.insert(path.clone(), bytes);
+                    if let Some(bytes) = on_disk {
+                        self.disk_content.insert(path.clone(), bytes);
+                    }
                     self.unmark_pending(&path);
                     continue;
                 }
-                (Some(bytes), true) => {
+                PendingRecovery::MergeThenWrite => {
                     // A file that had no base was created by the peer; Git may have made one too.
-                    self.disk_content
-                        .insert(path.clone(), base.unwrap_or_default());
-                    self.merge_disk_content(&path, bytes);
+                    if let Some(bytes) = on_disk {
+                        self.disk_content
+                            .insert(path.clone(), base.unwrap_or_default());
+                        self.merge_disk_content(&path, bytes);
+                    }
                 }
-                (Some(bytes), false) if base.as_ref() != Some(&bytes) => {
+                PendingRecovery::KeepOutsideEdit => {
                     // Changed on disk while peers deleted it: the edit wins and is shared again.
                     self.unmark_pending(&path);
                     continue;
                 }
-                _ => {}
+                PendingRecovery::Write => {}
             }
             if in_document {
                 if let Err(error) = self.try_write_file(&path) {
@@ -1934,6 +1945,38 @@ fn spawn_file_watcher(app_config: &AppConfig, document_handle: DocumentActorHand
             }
         }
     });
+}
+
+/// What restart recovery does with one pending-write record (`apply_pending_writes`).
+#[derive(Debug, PartialEq, Eq)]
+enum PendingRecovery {
+    /// The disk already holds the document's bytes: only clear the record.
+    Finished,
+    /// Merge the disk's bytes against the record's base, then write the result.
+    MergeThenWrite,
+    /// Peers deleted the file but it changed on disk: drop the record, the rescan shares the edit.
+    KeepOutsideEdit,
+    /// Write the document's file, or remove the disk file if the document has none.
+    Write,
+}
+
+/// Pure decision of `apply_pending_writes`, mirrored by `restart` in the crash-consistency proof.
+#[expect(clippy::fn_params_excessive_bools)]
+fn pending_recovery(
+    on_disk: bool,
+    in_document: bool,
+    disk_matches_document: bool,
+    disk_matches_base: bool,
+) -> PendingRecovery {
+    if on_disk && in_document && disk_matches_document {
+        PendingRecovery::Finished
+    } else if on_disk && in_document {
+        PendingRecovery::MergeThenWrite
+    } else if on_disk && !disk_matches_base {
+        PendingRecovery::KeepOutsideEdit
+    } else {
+        PendingRecovery::Write
+    }
 }
 
 /// File name prefix of a displaced file kept while `path` is replaced.
