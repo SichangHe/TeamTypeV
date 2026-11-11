@@ -820,6 +820,129 @@ mod tests {
         }
     }
 
+    /// Like `fuzz_cache_stays_in_step_with_crdt`, but also replays the effects of every received
+    /// sync message into an editor the way `daemon.rs` does (`FileRemoval` clears the text the
+    /// editor held, `FileChange` goes through `OTServer::apply_crdt_change`, `FileBytes` closes
+    /// the editor), over text and bytes values, replacements, deletions, empty and non-ASCII
+    /// text, with random delivery batching on three peers. After each receive, the cache equals
+    /// a reload and an open editor holds exactly the CRDT text; at the end all peers converge.
+    #[test]
+    fn fuzz_editor_replay_ends_with_crdt_text() {
+        use crate::ot::OTServer;
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+        let file = RelativePath::new("file");
+        let texts = ["", "x", "xx", "héllo✓", "😀a", "same"];
+        for seed in 0..1500u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut docs: Vec<Document> =
+                std::iter::repeat_with(Document::default).take(3).collect();
+            let mut editors: Vec<Option<OTServer>> = vec![None, None, None];
+            let mut states = vec![vec![AutomergeSyncState::new(); 3]; 3];
+            let mut wire: Vec<Vec<Vec<AutomergeSyncMessage>>> = vec![vec![vec![]; 3]; 3];
+            let mut log = vec![];
+            for _ in 0..40 {
+                let p = rng.random_range(0..3);
+                let q = rng.random_range(0..3);
+                let t = texts[rng.random_range(0..texts.len())];
+                match rng.random_range(0..10) {
+                    0 => {
+                        log.push(format!("{p}: update_text {t:?}"));
+                        editors[p] = None;
+                        let _ = docs[p].update_text(t, &file);
+                    }
+                    1 => {
+                        log.push(format!("{p}: remove"));
+                        editors[p] = None;
+                        docs[p].remove_file(&file);
+                    }
+                    2 | 3 => {
+                        log.push(format!("{p}: set_file {t:?}"));
+                        editors[p] = None;
+                        docs[p].set_file(Content::String(t.into()), &file);
+                    }
+                    4 => {
+                        log.push(format!("{p}: set_file bytes {}", t.len()));
+                        editors[p] = None;
+                        docs[p].set_file(Content::Bytes(t.as_bytes().to_vec()), &file);
+                    }
+                    5 => {
+                        if let Some(Content::String(text)) = docs[p].current_file_content(&file) {
+                            log.push(format!("{p}: open editor on {text:?}"));
+                            editors[p] = Some(OTServer::new(text.clone()));
+                        }
+                    }
+                    6 if p != q => {
+                        if let Some(m) = docs[p].generate_sync_message(&mut states[p][q]) {
+                            wire[p][q].push(m);
+                        }
+                    }
+                    _ if p != q && !wire[p][q].is_empty() => {
+                        let m = wire[p][q].remove(0);
+                        log.push(format!("{q}: receive from {p}"));
+                        let heads = docs[q].get_heads();
+                        let patches =
+                            docs[q].receive_sync_message_log_patches(m, &mut states[q][p]);
+                        let mut deltas = vec![];
+                        for effect in PatchEffect::from_crdt_patches(&patches) {
+                            match effect {
+                                PatchEffect::FileChange(d) if d.file_path == file => {
+                                    deltas.push(d.delta)
+                                }
+                                PatchEffect::FileRemoval(_) if editors[q].is_some() => {
+                                    deltas.clear();
+                                    let before =
+                                        docs[q].file_content_at(&file, &heads).unwrap_or_default();
+                                    let mut d = TextDelta::default();
+                                    d.delete(before.chars().count());
+                                    deltas.push(d);
+                                    if !docs[q].file_exists(&file) {
+                                        docs[q].update_text("", &file);
+                                    }
+                                }
+                                PatchEffect::FileBytes(..) => editors[q] = None,
+                                _ => {}
+                            }
+                        }
+                        if let Some(ot) = &mut editors[q] {
+                            for d in &deltas {
+                                ot.apply_crdt_change(d)
+                                    .unwrap_or_else(|e| panic!("seed {seed}: {e:#}: {log:#?}"));
+                            }
+                            assert_eq!(
+                                docs[q].current_file_content(&file),
+                                Some(&Content::String(ot.current_text().to_owned())),
+                                "seed {seed}: editor differs from CRDT: {log:#?}"
+                            );
+                        }
+                        let reloaded = Document::load(&docs[q].save());
+                        assert_eq!(
+                            docs[q].current_file_content(&file),
+                            reloaded.current_file_content(&file),
+                            "seed {seed}: cache differs from reload: {log:#?}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            let mut all = Document::default();
+            for d in &mut docs {
+                let _ = sync(d, &mut all);
+            }
+            for d in &mut docs {
+                let _ = sync(d, &mut all);
+                let reloaded = Document::load(&d.save());
+                assert_eq!(
+                    d.current_file_content(&file),
+                    reloaded.current_file_content(&file)
+                );
+                assert_eq!(
+                    d.current_file_content(&file),
+                    all.current_file_content(&file)
+                );
+            }
+        }
+    }
+
     /// Delivery order and batching must not matter: the same set of changes, applied as one
     /// batch, one by one in a random order (Automerge queues changes whose dependencies are
     /// missing), or in random-sized batches, gives the same heads and the same file content,
