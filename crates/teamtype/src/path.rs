@@ -352,4 +352,11 @@ mod test {
             assert!(FileUri::try_from(uri.to_string()).is_err(), "{uri}");
         }
     }
+
+    #[test]
+    fn test_dotdot_paths_are_rejected_not_rewritten() {
+        for path in ["/a/../b", "/a/b/..", "/.."] {
+            assert!(AbsolutePath::try_from(path).is_err(), "{path}");
+        }
+    }
 }
