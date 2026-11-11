@@ -155,10 +155,6 @@ fn emitted_patches_replay_to_the_new_state() {
     );
     assert!(messages > 1000, "too few messages to mean anything");
     assert!(
-        multi_replacement_messages > 0 || true,
-        "informational: Automerge may merge repeated replacements into one PutMap"
-    );
-    assert!(
         conflict_puts > 0,
         "no conflicting replacement was exercised"
     );
