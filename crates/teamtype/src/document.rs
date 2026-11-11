@@ -703,6 +703,33 @@ mod tests {
         }
     }
 
+    /// Counters, their increments, and edits inside a nested map at `files/<name>` must not crash.
+    #[test]
+    fn counter_and_nested_map_edits_from_peers_do_not_crash() {
+        let (mut a, mut b) = (Document::default(), Document::default());
+        let keep = RelativePath::new("keep");
+        a.set_file(Content::String("t".into()), &keep);
+        sync(&mut a, &mut b);
+        let files = a.top_level_map_obj("files").unwrap();
+        a.doc.put(&files, "ctr", ScalarValue::counter(1)).unwrap();
+        let map = a.doc.put_object(&files, "map", ObjType::Map).unwrap();
+        let inner = a.doc.put_object(&map, "x", ObjType::Text).unwrap();
+        a.doc.splice_text(&inner, 0, 0, "hi").unwrap();
+        a.doc.put(&map, "y", 3_i64).unwrap();
+        sync(&mut a, &mut b);
+        a.doc.increment(&files, "ctr", 2).unwrap();
+        a.doc.put(&map, "y", 4_i64).unwrap();
+        a.doc.splice_text(&inner, 2, 0, "!").unwrap();
+        let patches = sync(&mut a, &mut b);
+        let _ = PatchEffect::from_crdt_patches(&patches);
+        b.assert_file_content(&keep, "t");
+        for name in ["ctr", "map"] {
+            let path = RelativePath::new(name);
+            assert_eq!(b.current_file_content(&path), None, "{name}");
+            assert_cache_matches_crdt(&mut b, &path);
+        }
+    }
+
     /// Loading a document that holds an unsupported value must not crash either.
     #[test]
     fn loading_a_document_with_unsupported_values_skips_them() {
