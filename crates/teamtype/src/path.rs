@@ -17,6 +17,7 @@ use crate::sandbox;
 
 /// Paths like these are guaranteed to be absolute.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Eq, Hash, Deref, AsRef, Display)]
+#[serde(try_from = "PathBuf")]
 #[as_ref(Path)]
 #[display("'{}'", self.0.display())]
 #[must_use]
@@ -24,8 +25,8 @@ pub struct AbsolutePath(PathBuf);
 
 impl AbsolutePath {
     pub fn from_parts(base: &Path, relative_path: &RelativePath) -> Result<Self, anyhow::Error> {
-        let path = base.join(relative_path);
-        Self::try_from(path)
+        // `join` would let an absolute part replace `base` and `..` climb out of it.
+        Self::try_from(base.join(RelativePath::checked(&relative_path.0)?))
     }
 
     pub fn to_file_uri(&self) -> FileUri {
@@ -42,6 +43,10 @@ impl TryFrom<PathBuf> for AbsolutePath {
         if !path.is_absolute() {
             bail!("Path '{}' is not absolute", path.display());
         }
+        // A URL cannot spell `..`: `/a/..` would come back as `/`.
+        if path.components().any(|c| c == path::Component::ParentDir) {
+            bail!("Path '{}' contains `..`", path.display());
+        }
 
         Ok(Self(path))
     }
@@ -57,15 +62,21 @@ impl TryFrom<&str> for AbsolutePath {
 
 /// Paths like these are relative to the shared directory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Eq, Hash, Deref, AsRef, Display)]
+#[serde(try_from = "PathBuf")]
 #[as_ref(Path)]
 #[display("'{}'", self.0.display())]
 #[must_use]
 pub struct RelativePath(PathBuf);
 
 impl RelativePath {
-    // TODO: This doesn't check the parameter in any way. Should it?
+    /// For names that are known to be valid, such as literals.
     pub fn new(path: &str) -> Self {
         Self(path.into())
+    }
+
+    /// Checks a name that did not come from us, such as a key a peer put in the document.
+    pub fn try_new(path: &str) -> Result<Self, anyhow::Error> {
+        Self::try_from(PathBuf::from(path))
     }
 
     pub fn try_from_absolute(base_dir: &Path, path: &AbsolutePath) -> Result<Self, anyhow::Error> {
@@ -115,6 +126,28 @@ impl RelativePath {
     }
 }
 
+impl RelativePath {
+    fn checked(path: &Path) -> Result<&Path, anyhow::Error> {
+        if path.as_os_str().is_empty()
+            || path
+                .components()
+                .any(|component| !matches!(component, path::Component::Normal(_)))
+        {
+            bail!("'{}' is not a plain relative path", path.display());
+        }
+        Ok(path)
+    }
+}
+
+impl TryFrom<PathBuf> for RelativePath {
+    type Error = anyhow::Error;
+
+    fn try_from(path: PathBuf) -> Result<Self, Self::Error> {
+        Self::checked(&path)?;
+        Ok(Self(path))
+    }
+}
+
 impl From<&RelativePath> for Prop {
     fn from(val: &RelativePath) -> Self {
         Self::Map(val.0.display().to_string())
@@ -142,10 +175,14 @@ impl TryFrom<String> for FileUri {
     fn try_from(string: String) -> Result<Self, Self::Error> {
         // TODO: Could be written simpler?
         if string.starts_with("file:///") {
+            // A bare `#` or `?` would silently drop the rest of the path: a different file.
+            if string.contains(['#', '?']) {
+                bail!("File URI '{string}' contains an unencoded `#` or `?`");
+            }
             // Use the url crate to properly URL encode the path (spaces should be "%20", for example).
             Ok(Self(
                 Url::parse(&string)
-                    .expect("Should be able to parse file:// URL")
+                    .with_context(|| format!("Invalid file URI '{string}'"))?
                     .to_string(),
             ))
         } else {
@@ -182,8 +219,9 @@ mod test {
     #[test]
     fn test_relative_path_rejects_dotdot() {
         let base_dir = Path::new("/an/absolute/path");
-        let path = AbsolutePath::try_from("/an/absolute/path/../escape").unwrap();
-        assert!(RelativePath::try_from_absolute(base_dir, &path).is_err());
+        assert!(AbsolutePath::try_from("/an/absolute/path/../escape").is_err());
+        let path = AbsolutePath::try_from("/an/absolute/path/x").unwrap();
+        assert!(RelativePath::try_from_absolute(base_dir, &path).is_ok());
     }
 
     #[test]
@@ -242,5 +280,76 @@ mod test {
         let uri = FileUri::try_from("file:///a/b/file with spaces".to_string()).unwrap();
         let absolute_path = AbsolutePath::try_from("/a/b/file with spaces").unwrap();
         assert_eq!(absolute_path, uri.to_absolute_path());
+    }
+
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    /// `/d/<name>` roundtrips through a URI, for every name `AbsolutePath` accepts.
+    fn roundtrips(name: &[u8]) -> bool {
+        let mut bytes = b"/d/".to_vec();
+        bytes.extend_from_slice(name);
+        let Ok(path) = AbsolutePath::try_from(PathBuf::from(OsString::from_vec(bytes))) else {
+            return true;
+        };
+        path.to_file_uri().to_absolute_path() == path
+    }
+
+    #[test]
+    fn test_uri_roundtrip_all_single_bytes_and_pairs() {
+        let failures: Vec<_> = (0..=255u8)
+            .flat_map(|a| (0..=255u8).map(move |b| [a, b]))
+            .flat_map(|pair| [vec![pair[0]], pair.to_vec()])
+            .filter(|name| !roundtrips(name))
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "{} failures, first: {:?}",
+            failures.len(),
+            failures.first()
+        );
+    }
+
+    #[test]
+    fn test_uri_roundtrip_random_names() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(7);
+        let alphabet = b"#?%\\\n\r\t /.:@[]{}\"'<>|^`~\x00\x7f\xc3\xa9\xff\xed\xa0\x80ab0";
+        for _ in 0..200_000 {
+            let len = rng.random_range(1..24);
+            let name: Vec<u8> = (0..len)
+                .map(|_| {
+                    if rng.random_bool(0.5) {
+                        alphabet[rng.random_range(0..alphabet.len())]
+                    } else {
+                        rng.random()
+                    }
+                })
+                .collect();
+            assert!(roundtrips(&name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn test_untrusted_paths_are_checked() {
+        assert!(serde_json::from_str::<AbsolutePath>("\"relative\"").is_err());
+        assert!(serde_json::from_str::<AbsolutePath>("\"/a/../b\"").is_err());
+        for bad in ["/outside", "../x", "a/../../x", "", "."] {
+            assert!(RelativePath::try_new(bad).is_err(), "{bad}");
+            assert!(serde_json::from_str::<RelativePath>(&format!("{bad:?}")).is_err());
+            let unchecked = RelativePath::new(bad);
+            assert!(AbsolutePath::from_parts(Path::new("/shared"), &unchecked).is_err());
+        }
+        let ok = RelativePath::try_new("a/b c#?").unwrap();
+        assert_eq!(
+            AbsolutePath::from_parts(Path::new("/shared"), &ok).unwrap(),
+            AbsolutePath::try_from("/shared/a/b c#?").unwrap()
+        );
+    }
+
+    #[test]
+    fn test_file_uri_with_fragment_or_query_is_rejected() {
+        for uri in ["file:///a#b", "file:///a?b", "file:///a/b#"] {
+            assert!(FileUri::try_from(uri.to_string()).is_err(), "{uri}");
+        }
     }
 }

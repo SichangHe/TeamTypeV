@@ -393,6 +393,9 @@ impl Document {
         if let Ok(file_map) = self.top_level_map_obj("files") {
             for file_path in self.doc.keys(&file_map) {
                 match self.doc.get(&file_map, &file_path) {
+                    _ if RelativePath::try_new(&file_path).is_err() => {
+                        warn!("Ignoring unsafe file name {file_path:?} in the document");
+                    }
                     Ok(Some((Value::Object(ObjType::Text), text_obj))) => {
                         let string = self
                             .doc

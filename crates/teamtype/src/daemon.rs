@@ -1164,7 +1164,7 @@ impl DocumentActor {
         if git_forward::excluded(file_path) {
             return Ok(());
         }
-        let abs_path = self.absolute_path_for_file_path(file_path);
+        let abs_path = AbsolutePath::from_parts(&self.app_config.base_dir, file_path)?;
         if sandbox::exists(&self.app_config.base_dir, &abs_path)
             .context("Failed to check for file existence before writing")?
         {
@@ -1361,7 +1361,12 @@ impl DocumentActor {
             {
                 continue;
             }
-            let absolute_file_path = self.absolute_path_for_file_path(&relative_file_path);
+            let Ok(absolute_file_path) =
+                AbsolutePath::from_parts(&self.app_config.base_dir, &relative_file_path)
+            else {
+                warn!("Skipping unsafe shared file name {relative_file_path}.");
+                continue;
+            };
             if git_forward::excluded(&relative_file_path) {
                 continue;
             }
