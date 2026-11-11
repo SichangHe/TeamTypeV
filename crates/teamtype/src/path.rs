@@ -316,15 +316,15 @@ mod test {
         let alphabet = b"#?%\\\n\r\t /.:@[]{}\"'<>|^`~\x00\x7f\xc3\xa9\xff\xed\xa0\x80ab0";
         for _ in 0..200_000 {
             let len = rng.random_range(1..24);
-            let name: Vec<u8> = (0..len)
-                .map(|_| {
-                    if rng.random_bool(0.5) {
-                        alphabet[rng.random_range(0..alphabet.len())]
-                    } else {
-                        rng.random()
-                    }
-                })
-                .collect();
+            let name: Vec<u8> = std::iter::repeat_with(|| {
+                if rng.random_bool(0.5) {
+                    alphabet[rng.random_range(0..alphabet.len())]
+                } else {
+                    rng.random()
+                }
+            })
+            .take(len)
+            .collect();
             assert!(roundtrips(&name), "{name:?}");
         }
     }
