@@ -1627,7 +1627,7 @@ impl DocumentActor {
     fn remove_disk_file(&mut self, file_path: &RelativePath) {
         // The disk no longer has the file, so it must not be compared against later; otherwise
         // the next write of a recreated file reads the missing file as a local deletion.
-        self.disk_content.remove(file_path);
+        let last_seen = self.disk_content.remove(file_path);
         let absolute = self.absolute_path_for_file_path(file_path);
         if let Err(error) = sandbox::remove_file(&self.app_config.base_dir, &absolute) {
             warn!("Failed to remove file {file_path}: {error}");
@@ -1636,7 +1636,11 @@ impl DocumentActor {
             sandbox::exists(&self.app_config.base_dir, &absolute),
             Ok(true)
         ) {
-            // Retried on the next rescan; until then the leftover file is not an outside file.
+            // Retried on the next rescan; until then the leftover file is not an outside file, so
+            // keep what was last seen: only a different content is an outside write.
+            if let Some(last_seen) = last_seen {
+                self.disk_content.insert(file_path.clone(), last_seen);
+            }
             self.deferred_removals.insert(file_path.clone());
         } else {
             self.unmark_pending(file_path);
@@ -1646,7 +1650,11 @@ impl DocumentActor {
 
     fn retry_removals(&mut self) {
         for path in std::mem::take(&mut self.deferred_removals) {
-            if !self.crdt_doc.file_exists(&path) {
+            if self.crdt_doc.file_exists(&path) {
+            } else if let Some(bytes) = self.unhandled_outside_write(&path) {
+                // Written meanwhile: the edit wins, as for an immediate removal.
+                self.merge_disk_content(&path, bytes);
+            } else {
                 self.remove_disk_file(&path);
             }
         }

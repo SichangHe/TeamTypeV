@@ -963,3 +963,32 @@ async fn peer_delete_keeps_an_unhandled_outside_write() {
         "outside write lost: disk {on_disk:?}, shared {shared:?}"
     );
 }
+
+// Same race while a Git command runs: the peer's delete is deferred, and an outside write to the
+// file during the command is not yet read. `finish_git` applied deferred removals before its
+// rescan and without comparing to `disk_content`, so the outside text was lost.
+// Failed before the fix on branch tvd-git-removal.
+#[tokio::test]
+async fn deferred_git_removal_keeps_an_outside_write() {
+    let mut w = World::new(1, 2).await;
+    let file1 = w.peers[1].dir.path().join("a");
+    assert_eq!(std::fs::read_to_string(&file1).unwrap(), "one\ntwo\nthree\n");
+    w.peers[1].actor.git_running = true;
+    std::fs::remove_file(w.peers[0].dir.path().join("a")).unwrap();
+    let path = w.path.clone();
+    w.peers[0].actor.file_created_or_changed(&path);
+    w.sync_all().await;
+    assert!(file1.exists(), "removal must be deferred while Git runs");
+    // Outside write (e.g. by the Git command) while Git runs.
+    std::fs::write(&file1, "one\ntwo\nthree\nunsaved work\n").unwrap();
+    w.peers[1].actor.finish_git().unwrap();
+    w.peers[1].actor.file_created_or_changed(&path);
+    w.sync_all().await;
+    let on_disk = std::fs::read_to_string(&file1).ok();
+    let shared = w.peers[1].actor.current_file_content(&path).cloned();
+    assert!(
+        on_disk.as_deref().is_some_and(|t| t.contains("unsaved work"))
+            || matches!(&shared, Some(Content::String(t)) if t.contains("unsaved work")),
+        "outside write lost: disk {on_disk:?}, shared {shared:?}"
+    );
+}
