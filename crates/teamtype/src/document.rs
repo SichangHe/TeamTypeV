@@ -1296,6 +1296,82 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fuzz_cache_stays_in_step_with_crdt_with_binary_files() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+        let file = RelativePath::new("file");
+        for seed in 0..2000u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut docs: Vec<Document> =
+                std::iter::repeat_with(Document::default).take(3).collect();
+            let mut states = vec![vec![AutomergeSyncState::new(); 3]; 3];
+            let mut wire: Vec<Vec<Vec<AutomergeSyncMessage>>> = vec![vec![vec![]; 3]; 3];
+            let mut log = vec![];
+            for _ in 0..25 {
+                let p = rng.random_range(0..3);
+                let q = rng.random_range(0..3);
+                match rng.random_range(0..9) {
+                    7 | 8 => {
+                        let b: Vec<u8> = vec![[0xff, 1u8][rng.random_range(0..2)]];
+                        log.push(format!("{p}: set_file bytes {b:?}"));
+                        docs[p].set_file(Content::Bytes(b), &file);
+                    }
+                    6 => {
+                        if let Some(Content::String(t)) = docs[p].current_file_content(&file) {
+                            let at = rng.random_range(0..=t.chars().count());
+                            let mut d = TextDelta::default();
+                            d.retain(at);
+                            d.insert("z");
+                            log.push(format!("{p}: insert z at {at}"));
+                            docs[p].apply_delta_to_doc(&d, &file).unwrap();
+                        }
+                    }
+                    0 => {
+                        let t = ["", "x", "xx", "y"][rng.random_range(0..4)];
+                        log.push(format!("{p}: update_text {t:?}"));
+                        let _ = docs[p].update_text(t, &file);
+                    }
+                    1 => {
+                        log.push(format!("{p}: remove"));
+                        docs[p].remove_file(&file);
+                    }
+                    2 => {
+                        let t = ["", "x", "xx", "y"][rng.random_range(0..4)];
+                        log.push(format!("{p}: set_file {t:?}"));
+                        docs[p].set_file(Content::String(t.into()), &file);
+                    }
+                    3 if p != q => {
+                        if let Some(m) = docs[p].generate_sync_message(&mut states[p][q]) {
+                            wire[p][q].push(m);
+                        }
+                    }
+                    _ if p != q && !wire[p][q].is_empty() => {
+                        let m = wire[p][q].remove(0);
+                        log.push(format!("{q}: receive from {p}"));
+                        let patches =
+                            docs[q].receive_sync_message_log_patches(m, &mut states[q][p]);
+                        if PatchEffect::from_crdt_patches(&patches)
+                            .iter()
+                            .any(|e| matches!(e, PatchEffect::FileRemoval(_)))
+                            && !docs[q].file_exists(&file)
+                            && rng.random_bool(0.5)
+                        {
+                            log.push(format!("{q}: bring back empty"));
+                            docs[q].update_text("", &file);
+                        }
+                        let reloaded = Document::load(&docs[q].save());
+                        assert_eq!(
+                            docs[q].current_file_content(&file),
+                            reloaded.current_file_content(&file),
+                            "seed {seed}: {log:#?}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     /// This set of tests has some documentation character to show to ourselves,
     /// what happens under the hood when sync'ing.
     mod automerge_interna {

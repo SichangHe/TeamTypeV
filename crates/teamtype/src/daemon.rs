@@ -200,6 +200,10 @@ pub struct DocumentActor {
     /// displaced files it covers are cleaned up.
     #[cfg(test)]
     kill_before_displaced_cleanup: Option<()>,
+
+    /// Test hook: `Some(n)` lets `n` more `persist` calls succeed, then they fail.
+    #[cfg(test)]
+    persist_successes_left: Option<usize>,
 }
 
 impl DocumentActor {
@@ -260,6 +264,8 @@ impl DocumentActor {
             displaced_unsaved: Vec::new(),
             #[cfg(test)]
             kill_before_displaced_cleanup: None,
+            #[cfg(test)]
+            persist_successes_left: None,
         };
         git_forward::remove_old_hook(&s.app_config.base_dir);
         for path in s.crdt_doc.files() {
@@ -572,6 +578,13 @@ impl DocumentActor {
     /// restarts with a document at least as new as its files. With files newer than the document,
     /// the daemon shared their text again and a live trial showed duplicated lines for everyone.
     fn persist(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if let Some(left) = &mut self.persist_successes_left {
+            if *left == 0 {
+                anyhow::bail!("injected persist failure");
+            }
+            *left -= 1;
+        }
         let persistence_file = self.app_config.base_dir.join(".teamtypev/doc");
         let result = if self.save_fully {
             debug!("Persisting CRDT document fully.");
@@ -1362,8 +1375,10 @@ impl DocumentActor {
                     );
                 }
                 self.displaced_unsaved.extend(kept);
-                self.persist()?;
+                // The disk holds `bytes` now, whether or not saving works; a stale record would
+                // make the watcher event of this write revert the merged outside edit.
                 self.disk_content.insert(file_path.clone(), bytes.to_vec());
+                self.persist()?;
                 return Ok(());
             }
         }
@@ -2415,6 +2430,41 @@ mod tests {
             actor.handle_message(DocMessage::RescanFiles).await;
             assert!(!actor.crdt_doc.file_exists(&file1));
             assert!(!dir.path().join("file1").exists());
+        }
+
+        /// The document fails to save right after a write displaced an outside edit. The record
+        /// of the disk bytes must then be what the write put there; a stale record made the
+        /// watcher event of our own write merge it as an outside edit that reverts the outside
+        /// edit just merged.
+        #[test]
+        fn failed_save_after_displacing_an_outside_edit_keeps_it() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = restart(&dir);
+            let path = RelativePath::new("file1");
+            actor.read_current_content_from_dir(false);
+            assert_eq!(actor.disk_content.get(&path), Some(&b"content1".to_vec()));
+            // A peer's change arrives, and the user edits the file before the daemon writes it.
+            let _ = actor.crdt_doc.update_text("shared\ncontent1", &path);
+            // The outside write lands after `write_file_now` read the disk, so the write
+            // displaces it (`ensure_file_has_bytes` called as from inside the write loop).
+            std::fs::write(dir.path().join("file1"), "content1\noutside").unwrap();
+            actor.persist_successes_left = Some(1);
+            assert!(
+                actor
+                    .ensure_file_has_bytes(&path, b"shared\ncontent1")
+                    .is_err()
+            );
+            actor.deferred_writes.insert(path.clone());
+            actor.persist_successes_left = None;
+            // Watcher event of the write, then the retry of the pending write.
+            actor.file_created_or_changed(&path);
+            actor.try_write_file(&path).unwrap();
+            actor.file_created_or_changed(&path);
+            actor.assert_file_content(&path, "shared\ncontent1\noutside");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("file1")).unwrap(),
+                "shared\ncontent1\noutside"
+            );
         }
 
         #[test]
