@@ -41,6 +41,7 @@ pub enum Act {
     MergeOnly,            // RescanFiles / GitHeads / Open-Edit pre-check: read + merge, no write
     Step,                 // next step of the running handler
     Fail,                 // the write at W3 fails
+    FailRemove,           // the unlink of a peer-deleted file fails (remove_disk_file keeps the last-seen record and defers)
     FailSave,             // `persist` fails right after W3 displaced bytes (ensure_file_has_bytes returns Err)
     Retry,                // rescan retries a pending write
     Own(bool),            // an editor opens (true) or closes (false: release_files writes the file)
@@ -91,6 +92,7 @@ pub open spec fn enabled(s: Fl, a: Act) -> bool {
         Act::Step => !(s.pc is Idle),
         Act::Fail => s.pc is W3,
         Act::FailSave => s.pc is W3,
+        Act::FailRemove => s.pc is Idle && s.c is Some && !s.own && !s.git,
         Act::Retry => s.pc is Idle && s.pend && !s.git,
         Act::Own(b) => s.pc is Idle && (b ==> s.c is Some),
         Act::GitStart => s.pc is Idle && !s.git,
@@ -127,7 +129,11 @@ pub open spec fn step(s: Fl, a: Act) -> Fl {
         // the displacement is done and the disk holds the write (fix ec2eff8: the record is updated
         // before `persist`); the handler returns the error and the write stays pending
         Act::FailSave => { let t = w3(s); Fl { pc: Pc::Idle, pend: true, dc: s.dc, ..t } },
-        Act::Retry => Fl { pc: Pc::W0, wat: false, wr: true, ..s },
+        Act::Retry => if s.c is None { Fl { pend: false, ..remove_or_merge(s) } }
+            else { Fl { pc: Pc::W0, wat: false, wr: true, ..s } },
+        // `retry_removals` (also reached from `finish_git`): the file stays on disk, the shared
+        // document no longer has it, the record is kept so only a changed file counts as outside
+        Act::FailRemove => Fl { c: None, pend: true, ..s },
         Act::Own(b) => if b { Fl { own: true, ..s } }
             else if s.git { Fl { own: false, pend: true, ..s } }
             else { Fl { own: false, pc: Pc::W0, wat: false, wr: true, ..s } },
@@ -144,7 +150,7 @@ pub open spec fn step(s: Fl, a: Act) -> Fl {
                 Fl { pc: if s.wr { Pc::W1 } else { Pc::Idle }, n: n2, wat: false, ..r }
             }
             Pc::W1 => match s.c {
-                None => Fl { pc: Pc::Idle, pend: false, ..s },
+                None => Fl { pc: Pc::Idle, pend: s.pend && (s.d is Some || s.dc is Some), ..s },
                 Some(x) => Fl { pc: Pc::W2, lc: x, ..s },
             },
             Pc::W2 => if s.d == Some(s.lc) { Fl { pc: Pc::W4, dc: Some(s.lc), ..s } }
@@ -168,7 +174,7 @@ pub open spec fn inv(s: Fl) -> bool {
     &&& ((s.pc is W0 && !s.wr && !s.pend) ==> s.dc == s.c)
     &&& (s.pc is W4 ==> s.dc == Some(s.lc))
     &&& (s.own ==> s.c is Some)
-    &&& ((s.c is None && !s.git) ==> s.dc is None)
+    &&& ((s.c is None && !s.git && !s.pend) ==> s.dc is None)
     &&& (((s.pc is W2) || (s.pc is W3) || (s.pc is W4)) ==> s.c is Some)
     &&& !s.lost
 }

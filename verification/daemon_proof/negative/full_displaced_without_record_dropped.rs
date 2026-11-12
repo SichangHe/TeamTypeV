@@ -1,5 +1,4 @@
-// (authored by agents) NEGATIVE CONTROL: W3 as in origin/main before the fix (displaced bytes merged only with a record); must fail.
-// Verus model of one shared file's disk coherence in daemon.rs with outside
+// (authored by agents) Verus model of one shared file's disk coherence in daemon.rs with outside
 // writes, file creation/removal, editor ownership, failed writes and Git deferral. Extends
 // disk_proof.rs (see STATUS.md). Texts are opaque ints; `None` = no file.
 use vstd::prelude::*;
@@ -42,6 +41,8 @@ pub enum Act {
     MergeOnly,            // RescanFiles / GitHeads / Open-Edit pre-check: read + merge, no write
     Step,                 // next step of the running handler
     Fail,                 // the write at W3 fails
+    FailRemove,           // the unlink of a peer-deleted file fails (remove_disk_file keeps the last-seen record and defers)
+    FailSave,             // `persist` fails right after W3 displaced bytes (ensure_file_has_bytes returns Err)
     Retry,                // rescan retries a pending write
     Own(bool),            // an editor opens (true) or closes (false: release_files writes the file)
     GitStart,
@@ -72,6 +73,15 @@ pub open spec fn displaced_unmerged(s: Fl) -> bool {
     s.d is Some && s.d != s.dc && !(s.dc is None && s.d == Some(empty_t()))
 }
 
+// a deferred or immediate removal of a daemon-owned file deleted by a peer (c is None)
+pub open spec fn remove_or_merge(s: Fl) -> Fl {
+    match s.d {
+        Some(x) => if s.dc != Some(x) { Fl { c: Some(x), dc: Some(x), ..s } }
+            else { Fl { c: None, d: None, dc: None, lost: s.lost || displaced_unmerged(s), ..s } },
+        None => Fl { c: None, d: None, dc: None, ..s },
+    }
+}
+
 pub open spec fn enabled(s: Fl, a: Act) -> bool {
     match a {
         Act::Outside(_) => true,
@@ -81,6 +91,8 @@ pub open spec fn enabled(s: Fl, a: Act) -> bool {
         Act::MergeOnly => s.pc is Idle && !s.git,
         Act::Step => !(s.pc is Idle),
         Act::Fail => s.pc is W3,
+        Act::FailSave => s.pc is W3,
+        Act::FailRemove => s.pc is Idle && s.c is Some && !s.own && !s.git,
         Act::Retry => s.pc is Idle && s.pend && !s.git,
         Act::Own(b) => s.pc is Idle && (b ==> s.c is Some),
         Act::GitStart => s.pc is Idle && !s.git,
@@ -88,25 +100,47 @@ pub open spec fn enabled(s: Fl, a: Act) -> bool {
     }
 }
 
+// `replace_file_keeping` + merge of the displaced bytes (`ensure_file_has_bytes`)
+pub open spec fn w3(s: Fl) -> Fl {
+    match (s.d, s.dc) {
+            (Some(x), Some(b)) if x != b =>
+                Fl { pc: Pc::W4, c: Some(merge(b, s.lc, x)), d: Some(s.lc), dc: Some(s.lc), ..s },
+            // no record (file created outside, its event not yet handled): `merge_disk_content`
+            // without a base keeps the outside bytes (fix on branch tvd-daemon-proof)
+            (Some(x), None) if false =>
+                Fl { pc: Pc::W4, c: if s.c == Some(x) { s.c } else { Some(x) }, d: Some(s.lc), dc: Some(s.lc), ..s },
+            _ => Fl { pc: Pc::W4, d: Some(s.lc), dc: Some(s.lc), lost: s.lost || displaced_unmerged(s), ..s },
+        }
+}
+
 pub open spec fn step(s: Fl, a: Act) -> Fl {
     match a {
         Act::Outside(t) => Fl { d: t, n: s.n + 1, ..s },
         Act::CrdtChange(c2) => if s.git { Fl { c: Some(c2), pend: true, ..s } }
             else { Fl { pc: Pc::W0, c: Some(c2), wat: false, wr: true, ..s } },
+        // FileRemoval: delete only when the disk equals the record, else merge the outside bytes
+        // back (fix 3577382, `unhandled_outside_write`); `lost` checks the delete
         Act::SyncDelete => if s.git { Fl { c: None, pend: true, ..s } }
-            else { Fl { c: None, d: None, dc: None, ..s } },
+            else { remove_or_merge(s) },
         Act::Watch => if s.git { Fl { n: (s.n - 1) as nat, ..s } }
             else { Fl { pc: Pc::W0, wat: true, wr: s.d is Some, ..s } },
         Act::MergeOnly => read_merge(s),
         Act::Fail => Fl { pc: Pc::Idle, pend: true, ..s },
-        Act::Retry => Fl { pc: Pc::W0, wat: false, wr: true, ..s },
+        // the displacement is done and the disk holds the write (fix ec2eff8: the record is updated
+        // before `persist`); the handler returns the error and the write stays pending
+        Act::FailSave => { let t = w3(s); Fl { pc: Pc::Idle, pend: true, ..t } },
+        Act::Retry => if s.c is None { Fl { pend: false, ..remove_or_merge(s) } }
+            else { Fl { pc: Pc::W0, wat: false, wr: true, ..s } },
+        // `retry_removals` (also reached from `finish_git`): the file stays on disk, the shared
+        // document no longer has it, the record is kept so only a changed file counts as outside
+        Act::FailRemove => Fl { c: None, pend: true, ..s },
         Act::Own(b) => if b { Fl { own: true, ..s } }
             else if s.git { Fl { own: false, pend: true, ..s } }
             else { Fl { own: false, pc: Pc::W0, wat: false, wr: true, ..s } },
         Act::GitStart => Fl { git: true, ..s },
         // deferred removals, then rescan, then deferred writes
         Act::GitFinish => {
-            let s1 = if s.c is None { Fl { d: None, dc: None, ..s } } else { s };
+            let s1 = if s.c is None { remove_or_merge(s) } else { s };
             Fl { git: false, pc: Pc::W0, wat: false, wr: s.pend, ..s1 }
         },
         Act::Step => match s.pc {
@@ -116,19 +150,13 @@ pub open spec fn step(s: Fl, a: Act) -> Fl {
                 Fl { pc: if s.wr { Pc::W1 } else { Pc::Idle }, n: n2, wat: false, ..r }
             }
             Pc::W1 => match s.c {
-                None => Fl { pc: Pc::Idle, pend: false, ..s },
+                None => Fl { pc: Pc::Idle, pend: s.pend && (s.d is Some || s.dc is Some), ..s },
                 Some(x) => Fl { pc: Pc::W2, lc: x, ..s },
             },
             Pc::W2 => if s.d == Some(s.lc) { Fl { pc: Pc::W4, dc: Some(s.lc), ..s } }
                 else { Fl { pc: Pc::W3, ..s } },
             // `replace_file_keeping` + merge of the displaced bytes (`ensure_file_has_bytes`)
-            Pc::W3 => match (s.d, s.dc) {
-                (Some(x), Some(b)) if x != b =>
-                    Fl { pc: Pc::W4, c: Some(merge(b, s.lc, x)), d: Some(s.lc), dc: Some(s.lc), ..s },
-                // no record (file created outside, its event not yet handled): `merge_disk_content`
-                // without a base keeps the outside bytes (fix on branch tvd-daemon-proof)
-                _ => Fl { pc: Pc::W4, d: Some(s.lc), dc: Some(s.lc), lost: s.lost || displaced_unmerged(s), ..s },
-            },
+            Pc::W3 => w3(s),
             Pc::W4 => if s.c == Some(s.lc) { Fl { pc: Pc::Idle, pend: false, ..s } }
                 else { Fl { pc: Pc::W1, ..s } },
             Pc::Idle => s,
@@ -146,7 +174,7 @@ pub open spec fn inv(s: Fl) -> bool {
     &&& ((s.pc is W0 && !s.wr && !s.pend) ==> s.dc == s.c)
     &&& (s.pc is W4 ==> s.dc == Some(s.lc))
     &&& (s.own ==> s.c is Some)
-    &&& ((s.c is None && !s.git) ==> s.dc is None)
+    &&& ((s.c is None && !s.git && !s.pend) ==> s.dc is None)
     &&& (((s.pc is W2) || (s.pc is W3) || (s.pc is W4)) ==> s.c is Some)
     &&& !s.lost
 }

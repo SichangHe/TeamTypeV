@@ -1645,8 +1645,16 @@ impl DocumentActor {
         // the next write of a recreated file reads the missing file as a local deletion.
         let last_seen = self.disk_content.remove(file_path);
         let absolute = self.absolute_path_for_file_path(file_path);
-        if let Err(error) = sandbox::remove_file(&self.app_config.base_dir, &absolute) {
-            warn!("Failed to remove file {file_path}: {error}");
+        match sandbox::remove_file_returning(&self.app_config.base_dir, &absolute) {
+            Ok(removed) if last_seen.as_ref().is_some_and(|seen| *seen != removed) => {
+                // An outside write landed between the daemon's last look and the removal: the
+                // edit wins, is shared again and the file is written back.
+                self.merge_disk_content(file_path, removed);
+                self.write_file(file_path);
+                return;
+            }
+            Ok(_) => {}
+            Err(error) => warn!("Failed to remove file {file_path}: {error}"),
         }
         if matches!(
             sandbox::exists(&self.app_config.base_dir, &absolute),
@@ -2468,6 +2476,36 @@ mod tests {
             );
         }
 
+        /// An outside write lands after the daemon last looked at the file and before it removes
+        /// the file for a peer's deletion (what the unlink used to lose): the removal returns
+        /// the removed bytes, and a difference is merged and written back.
+        #[test]
+        fn removal_keeps_a_write_that_landed_after_the_last_look() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = restart(&dir);
+            let path = RelativePath::new("file1");
+            actor.read_current_content_from_dir(false);
+            assert_eq!(actor.disk_content.get(&path), Some(&b"content1".to_vec()));
+            actor.crdt_doc.remove_file(&path);
+            std::fs::write(dir.path().join("file1"), "content1\nlate").unwrap();
+            actor.remove_disk_file(&path);
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("file1")).unwrap(),
+                "content1\nlate"
+            );
+            actor.assert_file_content(&path, "content1\nlate");
+            // No removal leaves its temporary file behind.
+            let leftovers: Vec<_> = std::fs::read_dir(dir.path().join(".teamtypev"))
+                .map(|d| {
+                    d.flatten()
+                        .filter(|e| e.file_name().to_string_lossy().starts_with(".removed"))
+                        .count()
+                })
+                .into_iter()
+                .collect();
+            assert_eq!(leftovers, vec![0]);
+        }
+
         /// A peer may set the history id to empty bytes; reading it must not panic.
         #[tokio::test]
         async fn empty_history_id_from_a_peer_does_not_crash() {
@@ -2477,7 +2515,7 @@ mod tests {
                 document::Content::Bytes(vec![]),
                 &RelativePath::new(HISTORY_ID),
             );
-            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+            let (response_tx, response_rx) = oneshot::channel();
             actor
                 .handle_message(DocMessage::HistoryId { response_tx })
                 .await;

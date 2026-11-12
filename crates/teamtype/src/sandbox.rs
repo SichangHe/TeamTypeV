@@ -205,6 +205,41 @@ pub fn remove_file(absolute_base_dir: &Path, absolute_file_path: &Path) -> Resul
     Ok(())
 }
 
+/// Removes a file and returns the bytes that were removed. The file is first renamed into
+/// `.teamtypev`, so bytes an outside process writes to that name later make a new file, and the
+/// bytes returned are exactly those that were removed (unlike read-then-unlink, which loses a
+/// write landing between the two).
+pub fn remove_file_returning(
+    absolute_base_dir: &Path,
+    absolute_file_path: &Path,
+) -> Result<Vec<u8>> {
+    let path = check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
+    let metadata_dir = absolute_base_dir.join(".teamtypev");
+    create_dir_all(absolute_base_dir, &metadata_dir)?;
+    let (dir, name) = open_parent_beneath(absolute_base_dir, &path)?;
+    let taken = tempfile::Builder::new()
+        .prefix(".removed")
+        .tempfile_in(&metadata_dir)?
+        .into_temp_path();
+    // Replaces the reserved empty temporary file.
+    rustix::fs::renameat(&dir, &name, CWD, &*taken)?;
+    let bytes = fs::read(&*taken);
+    match bytes {
+        Ok(bytes) => {
+            fs::remove_file(&*taken)?;
+            // Already moved; the path guard has nothing left to delete.
+            let _ = taken.keep();
+            Ok(bytes)
+        }
+        Err(error) => {
+            // Not a regular file we can read: put it back.
+            let _ = rustix::fs::renameat(CWD, &*taken, &dir, &name);
+            let _ = taken.keep();
+            Err(error.into())
+        }
+    }
+}
+
 pub fn create_dir(absolute_base_dir: &Path, absolute_dir_path: &Path) -> Result<()> {
     let canonical_dir_path =
         check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_dir_path)?;
