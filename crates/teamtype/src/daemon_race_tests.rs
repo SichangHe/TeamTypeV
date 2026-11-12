@@ -73,6 +73,7 @@ struct Peer {
     watcher: VecDeque<WatcherEventType>,
 }
 
+#[expect(clippy::struct_excessive_bools)]
 struct World {
     peers: Vec<Peer>,
     states: Vec<Vec<SyncState>>,

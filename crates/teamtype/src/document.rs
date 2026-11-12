@@ -286,12 +286,13 @@ impl Document {
                 continue;
             };
             let text = self.doc.text(&now).unwrap_or_default();
-            let mut content = None;
-            if !text.is_empty() {
+            let mut content = if text.is_empty() {
+                None
+            } else {
                 let put = &out[put_at];
                 let mut path = put.path.clone();
                 path.push((put.obj.clone(), Prop::Map(key.clone())));
-                content = Some(Patch {
+                Some(Patch {
                     obj: now.clone(),
                     path,
                     action: PatchAction::SpliceText {
@@ -299,8 +300,8 @@ impl Document {
                         value: ConcreteTextValue::new(&text, TextEncoding::UnicodeCodePoint),
                         marks: None,
                     },
-                });
-            }
+                })
+            };
             let mut rebuilt = vec![];
             for (i, patch) in out.into_iter().enumerate() {
                 if is_edit_of_key(&patch) {
