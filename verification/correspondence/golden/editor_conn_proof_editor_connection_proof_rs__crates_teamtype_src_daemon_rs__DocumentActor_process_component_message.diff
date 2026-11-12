@@ -14,7 +14,7 @@
 -            if let Some(document::Content::String(crdt_content)) =
 -                self.current_file_content(file_path)
 -            {
--                let chunks = dissimilar::diff(content, crdt_content);
+-                let chunks = crate::types::checked_diff(content, crdt_content);
 -                if let [] | [dissimilar::Chunk::Equal(_)] = chunks.as_slice() {
 -                } else {
 -                    let text_delta: TextDelta = chunks.into();

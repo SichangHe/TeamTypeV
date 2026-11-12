@@ -2310,7 +2310,7 @@ impl CrdtDoc {
     { unimplemented!() }
 }
 
-// `dissimilar::diff(content, crdt_content)` followed by the `[] | [Equal]` test and `chunks.into()`:
+// `types::checked_diff(content, crdt_content)` (dissimilar::diff, falling back to a whole-text replacement unless the script reconstructs; see daemon_proof/diff_proof.rs) followed by the `[] | [Equal]` test and `chunks.into()`:
 // None = "equal", Some(delta) otherwise (ASSUMED, trusted claim 4: the delta fits `a` and turns it into `b`)
 #[verifier::external_body]
 pub fn diff_delta(a: &String, b: &String) -> (r: Option<TextDelta>)
