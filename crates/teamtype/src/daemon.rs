@@ -350,6 +350,9 @@ impl DocumentActor {
                 self.handle_watcher_event(&watcher_event);
             }
             DocMessage::RescanFiles => {
+                if !self.git_running {
+                    self.retry_removals();
+                }
                 self.read_current_content_from_dir(false);
                 if !self.git_running {
                     for path in std::mem::take(&mut self.deferred_writes) {
@@ -1049,7 +1052,10 @@ impl DocumentActor {
     // registers a creation when the file is only changed. We check whether or not the CRDT
     // contains the file already in the `update_text` method anyway.
     fn file_created_or_changed(&mut self, relative_file_path: &RelativePath) {
-        if self.git_running {
+        if self.git_running
+            || (self.deferred_removals.contains(relative_file_path)
+                && !self.crdt_doc.file_exists(relative_file_path))
+        {
             return;
         }
         let file_path = self.absolute_path_for_file_path(relative_file_path);
@@ -1588,11 +1594,7 @@ impl DocumentActor {
             return Ok(());
         }
         self.git_running = false;
-        for path in std::mem::take(&mut self.deferred_removals) {
-            if !self.crdt_doc.file_exists(&path) {
-                self.remove_disk_file(&path);
-            }
-        }
+        self.retry_removals();
         self.read_current_content_from_dir(false);
         let mut result = Ok(());
         for path in std::mem::take(&mut self.deferred_writes) {
@@ -1619,12 +1621,23 @@ impl DocumentActor {
         if let Err(error) = sandbox::remove_file(&self.app_config.base_dir, &absolute) {
             warn!("Failed to remove file {file_path}: {error}");
         }
-        if !matches!(
+        if matches!(
             sandbox::exists(&self.app_config.base_dir, &absolute),
             Ok(true)
         ) {
+            // Retried on the next rescan; until then the leftover file is not an outside file.
+            self.deferred_removals.insert(file_path.clone());
+        } else {
             self.unmark_pending(file_path);
             self.crdt_doc.remove_file(&base_marker(file_path));
+        }
+    }
+
+    fn retry_removals(&mut self) {
+        for path in std::mem::take(&mut self.deferred_removals) {
+            if !self.crdt_doc.file_exists(&path) {
+                self.remove_disk_file(&path);
+            }
         }
     }
 
@@ -1821,7 +1834,9 @@ impl DocumentActor {
         loop {
             // Writes that failed or were deferred are retried on every rescan; with no further
             // file events, nothing would trigger one, so also retry on a timer.
-            let retry_pending = !self.deferred_writes.is_empty() && !self.git_running;
+            let retry_pending = (!self.deferred_writes.is_empty()
+                || !self.deferred_removals.is_empty())
+                && !self.git_running;
             tokio::select! {
                 message = self.doc_message_rx.recv() => {
                     let Some(message) = message else { break };
@@ -2323,6 +2338,32 @@ mod tests {
             let actor = restart(&dir);
             actor.assert_file_content(&RelativePath::new("file2"), "git made this");
             actor.assert_file_content(&new_file, "fresh");
+        }
+
+        /// A peer's deletion received while Git ran, whose removal then fails, is retried; the
+        /// rescans meanwhile must not read the leftover file as a new outside file.
+        #[tokio::test]
+        async fn failed_removal_after_git_is_retried_not_resurrected() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let file1 = RelativePath::new("file1");
+            actor.git_running = true;
+            actor.crdt_doc.remove_file(&file1);
+            actor.deferred_removals.insert(file1.clone());
+            let set_mode = |mode| {
+                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+            };
+            set_mode(0o555);
+            actor.finish_git().unwrap();
+            assert!(dir.path().join("file1").exists());
+            actor.handle_message(DocMessage::RescanFiles).await;
+            assert!(!actor.crdt_doc.file_exists(&file1));
+            set_mode(0o755);
+            actor.handle_message(DocMessage::RescanFiles).await;
+            assert!(!actor.crdt_doc.file_exists(&file1));
+            assert!(!dir.path().join("file1").exists());
         }
 
         #[test]
