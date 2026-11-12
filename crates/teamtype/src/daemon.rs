@@ -389,9 +389,10 @@ impl DocumentActor {
             }
             DocMessage::HistoryId { response_tx } => {
                 let id = match self.current_file_content(&RelativePath::new(HISTORY_ID)) {
-                    Some(document::Content::Bytes(bytes)) => {
-                        Some(String::from_utf8_lossy(&bytes[1..]).into_owned())
-                    }
+                    // A peer controls these bytes; an empty value is not an id.
+                    Some(document::Content::Bytes(bytes)) => bytes
+                        .get(1..)
+                        .map(|id| String::from_utf8_lossy(id).into_owned()),
                     _ => None,
                 };
                 let has_files = self
@@ -2465,6 +2466,22 @@ mod tests {
                 std::fs::read_to_string(dir.path().join("file1")).unwrap(),
                 "shared\ncontent1\noutside"
             );
+        }
+
+        /// A peer may set the history id to empty bytes; reading it must not panic.
+        #[tokio::test]
+        async fn empty_history_id_from_a_peer_does_not_crash() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            actor.crdt_doc.set_file(
+                document::Content::Bytes(vec![]),
+                &RelativePath::new(HISTORY_ID),
+            );
+            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+            actor
+                .handle_message(DocMessage::HistoryId { response_tx })
+                .await;
+            assert!(response_rx.await.is_ok());
         }
 
         #[test]
