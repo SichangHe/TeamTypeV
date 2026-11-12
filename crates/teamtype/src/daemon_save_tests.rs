@@ -699,6 +699,8 @@ fn kill_after_scanning_git_changes_before_the_pending_write_does_not_apply_them_
     assert_eq!(text.matches("git\n").count(), 1, "Git's change applied twice: {text:?}");
     assert!(text.contains("peer\n"), "{text:?}");
     assert_eq!(std::fs::read_to_string(dir.path().join("shared"))?, *text);
+    Ok(())
+}
 
 // An editor may send `open` for a file it already has open, without `close`. The daemon then
 // replaces that file's OT session with a fresh one at revision 0 holding the editor's buffer and
