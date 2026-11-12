@@ -1,6 +1,6 @@
 #!/bin/sh
 # Verifies the proof and runs the negative controls (each must report errors).
-V=/hdd1/sichangheagent/vl_meeting_work/tools/verus-x86-linux/verus
+V=${VERUS:-verus}
 cd "$(dirname "$0")" || exit 1
 avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
 [ "$avail" -ge 60 ] || { echo "need >=60 GiB MemAvailable, have $avail"; exit 1; }
