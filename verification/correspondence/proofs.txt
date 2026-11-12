@@ -5,3 +5,4 @@
 ../round2_tp1/tp1.rs
 ../round2_deltas/refinement.rs
 ../convert_proof/apply_proof.rs
+../git_persist_proof/crash/model.rs
