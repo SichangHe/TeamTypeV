@@ -285,7 +285,7 @@ impl DocumentActor {
                         .map(|bytes| {
                             String::from_utf8_lossy(&bytes)
                                 .lines()
-                                .map(RelativePath::new)
+                                .filter_map(|line| RelativePath::try_new(line).ok())
                                 .collect()
                         })
                         .unwrap_or_default();
@@ -655,7 +655,7 @@ impl DocumentActor {
             .and_then(|bytes| postcard::from_bytes::<Vec<(String, Option<Vec<u8>>)>>(&bytes).ok())
             .unwrap_or_default()
             .into_iter()
-            .map(|(path, base)| (RelativePath::new(&path), base))
+            .filter_map(|(path, base)| Some((RelativePath::try_new(&path).ok()?, base)))
             .collect()
     }
 
@@ -786,7 +786,9 @@ impl DocumentActor {
             }
         };
         for line in String::from_utf8_lossy(&bytes).lines() {
-            let path = RelativePath::new(line);
+            let Ok(path) = RelativePath::try_new(line) else {
+                continue;
+            };
             let Some(content) = self.current_file_content(&path) else {
                 continue;
             };
@@ -1007,6 +1009,14 @@ impl DocumentActor {
                         self.file_created_or_changed(&relative_file_path);
                     } else {
                         self.file_removed(&relative_file_path);
+                        // With an editor open, the deletion is merged as an outside edit to
+                        // empty text; text that survives it (a concurrent peer's) belongs on disk.
+                        if matches!(
+                            self.current_file_content(&relative_file_path),
+                            Some(document::Content::String(text)) if !text.is_empty()
+                        ) {
+                            self.write_file(&relative_file_path);
+                        }
                     }
                 }
             }
@@ -1256,7 +1266,7 @@ impl DocumentActor {
         if git_forward::excluded(file_path) {
             return Ok(());
         }
-        let abs_path = self.absolute_path_for_file_path(file_path);
+        let abs_path = AbsolutePath::from_parts(&self.app_config.base_dir, file_path)?;
         if sandbox::exists(&self.app_config.base_dir, &abs_path)
             .context("Failed to check for file existence before writing")?
         {
@@ -1350,8 +1360,9 @@ impl DocumentActor {
             else {
                 continue;
             };
-            let shared = self
-                .current_file_content(&RelativePath::new(&path))
+            let shared = RelativePath::try_new(&path)
+                .ok()
+                .and_then(|path| self.current_file_content(&path))
                 .map(|content| match content {
                     document::Content::String(text) => text.as_bytes().to_vec(),
                     document::Content::Bytes(bytes) => bytes.clone(),
@@ -1384,7 +1395,9 @@ impl DocumentActor {
             let Some(path) = rest.split('-').next().and_then(unhex) else {
                 continue;
             };
-            let path = RelativePath::new(&path);
+            let Ok(path) = RelativePath::try_new(&path) else {
+                continue;
+            };
             let Ok(bytes) = std::fs::read(entry.path()) else {
                 continue;
             };
@@ -1507,7 +1520,12 @@ impl DocumentActor {
             {
                 continue;
             }
-            let absolute_file_path = self.absolute_path_for_file_path(&relative_file_path);
+            let Ok(absolute_file_path) =
+                AbsolutePath::from_parts(&self.app_config.base_dir, &relative_file_path)
+            else {
+                warn!("Skipping unsafe shared file name {relative_file_path}.");
+                continue;
+            };
             if git_forward::excluded(&relative_file_path) {
                 continue;
             }
@@ -2309,6 +2327,22 @@ mod tests {
                     .exists()
             );
             assert!(!Path::new("/tmp/tt-escape-abs").exists());
+        }
+
+        #[test]
+        fn hostile_recovery_lists_do_not_crash_startup() {
+            let dir = setup_filesystem_for_testing();
+            let actor = DocumentActor::setup_for_testing(&dir);
+            std::fs::create_dir_all(dir.path().join(".teamtypev")).expect("dir");
+            std::fs::write(actor.open_files_list(), "..\n/x\n\n\na/./b\n").expect("list");
+            actor.check_files_left_open();
+            let pending = vec![("../x".to_string(), None::<Vec<u8>>), (String::new(), None)];
+            std::fs::write(
+                actor.pending_list(),
+                postcard::to_allocvec(&pending).expect("encode"),
+            )
+            .expect("pending");
+            assert!(actor.read_pending().is_empty());
         }
 
         #[tokio::test]
