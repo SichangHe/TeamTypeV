@@ -328,19 +328,10 @@ impl DocumentActor {
 
         if persistence_file_exists && persist {
             if !init {
-                let left_open: HashSet<RelativePath> =
-                    sandbox::read_file(&s.app_config.base_dir, &s.open_files_list())
-                        .map(|bytes| {
-                            String::from_utf8_lossy(&bytes)
-                                .lines()
-                                .filter_map(|line| RelativePath::try_new(line).ok())
-                                .collect()
-                        })
-                        .unwrap_or_default();
                 s.check_files_left_open();
                 let pending_before = s.read_pending();
                 s.drop_staged_displaced();
-                s.apply_pending_writes(&left_open);
+                s.apply_pending_writes();
                 s.recover_displaced(&pending_before);
             }
             s.read_current_content_from_dir(init);
@@ -584,6 +575,14 @@ impl DocumentActor {
                 state: mut peer_state,
                 response_tx,
             } => {
+                // A change must be on disk before a peer can have it. Otherwise a crash loses
+                // the change here while the peer keeps it, and the restart reads the same text
+                // from the file as a new change: both then survive and the text is doubled.
+                if self.persist
+                    && let Err(error) = self.persist()
+                {
+                    error!("Could not persist shared document before syncing it: {error:#}");
+                }
                 let message = self.crdt_doc.generate_sync_message(&mut peer_state);
 
                 if response_tx.send((peer_state, message)).is_err() {
@@ -655,7 +654,11 @@ impl DocumentActor {
             debug!("Persisting CRDT document incrementally.");
             let bytes = self.crdt_doc.save_incremental();
             (
-                sandbox::append_file(&self.app_config.base_dir, &persistence_file, &bytes),
+                if bytes.is_empty() {
+                    Ok(())
+                } else {
+                    sandbox::append_file(&self.app_config.base_dir, &persistence_file, &bytes)
+                },
                 bytes.len() as u64,
                 0,
             )
@@ -783,11 +786,12 @@ impl DocumentActor {
 
     /// After a restart, brings files the document is ahead on up to date, before the scan could
     /// mistake them for outside edits. Whatever changed on disk since is merged with the
-    /// document first, with the recorded bytes as the base. Files that were open in an editor
-    /// keep the disk version.
-    fn apply_pending_writes(&mut self, left_open: &HashSet<RelativePath>) {
+    /// document first, with the recorded bytes as the base: also for files that were open in an
+    /// editor, where dropping the record would delete the peers' changes the document holds and
+    /// the disk lacks.
+    fn apply_pending_writes(&mut self) {
         for (path, base) in self.read_pending() {
-            if git_forward::excluded(&path) || left_open.contains(&path) {
+            if git_forward::excluded(&path) {
                 self.unmark_pending(&path);
                 continue;
             }

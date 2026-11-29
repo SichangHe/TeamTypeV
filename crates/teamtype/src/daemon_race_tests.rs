@@ -73,8 +73,35 @@ struct Peer {
     watcher: VecDeque<WatcherEventType>,
 }
 
+/// Insert-only editing with one fresh character per edit, so that a lost or duplicated edit is
+/// visible in the final text. See `World::check_tokens`.
+#[derive(Default)]
+struct Tokens {
+    next: u32,
+    inserted: Vec<char>,
+    /// Typed in an editor but not yet sent when its daemon was killed: allowed to be lost.
+    lost_with_the_editor: HashSet<char>,
+    /// Peers that create the same new file concurrently get one version, with a warning (the
+    /// CRDT keeps one text object); the other creators' characters may be missing.
+    creations_may_be_overwritten: bool,
+}
+
+impl Tokens {
+    fn fresh(&mut self) -> char {
+        // CJK ideographs share no characters with the file's initial text or with each other,
+        // so a diff never aligns one edit with another.
+        let token = char::from_u32(0x4E00 + self.next).expect("a valid character");
+        self.next += 1;
+        self.inserted.push(token);
+        token
+    }
+}
+
 #[expect(clippy::struct_excessive_bools)]
 struct World {
+    tokens: Option<Tokens>,
+    /// Daemons keep their documents on disk and may be killed and restarted.
+    persist: bool,
     peers: Vec<Peer>,
     states: Vec<Vec<SyncState>>,
     wire: Vec<Vec<VecDeque<AutomergeSyncMessage>>>,
@@ -90,6 +117,12 @@ struct World {
 }
 
 fn peer_actor(dir: &TempDir, is_host: bool) -> DocumentActor {
+    peer_actor_with(dir, is_host, true, false)
+}
+
+/// A daemon actor over `dir`. With `init`, it starts from the files in `dir`; otherwise, as after a
+/// restart, from the document it saved there (`persist`).
+fn peer_actor_with(dir: &TempDir, is_host: bool, init: bool, persist: bool) -> DocumentActor {
     let (_tx, rx) = mpsc::channel(1);
     let (ping, _r) = broadcast::channel::<()>(1);
     let (eph, _e) = broadcast::channel::<EphemeralMessage>(100);
@@ -101,9 +134,9 @@ fn peer_actor(dir: &TempDir, is_host: bool) -> DocumentActor {
             base_dir: dir.path().to_path_buf(),
             ..Default::default()
         },
-        true,
+        init,
         is_host,
-        false,
+        persist,
     )
 }
 
@@ -114,14 +147,23 @@ impl World {
 
     /// Like `new`, with the one shared file called `name`.
     async fn named(seed: u64, peers: usize, name: &str) -> Self {
+        Self::with(seed, peers, name, true, false).await
+    }
+
+    /// Like `named`. With `initial_file`, peer 0 starts with the file; without, nobody has it.
+    /// With `persist`, daemons keep their documents on disk, so they can be killed and restarted.
+    async fn with(seed: u64, peers: usize, name: &str, initial_file: bool, persist: bool) -> Self {
         let path = RelativePath::new(name);
         let mut ps = vec![];
         for i in 0..peers {
             let dir = tempdir().unwrap();
-            if i == 0 {
+            if persist {
+                std::fs::create_dir(dir.path().join(".teamtypev")).unwrap();
+            }
+            if i == 0 && initial_file {
                 std::fs::write(dir.path().join(name), "one\ntwo\nthree\n").unwrap();
             }
-            let actor = peer_actor(&dir, i == 0);
+            let actor = peer_actor_with(&dir, i == 0, true, persist);
             ps.push(Peer {
                 dir,
                 actor,
@@ -133,6 +175,8 @@ impl World {
             states: vec![vec![SyncState::new(); peers]; peers],
             wire: vec![vec![VecDeque::new(); peers]; peers],
             peers: ps,
+            tokens: None,
+            persist,
             rng: StdRng::seed_from_u64(seed),
             path,
             name: name.to_string(),
@@ -144,6 +188,13 @@ impl World {
             violation: None,
         };
         w.sync_all().await;
+        // A joined peer that dies before it ever saved its document starts a new join and takes
+        // the sharer's files; every peer here has joined.
+        for peer in &mut w.peers {
+            if persist {
+                peer.actor.persist().unwrap();
+            }
+        }
         w
     }
 
@@ -155,7 +206,7 @@ impl World {
         for p in 0..self.peers.len() {
             let actor = &mut self.peers[p].actor;
             let cache = actor.current_file_content(&self.path).cloned();
-            let real = Document::load(&actor.crdt_doc.save())
+            let real = Document::load(&actor.crdt_doc.save_copy())
                 .current_file_content(&self.path)
                 .cloned();
             if cache != real {
@@ -326,6 +377,9 @@ impl World {
     }
 
     fn random_chars(&mut self, n: usize) -> String {
+        if let Some(tokens) = &mut self.tokens {
+            return tokens.fresh().to_string();
+        }
         repeat_with(|| ["x", "y", "\n", "é", "🥕"][self.rng.random_range(0..5)])
             .take(n)
             .collect()
@@ -341,6 +395,7 @@ impl World {
         };
         let at = self.rng.random_range(0..=len);
         let del = self.rng.random_range(0..=(len - at).min(3));
+        let del = if self.tokens.is_some() { 0 } else { del };
         let n = self.rng.random_range(0..4);
         let ins = self.random_chars(n);
         let ed = self.peers[p].editors[e].as_mut().expect("checked above");
@@ -408,7 +463,15 @@ impl World {
         let text = self.random_text();
         let file = self.peers[p].dir.path().join(&self.name);
         let old = std::fs::read_to_string(&file).unwrap_or_default();
-        let new = if self.rng.random_bool(0.5) {
+        let new = if self.tokens.is_some() {
+            // Like a user's editor saving: the token lands anywhere in the file.
+            let at = self.rng.random_range(0..=old.chars().count());
+            let (before, after): (String, String) = (
+                old.chars().take(at).collect(),
+                old.chars().skip(at).collect(),
+            );
+            format!("{before}{text}{after}")
+        } else if self.rng.random_bool(0.5) {
             format!("{old}{text}")
         } else {
             format!("{text}{old}")
@@ -470,6 +533,15 @@ impl World {
     }
 
     async fn close_editor(&mut self, p: usize, e: usize) {
+        // The editor's stream is ordered: its edits reach the daemon before the close does.
+        if self.tokens.is_some() {
+            while self.peers[p].editors[e]
+                .as_ref()
+                .is_some_and(|ed| !ed.to_daemon.is_empty())
+            {
+                self.send_to_daemon(p, e).await;
+            }
+        }
         let Some(ed) = self.peers[p].editors[e].take() else {
             return;
         };
@@ -503,7 +575,50 @@ impl World {
         self.verify_cache("watcher");
     }
 
+    /// Kills daemon `p` and starts a new one on its directory, as after a crash. With `mid_write`,
+    /// the daemon is killed at the moment it would replace a file with a peer's change, after
+    /// saving its document.
+    async fn kill_restart(&mut self, p: usize, mid_write: bool) {
+        self.trace.push(format!("kill {p} mid_write {mid_write}"));
+        if mid_write {
+            KILL_BEFORE_SWAP.with(|kill| kill.set(true));
+            for q in (0..self.peers.len()).filter(|q| *q != p) {
+                if !self.wire[q][p].is_empty() {
+                    self.deliver(q, p).await;
+                    break;
+                }
+            }
+            self.watcher(p).await;
+            KILL_BEFORE_SWAP.with(|kill| kill.set(false));
+        }
+        if let Some(tokens) = &mut self.tokens {
+            for ed in self.peers[p].editors.iter().flatten() {
+                for (_, delta) in &ed.to_daemon {
+                    tokens
+                        .lost_with_the_editor
+                        .extend(delta.0.iter().flat_map(|op| op.replacement.chars()));
+                }
+            }
+        }
+        self.peers[p].editors = [None, None];
+        self.peers[p].watcher.clear();
+        for q in 0..self.peers.len() {
+            self.wire[p][q].clear();
+            self.wire[q][p].clear();
+            self.states[p][q] = SyncState::new();
+            self.states[q][p] = SyncState::new();
+        }
+        self.peers[p].actor = peer_actor_with(&self.peers[p].dir, p == 0, false, true);
+        self.verify_cache("restart");
+    }
+
     async fn step(&mut self) {
+        if self.persist && self.rng.random_range(0..25) == 0 {
+            let p = self.rng.random_range(0..self.peers.len());
+            let mid_write = self.rng.random_bool(0.5);
+            self.kill_restart(p, mid_write).await;
+            return;
+        }
         let n = self.peers.len();
         let p = self.rng.random_range(0..n);
         let e = self.rng.random_range(0..2);
@@ -530,7 +645,7 @@ impl World {
             }
             10 if self.disk_writes => self.disk_write(p).await,
             11 if self.disk_writes => self.watcher(p).await,
-            12 if self.disk_writes => self.disk_remove(p),
+            12 if self.disk_writes && self.tokens.is_none() => self.disk_remove(p),
             13 if self.disk_writes => self.disk_create(p),
             14 if self.disk_writes => self.close_editor(p, e).await,
             15 | 16 if self.replace => {
@@ -593,12 +708,20 @@ impl World {
                     }
                     self.check_inside();
                 }
+                if let Some(duplicate) = self.duplicated_token() {
+                    self.violation.get_or_insert(duplicate);
+                    return;
+                }
             }
             let before: Vec<_> = (0..self.peers.len())
                 .map(|p| self.peers[p].actor.current_file_content(&self.path).cloned())
                 .collect();
             self.sync_all().await;
             if self.unsettled {
+                return;
+            }
+            if let Some(duplicate) = self.duplicated_token() {
+                self.violation.get_or_insert(duplicate);
                 return;
             }
             let after: Vec<_> = (0..self.peers.len())
@@ -621,7 +744,7 @@ impl World {
             let actor = &mut self.peers[p].actor;
             let cache = actor.current_file_content(&self.path).cloned();
             // The cache must equal what the CRDT really holds.
-            let bytes = actor.crdt_doc.save();
+            let bytes = actor.crdt_doc.save_copy();
             let fresh = Document::load(&bytes);
             let real = fresh.current_file_content(&self.path).cloned();
             if cache != real {
@@ -672,6 +795,162 @@ impl World {
     }
 }
 
+impl World {
+    /// A character that a daemon's text or file holds twice: an edit applied twice.
+    fn duplicated_token(&mut self) -> Option<String> {
+        let tokens = self.tokens.as_ref()?;
+        for (p, peer) in self.peers.iter_mut().enumerate() {
+            let on_disk = std::fs::read_to_string(peer.dir.path().join(&self.name)).ok();
+            let shared = match peer.actor.current_file_content(&self.path) {
+                Some(Content::String(text)) => Some(text.clone()),
+                _ => None,
+            };
+            for (place, text) in [("shared text", shared), ("file", on_disk)] {
+                let Some(text) = text else { continue };
+                if let Some(token) = tokens
+                    .inserted
+                    .iter()
+                    .find(|token| text.chars().filter(|c| c == *token).count() > 1)
+                {
+                    return Some(format!("peer {p}: {place} {text:?} holds {token:?} twice"));
+                }
+            }
+        }
+        None
+    }
+
+    /// With insert-only editing, the final text of every peer holds every inserted character
+    /// exactly once: no edit lost, none applied twice. Characters typed in an editor and not
+    /// sent when its daemon was killed may be missing.
+    fn check_tokens(&mut self) -> Result<(), String> {
+        let Some(tokens) = &self.tokens else {
+            return Ok(());
+        };
+        for (p, peer) in self.peers.iter_mut().enumerate() {
+            let text = match peer.actor.current_file_content(&self.path) {
+                Some(Content::String(text)) => text.clone(),
+                other => return Err(format!("peer {p}: no text, but {other:?}")),
+            };
+            for token in &tokens.inserted {
+                let n = text.chars().filter(|c| c == token).count();
+                let lost_ok = tokens.creations_may_be_overwritten
+                    || tokens.lost_with_the_editor.contains(token);
+                if n > 1 || (n == 0 && !lost_ok) {
+                    return Err(format!(
+                        "peer {p}: edit {token:?} (U+{:04X}) appears {n} times in {text:?}",
+                        *token as u32
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Insert-only seeds with the lost-edit check. `persist` adds killed and restarted daemons;
+/// without `initial_file`, peers create the file concurrently.
+async fn run_token_seed(
+    seed: u64,
+    peers: usize,
+    steps: usize,
+    persist: bool,
+    initial_file: bool,
+) -> Result<(), String> {
+    let mut w = World::with(seed, peers, "a", initial_file, persist).await;
+    w.disk_writes = true;
+    w.verbose = true;
+    w.tokens = Some(Tokens {
+        creations_may_be_overwritten: !initial_file,
+        ..Tokens::default()
+    });
+    for _ in 0..steps {
+        w.step().await;
+        if let Some(duplicate) = w.duplicated_token() {
+            w.violation.get_or_insert(duplicate);
+            break;
+        }
+    }
+    w.quiesce().await;
+    let fail = |w: &mut World, e: String| {
+        let peers: Vec<String> = (0..w.peers.len())
+            .map(|p| {
+                let actor = &mut w.peers[p].actor;
+                let heads: Vec<String> = actor
+                    .crdt_doc
+                    .get_heads()
+                    .iter()
+                    .map(|h| h.to_string()[..6].to_owned())
+                    .collect();
+                format!("peer {p}: {:?} heads {heads:?}", actor.current_file_content(&w.path))
+            })
+            .collect();
+        format!("seed {seed}: {e}\n{}\ntrace:\n{}", peers.join("\n"), w.trace.join("\n"))
+    };
+    if let Some(v) = &w.violation {
+        let v = v.clone();
+        return Err(fail(&mut w, v));
+    }
+    if w.unsettled {
+        return Err(fail(&mut w, "sync did not settle".into()));
+    }
+    if let Err(e) = w.check() {
+        return Err(fail(&mut w, e));
+    }
+    if let Err(e) = w.check_tokens() {
+        return Err(fail(&mut w, e));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_edit_is_lost_or_applied_twice_two_peers() {
+    for seed in 0..seed_count(60) {
+        if let Err(e) = run_token_seed(20_000 + seed, 2, 60, false, true).await {
+            panic!("{e}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_edit_is_lost_or_applied_twice_three_peers() {
+    for seed in 0..seed_count(40) {
+        if let Err(e) = run_token_seed(21_000 + seed, 3, 80, false, true).await {
+            panic!("{e}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_edit_is_lost_when_peers_create_the_file_concurrently() {
+    for seed in 0..seed_count(60) {
+        if let Err(e) = run_token_seed(22_000 + seed, 3, 60, false, false).await {
+            panic!("{e}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_edit_is_lost_when_daemons_are_killed_and_restarted() {
+    for seed in 0..seed_count(60) {
+        if let Err(e) = run_token_seed(23_000 + seed, 3, 90, true, true).await {
+            panic!("{e}");
+        }
+    }
+}
+
+// Seeds that failed before the fixes: 23033 (a change merged from a file was sent to a peer
+// before it was saved; the crash lost it here, the restart merged the same text again, and both
+// copies survived) and 23102 (a crash with an editor open dropped the record of a peer's change
+// the file did not have yet, and the restart deleted that change for everyone).
+#[tokio::test]
+async fn crash_regression_seeds() {
+    for seed in [23_033, 23_102] {
+        if let Err(e) = run_token_seed(seed, 3, 90, true, true).await {
+            panic!("{e}");
+        }
+    }
+}
+
 async fn run_seed(seed: u64, peers: usize, steps: usize, disk_writes: bool) -> Result<(), String> {
     run_seed_with(seed, peers, steps, disk_writes, false).await
 }
@@ -686,7 +965,7 @@ async fn run_seed_with(seed: u64, peers: usize, steps: usize, disk_writes: bool,
             for p in 0..peers {
                 let actor = &mut w.peers[p].actor;
                 let cache = actor.current_file_content(&w.path).cloned();
-                let real = Document::load(&actor.crdt_doc.save()).current_file_content(&w.path).cloned();
+                let real = Document::load(&actor.crdt_doc.save_copy()).current_file_content(&w.path).cloned();
                 if cache != real {
                     return Err(format!("step check: peer {p} cache {cache:?} crdt {real:?}\ntrace:\n{}", w.trace.join("\n")));
                 }

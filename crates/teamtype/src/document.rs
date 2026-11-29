@@ -89,6 +89,15 @@ impl Document {
         self.doc.save()
     }
 
+    /// The whole document, without moving the cursor that `save_incremental` saves from. Tests
+    /// that inspect a live daemon's document need it: `save` there would make the daemon's next
+    /// incremental save skip changes.
+    #[cfg(test)]
+    #[must_use]
+    pub fn save_copy(&mut self) -> Vec<u8> {
+        self.doc.fork().save()
+    }
+
     #[must_use]
     pub fn save_incremental(&mut self) -> Vec<u8> {
         self.doc.save_incremental()
