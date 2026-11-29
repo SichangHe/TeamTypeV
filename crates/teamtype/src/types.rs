@@ -612,7 +612,112 @@ pub fn chunks_reconstruct(chunks: &[Chunk<'_>], old: &str, new: &str) -> bool {
     rest_a.is_empty() && rest_b.is_empty()
 }
 
-/// `dissimilar::diff`, with its result checked: equal texts give no edit (a lone `Equal` chunk), and
+/// Largest table, in characters of the middle of both texts multiplied, for which `exact_diff`
+/// runs: 16 MiB of table.
+/// Characters of a text with their byte offsets.
+type Indexed = Vec<(usize, char)>;
+
+const EXACT_DIFF_CELLS: usize = 4_000_000;
+
+/// The script that keeps a longest common subsequence of characters: it inserts exactly the
+/// characters of `b` that `a` lacks, and deletes exactly those of `a` that `b` lacks.
+/// `dissimilar::diff` replaces a stretch with another to read well, repeating characters that
+/// are in both texts; a merge of two edits that applies such a script duplicates them. Common
+/// start and end are cut off first, so an edit in a long text costs only the size of the edit.
+/// `None` if the texts differ too much in the middle for the table.
+#[expect(clippy::many_single_char_names)]
+fn exact_diff<'a>(a: &'a str, b: &'a str) -> Option<Vec<Chunk<'a>>> {
+    let start = a
+        .chars()
+        .zip(b.chars())
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x.len_utf8())
+        .sum::<usize>();
+    let (a_rest, b_rest) = (&a[start..], &b[start..]);
+    let end = a_rest
+        .chars()
+        .rev()
+        .zip(b_rest.chars().rev())
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x.len_utf8())
+        .sum::<usize>();
+    let (a_mid, b_mid) = (&a_rest[..a_rest.len() - end], &b_rest[..b_rest.len() - end]);
+    let (x, y): (Indexed, Indexed) = (
+        a_mid.char_indices().collect(),
+        b_mid.char_indices().collect(),
+    );
+    if x.len().saturating_mul(y.len()) > EXACT_DIFF_CELLS {
+        return None;
+    }
+    let width = y.len() + 1;
+    let mut table = vec![0u32; (x.len() + 1) * width];
+    for i in (0..x.len()).rev() {
+        for j in (0..y.len()).rev() {
+            table[i * width + j] = if x[i].1 == y[j].1 {
+                table[(i + 1) * width + j + 1] + 1
+            } else {
+                table[(i + 1) * width + j].max(table[i * width + j + 1])
+            };
+        }
+    }
+    let end_of = |chars: &[(usize, char)], text: &str, at: usize| {
+        chars.get(at).map_or(text.len(), |(offset, _)| *offset)
+    };
+    // Runs of (kind, from, to) in the middle texts; kind 0 equal, 1 delete, 2 insert.
+    let mut runs: Vec<(u8, usize, usize)> = vec![];
+    let mut push = |kind: u8, from: usize, to: usize| match runs.last_mut() {
+        Some((last, _, last_to)) if *last == kind && *last_to == from => *last_to = to,
+        _ => runs.push((kind, from, to)),
+    };
+    let (mut i, mut j) = (0, 0);
+    while i < x.len() || j < y.len() {
+        if i < x.len() && j < y.len() && x[i].1 == y[j].1 {
+            push(0, i, i + 1);
+            i += 1;
+            j += 1;
+        } else if i < x.len()
+            && (j == y.len() || table[(i + 1) * width + j] >= table[i * width + j + 1])
+        {
+            push(1, i, i + 1);
+            i += 1;
+        } else {
+            push(2, j, j + 1);
+            j += 1;
+        }
+    }
+    let mut chunks = vec![];
+    if start > 0 {
+        chunks.push(Chunk::Equal(&a[..start]));
+    }
+    let (mut i_at, mut j_at) = (0, 0);
+    for (kind, from, to) in runs {
+        let len = to - from;
+        match kind {
+            0 => {
+                let (lo, hi) = (end_of(&x, a_mid, i_at), end_of(&x, a_mid, i_at + len));
+                chunks.push(Chunk::Equal(&a_mid[lo..hi]));
+                i_at += len;
+                j_at += len;
+            }
+            1 => {
+                let (lo, hi) = (end_of(&x, a_mid, i_at), end_of(&x, a_mid, i_at + len));
+                chunks.push(Chunk::Delete(&a_mid[lo..hi]));
+                i_at += len;
+            }
+            _ => {
+                let (lo, hi) = (end_of(&y, b_mid, j_at), end_of(&y, b_mid, j_at + len));
+                chunks.push(Chunk::Insert(&b_mid[lo..hi]));
+                j_at += len;
+            }
+        }
+    }
+    if end > 0 {
+        chunks.push(Chunk::Equal(&a_rest[a_rest.len() - end..]));
+    }
+    Some(chunks)
+}
+
+/// The exact script (`exact_diff`) for texts that differ little, else `dissimilar::diff`, with its result checked: equal texts give no edit (a lone `Equal` chunk), and
 /// a script that does not turn `a` into `b` is replaced by delete-all then insert-all. Callers
 /// apply the script with `expect`; this makes a faulty diff cost a larger edit instead of a crash or a
 /// corrupted shared text.
@@ -625,12 +730,12 @@ pub fn checked_diff<'a>(a: &'a str, b: &'a str) -> Vec<Chunk<'a>> {
             vec![Chunk::Equal(a)]
         };
     }
-    let chunks = dissimilar::diff(a, b);
+    let chunks = exact_diff(a, b).unwrap_or_else(|| dissimilar::diff(a, b));
     if chunks_reconstruct(&chunks, a, b) {
         return chunks;
     }
     warn!(
-        "dissimilar::diff returned a script that does not turn the old text into the new one; replacing the whole text."
+        "The diff returned a script that does not turn the old text into the new one; replacing the whole text."
     );
     [Chunk::Delete(a), Chunk::Insert(b)]
         .into_iter()
@@ -1420,6 +1525,45 @@ mod tests {
             assert!(chunks_reconstruct(&chunks, &a, &b), "{a:?} -> {b:?}");
             let delta = TextDelta::from(chunks);
             assert_eq!(delta.apply_to(&a).unwrap(), b);
+        }
+    }
+
+    /// With every character different, the characters a script inserts are exactly those of the
+    /// new text that the old one lacks. `dissimilar::diff` does not guarantee that (it replaces
+    /// a stretch to make the script readable), and a merge that applies an edit from such a script
+    /// repeats the characters it re-inserts.
+    #[test]
+    fn diff_of_distinct_characters_inserts_only_new_characters() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+        let alphabet: Vec<char> = ('\u{4e00}'..).take(40).collect();
+        let mut rng = StdRng::seed_from_u64(5);
+        for _ in 0..2000 {
+            let base: Vec<char> = alphabet[..rng.random_range(1..12)].to_vec();
+            let mut new = base.clone();
+            // Insertions and deletions only: moving a character is a deletion and an insertion.
+            for _ in 0..rng.random_range(1..5) {
+                if rng.random_bool(0.5) && !new.is_empty() {
+                    new.remove(rng.random_range(0..new.len()));
+                } else {
+                    let at = rng.random_range(0..=new.len());
+                    let fresh = alphabet[rng.random_range(12..40)];
+                    if !new.contains(&fresh) {
+                        new.insert(at, fresh);
+                    }
+                }
+            }
+            let (old, new): (String, String) = (base.iter().collect(), new.iter().collect());
+            let inserted: String = checked_diff(&old, &new)
+                .into_iter()
+                .filter_map(|chunk| match chunk {
+                    Chunk::Insert(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                !inserted.chars().any(|c| old.contains(c)),
+                "{old:?} -> {new:?} inserts {inserted:?}"
+            );
         }
     }
 

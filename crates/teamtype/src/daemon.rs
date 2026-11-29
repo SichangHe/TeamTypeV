@@ -250,6 +250,10 @@ pub struct DocumentActor {
     app_config: AppConfig,
     save_fully: bool,
     persist: bool,
+    /// Files whose pending record could not be written: nothing is saved until it is.
+    unrecorded: std::cell::RefCell<HashSet<RelativePath>>,
+    /// Bases that `rebase_pending` could not write.
+    unrecorded_rebases: std::cell::RefCell<HashMap<RelativePath, Vec<u8>>>,
     /// The startup scan is done. From then on, a file on disk that the daemon has no record of
     /// is new (created outside while the daemon runs), not older than the document.
     started: bool,
@@ -342,6 +346,8 @@ impl DocumentActor {
             save_fully: true,
             persist,
             started: false,
+            unrecorded: std::cell::RefCell::new(HashSet::new()),
+            unrecorded_rebases: std::cell::RefCell::new(HashMap::new()),
             marker_owner: std::cell::OnceCell::new(),
             files_open_in_editors: HashSet::default(),
             disk_content: HashMap::new(),
@@ -637,12 +643,22 @@ impl DocumentActor {
                 // A change must be on disk before a peer can have it. Otherwise a crash loses
                 // the change here while the peer keeps it, and the restart reads the same text
                 // from the file as a new change: both then survive and the text is doubled.
-                if self.persist
-                    && let Err(error) = self.persist()
-                {
-                    error!("Could not persist shared document before syncing it: {error:#}");
-                }
-                let message = self.crdt_doc.generate_sync_message(&mut peer_state);
+                // When saving fails nothing is sent: the peer would have changes this daemon
+                // loses with a crash.
+                let saved = !self.persist
+                    || self
+                        .persist()
+                        .inspect_err(|error| {
+                            error!(
+                                "Could not persist shared document before syncing it: {error:#}"
+                            );
+                        })
+                        .is_ok();
+                let message = if saved {
+                    self.crdt_doc.generate_sync_message(&mut peer_state)
+                } else {
+                    None
+                };
 
                 if response_tx.send((peer_state, message)).is_err() {
                     warn!(
@@ -696,6 +712,11 @@ impl DocumentActor {
                 anyhow::bail!("injected persist failure");
             }
             *left -= 1;
+        }
+        if !self.record_unrecorded() {
+            // The directory may be what is broken; the next save writes the whole document anew.
+            self.save_fully = true;
+            anyhow::bail!("a pending write could not be recorded, so the document is not saved");
         }
         let persistence_file = self.app_config.base_dir.join(".teamtypev/doc");
         let timer = perf::timer("persist");
@@ -757,13 +778,41 @@ impl DocumentActor {
         }
         let mut list = self.read_pending();
         let before = list.len();
+        let mut marked = vec![];
         for path in paths {
             let base = self.disk_content.get(&path).cloned();
-            list.entry(path).or_insert(base);
+            list.entry(path.clone()).or_insert(base);
+            marked.push(path);
         }
-        if list.len() != before {
-            self.write_pending(&list);
+        if list.len() != before && !self.write_pending(&list) {
+            // The document must not be saved with a change whose record is missing: after a
+            // crash the restart would take the file for older than the document's text, and
+            // replace the document's change by the file's text. `persist` retries the record.
+            self.unrecorded.borrow_mut().extend(marked);
         }
+    }
+
+    /// Writes the records that `mark_pending` could not write; whether none is left.
+    fn record_unrecorded(&self) -> bool {
+        let paths: Vec<RelativePath> = self.unrecorded.borrow().iter().cloned().collect();
+        let rebases = self.unrecorded_rebases.borrow().clone();
+        if paths.is_empty() && rebases.is_empty() {
+            return true;
+        }
+        let mut list = self.read_pending();
+        for path in &paths {
+            let base = self.disk_content.get(path).cloned();
+            list.entry(path.clone()).or_insert(base);
+        }
+        for (path, base) in rebases {
+            list.insert(path, Some(base));
+        }
+        if self.write_pending(&list) {
+            self.unrecorded.borrow_mut().clear();
+            self.unrecorded_rebases.borrow_mut().clear();
+            return true;
+        }
+        false
     }
 
     /// Makes the pending record's base the bytes the disk now holds (creating the record if needed).
@@ -773,7 +822,12 @@ impl DocumentActor {
         }
         let mut list = self.read_pending();
         list.insert(path.clone(), Some(base.to_vec()));
-        self.write_pending(&list);
+        if !self.write_pending(&list) {
+            // Like an unwritten record: nothing is saved until this one is.
+            self.unrecorded_rebases
+                .borrow_mut()
+                .insert(path.clone(), base.to_vec());
+        }
     }
 
     /// While a write is pending, saves the disk bytes just merged into the document together with
@@ -837,7 +891,7 @@ impl DocumentActor {
             .collect()
     }
 
-    fn write_pending(&self, list: &HashMap<RelativePath, Option<Vec<u8>>>) {
+    fn write_pending(&self, list: &HashMap<RelativePath, Option<Vec<u8>>>) -> bool {
         let entries: Vec<(String, Option<Vec<u8>>)> = list
             .iter()
             .map(|(path, base)| (path.display().to_string(), base.clone()))
@@ -847,9 +901,10 @@ impl DocumentActor {
             .and_then(|bytes| {
                 sandbox::replace_file(&self.app_config.base_dir, &self.pending_list(), &bytes)
             });
-        if let Err(error) = result {
+        if let Err(error) = &result {
             error!("Could not record pending file writes: {error:#}");
         }
+        result.is_ok()
     }
 
     /// After a restart, brings files the document is ahead on up to date, before the scan could
@@ -1141,6 +1196,15 @@ impl DocumentActor {
                         .await;
                     }
                     Ok(messages) => {
+                        // An edit the editor is told about is saved first: after a crash the
+                        // editor reopens the file, and the daemon's text, which would lack the
+                        // edit, wins over its buffer.
+                        if self.persist
+                            && matches!(payload, EditorProtocolMessageFromEditor::Edit { .. })
+                            && let Err(error) = self.persist()
+                        {
+                            error!("Could not save an edit before acknowledging it: {error:#}");
+                        }
                         self.send_to_editor_client(
                             &editor_id,
                             OutgoingMessage::Response(JSONRPCResponse::RequestSuccess {
@@ -1278,6 +1342,13 @@ impl DocumentActor {
         );
         if plan == MergePlan::Unchanged {
             return;
+        }
+        if plan != MergePlan::Binary && self.started {
+            // (Not during startup, when no file has a record yet: that would record "no file".)
+            // The merge changes the document before anything is saved. Recorded after it, the
+            // base of the pending write would be the new disk bytes, and a crash then made the
+            // restart take the file for finished and write the saved, older text over the edit.
+            self.mark_pending([relative_file_path.clone()]);
         }
         if let Ok(new_content) = String::from_utf8(new_content.clone()) {
             if plan == MergePlan::AdoptShared {

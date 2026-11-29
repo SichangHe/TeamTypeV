@@ -88,6 +88,8 @@ struct Tokens {
     inserted: Vec<char>,
     /// Typed in an editor but not yet sent when its daemon was killed: allowed to be lost.
     lost_with_the_editor: HashSet<char>,
+    /// Typed in an editor, whether or not it reached the daemon.
+    from_editors: HashSet<char>,
 }
 
 impl Tokens {
@@ -427,6 +429,9 @@ impl World {
         let del = if self.tokens.is_some() { 0 } else { del };
         let n = self.rng.random_range(0..4);
         let ins = self.random_chars(n);
+        if let Some(tokens) = &mut self.tokens {
+            tokens.from_editors.extend(ins.chars());
+        }
         let ed = self.peers[p].editors[e].as_mut().expect("checked above");
         let mut delta = TextDelta::default();
         delta.retain(at);
@@ -637,6 +642,23 @@ impl World {
                 }
             }
         }
+        if self.tokens.is_some() {
+            // Edits the daemon applied but could not save (saving failed, then the process died)
+            // are still in the editor's buffer; the simulation drops the editor.
+            let saved = std::fs::read(self.peers[p].dir.path().join(".teamtypev/doc")).unwrap_or_default();
+            let saved_text = match Document::load(&saved).current_file_content(&self.path) {
+                Some(Content::String(text)) => text.clone(),
+                _ => String::new(),
+            };
+            let live_text = self.text_with_conflict_copies(p).unwrap_or_default();
+            if let Some(tokens) = &mut self.tokens {
+                let unsaved: Vec<char> = live_text
+                    .chars()
+                    .filter(|c| tokens.from_editors.contains(c) && !saved_text.contains(*c))
+                    .collect();
+                tokens.lost_with_the_editor.extend(unsaved);
+            }
+        }
         self.peers[p].editors = [None, None];
         self.peers[p].watcher.clear();
         self.peers[p].git = false;
@@ -645,6 +667,27 @@ impl World {
             self.wire[q][p].clear();
             self.states[p][q] = SyncState::new();
             self.states[q][p] = SyncState::new();
+        }
+        // The new process starts on a working disk.
+        sandbox::fault::disarm();
+        if std::env::var_os("RACE_DEBUG").is_some() {
+            let dir = self.peers[p].dir.path().to_path_buf();
+            let saved = std::fs::read(dir.join(".teamtypev/doc")).unwrap_or_default();
+            let disk = std::fs::read_to_string(dir.join(&self.name)).ok();
+            let actor = &mut self.peers[p].actor;
+            let pending: Vec<_> = actor
+                .read_pending()
+                .into_iter()
+                .map(|(path, base)| {
+                    (path.display().to_string(), base.map(|b| String::from_utf8_lossy(&b).into_owned()))
+                })
+                .collect();
+            let record = actor.disk_content.get(&self.path).map(|b| String::from_utf8_lossy(b).into_owned());
+            eprintln!(
+                "KILL {p}: live {:?} saved {:?} disk {disk:?} record {record:?} pending {pending:?}",
+                actor.current_file_content(&self.path),
+                Document::load(&saved).current_file_content(&self.path),
+            );
         }
         self.peers[p].actor = peer_actor_with(&self.peers[p].dir, p == 0, false, true);
         self.verify_cache("restart");
@@ -1139,7 +1182,7 @@ async fn run_token_seed_full(
     let mut w = World::with(seed, peers, "a", initial_file, persist).await;
     w.io_faults = io_faults;
     w.disk_writes = true;
-    w.creations_only = !initial_file;
+    w.creations_only = std::env::var_os("RACE_CREATIONS_ONLY").is_some();
     w.faults = faults;
     w.verbose = true;
     w.tokens = Some(Tokens::default());
@@ -1203,7 +1246,8 @@ async fn no_edit_is_lost_or_applied_twice_three_peers() {
 
 #[tokio::test]
 async fn no_edit_is_lost_when_peers_create_the_file_concurrently() {
-    for seed in 0..seed_count(60) {
+    let first = std::env::var("RACE_FIRST").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    for seed in first..first + seed_count(60) {
         if let Err(e) = run_token_seed(22_000 + seed, 3, 60, false, false).await {
             panic!("{e}");
         }
@@ -1265,7 +1309,6 @@ async fn no_edit_is_lost_when_peers_create_the_file_and_daemons_restart() {
 /// (the document's save, a file's replacement, the pending record, ...): nothing sent to a peer,
 /// no edit of an editor that reached the daemon, is lost or applied twice.
 #[tokio::test]
-#[ignore = "finds losses at some disk changes; being fixed (see docs/agents status)"]
 async fn no_edit_is_lost_at_any_failing_or_crashing_disk_change() {
     for seed in 0..seed_count(80) {
         if let Err(e) = run_token_seed_full(27_000 + seed, 3, 100, true, true, true, true).await {
@@ -1625,4 +1668,25 @@ async fn deferred_git_removal_keeps_an_outside_write() {
             || matches!(&shared, Some(Content::String(t)) if t.contains("unsaved work")),
         "outside write lost: disk {on_disk:?}, shared {shared:?}"
     );
+}
+
+
+/// Re-runs one seed of the disk-fault world: `RACE_SEED=27005 cargo test seed_of_the_disk_fault_world`.
+#[tokio::test]
+async fn seed_of_the_disk_fault_world() {
+    let Some(seed) = std::env::var("RACE_SEED").ok().and_then(|s| s.parse().ok()) else {
+        return;
+    };
+    if let Err(e) = run_token_seed_full(seed, 3, 100, true, true, true, true).await {
+        panic!("{e}");
+    }
+}
+
+/// Seed 23371 of the creation world rewrites a file on disk while a peer replaced the base. With
+/// `dissimilar::diff` the rewrite repeated a character of the old text; the exact diff does not.
+#[tokio::test]
+async fn rewriting_a_file_on_disk_repeats_no_character_of_the_old_text() {
+    if let Err(e) = run_token_seed(23_371, 3, 60, false, false).await {
+        panic!("{e}");
+    }
 }

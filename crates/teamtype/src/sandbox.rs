@@ -63,7 +63,7 @@ pub mod fault {
         ARMED.with(|armed| armed.borrow().as_ref().is_some_and(|armed| armed.fired))
     }
 
-    pub fn check(base_dir: &Path) -> anyhow::Result<()> {
+    pub fn check(base_dir: &Path, _what: &str) -> anyhow::Result<()> {
         ARMED.with(|armed| {
             let mut armed = armed.borrow_mut();
             let Some(armed) = armed.as_mut().filter(|armed| armed.dir == base_dir) else {
@@ -87,11 +87,11 @@ pub mod fault {
 
 /// Every change of the disk starts here, so that tests can fail it.
 #[cfg_attr(not(test), expect(clippy::unnecessary_wraps))]
-fn io_point(absolute_base_dir: &Path) -> Result<()> {
+fn io_point(absolute_base_dir: &Path, what: &str) -> Result<()> {
     #[cfg(test)]
-    fault::check(absolute_base_dir)?;
+    fault::check(absolute_base_dir, what)?;
     #[cfg(not(test))]
-    let _ = absolute_base_dir;
+    let _ = (absolute_base_dir, what);
     Ok(())
 }
 
@@ -108,7 +108,7 @@ pub fn write_file(
     absolute_file_path: &Path,
     content: &[u8],
 ) -> Result<()> {
-    io_point(absolute_base_dir)?;
+    io_point(absolute_base_dir, "write_file")?;
     let canonical_file_path =
         check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
 
@@ -137,7 +137,7 @@ pub fn replace_file(
     absolute_file_path: &Path,
     content: &[u8],
 ) -> Result<Option<Vec<u8>>> {
-    io_point(absolute_base_dir)?;
+    io_point(absolute_base_dir, "replace_file")?;
     replace_file_keeping(absolute_base_dir, absolute_file_path, content, None, None)
         .map(|(displaced, _)| displaced)
 }
@@ -154,7 +154,7 @@ pub fn replace_file_keeping(
     keep_prefix: Option<&str>,
     base: Option<&[u8]>,
 ) -> Result<(Option<Vec<u8>>, Option<PathBuf>)> {
-    io_point(absolute_base_dir)?;
+    io_point(absolute_base_dir, "replace_file_keeping")?;
     let path = check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
     let parent = path.parent().context("File has no parent")?;
     create_dir_all(absolute_base_dir, parent)?;
@@ -257,7 +257,7 @@ pub fn append_file(
     absolute_file_path: &Path,
     content: &[u8],
 ) -> Result<()> {
-    io_point(absolute_base_dir)?;
+    io_point(absolute_base_dir, "append_file")?;
     let mut file = open_beneath(
         absolute_base_dir,
         absolute_file_path,
@@ -272,7 +272,7 @@ pub fn rename_file(
     absolute_file_path_old: &Path,
     absolute_file_path_new: &Path,
 ) -> Result<()> {
-    io_point(absolute_base_dir)?;
+    io_point(absolute_base_dir, "rename_file")?;
     let (old_dir, old_name) = open_parent_beneath(absolute_base_dir, absolute_file_path_old)?;
     let (new_dir, new_name) = open_parent_beneath(absolute_base_dir, absolute_file_path_new)?;
     rustix::fs::renameat(&old_dir, &old_name, &new_dir, &new_name)?;
@@ -280,7 +280,7 @@ pub fn rename_file(
 }
 
 pub fn remove_file(absolute_base_dir: &Path, absolute_file_path: &Path) -> Result<()> {
-    io_point(absolute_base_dir)?;
+    io_point(absolute_base_dir, "remove_file")?;
     let (dir, name) = open_parent_beneath(absolute_base_dir, absolute_file_path)?;
     rustix::fs::unlinkat(&dir, &name, AtFlags::empty())?;
     Ok(())
@@ -294,7 +294,7 @@ pub fn remove_file_returning(
     absolute_base_dir: &Path,
     absolute_file_path: &Path,
 ) -> Result<Vec<u8>> {
-    io_point(absolute_base_dir)?;
+    io_point(absolute_base_dir, "remove_file_returning")?;
     let path = check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
     let metadata_dir = absolute_base_dir.join(".teamtypev");
     create_dir_all(absolute_base_dir, &metadata_dir)?;
@@ -323,7 +323,7 @@ pub fn remove_file_returning(
 }
 
 pub fn create_dir(absolute_base_dir: &Path, absolute_dir_path: &Path) -> Result<()> {
-    io_point(absolute_base_dir)?;
+    io_point(absolute_base_dir, "create_dir")?;
     let canonical_dir_path =
         check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_dir_path)?;
     let has_dir = canonical_dir_path.exists() && canonical_dir_path.is_dir();
@@ -336,7 +336,7 @@ pub fn create_dir(absolute_base_dir: &Path, absolute_dir_path: &Path) -> Result<
 }
 
 pub fn create_dir_all(absolute_base_dir: &Path, absolute_dir_path: &Path) -> Result<()> {
-    io_point(absolute_base_dir)?;
+    io_point(absolute_base_dir, "create_dir_all")?;
     let (mut dir, relative) = open_base_and_relative(absolute_base_dir, absolute_dir_path)?;
     for component in relative.components() {
         match rustix::fs::mkdirat(&dir, component.as_os_str(), Mode::from_raw_mode(0o777)) {
