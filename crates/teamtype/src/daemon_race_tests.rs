@@ -88,9 +88,6 @@ struct Tokens {
     inserted: Vec<char>,
     /// Typed in an editor but not yet sent when its daemon was killed: allowed to be lost.
     lost_with_the_editor: HashSet<char>,
-    /// Peers that create the same new file concurrently get one version, with a warning (the
-    /// CRDT keeps one text object); the other creators' characters may be missing.
-    creations_may_be_overwritten: bool,
 }
 
 impl Tokens {
@@ -174,7 +171,13 @@ impl World {
             if i == 0 && initial_file {
                 std::fs::write(dir.path().join(name), "one\ntwo\nthree\n").unwrap();
             }
-            let actor = peer_actor_with(&dir, i == 0, true, persist);
+            let mut actor = peer_actor_with(&dir, i == 0, true, persist);
+            // Which of several concurrently created objects wins depends on the actor ids: make
+            // them follow from the seed, so that a failing seed fails again.
+            if !persist {
+                let id = seed.wrapping_mul(0x9E37_79B9).wrapping_add(i as u64 * 0x85EB_CA6B) & 0xFFFF_FFFF;
+                actor.crdt_doc.set_actor_from_hex(&format!("{id:08x}{i:08x}"));
+            }
             ps.push(Peer {
                 dir,
                 actor,
@@ -1015,8 +1018,7 @@ impl World {
             };
             for token in &tokens.inserted {
                 let n = text.chars().filter(|c| c == token).count();
-                let lost_ok = tokens.creations_may_be_overwritten
-                    || tokens.lost_with_the_editor.contains(token);
+                let lost_ok = tokens.lost_with_the_editor.contains(token);
                 if n > 1 || (n == 0 && !lost_ok) {
                     return Err(format!(
                         "peer {p}: edit {token:?} (U+{:04X}) appears {n} times in {text:?}",
@@ -1053,10 +1055,7 @@ async fn run_token_seed_with(
     w.disk_writes = true;
     w.faults = faults;
     w.verbose = true;
-    w.tokens = Some(Tokens {
-        creations_may_be_overwritten: !initial_file,
-        ..Tokens::default()
-    });
+    w.tokens = Some(Tokens::default());
     for _ in 0..steps {
         w.step().await;
         if let Some(duplicate) = w.duplicated_token() {
@@ -1515,4 +1514,9 @@ async fn deferred_git_removal_keeps_an_outside_write() {
             || matches!(&shared, Some(Content::String(t)) if t.contains("unsaved work")),
         "outside write lost: disk {on_disk:?}, shared {shared:?}"
     );
+}
+
+#[tokio::test]
+async fn tmp_seed_22006() {
+    run_token_seed(22_487, 3, 60, false, false).await.unwrap();
 }

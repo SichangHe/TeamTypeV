@@ -71,6 +71,7 @@ fn is_internal_entry(path: &RelativePath) -> bool {
     *path == RelativePath::new(HISTORY_ID)
         || name.starts_with(MERGED_DIR)
         || name.starts_with(BASE_DIR)
+        || name.starts_with(document::MERGED_INTO_PREFIX)
 }
 
 /// The entry for `path` that the daemon called `owner` keeps.
@@ -95,17 +96,25 @@ fn is_ownerless_base_marker(path: &RelativePath) -> bool {
 /// A name for this directory's daemon that survives restarts, kept in `.teamtypev/marker-id`.
 fn load_marker_owner(base_dir: &Path) -> String {
     let file = base_dir.join(".teamtypev/marker-id");
+    // A copied `.teamtypev` carries the id of the original: two daemons with one id would make
+    // different changes under one actor and sequence number. The id is tied to its directory.
+    let here = std::fs::canonicalize(base_dir)
+        .unwrap_or_else(|_| base_dir.to_path_buf())
+        .display()
+        .to_string();
     if let Ok(bytes) = sandbox::read_file(base_dir, &file)
-        && let Ok(id) = String::from_utf8(bytes)
+        && let Ok(text) = String::from_utf8(bytes)
+        && let Some((id, dir)) = text.split_once('\n')
+        && dir == here
         && id.len() == 16
         && id.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
-        return id;
+        return id.to_owned();
     }
     let id: String = repeat_with(|| format!("{:02x}", rand::rng().random::<u8>()))
         .take(8)
         .collect();
-    if let Err(error) = sandbox::write_file(base_dir, &file, id.as_bytes()) {
+    if let Err(error) = sandbox::write_file(base_dir, &file, format!("{id}\n{here}").as_bytes()) {
         warn!("Could not save the marker id: {error:#}");
     }
     id
@@ -310,6 +319,13 @@ impl DocumentActor {
             Document::default()
         };
         debug!("Loading CRDT document completed.");
+        let mut crdt_doc = crdt_doc;
+        if persist {
+            // The same actor across restarts: the daemon knows which text objects it made, and
+            // never makes two different changes under one actor and sequence number (it saves a
+            // change before sending it).
+            crdt_doc.set_actor_from_hex(&load_marker_owner(&app_config.base_dir));
+        }
 
         let mut s = Self {
             doc_message_rx,
@@ -585,6 +601,12 @@ impl DocumentActor {
                     }
                 }
 
+                // Texts of concurrently created files that this daemon merged after the message.
+                let merged = self.crdt_doc.take_merged();
+                if !merged.is_empty() {
+                    file_deltas.extend(merged);
+                    let _ = self.doc_changed_ping_tx.send(());
+                }
                 timer.done(&[]);
                 let timer = perf::timer("sync.write_files");
                 self.write_files_changed_in_file_deltas(&file_deltas, rewrite);

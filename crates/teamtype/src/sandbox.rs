@@ -596,19 +596,19 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let project_dir = tempdir().expect("project").keep();
         fs::write(project_dir.join("fine.txt"), b"x").expect("file");
-        fs::write(
+        // macOS refuses to create such names, so there is nothing to scan there.
+        if fs::write(
             project_dir.join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt")),
             b"y",
         )
-        .expect("non-UTF-8 name");
-        fs::create_dir(project_dir.join(std::ffi::OsStr::from_bytes(b"d\xffir"))).expect("dir");
-        fs::write(
-            project_dir
-                .join(std::ffi::OsStr::from_bytes(b"d\xffir"))
-                .join("in.txt"),
-            b"z",
-        )
-        .expect("file in a non-UTF-8 directory");
+        .is_err()
+        {
+            return;
+        }
+        let odd_dir = project_dir.join(std::ffi::OsStr::from_bytes(b"d\xffir"));
+        if fs::create_dir(&odd_dir).is_err() || fs::write(odd_dir.join("in.txt"), b"z").is_err() {
+            return;
+        }
         let app_config = AppConfig {
             base_dir: project_dir.clone(),
             ..AppConfig::default()

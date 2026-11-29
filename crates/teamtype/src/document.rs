@@ -21,8 +21,47 @@ use tracing::{debug, error, info, warn};
 use crate::{
     path::RelativePath,
     perf,
-    types::{EditorTextDelta, PatchEffect, TextDelta},
+    types::{EditorTextDelta, FileTextDelta, PatchEffect, TextDelta},
 };
+
+/// Document entries (under `files`, but not files) that say which text object was merged into
+/// which: see `Document::merge_concurrent_creations`.
+pub const MERGED_INTO_PREFIX: &str = ".teamtype/merged-into/";
+
+/// The characters of `new` that are not part of a longest common subsequence with `old`, in
+/// order: what was typed into `old` since, wherever it went.
+fn inserted_since(old: &str, new: &str) -> String {
+    let (old, new): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
+    // Too long for the table: take everything (a merge repeats text rather than losing it).
+    if old.len().saturating_mul(new.len()) > 16_000_000 {
+        return new.into_iter().collect();
+    }
+    let width = new.len() + 1;
+    let mut table = vec![0u32; (old.len() + 1) * width];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            table[i * width + j] = if old[i] == new[j] {
+                table[(i + 1) * width + j + 1] + 1
+            } else {
+                table[(i + 1) * width + j].max(table[i * width + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut inserted = String::new();
+    while j < new.len() {
+        if i < old.len() && old[i] == new[j] {
+            i += 1;
+            j += 1;
+        } else if i < old.len() && table[(i + 1) * width + j] >= table[i * width + j + 1] {
+            i += 1;
+        } else {
+            inserted.push(new[j]);
+            j += 1;
+        }
+    }
+    inserted
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Content {
@@ -43,6 +82,11 @@ pub enum Content {
 pub struct Document {
     files: HashMap<RelativePath, Content>,
     doc: AutoCommit,
+    /// Text of conflicting file objects that this document's actor already merged into the
+    /// visible one, so that only what a loser gained since is merged next time.
+    merged_losers: HashMap<ObjId, String>,
+    /// Text merged by `merge_concurrent_creations`, not yet reported to the daemon.
+    merged: Vec<FileTextDelta>,
 }
 
 impl Default for Document {
@@ -68,6 +112,8 @@ impl Document {
         let mut result = Self {
             files: HashMap::default(),
             doc,
+            merged_losers: HashMap::new(),
+            merged: vec![],
         };
         result.update_files();
         Ok(result)
@@ -79,6 +125,8 @@ impl Document {
         let mut result = Self {
             files: HashMap::default(),
             doc,
+            merged_losers: HashMap::new(),
+            merged: vec![],
         };
         result.update_files();
         result
@@ -101,6 +149,13 @@ impl Document {
     #[must_use]
     pub fn save_incremental(&mut self) -> Vec<u8> {
         self.doc.save_incremental()
+    }
+
+    /// Makes the document's later changes come from the actor with this hexadecimal id.
+    pub fn set_actor_from_hex(&mut self, hex: &str) {
+        if let Ok(actor) = automerge::ActorId::try_from(hex) {
+            self.doc.set_actor(actor);
+        }
     }
 
     #[must_use]
@@ -218,7 +273,151 @@ impl Document {
         }
 
         cache_timer.done(&[]);
+        self.merge_concurrent_creations();
         Ok(patches)
+    }
+
+    /// Changes `merge_concurrent_creations` made since the last call, as edits of the shared
+    /// text, in order.
+    pub fn take_merged(&mut self) -> Vec<FileTextDelta> {
+        std::mem::take(&mut self.merged)
+    }
+
+    /// Peers that create the same new file concurrently each make a text object under one key;
+    /// the document shows one and hides the others, whose text would be lost to everyone.
+    /// The author of the visible object (the actor that made it) appends what the hidden ones
+    /// hold. Replicas see different sets of objects at first, so several authors may each merge
+    /// into their own object before one object is the visible one everywhere. Each merge is
+    /// recorded in the document (`MERGED_INTO_PREFIX`, with the text appended), so that the
+    /// author of the finally visible object takes from every other object only its own text:
+    /// the text of the objects merged into it is taken from those objects. A hidden object that
+    /// gained text since (its author had not heard of the conflict yet) has the gain appended.
+    fn merge_concurrent_creations(&mut self) {
+        let Ok(file_map) = self.top_level_map_obj("files") else {
+            return;
+        };
+        let own = self.doc.get_actor().clone();
+        let keys: Vec<String> = self.doc.keys(&file_map).collect();
+        let mut edges: Option<Vec<(String, String, String)>> = None;
+        for key in keys {
+            let Ok(path) = RelativePath::try_new(&key) else {
+                continue;
+            };
+            let Ok(all) = self.doc.get_all(&file_map, key.as_str()) else {
+                continue;
+            };
+            let texts: Vec<ObjId> = all
+                .into_iter()
+                .filter_map(|(value, obj)| {
+                    matches!(value, Value::Object(ObjType::Text)).then_some(obj)
+                })
+                .collect();
+            let Ok(visible) = self.text_obj(&path) else {
+                continue;
+            };
+            if texts.len() < 2 || !matches!(&visible, ObjId::Id(_, actor, _) if *actor == own) {
+                continue;
+            }
+            let edges = edges.get_or_insert_with(|| self.merged_into_entries());
+            let visible_id = visible.to_string();
+            // Longest first, so that an object that holds another's text comes before it.
+            let mut hidden_objects: Vec<(ObjId, String)> = texts
+                .into_iter()
+                .filter(|obj| *obj != visible)
+                .filter_map(|obj| Some((obj.clone(), self.doc.text(&obj).ok()?)))
+                .collect();
+            hidden_objects.sort_by_key(|(_, text)| std::cmp::Reverse(text.chars().count()));
+            for (hidden, mut hidden_text) in hidden_objects {
+                let id = hidden.to_string();
+                let previous = self.merged_losers.get(&hidden).cloned();
+                // What other objects were merged into this one is those objects' text, merged
+                // on its own: this object's text is what remains.
+                for (_, into, appended) in edges.iter() {
+                    if *into == id {
+                        hidden_text = hidden_text.replacen(appended, "", 1);
+                    }
+                }
+                let merged_before = edges
+                    .iter()
+                    .any(|(from, into, _)| *from == id && *into == visible_id);
+                if previous.is_none() && merged_before {
+                    // Merged by this actor in an earlier run: only gains count from now on.
+                    self.merged_losers.insert(hidden, hidden_text);
+                    continue;
+                }
+                let previous = previous.unwrap_or_default();
+                if hidden_text == previous {
+                    continue;
+                }
+                let gained = inserted_since(&previous, &hidden_text);
+                self.merged_losers.insert(hidden.clone(), hidden_text);
+                if gained.trim().is_empty() {
+                    continue;
+                }
+                let Ok(current) = self.doc.text(&visible) else {
+                    continue;
+                };
+                let separator =
+                    if current.is_empty() || current.ends_with('\n') || gained.starts_with('\n') {
+                        ""
+                    } else {
+                        "\n"
+                    };
+                let appended = format!("{separator}{gained}");
+                let mut delta = TextDelta::default();
+                delta.retain(current.chars().count());
+                delta.insert(&appended);
+                info!("Peers created {path} at the same time; merged their texts.");
+                if self.apply_delta_to_doc(&delta, &path).is_ok() {
+                    self.merged.push(FileTextDelta {
+                        file_path: path.clone(),
+                        delta,
+                    });
+                    // Also a gain: an object that merged this one needs to know all of it.
+                    let n = edges
+                        .iter()
+                        .filter(|(from, into, _)| *from == id && *into == visible_id)
+                        .count();
+                    self.record_merged_into(&id, &visible_id, n, &appended);
+                    edges.push((id, visible_id.clone(), appended));
+                }
+            }
+        }
+    }
+
+    /// (from, into, text appended) of every recorded merge.
+    fn merged_into_entries(&self) -> Vec<(String, String, String)> {
+        let Ok(file_map) = self.top_level_map_obj("files") else {
+            return vec![];
+        };
+        self.doc
+            .keys(&file_map)
+            .filter_map(|key| {
+                let (from, rest) = key.strip_prefix(MERGED_INTO_PREFIX)?.split_once('/')?;
+                let (into, _n) = rest.split_once('/')?;
+                match self.doc.get(&file_map, key.as_str()).ok()? {
+                    Some((Value::Scalar(scalar), _)) => match scalar.as_ref() {
+                        ScalarValue::Bytes(bytes) => Some((
+                            from.to_owned(),
+                            into.to_owned(),
+                            String::from_utf8_lossy(bytes).into_owned(),
+                        )),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    fn record_merged_into(&mut self, from: &str, into: &str, n: usize, appended: &str) {
+        if let Ok(file_map) = self.top_level_map_obj("files") {
+            let _ = self.doc.put(
+                file_map,
+                format!("{MERGED_INTO_PREFIX}{from}/{into}/{n}"),
+                appended.as_bytes().to_vec(),
+            );
+        }
     }
 
     fn visible_bytes(&self, key: &str) -> Option<Vec<u8>> {
