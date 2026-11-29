@@ -1130,6 +1130,14 @@ pub fn uri_str(cfg: &AppConfig, rel: &RelativePath) -> (r: String)
     requires cfg.base_abs(),
     ensures r@ == uri_of(rel@),
 { unimplemented!() }
+// whether `AbsolutePath::from_parts` accepts the path (a peer chooses the path of a cursor)
+pub uninterp spec fn uri_valid(k: int) -> bool;
+// `AbsolutePath::from_parts(..).ok()` then `to_file_uri()`
+#[verifier::external_body]
+pub fn uri_str_opt(cfg: &AppConfig, rel: &RelativePath) -> (r: Option<String>)
+    requires cfg.base_abs(),
+    ensures r is Some <==> uri_valid(rel@), r is Some ==> r->Some_0@ == uri_of(rel@),
+{ unimplemented!() }
 // sandbox::exists, error mapped
 #[verifier::external_body]
 pub fn sandbox_exists(cfg: &AppConfig, p: &AbsolutePath) -> (r: core::result::Result<bool, ProtoError>) { unimplemented!() }
@@ -1300,11 +1308,14 @@ impl EditorConnection {
                 }
             } else if let ComponentMessage::Cursor { cursor_id, cursor_state } = message {
                 &&& final(self).ot_servers@ == old(self).ot_servers@
-                &&& r@.len() == 1
-                &&& r@[0] is Cursor
-                &&& r@[0]->Cursor_userid@ == cursor_id@
-                &&& r@[0]->Cursor_uri@ == uri_of(cursor_state.file_path@)
-                &&& r@[0]->Cursor_ranges == cursor_state.ranges
+                &&& (r@.len() == 1) == uri_valid(cursor_state.file_path@)
+                &&& r@.len() == 0 || r@.len() == 1
+                &&& r@.len() == 1 ==> {
+                    &&& r@[0] is Cursor
+                    &&& r@[0]->Cursor_userid@ == cursor_id@
+                    &&& r@[0]->Cursor_uri@ == uri_of(cursor_state.file_path@)
+                    &&& r@[0]->Cursor_ranges == cursor_state.ranges
+                }
             } else {
                 &&& final(self).ot_servers@ == old(self).ot_servers@
                 &&& r@.len() == 0
@@ -1332,7 +1343,9 @@ impl EditorConnection {
                 }
             }
             ComponentMessage::Cursor { cursor_id, cursor_state } => {
-                let uri = uri_str(&self.app_config, &cursor_state.file_path);
+                let Some(uri) = uri_str_opt(&self.app_config, &cursor_state.file_path) else {
+                    return Vec::new();
+                };
                 let mut v: Vec<ToEditor> = Vec::new();
                 v.push(ToEditor::Cursor {
                     userid: clone_str(cursor_id),

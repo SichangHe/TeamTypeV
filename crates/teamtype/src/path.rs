@@ -116,6 +116,11 @@ impl RelativePath {
         {
             bail!("The path {path} contains `.` or `..` components");
         }
+        // Document keys are strings: a name that is not UTF-8 would get a lossy key that is
+        // another path than the file, and two such names would share one key.
+        if relative_path.to_str().is_none() {
+            bail!("The path {path} is not valid UTF-8, so TeamTypeV cannot share it");
+        }
 
         Ok(Self(relative_path))
     }
@@ -128,6 +133,9 @@ impl RelativePath {
 
 impl RelativePath {
     fn checked(path: &Path) -> Result<&Path, anyhow::Error> {
+        if path.to_str().is_none() {
+            bail!("'{}' is not valid UTF-8", path.display());
+        }
         // `a/./b`, `a//b` and `a/` are other spellings of `a/b`: one key per file.
         if path.as_os_str().is_empty()
             || path.components().collect::<PathBuf>().as_os_str() != path.as_os_str()
@@ -208,6 +216,17 @@ impl TryFrom<String> for FileUri {
 
 #[cfg(test)]
 mod test {
+    /// File names that are not UTF-8 cannot be shared: their document keys would be lossy.
+    #[test]
+    fn non_utf8_names_are_not_shareable() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+        let base = std::env::temp_dir();
+        assert!(RelativePath::try_from_path(&base, &base.join(name)).is_err());
+        assert!(RelativePath::try_from(PathBuf::from(name)).is_err());
+        assert!(RelativePath::try_from_path(&base, &base.join("café.txt")).is_ok());
+    }
+
     use super::*;
 
     #[test]

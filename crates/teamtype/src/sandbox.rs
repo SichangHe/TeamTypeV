@@ -281,13 +281,12 @@ pub fn enumerate_non_ignored_files(app_config: &AppConfig) -> Vec<PathBuf> {
         .require_git(false)
         // Interestingly, the standard filters don't seem to ignore .git.
         .filter_entry(move |dir_entry| {
-            let name = dir_entry
-                .path()
-                .file_name()
-                .expect("Failed to get file name from path.")
-                .to_str()
-                .expect("Failed to convert OsStr to str");
-            !crate::git_forward::EXCLUDED_NAMES.contains(&name) && !name.ends_with('~')
+            // File names need not be UTF-8: such a file is skipped later, not a reason to crash.
+            let name = dir_entry.file_name();
+            !crate::git_forward::EXCLUDED_NAMES
+                .iter()
+                .any(|excluded| name == *excluded)
+                && !name.as_encoded_bytes().ends_with(b"~")
         })
         .build();
 
@@ -588,6 +587,35 @@ mod tests {
 
         // File not exist.
         assert!(read_file(&project_dir, &project_dir.join("nonexistent")).is_err());
+    }
+
+    /// A file whose name is not UTF-8 (an old archive, a Latin-1 name) must not crash the daemon
+    /// on every scan; it is left out, and its neighbors are listed.
+    #[test]
+    fn non_utf8_file_names_do_not_crash_the_scan() {
+        use std::os::unix::ffi::OsStrExt;
+        let project_dir = tempdir().expect("project").keep();
+        fs::write(project_dir.join("fine.txt"), b"x").expect("file");
+        fs::write(
+            project_dir.join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt")),
+            b"y",
+        )
+        .expect("non-UTF-8 name");
+        fs::create_dir(project_dir.join(std::ffi::OsStr::from_bytes(b"d\xffir"))).expect("dir");
+        fs::write(
+            project_dir
+                .join(std::ffi::OsStr::from_bytes(b"d\xffir"))
+                .join("in.txt"),
+            b"z",
+        )
+        .expect("file in a non-UTF-8 directory");
+        let app_config = AppConfig {
+            base_dir: project_dir.clone(),
+            ..AppConfig::default()
+        };
+        let files = enumerate_non_ignored_files(&app_config);
+        assert!(files.contains(&project_dir.join("fine.txt")));
+        fs::remove_dir_all(project_dir).expect("cleanup");
     }
 
     /// The documented fix for images that a `.gitignore` hides (`teamtypev guide files`): a

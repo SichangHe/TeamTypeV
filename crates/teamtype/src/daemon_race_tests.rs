@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use crate::editor_protocol::JSONRPCId;
 use crate::document::Content;
-use crate::types::EditorTextDelta;
+use crate::types::{EditorTextDelta, EditorTextOp, Position, Range};
 
 /// Applies simultaneous edits (all ranges refer to the original text), like an editor does.
 fn apply_editor_delta(text: &str, delta: &EditorTextDelta) -> String {
@@ -33,6 +33,11 @@ fn apply_editor_delta(text: &str, delta: &EditorTextDelta) -> String {
     }
     out.extend(&chars[at..]);
     out
+}
+
+/// Whether every range of `delta` lies in `text`.
+fn fits_buffer(text: &str, delta: &EditorTextDelta) -> bool {
+    delta.0.iter().all(|op| op.range.as_relative(text).is_ok())
 }
 
 /// The URI an editor plugin sends: every byte but `/` and unreserved characters percent-escaped
@@ -71,6 +76,8 @@ struct Peer {
     editors: [Option<EditorClient>; 2],
     /// Watcher events not yet delivered.
     watcher: VecDeque<WatcherEventType>,
+    /// A forwarded Git command is running: the daemon defers writes and rescans.
+    git: bool,
 }
 
 /// Insert-only editing with one fresh character per edit, so that a lost or duplicated edit is
@@ -102,6 +109,10 @@ struct World {
     tokens: Option<Tokens>,
     /// Daemons keep their documents on disk and may be killed and restarted.
     persist: bool,
+    /// Forwarded Git commands start and end, and saving the document fails for a while.
+    faults: bool,
+    /// Editors also send arbitrary protocol messages. See `hostile_message`.
+    hostile: bool,
     peers: Vec<Peer>,
     states: Vec<Vec<SyncState>>,
     wire: Vec<Vec<VecDeque<AutomergeSyncMessage>>>,
@@ -169,6 +180,7 @@ impl World {
                 actor,
                 editors: [None, None],
                 watcher: VecDeque::new(),
+                git: false,
             });
         }
         let mut w = Self {
@@ -177,6 +189,8 @@ impl World {
             peers: ps,
             tokens: None,
             persist,
+            faults: false,
+            hostile: false,
             rng: StdRng::seed_from_u64(seed),
             path,
             name: name.to_string(),
@@ -443,7 +457,7 @@ impl World {
             .await;
     }
 
-    fn apply_one_inbox(&mut self, p: usize, e: usize) {
+    async fn apply_one_inbox(&mut self, p: usize, e: usize) {
         let Some(ed) = self.peers[p].editors[e].as_mut() else {
             return;
         };
@@ -452,6 +466,14 @@ impl World {
         };
         if revision != ed.rev_editor {
             self.trace.push(format!("editor {p} ignores rev {revision}"));
+            return;
+        }
+        if self.hostile && !fits_buffer(&ed.buffer, &delta) {
+            // Hostile messages made this editor's buffer differ from the daemon's text; a plugin
+            // that cannot apply an edit disconnects, and reconnects later.
+            self.trace.push(format!("editor {p}.{e} cannot apply rev {revision}: disconnects"));
+            self.peers[p].editors[e] = None;
+            self.peers[p].actor.handle_message(DocMessage::CloseEditorConnection(e + 1)).await;
             return;
         }
         ed.buffer = apply_editor_delta(&ed.buffer, &delta);
@@ -602,6 +624,7 @@ impl World {
         }
         self.peers[p].editors = [None, None];
         self.peers[p].watcher.clear();
+        self.peers[p].git = false;
         for q in 0..self.peers.len() {
             self.wire[p][q].clear();
             self.wire[q][p].clear();
@@ -612,11 +635,162 @@ impl World {
         self.verify_cache("restart");
     }
 
+    /// A forwarded Git command starts on daemon `p` (if no other runs) or ends, as its worker
+    /// asks the daemon actor.
+    async fn git(&mut self, p: usize, start: bool) {
+        let (response_tx, response_rx) = oneshot::channel();
+        let message = if start {
+            DocMessage::GitStarted {
+                heads: vec![],
+                defer: true,
+                response_tx,
+            }
+        } else {
+            let (finished_tx, finished_rx) = oneshot::channel();
+            self.peers[p]
+                .actor
+                .handle_message(DocMessage::GitFinished {
+                    response_tx: finished_tx,
+                })
+                .await;
+            let _ = finished_rx.await;
+            self.peers[p].git = false;
+            return;
+        };
+        self.peers[p].actor.handle_message(message).await;
+        if response_rx.await.is_ok_and(|started| started.unwrap_or(false)) {
+            self.peers[p].git = true;
+        }
+    }
+
+    /// A Git command starts or ends on a random daemon, or saving its document starts or stops
+    /// failing. Ending either retries what was deferred, as the daemon's rescan timer does.
+    async fn toggle_fault(&mut self) {
+        let p = self.rng.random_range(0..self.peers.len());
+        if self.rng.random_bool(0.5) {
+            let start = !self.peers[p].git;
+            self.trace.push(format!("git {} {p}", if start { "starts" } else { "ends" }));
+            self.git(p, start).await;
+        } else if self.peers[p].actor.persist_successes_left.take().is_some() {
+            self.trace.push(format!("saving works again {p}"));
+            // The daemon's retry timer.
+            self.peers[p].actor.handle_message(DocMessage::Persist).await;
+            self.peers[p].actor.handle_message(DocMessage::RescanFiles).await;
+        } else {
+            self.trace.push(format!("saving fails {p}"));
+            self.peers[p].actor.persist_successes_left = Some(0);
+        }
+    }
+
+    /// Every Git command ends and saving works, so that the daemons can settle.
+    async fn end_faults(&mut self) {
+        for p in 0..self.peers.len() {
+            self.peers[p].actor.persist_successes_left = None;
+            if self.peers[p].git {
+                self.git(p, false).await;
+            }
+            self.peers[p].actor.handle_message(DocMessage::RescanFiles).await;
+        }
+    }
+
+    /// A message that no plugin should send, to a daemon: bad or hostile URIs, revisions that
+    /// never existed, ranges outside the text, messages in any order, from editors that are not
+    /// connected. The daemon may refuse it; it must neither crash nor let it break its
+    /// invariants.
+    async fn hostile_message(&mut self, p: usize, e: usize) {
+        let dir = self.peers[p].dir.path().display().to_string();
+        let uris = [
+            self.peers[p].editors[e].as_ref().map(|ed| ed.uri.clone()).unwrap_or_default(),
+            plugin_uri(&self.peers[p].actor.absolute_path_for_file_path(&self.path)),
+            format!("file://{dir}/b"),
+            format!("file://{dir}/sub/dir/c"),
+            format!("file://{dir}/.teamtypev/key"),
+            format!("file://{dir}/.teamtypev/doc"),
+            format!("file://{dir}/.git/config"),
+            format!("file://{dir}/../escape-hostile-sim"),
+            format!("file://{dir}/a/../../escape-hostile-sim"),
+            "file:///etc/passwd".into(),
+            "not a uri".into(),
+            "file://".into(),
+            format!("file://{dir}/a%00b"),
+            format!("file://{dir}/%ff%fe"),
+            format!("file://{dir}/"),
+            "http://x/y".into(),
+            String::new(),
+        ];
+        let uri = uris[self.rng.random_range(0..uris.len())].clone();
+        let mut text = || -> String {
+            let n = self.rng.random_range(0..12);
+            repeat_with(|| ["x", "\n", "é", "🥕", "\0", "\r\n", " ", "\u{200d}"][self.rng.random_range(0..8)])
+                .take(n)
+                .collect()
+        };
+        let content = text();
+        let replacement = text();
+        let revision = [0, 1, 2, 3, 7, usize::MAX][self.rng.random_range(0..6)];
+        let n_ranges = self.rng.random_range(0..3);
+        let mut position = || Position {
+            line: self.rng.random_range(0..4),
+            character: self.rng.random_range(0..10),
+        };
+        let ranges: Vec<Range> = repeat_with(|| Range { start: position(), end: position() })
+            .take(n_ranges)
+            .collect();
+        let payload = match self.rng.random_range(0..7) {
+            0 | 1 => EditorProtocolMessageFromEditor::Open {
+                uri,
+                content,
+                saves_file: self.rng.random_bool(0.3),
+                daemon_writes: self.rng.random_bool(0.7),
+            },
+            2 | 3 => EditorProtocolMessageFromEditor::Edit {
+                uri,
+                revision,
+                delta: EditorTextDelta(
+                    ranges
+                        .into_iter()
+                        .map(|range| EditorTextOp { range, replacement: replacement.clone() })
+                        .collect(),
+                ),
+            },
+            4 => EditorProtocolMessageFromEditor::Close { uri },
+            5 => EditorProtocolMessageFromEditor::Save { uri },
+            _ => EditorProtocolMessageFromEditor::Cursor { uri, ranges },
+        };
+        self.trace.push(format!("hostile {p}.{e}: {payload:?}"));
+        let id = self.rng.random_range(0..3);
+        self.peers[p]
+            .actor
+            .handle_message(DocMessage::FromEditor(
+                e + 1,
+                IncomingMessage::Request {
+                    id: JSONRPCId::Usize(id),
+                    payload,
+                },
+            ))
+            .await;
+    }
+
     async fn step(&mut self) {
+        if self.hostile && self.rng.random_range(0..5) == 0 {
+            let (p, e) = (self.rng.random_range(0..self.peers.len()), self.rng.random_range(0..2));
+            self.hostile_message(p, e).await;
+            self.verify_cache("hostile message");
+            self.check_inside();
+            return;
+        }
+        if self.faults && self.rng.random_range(0..20) == 0 {
+            self.toggle_fault().await;
+            return;
+        }
         if self.persist && self.rng.random_range(0..25) == 0 {
             let p = self.rng.random_range(0..self.peers.len());
-            let mid_write = self.rng.random_bool(0.5);
-            self.kill_restart(p, mid_write).await;
+            // A crash while saving fails would lose changes already sent to peers, which is
+            // what a full disk costs; not what this checks.
+            if self.peers[p].actor.persist_successes_left.is_none() {
+                let mid_write = self.rng.random_bool(0.5);
+                self.kill_restart(p, mid_write).await;
+            }
             return;
         }
         let n = self.peers.len();
@@ -628,7 +802,7 @@ impl World {
             4 => self.send_to_daemon(p, e).await,
             5 => {
                 self.pull(p, e).await;
-                self.apply_one_inbox(p, e);
+                self.apply_one_inbox(p, e).await;
             }
             6 | 7 => {
                 let q = self.rng.random_range(0..n);
@@ -656,6 +830,13 @@ impl World {
         }
         self.verify_cache(&format!("step {}", self.trace.last().cloned().unwrap_or_default()));
         self.check_inside();
+        // The persister task saves the document after every change; a crash within its latency
+        // loses the changes a daemon made since (none of them reached a peer).
+        if self.persist {
+            for peer in &mut self.peers {
+                peer.actor.handle_message(DocMessage::Persist).await;
+            }
+        }
     }
 
     /// Between actor messages (`disk_edits` is drained), every file an editor connection has
@@ -703,7 +884,7 @@ impl World {
                         .as_ref()
                         .is_some_and(|c| !c.inbox.is_empty())
                     {
-                        self.apply_one_inbox(p, e);
+                        self.apply_one_inbox(p, e).await;
                         busy = true;
                     }
                     self.check_inside();
@@ -829,6 +1010,7 @@ impl World {
         for (p, peer) in self.peers.iter_mut().enumerate() {
             let text = match peer.actor.current_file_content(&self.path) {
                 Some(Content::String(text)) => text.clone(),
+                None if tokens.inserted.is_empty() => continue,
                 other => return Err(format!("peer {p}: no text, but {other:?}")),
             };
             for token in &tokens.inserted {
@@ -856,8 +1038,20 @@ async fn run_token_seed(
     persist: bool,
     initial_file: bool,
 ) -> Result<(), String> {
+    run_token_seed_with(seed, peers, steps, persist, initial_file, false).await
+}
+
+async fn run_token_seed_with(
+    seed: u64,
+    peers: usize,
+    steps: usize,
+    persist: bool,
+    initial_file: bool,
+    faults: bool,
+) -> Result<(), String> {
     let mut w = World::with(seed, peers, "a", initial_file, persist).await;
     w.disk_writes = true;
+    w.faults = faults;
     w.verbose = true;
     w.tokens = Some(Tokens {
         creations_may_be_overwritten: !initial_file,
@@ -870,6 +1064,7 @@ async fn run_token_seed(
             break;
         }
     }
+    w.end_faults().await;
     w.quiesce().await;
     let fail = |w: &mut World, e: String| {
         let peers: Vec<String> = (0..w.peers.len())
@@ -930,6 +1125,46 @@ async fn no_edit_is_lost_when_peers_create_the_file_concurrently() {
 }
 
 #[tokio::test]
+async fn no_edit_is_lost_with_git_commands_and_failing_saves() {
+    for seed in 0..seed_count(60) {
+        if let Err(e) = run_token_seed_with(24_000 + seed, 3, 120, true, true, true).await {
+            panic!("{e}");
+        }
+    }
+}
+
+/// Editors that send arbitrary messages between ordinary editing: no daemon crashes, writes
+/// outside its directory, or breaks its invariants, and all copies still agree afterwards.
+#[tokio::test]
+async fn hostile_editor_messages_do_not_crash_or_corrupt_the_daemon() {
+    for seed in 0..seed_count(80) {
+        let mut w = World::with(25_000 + seed, 2, "a", true, true).await;
+        w.disk_writes = true;
+        w.hostile = true;
+        for _ in 0..80 {
+            w.step().await;
+        }
+        w.end_faults().await;
+        w.quiesce().await;
+        let outside = w.peers[0].dir.path().parent().unwrap().join("escape-hostile-sim");
+        assert!(!outside.exists(), "seed {seed}: a path outside the directory was written");
+        let fail = |w: &World, e: String| format!("seed {seed}: {e}\ntrace:\n{}", w.trace.join("\n"));
+        if let Some(v) = &w.violation {
+            panic!("{}", fail(&w, v.clone()));
+        }
+        let reference = w.peers[0].actor.current_file_content(&w.path).cloned();
+        for p in 0..w.peers.len() {
+            let cache = w.peers[p].actor.current_file_content(&w.path).cloned();
+            let real = Document::load(&w.peers[p].actor.crdt_doc.save_copy())
+                .current_file_content(&w.path)
+                .cloned();
+            assert!(cache == real, "{}", fail(&w, format!("peer {p}: cache {cache:?} != crdt {real:?}")));
+            assert!(cache == reference, "{}", fail(&w, format!("peer {p}: {cache:?} != peer 0 {reference:?}")));
+        }
+    }
+}
+
+#[tokio::test]
 async fn no_edit_is_lost_when_daemons_are_killed_and_restarted() {
     for seed in 0..seed_count(60) {
         if let Err(e) = run_token_seed(23_000 + seed, 3, 90, true, true).await {
@@ -946,6 +1181,15 @@ async fn no_edit_is_lost_when_daemons_are_killed_and_restarted() {
 async fn crash_regression_seeds() {
     for seed in [23_033, 23_102] {
         if let Err(e) = run_token_seed(seed, 3, 90, true, true).await {
+            panic!("{e}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn fault_regression_seeds() {
+    for seed in [25_218] {
+        if let Err(e) = run_token_seed_with(seed, 3, 120, true, true, true).await {
             panic!("{e}");
         }
     }

@@ -1,6 +1,9 @@
 // Crash-consistency model of one shared file: persisted document, disk file, pending record.
 // Source modeled: daemon.rs persist, mark_pending, unmark_pending, try_write_file,
 // ensure_file_has_bytes, apply_pending_writes, git deferral (git_running), spawn_persister.
+// Every change to the document, a peer's or an editor's, is followed by `Mark` before any write is
+// attempted or deferred (`write_file_now`, `write_file` and `try_write_file` call `mark_pending`);
+// negative/mark_never_records.rs shows what the invariant says if one does not.
 use vstd::prelude::*;
 verus! {
 

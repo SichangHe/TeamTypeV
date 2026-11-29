@@ -93,10 +93,18 @@ impl EditorConnection {
                 cursor_id,
                 cursor_state,
             } => {
-                let uri =
+                // A peer chooses the path in its cursor: ignore one that names no shared file
+                // instead of crashing every other daemon.
+                let Ok(path) =
                     AbsolutePath::from_parts(&self.app_config.base_dir, &cursor_state.file_path)
-                        .expect("Should be able to construct absolute URI")
-                        .to_file_uri();
+                else {
+                    debug!(
+                        "Ignoring a cursor for the invalid path {}",
+                        cursor_state.file_path
+                    );
+                    return vec![];
+                };
+                let uri = path.to_file_uri();
 
                 vec![EditorProtocolMessageToEditor::Cursor {
                     userid: cursor_id.clone(),

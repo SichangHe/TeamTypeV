@@ -61,7 +61,9 @@ const HISTORY_ID: &str = ".teamtype/history";
 /// that saving the document and recording the merge are one atomic step.
 const MERGED_DIR: &str = ".teamtype/merged/";
 /// Document entries holding the disk bytes last merged into the document while a file's write is
-/// pending. Saved with the merge, they are the exact base for merging again after a kill.
+/// pending. Saved with the merge, they are the exact base for merging again after a kill. Each
+/// daemon keeps its own under its `marker_owner`: the entries are part of the shared document, and
+/// another daemon's marker, which describes its own files, would be a wrong base here.
 const BASE_DIR: &str = ".teamtype/base/";
 
 fn is_internal_entry(path: &RelativePath) -> bool {
@@ -71,7 +73,8 @@ fn is_internal_entry(path: &RelativePath) -> bool {
         || name.starts_with(BASE_DIR)
 }
 
-fn base_marker(path: &RelativePath) -> RelativePath {
+/// The entry for `path` that the daemon called `owner` keeps.
+fn base_marker(owner: &str, path: &RelativePath) -> RelativePath {
     let hex = path
         .display()
         .to_string()
@@ -81,7 +84,31 @@ fn base_marker(path: &RelativePath) -> RelativePath {
             let _ = write!(hex, "{byte:02x}");
             hex
         });
-    RelativePath::new(&format!("{BASE_DIR}{hex}"))
+    RelativePath::new(&format!("{BASE_DIR}{owner}/{hex}"))
+}
+
+/// Markers of older versions had no owner, so every daemon shared them.
+fn is_ownerless_base_marker(path: &RelativePath) -> bool {
+    path.display().to_string().starts_with(BASE_DIR) && path.components().count() == 3
+}
+
+/// A name for this directory's daemon that survives restarts, kept in `.teamtypev/marker-id`.
+fn load_marker_owner(base_dir: &Path) -> String {
+    let file = base_dir.join(".teamtypev/marker-id");
+    if let Ok(bytes) = sandbox::read_file(base_dir, &file)
+        && let Ok(id) = String::from_utf8(bytes)
+        && id.len() == 16
+        && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return id;
+    }
+    let id: String = repeat_with(|| format!("{:02x}", rand::rng().random::<u8>()))
+        .take(8)
+        .collect();
+    if let Err(error) = sandbox::write_file(base_dir, &file, id.as_bytes()) {
+        warn!("Could not save the marker id: {error:#}");
+    }
+    id
 }
 
 fn merged_marker(token: &str) -> RelativePath {
@@ -213,6 +240,9 @@ pub struct DocumentActor {
     app_config: AppConfig,
     save_fully: bool,
     persist: bool,
+    /// Names this daemon's entries in `.teamtype/base/`, read from `.teamtypev/marker-id` on first
+    /// use.
+    marker_owner: std::cell::OnceCell<String>,
     /// Files an editor has open. Kept on disk too: after a crash, files an editor saved itself may
     /// be ahead of the saved document on disk.
     files_open_in_editors: HashSet<RelativePath>,
@@ -291,6 +321,7 @@ impl DocumentActor {
             crdt_doc,
             save_fully: true,
             persist,
+            marker_owner: std::cell::OnceCell::new(),
             files_open_in_editors: HashSet::default(),
             disk_content: HashMap::new(),
             disk_edits: Vec::new(),
@@ -306,7 +337,9 @@ impl DocumentActor {
         };
         git_forward::remove_old_hook(&s.app_config.base_dir);
         for path in s.crdt_doc.files() {
-            if git_forward::excluded(&path) && !is_internal_entry(&path) {
+            if (git_forward::excluded(&path) && !is_internal_entry(&path))
+                || is_ownerless_base_marker(&path)
+            {
                 s.crdt_doc.remove_file(&path);
             }
         }
@@ -721,13 +754,22 @@ impl DocumentActor {
     /// the merge, so that after a kill the same bytes are not merged in a second time.
     fn record_merged_base(&mut self, path: &RelativePath, bytes: &[u8]) {
         if self.persist && self.read_pending().contains_key(path) {
-            self.crdt_doc
-                .set_file(document::Content::Bytes(bytes.to_vec()), &base_marker(path));
+            self.crdt_doc.set_file(
+                document::Content::Bytes(bytes.to_vec()),
+                &self.base_marker(path),
+            );
         }
     }
 
+    fn base_marker(&self, path: &RelativePath) -> RelativePath {
+        let owner = self
+            .marker_owner
+            .get_or_init(|| load_marker_owner(&self.app_config.base_dir));
+        base_marker(owner, path)
+    }
+
     fn merged_base(&self, path: &RelativePath) -> Option<Vec<u8>> {
-        match self.current_file_content(&base_marker(path))? {
+        match self.current_file_content(&self.base_marker(path))? {
             document::Content::String(text) => Some(text.as_bytes().to_vec()),
             document::Content::Bytes(bytes) => Some(bytes.clone()),
         }
@@ -820,7 +862,7 @@ impl DocumentActor {
                         self.disk_content.insert(path.clone(), bytes);
                     }
                     self.unmark_pending(&path);
-                    self.crdt_doc.remove_file(&base_marker(&path));
+                    self.crdt_doc.remove_file(&self.base_marker(&path));
                     continue;
                 }
                 PendingRecovery::MergeThenWrite => {
@@ -1374,6 +1416,7 @@ impl DocumentActor {
     /// Merges outside changes before writing shared text.
     fn write_file(&mut self, file_path: &RelativePath) {
         if self.git_running {
+            self.mark_pending([file_path.clone()]);
             self.deferred_writes.insert(file_path.clone());
             return;
         }
@@ -1384,6 +1427,7 @@ impl DocumentActor {
 
     fn try_write_file(&mut self, file_path: &RelativePath) -> Result<()> {
         if self.git_running {
+            self.mark_pending([file_path.clone()]);
             self.deferred_writes.insert(file_path.clone());
             anyhow::bail!("Git is running; retry saving when the command finishes");
         }
@@ -1399,6 +1443,10 @@ impl DocumentActor {
     }
 
     fn write_file_now(&mut self, file_path: &RelativePath) -> Result<()> {
+        // The document is saved before the file is replaced, and a crash in between leaves the
+        // document ahead of the file: the record lets the restart finish the write instead of
+        // reading the old file as an outside edit that undoes the change.
+        self.mark_pending([file_path.clone()]);
         if self.disk_content.contains_key(file_path) {
             self.file_created_or_changed(file_path);
         }
@@ -1423,7 +1471,7 @@ impl DocumentActor {
         }
         timer.done(&[]);
         let timer = perf::timer("file.write.marker");
-        self.crdt_doc.remove_file(&base_marker(file_path));
+        self.crdt_doc.remove_file(&self.base_marker(file_path));
         timer.done(&[]);
         Ok(())
     }
@@ -1813,7 +1861,7 @@ impl DocumentActor {
             self.deferred_removals.insert(file_path.clone());
         } else {
             self.unmark_pending(file_path);
-            self.crdt_doc.remove_file(&base_marker(file_path));
+            self.crdt_doc.remove_file(&self.base_marker(file_path));
         }
     }
 
@@ -2022,9 +2070,10 @@ impl DocumentActor {
         loop {
             // Writes that failed or were deferred are retried on every rescan; with no further
             // file events, nothing would trigger one, so also retry on a timer.
-            let retry_pending = (!self.deferred_writes.is_empty()
+            let retry_pending = ((!self.deferred_writes.is_empty()
                 || !self.deferred_removals.is_empty())
-                && !self.git_running;
+                && !self.git_running)
+                || (self.persist && self.save_fully);
             tokio::select! {
                 message = self.doc_message_rx.recv() => {
                     let Some(message) = message else { break };
@@ -2035,6 +2084,11 @@ impl DocumentActor {
                     timer.done(&[("queued", queued)]);
                 }
                 () = sleep(WRITE_RETRY_INTERVAL), if retry_pending => {
+                    // A save that failed (a full disk, say) is retried without waiting for the
+                    // next change; until it works, changes since the last save are only in memory.
+                    if self.persist && self.save_fully {
+                        self.handle_message(DocMessage::Persist).await;
+                    }
                     self.handle_message(DocMessage::RescanFiles).await;
                 }
             }
@@ -2804,6 +2858,59 @@ mod tests {
                     .exists()
             );
             assert!(!Path::new("/tmp/tt-escape-abs").exists());
+        }
+
+        /// A peer chooses the path of its cursor. Cursors at paths that name no shared file
+        /// (`..`, absolute, empty) reached `expect` in the editor connection and crashed every
+        /// daemon with an editor open.
+        #[tokio::test]
+        async fn a_peers_cursor_at_an_invalid_path_does_not_crash_the_daemon() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let (_uri, mut reader) =
+                open_test_editor(&mut actor, &RelativePath::new("file1")).await;
+            for (n, path) in ["../x", "/etc/passwd", "", "a/./b", "a//b"]
+                .into_iter()
+                .enumerate()
+            {
+                actor
+                    .handle_message(DocMessage::ReceiveEphemeral(EphemeralMessage {
+                        cursor_id: "peer".into(),
+                        sequence_number: n,
+                        cursor_state: CursorState {
+                            name: None,
+                            file_path: RelativePath::new(path),
+                            ranges: vec![],
+                        },
+                    }))
+                    .await;
+            }
+            // A valid cursor still reaches the editor.
+            actor
+                .handle_message(DocMessage::ReceiveEphemeral(EphemeralMessage {
+                    cursor_id: "peer".into(),
+                    sequence_number: 99,
+                    cursor_state: CursorState {
+                        name: None,
+                        file_path: RelativePath::new("file1"),
+                        ranges: vec![],
+                    },
+                }))
+                .await;
+            let mut received = String::new();
+            let mut buffer = [0u8; 4096];
+            while let Ok(Ok(n)) = tokio::time::timeout(
+                Duration::from_millis(100),
+                tokio::io::AsyncReadExt::read(&mut reader, &mut buffer),
+            )
+            .await
+            {
+                if n == 0 {
+                    break;
+                }
+                received += &String::from_utf8_lossy(&buffer[..n]);
+            }
+            assert_eq!(received.matches("\"cursor\"").count(), 1, "{received}");
         }
 
         /// Writing many files clears their pending records with one rewrite of the list: one
