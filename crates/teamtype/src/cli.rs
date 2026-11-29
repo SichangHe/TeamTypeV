@@ -121,6 +121,12 @@ pub enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<std::ffi::OsString>,
     },
+    /// List, show, compare and restore earlier versions of a file, from the history TeamTypeV
+    /// keeps of everything everyone typed. See `teamtypev guide history`.
+    History {
+        #[command(subcommand)]
+        action: HistoryAction,
+    },
     /// Replace one exact piece of text in a file through the running daemon. For command line
     /// tools such as coding agents.
     ///
@@ -185,5 +191,44 @@ pub enum Commands {
         /// Whose snapshots to compare with.
         #[arg(long, env = "TEAMTYPEV_AGENT", default_value = "agent")]
         agent: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HistoryAction {
+    /// List the versions of a file: number, change id, time, who, and how much changed.
+    List {
+        /// File path relative to the shared directory.
+        file: PathBuf,
+        /// Show only the newest this many versions.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Print a file as it was at a version.
+    Show {
+        file: PathBuf,
+        /// A version number from `history list`, or at least 6 digits of its change id.
+        #[arg(long)]
+        at: String,
+    },
+    /// Show what changed between two versions as a unified diff; by default between the version
+    /// before the newest and the newest.
+    Diff {
+        file: PathBuf,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Make the file hold the text it had at a version. Without `--yes` only shows what would
+    /// change. The restore is a new edit that everyone receives, so nothing in the history is
+    /// lost, and what others changed meanwhile outside the restored part stays. Needs the daemon.
+    Restore {
+        file: PathBuf,
+        #[arg(long)]
+        at: String,
+        /// Do it, instead of only showing the difference.
+        #[arg(long)]
+        yes: bool,
     },
 }

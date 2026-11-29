@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use crate::editor_protocol::JSONRPCId;
 use crate::document::Content;
 use crate::types::{EditorTextDelta, EditorTextOp, Position, Range};
+use crate::trash;
 
 /// Applies simultaneous edits (all ranges refer to the original text), like an editor does.
 fn apply_editor_delta(text: &str, delta: &EditorTextDelta) -> String {
@@ -1689,4 +1690,58 @@ async fn rewriting_a_file_on_disk_repeats_no_character_of_the_old_text() {
     if let Err(e) = run_token_seed(23_371, 3, 60, false, false).await {
         panic!("{e}");
     }
+}
+
+/// A tool empties the shared file on one peer's disk, again and again. Everything typed before
+/// stays readable in the history of every peer; the wiping peer's trash holds the text that was
+/// lost, and never grows past its bounds.
+#[tokio::test]
+async fn emptied_files_stay_in_the_history_and_the_trash_stays_bounded() {
+    let mut kept_in_trash = 0;
+    for seed in 0..seed_count(40) {
+        let mut w = World::with(26_000 + seed, 3, "a", true, true).await;
+        w.disk_writes = true;
+        w.tokens = Some(Tokens::default());
+        let mut typed_before: Vec<char> = vec![];
+        for round in 0..(trash::MAX_ENTRIES as u32 + 6) {
+            for _ in 0..30 {
+                w.step().await;
+            }
+            w.quiesce().await;
+            let victim = w.rng.random_range(0..w.peers.len());
+            let Some(Content::String(before)) = w.peers[victim].actor.current_file_content(&w.path)
+            else {
+                continue;
+            };
+            let before = before.clone();
+            typed_before.extend(before.chars());
+            let file = w.peers[victim].dir.path().join(&w.name);
+            std::fs::write(&file, "").unwrap();
+            w.peers[victim].watcher.push_back(WatcherEventType::Changed);
+            w.quiesce().await;
+            let trash_dir = w.peers[victim].dir.path().join(".teamtypev/trash");
+            let entries: Vec<_> = std::fs::read_dir(&trash_dir)
+                .map(|d| d.filter_map(Result::ok).collect())
+                .unwrap_or_default();
+            assert!(entries.len() <= trash::MAX_ENTRIES, "seed {seed}: {} entries", entries.len());
+            if before.chars().count() >= trash::MIN_DELETED_CHARS && round < trash::MAX_ENTRIES as u32 {
+                let held = entries
+                    .iter()
+                    .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                    .any(|text| text == before);
+                assert!(held, "seed {seed} round {round}: the trash lacks the emptied text {before:?}");
+                kept_in_trash += 1;
+            }
+        }
+        for p in 0..w.peers.len() {
+            let path = w.path.clone();
+            let versions = w.peers[p].actor.crdt_doc.file_versions(&path);
+            let all: String = versions.iter().filter_map(|v| v.text.clone()).collect();
+            for token in &typed_before {
+                assert!(all.contains(*token), "seed {seed}: peer {p}'s history lacks {token:?}");
+            }
+            assert!(versions.iter().filter(|v| v.existed).all(|v| v.time.is_some()));
+        }
+    }
+    assert!(kept_in_trash > 20, "the world should empty big files; only {kept_in_trash}");
 }

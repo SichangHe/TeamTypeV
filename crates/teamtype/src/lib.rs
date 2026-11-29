@@ -13,7 +13,9 @@ pub mod editor;
 pub mod editor_connection;
 pub mod editor_protocol;
 pub mod git_forward;
+pub mod git_identity;
 pub mod guide;
+pub mod history;
 pub mod jsonrpc_forwarder;
 pub mod logging;
 pub mod ot;
@@ -25,6 +27,7 @@ pub mod perf;
 pub mod sandbox;
 #[cfg(test)]
 mod sync_liveness_tests;
+pub mod trash;
 pub mod types;
 pub mod watcher;
 pub mod wormhole;

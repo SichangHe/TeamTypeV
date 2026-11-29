@@ -814,3 +814,97 @@ fn guide_is_pointed_to_from_the_help_and_explains_hidden_images() {
         "reading help must not change the directory"
     );
 }
+
+/// An emptied file comes back with `history restore`, and every version says who made it and when.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_lists_shows_and_restores_an_emptied_file() {
+    let dir = tempfile::tempdir().expect("temporary project");
+    std::fs::create_dir(dir.path().join(".teamtypev")).expect("metadata directory");
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, "first line\nsecond line\n").expect("initial file");
+    let config = teamtypev::config::AppConfig {
+        base_dir: dir.path().into(),
+        username: Some("alice".into()),
+        ..teamtypev::config::AppConfig::default()
+    };
+    let document = teamtypev::daemon::DocumentActorHandle::new(&config, true, true, true);
+    spawn_editor_listener(&dir.path().join(".teamtypev/socket"), document);
+    successful(agent(
+        dir.path(),
+        &[
+            "agent-edit",
+            "--file",
+            "note.txt",
+            "--old",
+            "second",
+            "--new",
+            "2nd",
+        ],
+    ));
+    successful(agent(
+        dir.path(),
+        &[
+            "agent-edit",
+            "--file",
+            "note.txt",
+            "--old",
+            "first line\n2nd line\n",
+            "--new",
+            "",
+        ],
+    ));
+    assert_eq!(std::fs::read_to_string(&file).expect("emptied"), "");
+    let list = successful(agent(dir.path(), &["history", "list", "note.txt"]));
+    assert!(list.contains("alice"), "{list}");
+    assert!(!list.contains("no time"), "{list}");
+    let lines: Vec<_> = list.lines().collect();
+    assert!(lines.len() >= 2, "{list}");
+    let last = lines.len();
+    assert_eq!(
+        successful(agent(
+            dir.path(),
+            &[
+                "history",
+                "show",
+                "note.txt",
+                "--at",
+                &(last - 1).to_string()
+            ]
+        )),
+        "first line\n2nd line\n"
+    );
+    let diff = successful(agent(dir.path(), &["history", "diff", "note.txt"]));
+    assert!(diff.contains("-first line\n-2nd line\n"), "{diff}");
+    let dry = successful(agent(
+        dir.path(),
+        &[
+            "history",
+            "restore",
+            "note.txt",
+            "--at",
+            &(last - 1).to_string(),
+        ],
+    ));
+    assert!(dry.contains("Not restored"), "{dry}");
+    assert_eq!(std::fs::read_to_string(&file).expect("still empty"), "");
+    successful(agent(
+        dir.path(),
+        &[
+            "history",
+            "restore",
+            "note.txt",
+            "--at",
+            &(last - 1).to_string(),
+            "--yes",
+        ],
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("restored"),
+        "first line\n2nd line\n"
+    );
+    let after = successful(agent(dir.path(), &["history", "list", "note.txt"]));
+    assert!(
+        after.lines().count() > last,
+        "restoring adds a version: {after}"
+    );
+}

@@ -134,6 +134,9 @@ async fn main() -> Result<()> {
             }
             return Ok(());
         }
+        Commands::History { action } => {
+            return history_command(&directory, action).await;
+        }
         Commands::AgentRead { file, agent } => {
             return agent_edit::read(&directory, &agent, &file);
         }
@@ -347,6 +350,7 @@ fn get_temporary_directory(cli: &Cli) -> Result<Option<TempDir>> {
         | Commands::Tunnel { .. }
         | Commands::AgentEdit { .. }
         | Commands::AgentRead { .. }
+        | Commands::History { .. }
         | Commands::AgentDiff { .. }
         | Commands::Guide { .. }
         | Commands::Perf => Ok(None),
@@ -605,4 +609,60 @@ mod tests {
         check_overwrite(dir.path(), "yes\n", "ok", true)?;
         Ok(())
     }
+}
+
+async fn history_command(directory: &Path, action: cli::HistoryAction) -> Result<()> {
+    use cli::HistoryAction::{Diff, List, Restore, Show};
+    use teamtypev::history;
+    let mut document = history::load(directory)?;
+    match action {
+        List { file, limit } => {
+            let versions = history::versions(&mut document, &file)?;
+            print!("{}", history::list(&versions, limit));
+        }
+        Show { file, at } => {
+            let versions = history::versions(&mut document, &file)?;
+            let version = history::pick(&versions, &at)?;
+            let Some(text) = &version.text else {
+                bail!("{} did not exist as text at that version", file.display());
+            };
+            print!("{text}");
+        }
+        Diff { file, from, to } => {
+            let versions = history::versions(&mut document, &file)?;
+            let to = match &to {
+                Some(at) => history::pick(&versions, at)?,
+                None => versions.last().context("no versions")?,
+            };
+            let from = match &from {
+                Some(at) => history::pick(&versions, at)?,
+                None => {
+                    let index = versions.iter().position(|v| v.hash == to.hash).unwrap_or(0);
+                    &versions[index.saturating_sub(1)]
+                }
+            };
+            print!("{}", history::diff(&file, from, to));
+        }
+        Restore { file, at, yes } => {
+            let versions = history::versions(&mut document, &file)?;
+            let version = history::pick(&versions, &at)?;
+            let Some(text) = &version.text else {
+                bail!("{} did not exist as text at that version", file.display());
+            };
+            let now = std::fs::read_to_string(directory.join(&file)).unwrap_or_default();
+            let change = history::diff_texts(&file, &now, text);
+            if change.is_empty() {
+                println!("{} already holds that text.", file.display());
+                return Ok(());
+            }
+            print!("{change}");
+            if !yes {
+                println!("Not restored. Run again with --yes to restore it.");
+                return Ok(());
+            }
+            agent_edit::restore(directory, &file, text).await?;
+            println!("Restored {}.", file.display());
+        }
+    }
+    Ok(())
 }

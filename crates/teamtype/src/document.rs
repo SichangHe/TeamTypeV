@@ -85,6 +85,26 @@ pub struct Document {
     doc: AutoCommit,
     /// Files made or changed by `save_displaced_text`, not yet reported to the daemon.
     conflict_copies: Vec<RelativePath>,
+    /// Who the changes made here are recorded as (change message); the time is recorded too.
+    label: Option<String>,
+}
+
+/// One state of a file in the document's history: what a change (with everything before it)
+/// made the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileVersion {
+    pub hash: ChangeHash,
+    /// Hexadecimal actor id of the change.
+    pub actor: String,
+    /// Seconds since the epoch; `None` for changes made before times were recorded.
+    pub time: Option<i64>,
+    /// The name recorded with the change, if any.
+    pub who: Option<String>,
+    /// The state the whole document had right after this change; `file_content_at` takes it.
+    pub heads: Vec<ChangeHash>,
+    /// The file's text after the change; `None` when the file did not exist or is binary.
+    pub text: Option<String>,
+    pub existed: bool,
 }
 
 impl Default for Document {
@@ -111,6 +131,7 @@ impl Document {
             files: HashMap::default(),
             doc,
             conflict_copies: vec![],
+            label: None,
         };
         result.update_files();
         Ok(result)
@@ -123,13 +144,71 @@ impl Document {
             files: HashMap::default(),
             doc,
             conflict_copies: vec![],
+            label: None,
         };
         result.update_files();
         result
     }
 
+    /// Records who makes the changes from now on.
+    pub fn set_label(&mut self, label: &str) {
+        self.label = Some(label.to_owned());
+    }
+
+    /// Closes the changes made so far into one change that carries the label and the time.
+    /// (An empty set of changes makes no change.) Runs before anything reads the document's
+    /// changes: saving, syncing, and asking for heads.
+    fn seal(&mut self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+        let mut options = automerge::transaction::CommitOptions::default().with_time(now);
+        if let Some(label) = &self.label {
+            options = options.with_message(label.clone());
+        }
+        self.doc.commit_with(options);
+    }
+
+    /// Every change in the order they were made here or arrived, with the state of `file_path`
+    /// after each one that changed it (or the file's existence).
+    pub fn file_versions(&mut self, file_path: &RelativePath) -> Vec<FileVersion> {
+        self.seal();
+        let metas: Vec<_> = self
+            .doc
+            .get_changes_meta(&[])
+            .into_iter()
+            .map(automerge::ChangeMetadata::into_owned)
+            .collect();
+        let mut heads: Vec<ChangeHash> = vec![];
+        let mut versions: Vec<FileVersion> = vec![];
+        for meta in metas {
+            heads.retain(|head| !meta.deps.contains(head));
+            heads.push(meta.hash);
+            let text = self.file_content_at(file_path, &heads).ok();
+            let existed = text.is_some() || self.get_bytes_at(file_path, &heads).is_ok();
+            let unchanged = versions
+                .last()
+                .is_some_and(|last| last.text == text && last.existed == existed);
+            if unchanged {
+                // Later changes to other files, or ones that left this file as it was: fold in.
+                continue;
+            }
+            versions.push(FileVersion {
+                hash: meta.hash,
+                actor: meta.actor.to_hex_string(),
+                time: (meta.timestamp > 0).then_some(meta.timestamp),
+                who: meta.message.map(|m| m.into_owned()),
+                heads: heads.clone(),
+                text,
+                existed,
+            });
+        }
+        versions
+    }
+
     #[must_use]
     pub fn save(&mut self) -> Vec<u8> {
+        self.seal();
         self.doc.save()
     }
 
@@ -139,11 +218,13 @@ impl Document {
     #[cfg(test)]
     #[must_use]
     pub fn save_copy(&mut self) -> Vec<u8> {
+        self.seal();
         self.doc.fork().save()
     }
 
     #[must_use]
     pub fn save_incremental(&mut self) -> Vec<u8> {
+        self.seal();
         self.doc.save_incremental()
     }
 
@@ -178,6 +259,7 @@ impl Document {
         message: AutomergeSyncMessage,
         peer_state: &mut AutomergeSyncState,
     ) -> Result<Vec<Patch>> {
+        self.seal();
         let timer = perf::timer("doc.sync.text_objects");
         let before = self.visible_text_objects();
         timer.done(&[("files", self.files.len() as u64)]);
@@ -509,6 +591,7 @@ impl Document {
         &mut self,
         peer_state: &mut AutomergeSyncState,
     ) -> Option<AutomergeSyncMessage> {
+        self.seal();
         self.doc.sync().generate_sync_message(peer_state)
     }
 
@@ -789,6 +872,7 @@ impl Document {
     }
 
     pub fn get_heads(&mut self) -> Vec<ChangeHash> {
+        self.seal();
         self.doc.get_heads()
     }
 }
@@ -1429,6 +1513,92 @@ mod tests {
                         "seed {seed} variant {i} file {f}"
                     );
                 }
+            }
+        }
+    }
+
+    /// Everything anyone ever typed stays readable in the history, even after a peer empties the
+    /// file, and every version says who made it and when. Three peers append unique tokens, wipe
+    /// the file, and sync at random.
+    #[test]
+    fn history_keeps_every_typed_token_after_wipes() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+        let file = RelativePath::new("a");
+        let names = ["ann", "bo", "cy"];
+        for seed in 0..200u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut docs: Vec<Document> =
+                std::iter::repeat_with(Document::default).take(3).collect();
+            for (doc, name) in docs.iter_mut().zip(names) {
+                doc.set_label(name);
+            }
+            docs[0].set_file(Content::String(String::new()), &file);
+            for other in 1..3 {
+                let (left, right) = docs.split_at_mut(other);
+                let _ = sync(&mut left[0], &mut right[0]);
+            }
+            let mut typed = vec![];
+            for step in 0..40u32 {
+                let who = rng.random_range(0..3);
+                match rng.random_range(0..6) {
+                    0 => {
+                        let _ = docs[who].update_text("", &file);
+                    }
+                    1 => {
+                        let other = (who + 1 + rng.random_range(0..2)) % 3;
+                        let (low, high) = (who.min(other), who.max(other));
+                        let (left, right) = docs.split_at_mut(high);
+                        let _ = sync(&mut left[low], &mut right[0]);
+                    }
+                    _ => {
+                        let token = char::from_u32(0x4E00 + step * 3 + who as u32).unwrap();
+                        let mut text = match docs[who].current_file_content(&file) {
+                            Some(Content::String(t)) => t.clone(),
+                            _ => String::new(),
+                        };
+                        text.push(token);
+                        let _ = docs[who].update_text(&text, &file);
+                        typed.push(token);
+                    }
+                }
+                // The daemon saves after every edit before acknowledging it, which closes the change.
+                let _ = docs[who].get_heads();
+            }
+            for _ in 0..2 {
+                for (a, b) in [(0, 1), (1, 2), (0, 2)] {
+                    let (left, right) = docs.split_at_mut(b);
+                    let _ = sync(&mut left[a], &mut right[0]);
+                }
+            }
+            for doc in &mut docs {
+                let versions = doc.file_versions(&file);
+                let all: String = versions.iter().filter_map(|v| v.text.clone()).collect();
+                for token in &typed {
+                    assert!(
+                        all.contains(*token),
+                        "seed {seed}: {token:?} is in no version"
+                    );
+                }
+                for pair in versions.windows(2) {
+                    assert!(pair[0].text != pair[1].text || pair[0].existed != pair[1].existed);
+                }
+                for version in versions.iter().filter(|v| v.existed) {
+                    assert!(version.time.is_some(), "seed {seed}: a version has no time");
+                    assert!(
+                        version.who.as_deref().is_some_and(|w| names.contains(&w)),
+                        "seed {seed}: unknown author {:?}",
+                        version.who
+                    );
+                }
+                let last = versions.last().expect("versions");
+                assert_eq!(
+                    last.text.as_deref(),
+                    match doc.current_file_content(&file) {
+                        Some(Content::String(t)) => Some(t.as_str()),
+                        _ => None,
+                    },
+                    "seed {seed}: the last version is the current text"
+                );
             }
         }
     }

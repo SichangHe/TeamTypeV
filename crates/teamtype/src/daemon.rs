@@ -43,6 +43,7 @@ use crate::path::{AbsolutePath, FileUri, RelativePath};
 use crate::peer;
 use crate::perf;
 use crate::sandbox;
+use crate::trash;
 use crate::types::{
     ComponentMessage, CursorId, CursorState, EphemeralMessage, FileTextDelta, PatchEffect,
     TextDelta,
@@ -273,6 +274,8 @@ pub struct DocumentActor {
     unmark_batch: Option<Vec<RelativePath>>,
     /// Displaced files whose bytes are merged into the document but not yet saved with it.
     displaced_unsaved: Vec<PathBuf>,
+    /// Entries put in the trash so far; makes their names unique.
+    trash_count: u64,
     /// Test fault injection: pretend the process is killed right after a save, before the
     /// displaced files it covers are cleaned up.
     #[cfg(test)]
@@ -328,6 +331,9 @@ impl DocumentActor {
         };
         debug!("Loading CRDT document completed.");
         let mut crdt_doc = crdt_doc;
+        if let Some(username) = &app_config.username {
+            crdt_doc.set_label(username);
+        }
         if persist {
             // The same actor across restarts: the daemon knows which text objects it made, and
             // never makes two different changes under one actor and sequence number (it saves a
@@ -357,6 +363,7 @@ impl DocumentActor {
             deferred_removals: HashSet::new(),
             unmark_batch: None,
             displaced_unsaved: Vec::new(),
+            trash_count: 0,
             #[cfg(test)]
             kill_before_displaced_cleanup: None,
             #[cfg(test)]
@@ -1380,6 +1387,9 @@ impl DocumentActor {
             self.record_merged_base(relative_file_path, new_content.as_bytes());
             self.disk_content
                 .insert(relative_file_path.clone(), new_content.into_bytes());
+            self.keep_text_before_loss(relative_file_path, |text| {
+                trash::mostly_replaced(text, &desired)
+            });
             if let Some(delta) = self.crdt_doc.update_text(&desired, relative_file_path) {
                 self.disk_edits.push(ComponentMessage::Edit {
                     file_path: relative_file_path.clone(),
@@ -1987,8 +1997,31 @@ impl DocumentActor {
         self.crdt_doc.file_content_at(file_path, heads)
     }
 
+    /// Keeps the file's text in `.teamtypev/trash` when `lost` says the change about to be made
+    /// throws most of it away. Costs nothing for small deletions: `lost` is only asked then.
+    fn keep_text_before_loss(&mut self, file_path: &RelativePath, lost: impl FnOnce(&str) -> bool) {
+        let Some(document::Content::String(text)) = self.crdt_doc.current_file_content(file_path)
+        else {
+            return;
+        };
+        if text.len() < trash::MIN_DELETED_CHARS || !lost(text) {
+            return;
+        }
+        let text = text.clone();
+        self.trash_count += 1;
+        trash::keep(
+            &self.app_config.base_dir,
+            file_path,
+            &text,
+            self.trash_count,
+        );
+    }
+
     fn remove_file(&mut self, file_path: &RelativePath) {
         if self.owns(file_path) {
+            self.keep_text_before_loss(file_path, |text| {
+                trash::is_mass_deletion(text.chars().count(), text.chars().count())
+            });
             self.crdt_doc.remove_file(file_path);
             self.disk_content.remove(file_path);
         } else {
@@ -2040,6 +2073,20 @@ impl DocumentActor {
             }
             ComponentMessage::Close { .. } => self.release_files(),
             ComponentMessage::Edit { file_path, delta } => {
+                let deleted = delta
+                    .0
+                    .iter()
+                    .map(|op| {
+                        if let crate::types::TextOp::Delete(n) = op {
+                            *n
+                        } else {
+                            0
+                        }
+                    })
+                    .sum();
+                self.keep_text_before_loss(file_path, |text| {
+                    trash::is_mass_deletion(text.chars().count(), deleted)
+                });
                 self.crdt_doc.apply_delta_to_doc(delta, file_path).expect("Failed to apply delta to document while handling edit ComponentMessage. Probably the delta doesn't fit the document content.");
                 let _ = self.doc_changed_ping_tx.send(());
                 self.write_file(file_path);

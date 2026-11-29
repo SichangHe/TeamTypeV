@@ -57,6 +57,11 @@ fn single_op(expected: &str, replacement: &str) -> Result<Option<EditorTextOp>> 
     Ok(Some(op))
 }
 
+/// `replace_once`, or `new` itself when there is no `old`.
+fn replace_in(current: &str, old: Option<&str>, new: &str) -> Result<String> {
+    old.map_or_else(|| Ok(new.to_owned()), |old| replace_once(current, old, new))
+}
+
 /// `current` with its only occurrence of `old` replaced by `new`.
 fn replace_once(current: &str, old: &str, new: &str) -> Result<String> {
     if old.is_empty() {
@@ -89,6 +94,22 @@ fn replace_once(current: &str, old: &str, new: &str) -> Result<String> {
 /// by others that arrive after the barrier are merged by the daemon like concurrent edits between
 /// editors.
 pub async fn run(directory: &Path, file: &Path, old: &str, new: &str) -> Result<String> {
+    run_replacing(directory, file, Some(old), new).await
+}
+
+/// Makes `file` hold exactly `text`, as one edit that keeps what others changed outside the part
+/// that differs. For restoring an earlier version. Fails like `run` without a running daemon.
+pub async fn restore(directory: &Path, file: &Path, text: &str) -> Result<String> {
+    run_replacing(directory, file, None, text).await
+}
+
+/// `old` is the only text replaced, or the whole text when `None`.
+async fn run_replacing(
+    directory: &Path,
+    file: &Path,
+    old: Option<&str>,
+    new: &str,
+) -> Result<String> {
     let path = directory.join(file);
     // The daemon would create a missing file with `expected` as its content.
     if !path.is_file() {
@@ -96,7 +117,7 @@ pub async fn run(directory: &Path, file: &Path, old: &str, new: &str) -> Result<
     }
     let expected = String::from_utf8(teamtypev::sandbox::read_file(directory, &path)?)
         .with_context(|| format!("Could not read {}", path.display()))?;
-    let replacement = replace_once(&expected, old, new)?;
+    let replacement = replace_in(&expected, old, new)?;
     if single_op(&expected, &replacement)?.is_none() {
         return Ok(replacement);
     }
@@ -107,7 +128,13 @@ pub async fn run(directory: &Path, file: &Path, old: &str, new: &str) -> Result<
     Ok(replacement)
 }
 
-async fn exchange(directory: &Path, uri: String, disk: String, old: &str, new: &str) -> Result<()> {
+async fn exchange(
+    directory: &Path,
+    uri: String,
+    disk: String,
+    old: Option<&str>,
+    new: &str,
+) -> Result<()> {
     let (mut from_daemon, mut to_daemon) = UnixJSONRPCForwarder {}
         .connect_stream(directory)
         .await
@@ -173,7 +200,7 @@ async fn exchange(directory: &Path, uri: String, disk: String, old: &str, new: &
         }
         if message["id"] == BARRIER_ID && !edit_sent {
             edit_sent = true;
-            let replacement = replace_once(&daemon_text, old, new).map_err(|error| {
+            let replacement = replace_in(&daemon_text, old, new).map_err(|error| {
                 anyhow::anyhow!(
                     "{error:#}; the text on disk had it, but the daemon's text of the file differs from the disk's, {}. {DAEMON_BEHIND}",
                     first_difference(&disk, &daemon_text),
