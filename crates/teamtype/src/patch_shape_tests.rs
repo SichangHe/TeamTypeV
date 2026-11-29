@@ -129,7 +129,10 @@ fn emitted_patches_replay_to_the_new_state() {
                     let before = snapshot(&docs[q], &names);
                     let patches = docs[q].receive_sync_message_log_patches(m, &mut states[q][p]);
                     let after = snapshot(&Document::load(&docs[q].save()), &names);
-                    let replayed = replay(before, &patches);
+                    let mut replayed = replay(before, &patches);
+                    // Files that peers made for text their files displaced (`<name>.conflict-...`)
+                    // are files too; this test follows `names`.
+                    replayed.retain(|name, _| names.contains(&name.as_str()));
                     assert_eq!(replayed, after, "seed {seed}: patches {patches:#?}");
                     messages += 1;
                     let mut puts: HashMap<&str, usize> = HashMap::new();

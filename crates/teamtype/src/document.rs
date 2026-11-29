@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Write;
 
 use anyhow::bail;
 use anyhow::{Context, Result};
@@ -23,6 +24,45 @@ use crate::{
     perf,
     types::{EditorTextDelta, PatchEffect, TextDelta},
 };
+
+/// Document entries (under `files`, but not files) that say which text objects were copied to
+/// which file, and how much: see `Document::save_displaced_text`.
+pub const DISPLACED_PREFIX: &str = ".teamtype/displaced/";
+
+/// The characters of `new` that are not part of a longest common subsequence with `old`, in
+/// order: what was typed into `old` since, wherever it went.
+fn inserted_since(old: &str, new: &str) -> String {
+    let (old, new): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
+    // Too long for the table: take everything (a copy repeats text rather than losing it).
+    if old.len().saturating_mul(new.len()) > 16_000_000 {
+        return new.into_iter().collect();
+    }
+    let width = new.len() + 1;
+    let mut table = vec![0u32; (old.len() + 1) * width];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            table[i * width + j] = if old[i] == new[j] {
+                table[(i + 1) * width + j + 1] + 1
+            } else {
+                table[(i + 1) * width + j].max(table[i * width + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut inserted = String::new();
+    while j < new.len() {
+        if i < old.len() && old[i] == new[j] {
+            i += 1;
+            j += 1;
+        } else if i < old.len() && table[(i + 1) * width + j] >= table[i * width + j + 1] {
+            i += 1;
+        } else {
+            inserted.push(new[j]);
+            j += 1;
+        }
+    }
+    inserted
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Content {
@@ -43,6 +83,8 @@ pub enum Content {
 pub struct Document {
     files: HashMap<RelativePath, Content>,
     doc: AutoCommit,
+    /// Files made or changed by `save_displaced_text`, not yet reported to the daemon.
+    conflict_copies: Vec<RelativePath>,
 }
 
 impl Default for Document {
@@ -68,6 +110,7 @@ impl Document {
         let mut result = Self {
             files: HashMap::default(),
             doc,
+            conflict_copies: vec![],
         };
         result.update_files();
         Ok(result)
@@ -79,6 +122,7 @@ impl Document {
         let mut result = Self {
             files: HashMap::default(),
             doc,
+            conflict_copies: vec![],
         };
         result.update_files();
         result
@@ -101,6 +145,13 @@ impl Document {
     #[must_use]
     pub fn save_incremental(&mut self) -> Vec<u8> {
         self.doc.save_incremental()
+    }
+
+    /// Makes the document's later changes come from the actor with this hexadecimal id.
+    pub fn set_actor_from_hex(&mut self, hex: &str) {
+        if let Ok(actor) = automerge::ActorId::try_from(hex) {
+            self.doc.set_actor(actor);
+        }
     }
 
     #[must_use]
@@ -218,7 +269,125 @@ impl Document {
         }
 
         cache_timer.done(&[]);
+        self.save_displaced_text(&before);
         Ok(patches)
+    }
+
+    /// Remembers in the document that the text object `obj` was copied to the file `copy`, up to
+    /// `copied`: the memory must survive a restart, or text that arrives later would be lost.
+    fn record_displaced(&mut self, obj: &ObjId, copy: &RelativePath, copied: &str) {
+        let mut key = DISPLACED_PREFIX.to_owned();
+        for byte in obj.to_bytes() {
+            let _ = write!(key, "{byte:02x}");
+        }
+        if let Ok(file_map) = self.top_level_map_obj("files") {
+            let _ = self.doc.put(
+                file_map,
+                key,
+                format!("{}\n{copied}", copy.display()).into_bytes(),
+            );
+        }
+    }
+
+    /// The text objects copied by `save_displaced_text`: the object, its file, the text copied.
+    fn displaced_entries(&self) -> Vec<(ObjId, RelativePath, String)> {
+        let Ok(file_map) = self.top_level_map_obj("files") else {
+            return vec![];
+        };
+        self.doc
+            .keys(&file_map)
+            .filter_map(|key| {
+                let hex = key.strip_prefix(DISPLACED_PREFIX)?;
+                let bytes: Vec<u8> = (0..hex.len())
+                    .step_by(2)
+                    .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+                    .collect::<Option<_>>()?;
+                let obj = ObjId::try_from(bytes.as_slice()).ok()?;
+                let Some((Value::Scalar(scalar), _)) =
+                    self.doc.get(&file_map, key.as_str()).ok()?
+                else {
+                    return None;
+                };
+                let ScalarValue::Bytes(value) = scalar.as_ref() else {
+                    return None;
+                };
+                let value = String::from_utf8_lossy(value);
+                let (copy, copied) = value.split_once('\n')?;
+                Some((obj, RelativePath::try_new(copy).ok()?, copied.to_owned()))
+            })
+            .collect()
+    }
+
+    /// Files made since the last call by `save_displaced_text`.
+    pub fn take_conflict_copies(&mut self) -> Vec<RelativePath> {
+        std::mem::take(&mut self.conflict_copies)
+    }
+
+    /// Peers that create the same new file concurrently each make a text object under one key.
+    /// The document shows one, and the text of the others would be gone for everyone. When the
+    /// object this document's actor made is the one that stopped being shown, its text is saved
+    /// in a file of its own, `<name>.conflict-<actor>-<counter>`, which then reaches everyone
+    /// like any file. Only the author acts, so the text is saved exactly once, and the file is
+    /// made in the same change as the one that displaced the text, so no save or crash in
+    /// between can lose it. `before` holds the text object shown for each file before the sync
+    /// message.
+    fn save_displaced_text(&mut self, before: &HashMap<RelativePath, ObjId>) {
+        let own = self.doc.get_actor().clone();
+        // Changes peers made to an object after it stopped being shown (they had not heard of
+        // the conflict yet) go to its file too.
+        for (obj, copy, copied) in self.displaced_entries() {
+            // Only the author copies: every peer sees the entry.
+            if !matches!(&obj, ObjId::Id(_, actor, _) if *actor == own) {
+                continue;
+            }
+            let Ok(text) = self.doc.text(&obj) else {
+                continue;
+            };
+            if text == copied {
+                continue;
+            }
+            let gained = inserted_since(&copied, &text);
+            self.record_displaced(&obj, &copy, &text);
+            let Some(Content::String(current)) = self.files.get(&copy) else {
+                continue;
+            };
+            if gained.is_empty() {
+                continue;
+            }
+            let mut delta = TextDelta::default();
+            delta.retain(current.chars().count());
+            delta.insert(&gained);
+            if self.apply_delta_to_doc(&delta, &copy).is_ok() {
+                self.conflict_copies.push(copy);
+            }
+        }
+        for (path, was) in before {
+            let ObjId::Id(counter, actor, _) = was else {
+                continue;
+            };
+            if *actor != own || self.text_obj(path).is_ok_and(|now| now == *was) {
+                continue;
+            }
+            let Ok(text) = self.doc.text(was) else {
+                continue;
+            };
+            let shown = match self.files.get(path) {
+                Some(Content::String(shown)) => shown.clone(),
+                _ => String::new(),
+            };
+            if text.trim().is_empty() || text == shown {
+                continue;
+            }
+            let hex: String = own.to_hex_string().chars().take(8).collect();
+            let copy = RelativePath::new(&format!("{}.conflict-{hex}-{counter}", path.display()));
+            if self.file_exists(&copy) {
+                continue;
+            }
+            info!("Peers created {path} at the same time; saving your text in {copy}.");
+            self.set_file(Content::String(text.clone()), &copy);
+            self.record_displaced(was, &copy, &text);
+            self.conflict_copies.push(copy);
+        }
     }
 
     fn visible_bytes(&self, key: &str) -> Option<Vec<u8>> {

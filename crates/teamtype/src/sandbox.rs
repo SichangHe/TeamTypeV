@@ -23,6 +23,78 @@ use rustix::fs::{AtFlags, CWD, Mode, OFlags};
 
 use crate::config::AppConfig;
 
+/// Test fault injection at every point where the daemon changes the disk: after a number of
+/// changes under a directory, the next one fails; with `crash`, every later one fails too, as
+/// if the process had died there.
+#[cfg(test)]
+pub mod fault {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    struct Armed {
+        dir: PathBuf,
+        remaining: usize,
+        crash: bool,
+        fired: bool,
+    }
+
+    thread_local! {
+        static ARMED: RefCell<Option<Armed>> = const { RefCell::new(None) };
+    }
+
+    pub fn arm(dir: &Path, after: usize, crash: bool) {
+        ARMED.with(|armed| {
+            *armed.borrow_mut() = Some(Armed {
+                dir: dir.to_path_buf(),
+                remaining: after,
+                crash,
+                fired: false,
+            });
+        });
+    }
+
+    /// Stops injecting; whether a fault was injected.
+    pub fn disarm() -> bool {
+        ARMED.with(|armed| armed.borrow_mut().take().is_some_and(|armed| armed.fired))
+    }
+
+    /// Whether the armed fault went off already.
+    pub fn fired() -> bool {
+        ARMED.with(|armed| armed.borrow().as_ref().is_some_and(|armed| armed.fired))
+    }
+
+    pub fn check(base_dir: &Path) -> anyhow::Result<()> {
+        ARMED.with(|armed| {
+            let mut armed = armed.borrow_mut();
+            let Some(armed) = armed.as_mut().filter(|armed| armed.dir == base_dir) else {
+                return Ok(());
+            };
+            if armed.fired && armed.crash {
+                anyhow::bail!("injected crash: the process is gone");
+            }
+            if armed.fired {
+                return Ok(());
+            }
+            if armed.remaining > 0 {
+                armed.remaining -= 1;
+                return Ok(());
+            }
+            armed.fired = true;
+            anyhow::bail!("injected I/O fault")
+        })
+    }
+}
+
+/// Every change of the disk starts here, so that tests can fail it.
+#[cfg_attr(not(test), expect(clippy::unnecessary_wraps))]
+fn io_point(absolute_base_dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    fault::check(absolute_base_dir)?;
+    #[cfg(not(test))]
+    let _ = absolute_base_dir;
+    Ok(())
+}
+
 pub fn read_file(absolute_base_dir: &Path, absolute_file_path: &Path) -> Result<Vec<u8>> {
     let mut file = open_beneath(absolute_base_dir, absolute_file_path, OFlags::RDONLY)?;
     let mut bytes = Vec::new();
@@ -36,6 +108,7 @@ pub fn write_file(
     absolute_file_path: &Path,
     content: &[u8],
 ) -> Result<()> {
+    io_point(absolute_base_dir)?;
     let canonical_file_path =
         check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
 
@@ -64,6 +137,7 @@ pub fn replace_file(
     absolute_file_path: &Path,
     content: &[u8],
 ) -> Result<Option<Vec<u8>>> {
+    io_point(absolute_base_dir)?;
     replace_file_keeping(absolute_base_dir, absolute_file_path, content, None, None)
         .map(|(displaced, _)| displaced)
 }
@@ -80,6 +154,7 @@ pub fn replace_file_keeping(
     keep_prefix: Option<&str>,
     base: Option<&[u8]>,
 ) -> Result<(Option<Vec<u8>>, Option<PathBuf>)> {
+    io_point(absolute_base_dir)?;
     let path = check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
     let parent = path.parent().context("File has no parent")?;
     create_dir_all(absolute_base_dir, parent)?;
@@ -182,6 +257,7 @@ pub fn append_file(
     absolute_file_path: &Path,
     content: &[u8],
 ) -> Result<()> {
+    io_point(absolute_base_dir)?;
     let mut file = open_beneath(
         absolute_base_dir,
         absolute_file_path,
@@ -196,6 +272,7 @@ pub fn rename_file(
     absolute_file_path_old: &Path,
     absolute_file_path_new: &Path,
 ) -> Result<()> {
+    io_point(absolute_base_dir)?;
     let (old_dir, old_name) = open_parent_beneath(absolute_base_dir, absolute_file_path_old)?;
     let (new_dir, new_name) = open_parent_beneath(absolute_base_dir, absolute_file_path_new)?;
     rustix::fs::renameat(&old_dir, &old_name, &new_dir, &new_name)?;
@@ -203,6 +280,7 @@ pub fn rename_file(
 }
 
 pub fn remove_file(absolute_base_dir: &Path, absolute_file_path: &Path) -> Result<()> {
+    io_point(absolute_base_dir)?;
     let (dir, name) = open_parent_beneath(absolute_base_dir, absolute_file_path)?;
     rustix::fs::unlinkat(&dir, &name, AtFlags::empty())?;
     Ok(())
@@ -216,6 +294,7 @@ pub fn remove_file_returning(
     absolute_base_dir: &Path,
     absolute_file_path: &Path,
 ) -> Result<Vec<u8>> {
+    io_point(absolute_base_dir)?;
     let path = check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
     let metadata_dir = absolute_base_dir.join(".teamtypev");
     create_dir_all(absolute_base_dir, &metadata_dir)?;
@@ -244,6 +323,7 @@ pub fn remove_file_returning(
 }
 
 pub fn create_dir(absolute_base_dir: &Path, absolute_dir_path: &Path) -> Result<()> {
+    io_point(absolute_base_dir)?;
     let canonical_dir_path =
         check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_dir_path)?;
     let has_dir = canonical_dir_path.exists() && canonical_dir_path.is_dir();
@@ -256,6 +336,7 @@ pub fn create_dir(absolute_base_dir: &Path, absolute_dir_path: &Path) -> Result<
 }
 
 pub fn create_dir_all(absolute_base_dir: &Path, absolute_dir_path: &Path) -> Result<()> {
+    io_point(absolute_base_dir)?;
     let (mut dir, relative) = open_base_and_relative(absolute_base_dir, absolute_dir_path)?;
     for component in relative.components() {
         match rustix::fs::mkdirat(&dir, component.as_os_str(), Mode::from_raw_mode(0o777)) {

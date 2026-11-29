@@ -71,6 +71,7 @@ fn is_internal_entry(path: &RelativePath) -> bool {
     *path == RelativePath::new(HISTORY_ID)
         || name.starts_with(MERGED_DIR)
         || name.starts_with(BASE_DIR)
+        || name.starts_with(document::DISPLACED_PREFIX)
 }
 
 /// The entry for `path` that the daemon called `owner` keeps.
@@ -95,17 +96,25 @@ fn is_ownerless_base_marker(path: &RelativePath) -> bool {
 /// A name for this directory's daemon that survives restarts, kept in `.teamtypev/marker-id`.
 fn load_marker_owner(base_dir: &Path) -> String {
     let file = base_dir.join(".teamtypev/marker-id");
+    // A copied `.teamtypev` carries the id of the original: two daemons with one id would make
+    // different changes under one actor and sequence number. The id is tied to its directory.
+    let here = std::fs::canonicalize(base_dir)
+        .unwrap_or_else(|_| base_dir.to_path_buf())
+        .display()
+        .to_string();
     if let Ok(bytes) = sandbox::read_file(base_dir, &file)
-        && let Ok(id) = String::from_utf8(bytes)
+        && let Ok(text) = String::from_utf8(bytes)
+        && let Some((id, dir)) = text.split_once('\n')
+        && dir == here
         && id.len() == 16
         && id.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
-        return id;
+        return id.to_owned();
     }
     let id: String = repeat_with(|| format!("{:02x}", rand::rng().random::<u8>()))
         .take(8)
         .collect();
-    if let Err(error) = sandbox::write_file(base_dir, &file, id.as_bytes()) {
+    if let Err(error) = sandbox::write_file(base_dir, &file, format!("{id}\n{here}").as_bytes()) {
         warn!("Could not save the marker id: {error:#}");
     }
     id
@@ -229,6 +238,7 @@ type EphemeralMessageReceiver = broadcast::Receiver<EphemeralMessage>;
 ///
 /// Any `DocMessage` that is emitted via `DocumentActorHandle` should have an effect eventually.
 #[must_use]
+#[expect(clippy::struct_excessive_bools)]
 pub struct DocumentActor {
     doc_message_rx: mpsc::Receiver<DocMessage>,
     doc_changed_ping_tx: DocChangedSender,
@@ -240,6 +250,9 @@ pub struct DocumentActor {
     app_config: AppConfig,
     save_fully: bool,
     persist: bool,
+    /// The startup scan is done. From then on, a file on disk that the daemon has no record of
+    /// is new (created outside while the daemon runs), not older than the document.
+    started: bool,
     /// Names this daemon's entries in `.teamtype/base/`, read from `.teamtypev/marker-id` on first
     /// use.
     marker_owner: std::cell::OnceCell<String>,
@@ -310,6 +323,13 @@ impl DocumentActor {
             Document::default()
         };
         debug!("Loading CRDT document completed.");
+        let mut crdt_doc = crdt_doc;
+        if persist {
+            // The same actor across restarts: the daemon knows which text objects it made, and
+            // never makes two different changes under one actor and sequence number (it saves a
+            // change before sending it).
+            crdt_doc.set_actor_from_hex(&load_marker_owner(&app_config.base_dir));
+        }
 
         let mut s = Self {
             doc_message_rx,
@@ -321,6 +341,7 @@ impl DocumentActor {
             crdt_doc,
             save_fully: true,
             persist,
+            started: false,
             marker_owner: std::cell::OnceCell::new(),
             files_open_in_editors: HashSet::default(),
             disk_content: HashMap::new(),
@@ -371,6 +392,7 @@ impl DocumentActor {
         } else if is_host {
             s.read_current_content_from_dir(true);
         }
+        s.started = true;
 
         s
     }
@@ -585,6 +607,10 @@ impl DocumentActor {
                     }
                 }
 
+                // Texts that this daemon's peers' files displaced: saved in files of their own.
+                for copy in self.crdt_doc.take_conflict_copies() {
+                    self.write_file(&copy);
+                }
                 timer.done(&[]);
                 let timer = perf::timer("sync.write_files");
                 self.write_files_changed_in_file_deltas(&file_deltas, rewrite);
@@ -1236,11 +1262,19 @@ impl DocumentActor {
             Some(document::Content::String(current)) => Some(current.as_str()),
             _ => None,
         };
+        // The text the disk and the shared text both come from. Without a record of the disk,
+        // while running, the file is new: it and the shared text were made from nothing
+        // separately (a peer created the same file), and both are kept.
+        let base_text: Option<&str> = match record {
+            Some(bytes) => std::str::from_utf8(bytes).ok(),
+            None if self.started && shared_text.is_some_and(|text| !text.is_empty()) => Some(""),
+            None => None,
+        };
         let plan = merge_plan(
             record == Some(&new_content),
             new_text.is_some(),
             new_text.is_some() && shared_text == new_text,
-            record.is_some_and(|bytes| std::str::from_utf8(bytes).is_ok()) && shared_text.is_some(),
+            base_text.is_some() && shared_text.is_some(),
         );
         if plan == MergePlan::Unchanged {
             return;
@@ -1254,12 +1288,9 @@ impl DocumentActor {
                 return;
             }
             let desired = if plan == MergePlan::ThreeWay {
-                let (Some(base), Some(document::Content::String(current))) = (
-                    self.disk_content
-                        .get(relative_file_path)
-                        .and_then(|bytes| std::str::from_utf8(bytes).ok()),
-                    self.current_file_content(relative_file_path),
-                ) else {
+                let (Some(base), Some(document::Content::String(current))) =
+                    (base_text, self.current_file_content(relative_file_path))
+                else {
                     unreachable!("a three-way merge needs a text record and shared text")
                 };
                 let shared: operational_transform::OperationSeq =

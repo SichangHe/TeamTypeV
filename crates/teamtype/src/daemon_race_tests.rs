@@ -88,9 +88,6 @@ struct Tokens {
     inserted: Vec<char>,
     /// Typed in an editor but not yet sent when its daemon was killed: allowed to be lost.
     lost_with_the_editor: HashSet<char>,
-    /// Peers that create the same new file concurrently get one version, with a warning (the
-    /// CRDT keeps one text object); the other creators' characters may be missing.
-    creations_may_be_overwritten: bool,
 }
 
 impl Tokens {
@@ -113,6 +110,14 @@ struct World {
     faults: bool,
     /// Editors also send arbitrary protocol messages. See `hostile_message`.
     hostile: bool,
+    /// Changes of one daemon's disk fail at a random point, or the daemon dies there: the peer
+    /// armed, and whether the fault is a crash.
+    armed_peer: Option<(usize, bool)>,
+    io_faults: bool,
+    /// Files are only created on disk, never rewritten there: a rewrite is merged into a text
+    /// from the difference between two texts, which can repeat a character when that text was
+    /// replaced by a peer's meanwhile.
+    creations_only: bool,
     peers: Vec<Peer>,
     states: Vec<Vec<SyncState>>,
     wire: Vec<Vec<VecDeque<AutomergeSyncMessage>>>,
@@ -174,7 +179,14 @@ impl World {
             if i == 0 && initial_file {
                 std::fs::write(dir.path().join(name), "one\ntwo\nthree\n").unwrap();
             }
-            let actor = peer_actor_with(&dir, i == 0, true, persist);
+            let mut actor = peer_actor_with(&dir, i == 0, true, persist);
+            // Which of several concurrently created objects wins depends on the actor ids: make
+            // them follow from the seed, so that a failing seed fails again.
+            if !persist {
+                let id = seed.wrapping_mul(0x9E37_79B9).wrapping_add(i as u64 * 0x85EB_CA6B)
+                    & 0xFFFF_FFFF;
+                actor.crdt_doc.set_actor_from_hex(&format!("{id:08x}{i:08x}"));
+            }
             ps.push(Peer {
                 dir,
                 actor,
@@ -191,6 +203,9 @@ impl World {
             persist,
             faults: false,
             hostile: false,
+            armed_peer: None,
+            io_faults: false,
+            creations_only: false,
             rng: StdRng::seed_from_u64(seed),
             path,
             name: name.to_string(),
@@ -684,6 +699,8 @@ impl World {
 
     /// Every Git command ends and saving works, so that the daemons can settle.
     async fn end_faults(&mut self) {
+        sandbox::fault::disarm();
+        self.armed_peer = None;
         for p in 0..self.peers.len() {
             self.peers[p].actor.persist_successes_left = None;
             if self.peers[p].git {
@@ -771,7 +788,42 @@ impl World {
             .await;
     }
 
+    /// Arms a failure of a random daemon's `after`th change of the disk from now on.
+    fn arm_io_fault(&mut self) {
+        let p = self.rng.random_range(0..self.peers.len());
+        let after = self.rng.random_range(0..6);
+        let crash = self.rng.random_bool(0.6);
+        self.trace.push(format!("arm {} at disk change {after} of {p}", if crash { "crash" } else { "failure" }));
+        sandbox::fault::arm(self.peers[p].dir.path(), after, crash);
+        self.armed_peer = Some((p, crash));
+    }
+
+    /// After a step: a fault that went off ends the process (a crash), or just failed one change.
+    async fn settle_io_fault(&mut self) {
+        let Some((p, crash)) = self.armed_peer else {
+            return;
+        };
+        if !sandbox::fault::fired() {
+            return;
+        }
+        sandbox::fault::disarm();
+        self.armed_peer = None;
+        if crash {
+            self.kill_restart(p, false).await;
+        } else {
+            self.trace.push(format!("a disk change of {p} failed"));
+        }
+    }
+
     async fn step(&mut self) {
+        if self.io_faults && self.armed_peer.is_none() && self.rng.random_range(0..12) == 0 {
+            self.arm_io_fault();
+        }
+        self.step_without_io_faults().await;
+        self.settle_io_fault().await;
+    }
+
+    async fn step_without_io_faults(&mut self) {
         if self.hostile && self.rng.random_range(0..5) == 0 {
             let (p, e) = (self.rng.random_range(0..self.peers.len()), self.rng.random_range(0..2));
             self.hostile_message(p, e).await;
@@ -817,7 +869,7 @@ impl World {
                     self.deliver(p, q).await;
                 }
             }
-            10 if self.disk_writes => self.disk_write(p).await,
+            10 if self.disk_writes && !self.creations_only => self.disk_write(p).await,
             11 if self.disk_writes => self.watcher(p).await,
             12 if self.disk_writes && self.tokens.is_none() => self.disk_remove(p),
             13 if self.disk_writes => self.disk_create(p),
@@ -977,15 +1029,37 @@ impl World {
 }
 
 impl World {
+    /// The shared text of the file and of its conflict copies (`<name>.conflict-*`) at peer `p`,
+    /// as one text: where the texts of concurrently created files end up.
+    fn text_with_conflict_copies(&mut self, p: usize) -> Option<String> {
+        let name = self.name.clone();
+        let actor = &mut self.peers[p].actor;
+        let mut text = match actor.current_file_content(&self.path) {
+            Some(Content::String(text)) => Some(text.clone()),
+            _ => None,
+        };
+        let mut copies: Vec<RelativePath> = actor
+            .crdt_doc
+            .files()
+            .into_iter()
+            .filter(|file| file.display().to_string().starts_with(&format!("{name}.conflict-")))
+            .collect();
+        copies.sort_by_key(|copy| copy.display().to_string());
+        for copy in copies {
+            if let Some(Content::String(copied)) = actor.current_file_content(&copy) {
+                text.get_or_insert_with(String::new).push_str(copied);
+            }
+        }
+        text
+    }
+
     /// A character that a daemon's text or file holds twice: an edit applied twice.
     fn duplicated_token(&mut self) -> Option<String> {
-        let tokens = self.tokens.as_ref()?;
-        for (p, peer) in self.peers.iter_mut().enumerate() {
-            let on_disk = std::fs::read_to_string(peer.dir.path().join(&self.name)).ok();
-            let shared = match peer.actor.current_file_content(&self.path) {
-                Some(Content::String(text)) => Some(text.clone()),
-                _ => None,
-            };
+        self.tokens.as_ref()?;
+        for p in 0..self.peers.len() {
+            let on_disk = std::fs::read_to_string(self.peers[p].dir.path().join(&self.name)).ok();
+            let shared = self.text_with_conflict_copies(p);
+            let tokens = self.tokens.as_ref()?;
             for (place, text) in [("shared text", shared), ("file", on_disk)] {
                 let Some(text) = text else { continue };
                 if let Some(token) = tokens
@@ -1004,19 +1078,19 @@ impl World {
     /// exactly once: no edit lost, none applied twice. Characters typed in an editor and not
     /// sent when its daemon was killed may be missing.
     fn check_tokens(&mut self) -> Result<(), String> {
-        let Some(tokens) = &self.tokens else {
+        if self.tokens.is_none() {
             return Ok(());
-        };
-        for (p, peer) in self.peers.iter_mut().enumerate() {
-            let text = match peer.actor.current_file_content(&self.path) {
-                Some(Content::String(text)) => text.clone(),
-                None if tokens.inserted.is_empty() => continue,
-                other => return Err(format!("peer {p}: no text, but {other:?}")),
+        }
+        for p in 0..self.peers.len() {
+            let text = match self.text_with_conflict_copies(p) {
+                Some(text) => text,
+                None if self.tokens.as_ref().is_some_and(|t| t.inserted.is_empty()) => continue,
+                None => return Err(format!("peer {p}: no text")),
             };
+            let tokens = self.tokens.as_ref().expect("checked above");
             for token in &tokens.inserted {
                 let n = text.chars().filter(|c| c == token).count();
-                let lost_ok = tokens.creations_may_be_overwritten
-                    || tokens.lost_with_the_editor.contains(token);
+                let lost_ok = tokens.lost_with_the_editor.contains(token);
                 if n > 1 || (n == 0 && !lost_ok) {
                     return Err(format!(
                         "peer {p}: edit {token:?} (U+{:04X}) appears {n} times in {text:?}",
@@ -1049,14 +1123,26 @@ async fn run_token_seed_with(
     initial_file: bool,
     faults: bool,
 ) -> Result<(), String> {
+    run_token_seed_full(seed, peers, steps, persist, initial_file, faults, false).await
+}
+
+#[expect(clippy::fn_params_excessive_bools)]
+async fn run_token_seed_full(
+    seed: u64,
+    peers: usize,
+    steps: usize,
+    persist: bool,
+    initial_file: bool,
+    faults: bool,
+    io_faults: bool,
+) -> Result<(), String> {
     let mut w = World::with(seed, peers, "a", initial_file, persist).await;
+    w.io_faults = io_faults;
     w.disk_writes = true;
+    w.creations_only = !initial_file;
     w.faults = faults;
     w.verbose = true;
-    w.tokens = Some(Tokens {
-        creations_may_be_overwritten: !initial_file,
-        ..Tokens::default()
-    });
+    w.tokens = Some(Tokens::default());
     for _ in 0..steps {
         w.step().await;
         if let Some(duplicate) = w.duplicated_token() {
@@ -1160,6 +1246,30 @@ async fn hostile_editor_messages_do_not_crash_or_corrupt_the_daemon() {
                 .cloned();
             assert!(cache == real, "{}", fail(&w, format!("peer {p}: cache {cache:?} != crdt {real:?}")));
             assert!(cache == reference, "{}", fail(&w, format!("peer {p}: {cache:?} != peer 0 {reference:?}")));
+        }
+    }
+}
+
+/// Peers create the file concurrently while daemons are killed and restarted: the text that a
+/// peer's file displaces is saved in a file of its own, in the same change that displaces it.
+#[tokio::test]
+async fn no_edit_is_lost_when_peers_create_the_file_and_daemons_restart() {
+    for seed in 0..seed_count(60) {
+        if let Err(e) = run_token_seed(26_000 + seed, 3, 90, true, false).await {
+            panic!("{e}");
+        }
+    }
+}
+
+/// A change of the disk fails, or the daemon dies, at a random one of its changes of the disk
+/// (the document's save, a file's replacement, the pending record, ...): nothing sent to a peer,
+/// no edit of an editor that reached the daemon, is lost or applied twice.
+#[tokio::test]
+#[ignore = "finds losses at some disk changes; being fixed (see docs/agents status)"]
+async fn no_edit_is_lost_at_any_failing_or_crashing_disk_change() {
+    for seed in 0..seed_count(80) {
+        if let Err(e) = run_token_seed_full(27_000 + seed, 3, 100, true, true, true, true).await {
+            panic!("{e}");
         }
     }
 }

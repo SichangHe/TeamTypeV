@@ -58,6 +58,9 @@ pub open spec fn read_merge(s: Fl) -> Fl {
                 // the outside bytes equal the shared text: only the record changes (`AdoptShared`)
                 
                 (Some(cur), Some(b)) => Fl { c: Some(merge(b, cur, t)), dc: Some(t), ..s },
+                // no record while running: the file is new, made from nothing like the shared
+                // text; both are kept (`base_text` is empty in `merge_disk_content`)
+                (Some(cur), None) => Fl { c: Some(merge(empty_t(), cur, t)), dc: Some(t), ..s },
                 _ => Fl { c: Some(t), dc: Some(t), ..s },
             }
         },
@@ -362,8 +365,11 @@ pub proof fn lemma_read_merge_matches_merge_plan(s: Fl, t: int)
         // ThreeWay: record and shared text exist and differ from the bytes
         (s.dc != Some(t) && s.c != Some(t) && s.c is Some && s.dc is Some)
             ==> read_merge(s).c == Some(merge(s.dc->Some_0, s.c->Some_0, t)) && read_merge(s).dc == Some(t),
-        // TakeOutside: no base or no shared text, the outside text is the shared text
-        (s.dc != Some(t) && (s.c is None || s.dc is None)) ==> (read_merge(s).c == Some(t) && read_merge(s).dc == Some(t)),
+        // no shared text: the outside text is the shared text
+        (s.dc != Some(t) && s.c is None) ==> (read_merge(s).c == Some(t) && read_merge(s).dc == Some(t)),
+        // no record, shared text differs: merged from the empty base, nothing replaced
+        (s.dc is None && s.c is Some && s.c != Some(t))
+            ==> read_merge(s).c == Some(merge(empty_t(), s.c->Some_0, t)) && read_merge(s).dc == Some(t),
 {}
 
 // the flags `ensure_file_has_bytes` passes to `displaced_action`:

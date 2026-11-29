@@ -13,6 +13,7 @@ M = {
  "full_failed_remove_drops_record": ("Act::FailRemove => Fl { c: None, pend: true, ..s },", "Act::FailRemove => Fl { c: None, pend: true, dc: None, ..s },"),
  "full_failed_save_stale_record": ("Act::FailSave => { let t = w3(s); Fl { pc: Pc::Idle, pend: true, ..t } },", "Act::FailSave => { let t = w3(s); Fl { pc: Pc::Idle, pend: true, dc: s.dc, ..t } },"),
  "full_outside_replaces_shared_text": ("c: if s.c == Some(x) { s.c } else { Some(merge(empty_t(), s.lc, x)) }, d: Some(s.lc), dc: Some(s.lc), ..s },", "c: if s.c == Some(x) { s.c } else { Some(x) }, d: Some(s.lc), dc: Some(s.lc), repl: s.repl || s.c != Some(x), ..s },"),
+ "full_read_merge_replaces_shared_text": ("(Some(cur), None) => Fl { c: Some(merge(empty_t(), cur, t)), dc: Some(t), ..s },", "(Some(cur), None) => Fl { c: Some(t), dc: Some(t), repl: s.repl || cur != t, ..s },"),
  "full_merge_adopt_without_shortcut": ("(Some(cur), Some(_)) if cur == t => Fl { dc: Some(t), ..s },", ""),
 }
 for n, (a, b) in M.items():
