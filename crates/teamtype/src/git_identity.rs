@@ -34,7 +34,10 @@ impl Identity {
             && clean(&self.name)
             && clean(&self.email)
             && !self.email.contains(char::is_whitespace)
-            && self.email.split_once('@').is_some_and(|(user, host)| !user.is_empty() && !host.is_empty())
+            && self
+                .email
+                .split_once('@')
+                .is_some_and(|(user, host)| !user.is_empty() && !host.is_empty())
     }
 
     /// `Name <email>`, as written on the command line and shown in logs.
@@ -86,7 +89,9 @@ pub fn decide(policy: &Policy, requested: Option<&Identity>) -> Decision {
         return Decision::Sharer;
     };
     if !identity.is_valid() {
-        return Decision::Refused("the name or email in your Git configuration is not usable".into());
+        return Decision::Refused(
+            "the name or email in your Git configuration is not usable".into(),
+        );
     }
     match policy {
         Policy::Off => Decision::Refused(
@@ -152,7 +157,10 @@ mod tests {
     use super::*;
 
     fn id(name: &str, email: &str) -> Identity {
-        Identity { name: name.into(), email: email.into() }
+        Identity {
+            name: name.into(),
+            email: email.into(),
+        }
     }
 
     #[test]
@@ -186,7 +194,10 @@ mod tests {
     fn decisions_follow_the_policy() {
         let (ann, bo) = (id("Ann", "ann@x.org"), id("Bo", "bo@x.org"));
         assert_eq!(decide(&Policy::Any, None), Decision::Sharer);
-        assert!(matches!(decide(&Policy::Off, Some(&ann)), Decision::Refused(_)));
+        assert!(matches!(
+            decide(&Policy::Off, Some(&ann)),
+            Decision::Refused(_)
+        ));
         assert_eq!(decide(&Policy::Any, Some(&ann)), Decision::Use(ann.clone()));
         let only_ann = Policy::Allowed(vec![ann.clone()]);
         assert_eq!(decide(&only_ann, Some(&ann)), Decision::Use(ann.clone()));
@@ -199,9 +210,20 @@ mod tests {
 
     #[test]
     fn commit_commands_are_recognized_after_global_options() {
-        let args = |parts: &[&str]| parts.iter().map(|p| p.as_bytes().to_vec()).collect::<Vec<_>>();
+        let args = |parts: &[&str]| {
+            parts
+                .iter()
+                .map(|p| p.as_bytes().to_vec())
+                .collect::<Vec<_>>()
+        };
         assert!(may_commit(&args(&["commit", "-m", "x"])));
-        assert!(may_commit(&args(&["--no-pager", "-c", "gc.auto=0", "merge", "b"])));
+        assert!(may_commit(&args(&[
+            "--no-pager",
+            "-c",
+            "gc.auto=0",
+            "merge",
+            "b"
+        ])));
         assert!(!may_commit(&args(&["status"])));
         assert!(!may_commit(&args(&["--version"])));
     }

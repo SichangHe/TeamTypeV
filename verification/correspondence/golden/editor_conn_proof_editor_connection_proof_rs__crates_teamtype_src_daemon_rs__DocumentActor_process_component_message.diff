@@ -72,6 +72,20 @@
          }
 -        ComponentMessage::Close { .. } => self.release_files(),
 -        ComponentMessage::Edit { file_path, delta } => {
+-            let deleted = delta
+-                .0
+-                .iter()
+-                .map(|op| {
+-                    if let crate::types::TextOp::Delete(n) = op {
+-                        *n
+-                    } else {
+-                        0
+-                    }
+-                })
+-                .sum();
+-            self.keep_text_before_loss(file_path, |text| {
+-                trash::is_mass_deletion(text.chars().count(), deleted)
+-            });
 -            self.crdt_doc.apply_delta_to_doc(delta, file_path).expect("Failed to apply delta to document while handling edit ComponentMessage. Probably the delta doesn't fit the document content.");
 -            let _ = self.doc_changed_ping_tx.send(());
 -            self.write_file(file_path);

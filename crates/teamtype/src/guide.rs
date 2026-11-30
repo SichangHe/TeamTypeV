@@ -23,6 +23,11 @@ pub static TOPICS: &[Topic] = &[
         summary: "Joining or syncing feels slow; what to send",
         text: include_str!("guide/slow.md"),
     },
+    Topic {
+        names: &["history", "restore", "git-users"],
+        summary: "Get an earlier version back; commit under your own name",
+        text: include_str!("guide/history.md"),
+    },
 ];
 
 impl Topic {

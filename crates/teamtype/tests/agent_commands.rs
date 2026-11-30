@@ -859,7 +859,7 @@ async fn history_lists_shows_and_restores_an_emptied_file() {
     assert!(!list.contains("no time"), "{list}");
     let lines: Vec<_> = list.lines().collect();
     assert!(lines.len() >= 2, "{list}");
-    let last = lines.len();
+    let count = lines.len();
     assert_eq!(
         successful(agent(
             dir.path(),
@@ -868,7 +868,7 @@ async fn history_lists_shows_and_restores_an_emptied_file() {
                 "show",
                 "note.txt",
                 "--at",
-                &(last - 1).to_string()
+                &(count - 1).to_string()
             ]
         )),
         "first line\n2nd line\n"
@@ -882,7 +882,7 @@ async fn history_lists_shows_and_restores_an_emptied_file() {
             "restore",
             "note.txt",
             "--at",
-            &(last - 1).to_string(),
+            &(count - 1).to_string(),
         ],
     ));
     assert!(dry.contains("Not restored"), "{dry}");
@@ -894,7 +894,7 @@ async fn history_lists_shows_and_restores_an_emptied_file() {
             "restore",
             "note.txt",
             "--at",
-            &(last - 1).to_string(),
+            &(count - 1).to_string(),
             "--yes",
         ],
     ));
@@ -904,7 +904,7 @@ async fn history_lists_shows_and_restores_an_emptied_file() {
     );
     let after = successful(agent(dir.path(), &["history", "list", "note.txt"]));
     assert!(
-        after.lines().count() > last,
+        after.lines().count() > count,
         "restoring adds a version: {after}"
     );
 }

@@ -2,6 +2,9 @@
 +++ proof
 -fn remove_file(&mut self, file_path: &RelativePath) {
 -    if self.owns(file_path) {
+-        self.keep_text_before_loss(file_path, |text| {
+-            trash::is_mass_deletion(text.chars().count(), text.chars().count())
+-        });
 -        self.crdt_doc.remove_file(file_path);
 -        self.disk_content.remove(file_path);
 +pub fn remove_file(&mut self, p: &RelativePath)

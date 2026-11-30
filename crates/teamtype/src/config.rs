@@ -51,6 +51,8 @@ pub struct AppConfig {
     pub username: Option<String>,
     /// A local TCP port that guests can reach with `teamtypev tunnel`.
     pub forward_port: Option<u16>,
+    /// What guests may commit as in forwarded Git commands (sharer only).
+    pub git_identities: crate::git_identity::Policy,
 }
 
 impl AppConfig {
@@ -121,6 +123,7 @@ impl AppConfig {
             }),
             username: Some(username),
             forward_port: app_config_cli.forward_port,
+            git_identities: app_config_cli.git_identities,
         }
     }
 

@@ -220,6 +220,7 @@ async fn parse_join_config(command: Commands, directory: PathBuf) -> Result<AppC
             iroh_dns_domain,
             iroh_pkarr_relay,
             username,
+            git_identities: teamtypev::git_identity::Policy::default(),
         };
         let mut app_config = AppConfig::from_config_file_and_cli(app_config_cli);
         app_config = app_config
@@ -248,9 +249,28 @@ fn parse_share_config(command: Commands, directory: PathBuf) -> AppConfig {
             },
         show_secret_address,
         forward_port,
+        allow_git_identity,
+        allow_any_git_identity,
         ..
     } = command
     {
+        let git_identities = if allow_any_git_identity {
+            teamtypev::git_identity::Policy::Any
+        } else if allow_git_identity.is_empty() {
+            teamtypev::git_identity::Policy::Off
+        } else {
+            teamtypev::git_identity::Policy::Allowed(
+                allow_git_identity
+                    .iter()
+                    .map(|text| {
+                        teamtypev::git_identity::Identity::parse(text).unwrap_or_else(|| {
+                            eprintln!("--allow-git-identity wants `Name <email>`, got {text:?}");
+                            exit(2)
+                        })
+                    })
+                    .collect(),
+            )
+        };
         if no_sync_vcs || sync_vcs {
             warn!(
                 "--sync-vcs and --no-sync-vcs are deprecated no-ops; Git commands run on the sharer"
@@ -267,6 +287,7 @@ fn parse_share_config(command: Commands, directory: PathBuf) -> AppConfig {
             iroh_dns_domain,
             iroh_pkarr_relay,
             username,
+            git_identities,
         };
         let mut app_config = AppConfig::from_config_file_and_cli(app_config_cli);
         // Because of the "share" subcommand, explicitly don't connect anywhere.
@@ -469,6 +490,61 @@ fn prompt_bool(question: &str) -> Result<bool> {
     }
 }
 
+async fn history_command(directory: &Path, action: cli::HistoryAction) -> Result<()> {
+    use cli::HistoryAction::{Diff, List, Restore, Show};
+    use teamtypev::history;
+    let mut document = history::load(directory)?;
+    match action {
+        List { file, limit } => {
+            let versions = history::versions(&mut document, &file)?;
+            print!("{}", history::list(&versions, limit));
+        }
+        Show { file, at } => {
+            let versions = history::versions(&mut document, &file)?;
+            let version = history::pick(&versions, &at)?;
+            let Some(text) = &version.text else {
+                bail!("{} did not exist as text at that version", file.display());
+            };
+            print!("{text}");
+        }
+        Diff { file, from, to } => {
+            let versions = history::versions(&mut document, &file)?;
+            let to = match &to {
+                Some(at) => history::pick(&versions, at)?,
+                None => versions.last().context("no versions")?,
+            };
+            let from = if let Some(at) = &from {
+                history::pick(&versions, at)?
+            } else {
+                let index = versions.iter().position(|v| v.hash == to.hash).unwrap_or(0);
+                &versions[index.saturating_sub(1)]
+            };
+            print!("{}", history::diff(&file, from, to));
+        }
+        Restore { file, at, yes } => {
+            let versions = history::versions(&mut document, &file)?;
+            let version = history::pick(&versions, &at)?;
+            let Some(text) = &version.text else {
+                bail!("{} did not exist as text at that version", file.display());
+            };
+            let now = std::fs::read_to_string(directory.join(&file)).unwrap_or_default();
+            let change = history::diff_texts(&file, &now, text);
+            if change.is_empty() {
+                println!("{} already holds that text.", file.display());
+                return Ok(());
+            }
+            print!("{change}");
+            if !yes {
+                println!("Not restored. Run again with --yes to restore it.");
+                return Ok(());
+            }
+            agent_edit::restore(directory, &file, text).await?;
+            println!("Restored {}.", file.display());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,60 +685,4 @@ mod tests {
         check_overwrite(dir.path(), "yes\n", "ok", true)?;
         Ok(())
     }
-}
-
-async fn history_command(directory: &Path, action: cli::HistoryAction) -> Result<()> {
-    use cli::HistoryAction::{Diff, List, Restore, Show};
-    use teamtypev::history;
-    let mut document = history::load(directory)?;
-    match action {
-        List { file, limit } => {
-            let versions = history::versions(&mut document, &file)?;
-            print!("{}", history::list(&versions, limit));
-        }
-        Show { file, at } => {
-            let versions = history::versions(&mut document, &file)?;
-            let version = history::pick(&versions, &at)?;
-            let Some(text) = &version.text else {
-                bail!("{} did not exist as text at that version", file.display());
-            };
-            print!("{text}");
-        }
-        Diff { file, from, to } => {
-            let versions = history::versions(&mut document, &file)?;
-            let to = match &to {
-                Some(at) => history::pick(&versions, at)?,
-                None => versions.last().context("no versions")?,
-            };
-            let from = match &from {
-                Some(at) => history::pick(&versions, at)?,
-                None => {
-                    let index = versions.iter().position(|v| v.hash == to.hash).unwrap_or(0);
-                    &versions[index.saturating_sub(1)]
-                }
-            };
-            print!("{}", history::diff(&file, from, to));
-        }
-        Restore { file, at, yes } => {
-            let versions = history::versions(&mut document, &file)?;
-            let version = history::pick(&versions, &at)?;
-            let Some(text) = &version.text else {
-                bail!("{} did not exist as text at that version", file.display());
-            };
-            let now = std::fs::read_to_string(directory.join(&file)).unwrap_or_default();
-            let change = history::diff_texts(&file, &now, text);
-            if change.is_empty() {
-                println!("{} already holds that text.", file.display());
-                return Ok(());
-            }
-            print!("{change}");
-            if !yes {
-                println!("Not restored. Run again with --yes to restore it.");
-                return Ok(());
-            }
-            agent_edit::restore(directory, &file, text).await?;
-            println!("Restored {}.", file.display());
-        }
-    }
-    Ok(())
 }

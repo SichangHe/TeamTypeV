@@ -138,9 +138,10 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(7);
         for _ in 0..2000 {
             let n = rng.random_range(1..60);
-            let sizes: Vec<u64> = (0..n)
-                .map(|_| rng.random_range(0..=MAX_ENTRY_BYTES as u64))
-                .collect();
+            let sizes: Vec<u64> =
+                std::iter::repeat_with(|| rng.random_range(0..=MAX_ENTRY_BYTES as u64))
+                    .take(n)
+                    .collect();
             let drop = to_prune(&sizes);
             let kept = &sizes[drop..];
             assert!(!kept.is_empty(), "the newest stays");

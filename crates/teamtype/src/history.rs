@@ -108,10 +108,11 @@ fn change_size(old: &str, new: &str) -> (usize, usize) {
 /// One line per version, newest last; only the last `limit` when there are more.
 #[must_use]
 pub fn list(versions: &[FileVersion], limit: usize) -> String {
+    use std::fmt::Write;
     let skipped = versions.len().saturating_sub(limit);
     let mut out = String::new();
     if skipped > 0 {
-        out += &format!("({skipped} older versions not shown; use --limit)\n");
+        let _ = writeln!(out, "({skipped} older versions not shown; use --limit)");
     }
     let mut before = None::<&str>;
     for (index, version) in versions.iter().enumerate() {
@@ -126,8 +127,9 @@ pub fn list(versions: &[FileVersion], limit: usize) -> String {
                     format!("+{added} -{removed} chars, {} total", new.chars().count())
                 }
             };
-            out += &format!(
-                "{:>4}  {}  {}  {:<16}  {what}\n",
+            let _ = writeln!(
+                out,
+                "{:>4}  {}  {}  {:<16}  {what}",
                 index + 1,
                 &version.hash.to_string()[..8],
                 version

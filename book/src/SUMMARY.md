@@ -25,6 +25,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
     - [Configuration](configuration.md)
     - [Workarounds](workarounds.md)
     - [When something feels slow](performance.md)
+    - [Earlier versions and Git users](history.md)
 - [TeamTypeV in practice](in-practice.md)
     - [Pair programming](pair-programming.md)
     - [Shared notes](shared-notes.md)

@@ -16,7 +16,8 @@ use clap::{Args, Parser, Subcommand};
 #[command(after_help = "More help:
   teamtypev guide           list the help pages
   teamtypev guide files     a file or image does not show up for the other person
-  teamtypev guide slow      joining or syncing feels slow")]
+  teamtypev guide slow      joining or syncing feels slow
+  teamtypev guide history   get an earlier version back; commit under your own name")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
@@ -79,6 +80,14 @@ pub enum Commands {
         /// `teamtypev tunnel` with the secret address.
         #[arg(long)]
         forward_port: Option<u16>,
+        /// Let guests commit under this Git identity, written `Name <email>`, when they run
+        /// `teamtypev git commit`; they send the name and email from their own Git configuration.
+        /// Repeat for several people. Without it, guests' commits carry your identity.
+        #[arg(long)]
+        allow_git_identity: Vec<String>,
+        /// Let guests commit under whatever name and email their own Git configuration has.
+        #[arg(long)]
+        allow_any_git_identity: bool,
         #[command(flatten)]
         shared_flags: ShareJoinFlags,
     },
@@ -96,7 +105,7 @@ pub enum Commands {
     /// Show a help page, for example `teamtypev guide files` when an image does not show up for
     /// the other person. Without a topic, list the pages.
     Guide {
-        /// The page to show: files (also images, ignore) or slow (also perf).
+        /// The page to show: files (also images, ignore) or slow (also perf), or history (also restore, git-users).
         topic: Option<String>,
     },
     /// Print where time went in the latest run (joining, syncing, writing files), from the

@@ -58,6 +58,8 @@ pub struct Request {
     cwd: Vec<u8>,
     pub heads: Vec<ChangeHash>,
     terminal: Option<terminal::Terminal>,
+    /// The guest's Git name and email; the sharer decides whether to use it.
+    pub identity: Option<crate::git_identity::Identity>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -158,6 +160,7 @@ pub struct GitHandle {
     pub outgoing: broadcast::Sender<Job>,
     queue: Arc<std::sync::OnceLock<mpsc::Sender<Job>>>,
     next_id: Arc<AtomicU64>,
+    policy: Arc<crate::git_identity::Policy>,
 }
 
 impl Default for GitHandle {
@@ -168,10 +171,15 @@ impl Default for GitHandle {
 
 impl GitHandle {
     pub fn new() -> Self {
+        Self::with_policy(crate::git_identity::Policy::Off)
+    }
+
+    pub fn with_policy(policy: crate::git_identity::Policy) -> Self {
         Self {
             outgoing: broadcast::channel(32).0,
             queue: Arc::default(),
             next_id: Arc::default(),
+            policy: Arc::new(policy),
         }
     }
 
@@ -394,6 +402,10 @@ async fn serve(mut socket: UnixStream, handle: DocumentActorHandle) -> Result<()
     let (input, mut input_writer) = Input::new()?;
     request.id = handle.git.next_id.fetch_add(1, Ordering::Relaxed);
     request.heads = handle.git_heads().await;
+    if handle.is_host() {
+        // The sharer's own commands run as the sharer.
+        request.identity = None;
+    }
     let (response, mut responses) = mpsc::channel(8);
     let job = Job {
         request,
@@ -531,6 +543,23 @@ async fn execute(handle: &DocumentActorHandle, job: &Job) -> Result<()> {
     for (key, _) in std::env::vars_os() {
         if key.as_bytes().starts_with(b"GIT_") {
             command.env_remove(key);
+        }
+    }
+    match crate::git_identity::decide(&handle.git.policy, job.request.identity.as_ref()) {
+        crate::git_identity::Decision::Use(who) => {
+            command
+                .env("GIT_AUTHOR_NAME", &who.name)
+                .env("GIT_AUTHOR_EMAIL", &who.email)
+                .env("GIT_COMMITTER_NAME", &who.name)
+                .env("GIT_COMMITTER_EMAIL", &who.email);
+        }
+        crate::git_identity::Decision::Sharer => {}
+        crate::git_identity::Decision::Refused(why) => {
+            warn!("Git identity of a guest not used: {why}");
+            if crate::git_identity::may_commit(&job.request.args) {
+                let note = format!("teamtypev: committing as the sharer, because {why}.\n");
+                let _ = job.response.send(Response::Stderr(note.into_bytes())).await;
+            }
         }
     }
     let mut child = command
@@ -686,6 +715,7 @@ pub async fn client(directory: Option<&Path>, args: Vec<OsString>) -> Result<i32
         cwd: cwd.as_os_str().as_bytes().to_vec(),
         heads: vec![],
         terminal: terminal::Terminal::detect()?,
+        identity: crate::git_identity::from_local_git_config(&current),
     };
     let (started, running) = tokio::sync::watch::channel(false);
     let mut terminal = request
@@ -1145,6 +1175,7 @@ mod tests {
                     cwd: vec![],
                     heads: vec![],
                     terminal: None,
+                    identity: None,
                 },
                 response,
                 input,
@@ -1220,6 +1251,7 @@ mod tests {
                     cwd: vec![],
                     heads: heads.clone(),
                     terminal: None,
+                    identity: None,
                 },
                 response,
                 input,
@@ -1264,6 +1296,7 @@ mod tests {
                     cwd: b"no/such/dir".to_vec(),
                     heads: heads.clone(),
                     terminal: None,
+                    identity: None,
                 },
                 response,
                 input,
@@ -1285,6 +1318,118 @@ mod tests {
         })
         .await
         .context("git_running stayed set after the job failed")?;
+        Ok(())
+    }
+
+    /// Runs `git commit` as a guest sending `identity` against a sharer with `policy`; returns
+    /// the commit's `author <email> / committer <email>` and what Git printed on stderr.
+    async fn guest_commit(
+        policy: crate::git_identity::Policy,
+        identity: Option<crate::git_identity::Identity>,
+    ) -> Result<(String, String)> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join(".teamtypev"))?;
+        {
+            let repository = git2::Repository::init(root.path())?;
+            let mut repo_config = repository.config()?;
+            repo_config.set_str("user.name", "Sharer")?;
+            repo_config.set_str("user.email", "sharer@example.org")?;
+        }
+        let config = crate::config::AppConfig {
+            base_dir: root.path().to_path_buf(),
+            git_identities: policy,
+            ..Default::default()
+        };
+        let host = DocumentActorHandle::new(&config, true, true, false);
+        start(host.clone())?;
+        let heads = host.git_heads().await;
+        let (input, _input_writer) = Input::new()?;
+        let (response, mut responses) = mpsc::channel(32);
+        host.git
+            .enqueue(Job {
+                request: Request {
+                    id: 987_700,
+                    args: vec![
+                        b"commit".to_vec(),
+                        b"--allow-empty".to_vec(),
+                        b"-m".to_vec(),
+                        b"x".to_vec(),
+                    ],
+                    cwd: vec![],
+                    heads,
+                    terminal: None,
+                    identity,
+                },
+                response,
+                input,
+            })
+            .await?;
+        let mut stderr = String::new();
+        loop {
+            match timeout(Duration::from_secs(20), responses.recv())
+                .await?
+                .context("no exit")?
+            {
+                Response::Stderr(bytes) => stderr += &String::from_utf8_lossy(&bytes),
+                Response::Exit(0, _) => break,
+                Response::Exit(code, _) => anyhow::bail!("git exited {code}: {stderr}"),
+                Response::Error(e) => anyhow::bail!("{e}"),
+                _ => {}
+            }
+        }
+        let repository = git2::Repository::open(root.path())?;
+        let commit = repository.head()?.peel_to_commit()?;
+        let (author, committer) = (commit.author(), commit.committer());
+        Ok((
+            format!(
+                "{} <{}> / {} <{}>",
+                author.name().unwrap_or(""),
+                author.email().unwrap_or(""),
+                committer.name().unwrap_or(""),
+                committer.email().unwrap_or("")
+            ),
+            stderr,
+        ))
+    }
+
+    #[tokio::test]
+    async fn guest_commits_use_the_guests_identity_only_when_the_sharer_allows_it() -> Result<()> {
+        use crate::git_identity::{Identity, Policy};
+        let ann = Identity {
+            name: "Ann Lee".into(),
+            email: "ann@example.org".into(),
+        };
+        let bo = Identity {
+            name: "Bo".into(),
+            email: "bo@example.org".into(),
+        };
+        let sharer = "Sharer <sharer@example.org> / Sharer <sharer@example.org>";
+        let as_ann = "Ann Lee <ann@example.org> / Ann Lee <ann@example.org>";
+        // Not allowed by default: the sharer's identity, with a note saying why.
+        let (who, note) = guest_commit(Policy::Off, Some(ann.clone())).await?;
+        assert_eq!(who, sharer);
+        assert!(note.contains("committing as the sharer"), "{note}");
+        // No identity sent: the sharer's, without a note.
+        let (who, note) = guest_commit(Policy::Any, None).await?;
+        assert_eq!((who.as_str(), note.as_str()), (sharer, ""));
+        assert_eq!(
+            guest_commit(Policy::Any, Some(ann.clone())).await?.0,
+            as_ann
+        );
+        let only_ann = Policy::Allowed(vec![ann.clone()]);
+        assert_eq!(
+            guest_commit(only_ann.clone(), Some(ann.clone())).await?.0,
+            as_ann
+        );
+        let (who, note) = guest_commit(only_ann, Some(bo)).await?;
+        assert_eq!(who, sharer);
+        assert!(note.contains("does not allow Bo"), "{note}");
+        // A name that would add a header line is never used.
+        let evil = Identity {
+            name: "Ann\nauthor: Eve".into(),
+            email: "ann@example.org".into(),
+        };
+        assert_eq!(guest_commit(Policy::Any, Some(evil)).await?.0, sharer);
         Ok(())
     }
 
@@ -1312,6 +1457,7 @@ mod tests {
                     cwd: vec![],
                     heads: heads.clone(),
                     terminal: None,
+                    identity: None,
                 },
                 response,
                 input,
@@ -1376,6 +1522,7 @@ mod tests {
                 cwd: vec![],
                 heads: vec![],
                 terminal: None,
+                identity: None,
             },
         )
         .await?;
@@ -1491,6 +1638,7 @@ mod tests {
                 cwd: vec![],
                 heads: vec![],
                 terminal: None,
+                identity: None,
             },
         )
         .await?;
@@ -1700,6 +1848,7 @@ mod tests {
                     cwd: vec![],
                     heads,
                     terminal: None,
+                    identity: None,
                 },
                 response,
                 input,

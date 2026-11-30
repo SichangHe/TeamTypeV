@@ -2294,7 +2294,7 @@ impl DocumentActorHandle {
         );
         timer.done(&[("files", actor.crdt_doc.files().len() as u64)]);
 
-        let git = git_forward::GitHandle::new();
+        let git = git_forward::GitHandle::with_policy(app_config.git_identities.clone());
         tokio::spawn(async move { actor.run().await });
 
         Self {

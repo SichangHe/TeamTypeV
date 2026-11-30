@@ -197,7 +197,7 @@ impl Document {
                 hash: meta.hash,
                 actor: meta.actor.to_hex_string(),
                 time: (meta.timestamp > 0).then_some(meta.timestamp),
-                who: meta.message.map(|m| m.into_owned()),
+                who: meta.message.map(Cow::into_owned),
                 heads: heads.clone(),
                 text,
                 existed,

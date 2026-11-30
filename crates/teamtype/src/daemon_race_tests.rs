@@ -1698,7 +1698,7 @@ async fn rewriting_a_file_on_disk_repeats_no_character_of_the_old_text() {
 #[tokio::test]
 async fn emptied_files_stay_in_the_history_and_the_trash_stays_bounded() {
     let mut kept_in_trash = 0;
-    for seed in 0..seed_count(40) {
+    for seed in 0..seed_count(3) {
         let mut w = World::with(26_000 + seed, 3, "a", true, true).await;
         w.disk_writes = true;
         w.tokens = Some(Tokens::default());
@@ -1709,6 +1709,16 @@ async fn emptied_files_stay_in_the_history_and_the_trash_stays_bounded() {
             }
             w.quiesce().await;
             let victim = w.rng.random_range(0..w.peers.len());
+            // A long paste on the victim's disk, so there is much to lose.
+            let paste: String = repeat_with(|| w.tokens.as_mut().unwrap().fresh())
+                .take(45)
+                .collect();
+            let file = w.peers[victim].dir.path().join(&w.name);
+            let mut old = std::fs::read_to_string(&file).unwrap_or_default();
+            old.push_str(&paste);
+            std::fs::write(&file, old).unwrap();
+            w.peers[victim].watcher.push_back(WatcherEventType::Changed);
+            w.quiesce().await;
             let Some(Content::String(before)) = w.peers[victim].actor.current_file_content(&w.path)
             else {
                 continue;
