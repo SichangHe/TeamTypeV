@@ -19,7 +19,7 @@ use std::time::Duration;
 use iroh::{PublicKey, SecretKey};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
-use super::links::{CONNECT_TIMEOUT, ConnId, Effect, Event, Links};
+use super::links::{Attempt, CONNECT_TIMEOUT, ConnId, Effect, Event, Links};
 
 const TICK: Duration = Duration::from_secs(2);
 const RETRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -50,6 +50,7 @@ fn key_with_number(n: u64) -> PublicKey {
     SecretKey::from_bytes(&bytes).public()
 }
 
+#[derive(Clone, Copy)]
 enum Msg {
     /// An event for the daemon's state machine, dropped if it restarted since.
     Deliver {
@@ -101,6 +102,7 @@ struct Task {
     ended: bool,
 }
 
+#[expect(clippy::struct_excessive_bools)]
 struct Node {
     key: PublicKey,
     epoch: u64,
@@ -211,7 +213,7 @@ impl World {
             .unwrap_or_else(|| "?".into())
     }
 
-    fn log(&mut self, line: String) {
+    fn log(&mut self, line: &str) {
         let mut line = format!("{:>9.3}s {line}", self.now.as_secs_f64());
         for (debug, name) in &self.names {
             line = line.replace(debug, name);
@@ -256,13 +258,21 @@ impl World {
         self.nodes.iter().position(|node| node.key == key)
     }
 
+    /// The daemon runs and its home relay is connected.
+    fn usable(&self, node: usize) -> bool {
+        let n = &self.nodes[node];
+        n.up && !n.exited && self.relay_connected(node)
+    }
+
+    fn relay_connected(&self, node: usize) -> bool {
+        let n = &self.nodes[node];
+        self.now >= n.relay_ready_at && n.network_up && n.relay_up
+    }
+
     /// Whether a dial from `a` to `b` works now.
     fn reachable(&self, a: usize, b: usize) -> bool {
-        let usable = |n: &Node| {
-            n.up && !n.exited && n.network_up && n.relay_up && self.now >= n.relay_ready_at
-        };
-        usable(&self.nodes[a])
-            && usable(&self.nodes[b])
+        self.usable(a)
+            && self.usable(b)
             && !self.partitions.contains(&(a.min(b), a.max(b)))
             && !self.blocked.contains(&(a, b))
     }
@@ -279,7 +289,7 @@ impl World {
             self.nodes[node].tasks.remove(conn);
         }
         if !matches!(event, Event::Tick { .. }) {
-            self.log(format!("n{node} <- {event:?}"));
+            self.log(&format!("n{node} <- {event:?}"));
         }
         let stale = self.is_stale(node, &event);
         let (initial_peer, tick) = match &event {
@@ -287,12 +297,8 @@ impl World {
                 peer,
                 initial: true,
                 ..
-            }
-            | Event::DialDone {
-                peer,
-                initial: true,
-                ..
             } => (Some(*peer), false),
+            Event::DialDone { attempt, .. } if attempt.initial => (Some(attempt.peer), false),
             Event::Tick { .. } => (None, true),
             _ => (None, false),
         };
@@ -310,7 +316,7 @@ impl World {
         }
         let effects = self.nodes[node].links.step(self.now, event);
         if !effects.is_empty() {
-            self.log(format!("n{node} -> {effects:?}"));
+            self.log(&format!("n{node} -> {effects:?}"));
         }
         if stale
             && effects
@@ -337,79 +343,13 @@ impl World {
                 initial,
                 ..
             } => {
-                if self.nodes[node].links.generation(peer) != Some(generation) {
-                    self.fail(format!("dial of a stale generation {generation:?}"));
-                }
-                self.dials += 1;
-                let times = self.nodes[node].dials.entry(peer).or_default();
-                times.push(self.now);
-                let burst = times.iter().filter(|at| self.now - **at < secs(1)).count();
-                if burst > MAX_DIALS_PER_SECOND {
-                    self.fail(format!(
-                        "n{node} dialed {} {burst} times within a second",
-                        self.name(peer)
-                    ));
-                }
-                let timeout = if initial {
-                    CONNECT_TIMEOUT
-                } else {
-                    RETRY_CONNECT_TIMEOUT
+                let attempt = Attempt {
+                    peer,
+                    previous_attempts,
+                    generation,
+                    initial,
                 };
-                let target = self.slot_of(peer).filter(|&t| self.reachable(node, t));
-                match target {
-                    Some(target) => {
-                        let id = ConnId(self.next_conn);
-                        self.next_conn += 1;
-                        self.conns.insert(
-                            id,
-                            SimConn {
-                                dialer: node,
-                                acceptor: target,
-                                alive: true,
-                            },
-                        );
-                        let rtt = if self.rng.random_bool(0.5) {
-                            ms(100)
-                        } else {
-                            ms(20) + self.jitter(300)
-                        };
-                        let done = Event::DialDone {
-                            peer,
-                            previous_attempts,
-                            generation,
-                            initial,
-                            conn: Some(id),
-                        };
-                        let lag = self.lag();
-                        self.deliver_later(node, rtt + lag, done);
-                        let dialer_key = self.nodes[node].key;
-                        let lag = self.lag();
-                        self.nodes[target].handshakes += 1;
-                        self.deliver_later(
-                            target,
-                            rtt + lag,
-                            Event::Incoming {
-                                peer: dialer_key,
-                                conn: id,
-                            },
-                        );
-                    }
-                    None => {
-                        let after = if self.rng.random_bool(0.5) {
-                            timeout
-                        } else {
-                            ms(30) + self.jitter(500)
-                        };
-                        let done = Event::DialDone {
-                            peer,
-                            previous_attempts,
-                            generation,
-                            initial,
-                            conn: None,
-                        };
-                        self.deliver_later(node, after, done);
-                    }
-                }
+                self.dial(node, attempt);
             }
             Effect::Retry {
                 peer,
@@ -460,7 +400,7 @@ impl World {
                     let failures = self.nodes[node].initial_failures.entry(peer).or_default();
                     *failures += 1;
                     if *failures >= INITIAL_CONNECT_ATTEMPTS {
-                        self.log(format!("n{node} gives up connecting and quits"));
+                        self.log(&format!("n{node} gives up connecting and quits"));
                         self.take_down(node, true);
                     } else {
                         self.deliver_later(
@@ -490,6 +430,84 @@ impl World {
                 self.nodes[node].relay_ready_at = self.now;
             }
         }
+    }
+
+    /// The dial of `node` ends in a connection or, after a delay, a failure.
+    fn dial(&mut self, node: usize, attempt: Attempt) {
+        let peer = attempt.peer;
+        if self.nodes[node].links.generation(peer) != Some(attempt.generation) {
+            self.fail(format!(
+                "dial of a stale generation {:?}",
+                attempt.generation
+            ));
+        }
+        self.dials += 1;
+        let now = self.now;
+        let times = self.nodes[node].dials.entry(peer).or_default();
+        times.push(now);
+        let burst = times
+            .iter()
+            .filter(|at| now.saturating_sub(**at) < secs(1))
+            .count();
+        if burst > MAX_DIALS_PER_SECOND {
+            self.fail(format!(
+                "n{node} dialed {} {burst} times within a second",
+                self.name(peer)
+            ));
+        }
+        let Some(target) = self.slot_of(peer).filter(|&t| self.reachable(node, t)) else {
+            let timeout = if attempt.initial {
+                CONNECT_TIMEOUT
+            } else {
+                RETRY_CONNECT_TIMEOUT
+            };
+            let after = if self.rng.random_bool(0.5) {
+                timeout
+            } else {
+                ms(30) + self.jitter(500)
+            };
+            self.deliver_later(
+                node,
+                after,
+                Event::DialDone {
+                    attempt,
+                    conn: None,
+                },
+            );
+            return;
+        };
+        let id = ConnId(self.next_conn);
+        self.next_conn += 1;
+        self.conns.insert(
+            id,
+            SimConn {
+                dialer: node,
+                acceptor: target,
+                alive: true,
+            },
+        );
+        let rtt = if self.rng.random_bool(0.5) {
+            ms(100)
+        } else {
+            ms(20) + self.jitter(300)
+        };
+        let lag = self.lag();
+        self.deliver_later(
+            node,
+            rtt + lag,
+            Event::DialDone {
+                attempt,
+                conn: Some(id),
+            },
+        );
+        let dialer_key = self.nodes[node].key;
+        let lag = self.lag();
+        self.nodes[target].handshakes += 1;
+        let incoming = Event::Incoming {
+            peer: dialer_key,
+            conn: id,
+        };
+        self.deliver_later(target, rtt + lag, incoming);
     }
 
     /// The connection is gone: its tasks notice shortly.
@@ -591,11 +609,11 @@ impl World {
                     alive.sort();
                     let conn = alive[self.rng.random_range(0..alive.len())];
                     if self.rng.random_bool(0.6) {
-                        self.log(format!("fault: connection {conn:?} lost"));
+                        self.log(&format!("fault: connection {conn:?} lost"));
                         self.kill(conn);
                     } else {
                         let at = STALL + self.jitter(3000);
-                        self.log(format!("fault: connection {conn:?} stalls"));
+                        self.log(&format!("fault: connection {conn:?} stalls"));
                         self.at(at, Msg::Kill { conn });
                     }
                 }
@@ -603,7 +621,7 @@ impl World {
             7..=9 => {
                 if self.nodes[node].up && !self.nodes[node].exited {
                     let new_id = self.rng.random_bool(0.3);
-                    self.log(format!("fault: n{node} restarts (new id: {new_id})"));
+                    self.log(&format!("fault: n{node} restarts (new id: {new_id})"));
                     self.take_down(node, false);
                     if new_id {
                         let key = self.fresh_key(node);
@@ -616,7 +634,7 @@ impl World {
             10..=11 => {
                 if self.nodes[node].network_up {
                     let down = secs(self.rng.random_range(1..40));
-                    self.log(format!("fault: n{node} loses the network for {down:?}"));
+                    self.log(&format!("fault: n{node} loses the network for {down:?}"));
                     self.nodes[node].network_up = false;
                     self.stall_conns_of(node);
                     self.at(down, Msg::NetworkUp { node });
@@ -625,7 +643,7 @@ impl World {
             12..=13 => {
                 if self.nodes[node].relay_up {
                     let down = secs(self.rng.random_range(1..90));
-                    self.log(format!("fault: n{node} loses the relay for {down:?}"));
+                    self.log(&format!("fault: n{node} loses the relay for {down:?}"));
                     self.nodes[node].relay_up = false;
                     self.stall_conns_of(node);
                     self.at(down, Msg::RelayUp { node });
@@ -635,7 +653,7 @@ impl World {
                 // Dials from `node` to `other` fail while those from `other` work, as behind a NAT.
                 let other = self.rng.random_range(0..n);
                 if other != node && self.blocked.insert((node, other)) {
-                    self.log(format!("fault: n{node} cannot dial n{other}"));
+                    self.log(&format!("fault: n{node} cannot dial n{other}"));
                     if self.rng.random_bool(0.6) {
                         let heal = secs(self.rng.random_range(1..150));
                         self.at(
@@ -653,7 +671,7 @@ impl World {
                 if other != node {
                     let (a, b) = (node.min(other), node.max(other));
                     if self.partitions.insert((a, b)) {
-                        self.log(format!("fault: n{a} and n{b} are partitioned"));
+                        self.log(&format!("fault: n{a} and n{b} are partitioned"));
                         let conns: Vec<ConnId> = self
                             .conns
                             .iter()
@@ -700,7 +718,7 @@ impl World {
         {
             return;
         }
-        self.log(format!("fault: n{from} is told to connect to n{to}"));
+        self.log(&format!("fault: n{from} is told to connect to n{to}"));
         self.nodes[from].told.push((to, key));
         let delay = if self.rng.random_bool(0.5) {
             ms(100)
@@ -726,7 +744,7 @@ impl World {
                 if n.epoch != epoch || !n.up {
                     return;
                 }
-                let relay_connected = n.network_up && n.relay_up && self.now >= n.relay_ready_at;
+                let relay_connected = self.relay_connected(node);
                 let event = Event::Tick {
                     network_up: n.network_up,
                     relay_connected,
@@ -744,30 +762,30 @@ impl World {
             Msg::Kill { conn } => self.kill(conn),
             Msg::Start { node } => {
                 if !self.nodes[node].exited {
-                    self.log(format!("n{node} starts"));
+                    self.log(&format!("n{node} starts"));
                     self.start(node);
                 }
             }
             Msg::NetworkUp { node } => {
-                self.log(format!("n{node} network returns"));
+                self.log(&format!("n{node} network returns"));
                 let delay = self.jitter(SELF_HEAL.as_millis() as u64 / 20 * 20);
                 let n = &mut self.nodes[node];
                 n.network_up = true;
                 n.relay_ready_at = self.now + delay.min(SELF_HEAL);
             }
             Msg::RelayUp { node } => {
-                self.log(format!("n{node} relay returns"));
+                self.log(&format!("n{node} relay returns"));
                 let delay = self.jitter(SELF_HEAL.as_millis() as u64 / 20 * 20);
                 let n = &mut self.nodes[node];
                 n.relay_up = true;
                 n.relay_ready_at = self.now + delay.min(SELF_HEAL);
             }
             Msg::Unblock { from, to } => {
-                self.log(format!("n{from} can dial n{to} again"));
+                self.log(&format!("n{from} can dial n{to} again"));
                 self.blocked.remove(&(from, to));
             }
             Msg::Heal { a, b } => {
-                self.log(format!("n{a} and n{b} are connected again"));
+                self.log(&format!("n{a} and n{b} are connected again"));
                 self.partitions.remove(&(a, b));
             }
         }
@@ -807,10 +825,10 @@ impl World {
                 peer,
                 generation: Some(generation),
                 ..
-            }
-            | Event::DialDone {
-                peer, generation, ..
             } => links.generation(*peer) != Some(*generation),
+            Event::DialDone { attempt, .. } => {
+                links.generation(attempt.peer) != Some(attempt.generation)
+            }
             _ => false,
         }
     }
@@ -883,12 +901,12 @@ impl World {
         }
         if let Some(at) = n.restored_at
             && !refreshed
-            && now - at > secs(18)
+            && now.saturating_sub(at) > secs(18)
             && n.links.has_generations()
         {
             self.fail(format!(
                 "n{node} stayed disconnected {:?} after its network returned and did not refresh its endpoint",
-                now - at
+                now.saturating_sub(at)
             ));
         }
     }
@@ -1117,23 +1135,23 @@ fn run_seeds(n: usize, default: u64, steps: usize) {
 
 #[test]
 fn random_faults_leave_two_daemons_joined() {
-    run_seeds(2, 300, 25);
+    run_seeds(2, 800, 25);
 }
 
 #[test]
 fn random_faults_leave_three_daemons_joined() {
-    run_seeds(3, 200, 35);
+    run_seeds(3, 600, 35);
 }
 
 #[test]
 fn random_faults_leave_four_daemons_joined() {
-    run_seeds(4, 100, 45);
+    run_seeds(4, 400, 45);
 }
 
 #[test]
 fn simultaneous_mutual_dials_connect_at_once() {
     for n in 2..=4 {
-        for seed in 0..seed_count(300) {
+        for seed in 0..seed_count(500) {
             if let Err(what) = run_quiet_seed(seed, n, false) {
                 panic!("{what}");
             }

@@ -7,6 +7,7 @@
 //! performs the effects, and `links_sim_tests` drives many machines through random interleavings.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::time::Duration;
 
 use iroh::PublicKey;
@@ -92,7 +93,16 @@ pub(super) enum Role {
     Acceptor,
 }
 
-#[derive(Debug)]
+/// A dial in progress.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Attempt {
+    pub(super) peer: PublicKey,
+    pub(super) previous_attempts: usize,
+    pub(super) generation: Generation,
+    pub(super) initial: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(super) enum Event {
     /// Connect to `peer`: the caller's request (`generation: None`, `initial` if it waits for the
     /// outcome) or the next attempt of a reconnect loop.
@@ -104,10 +114,7 @@ pub(super) enum Event {
     },
     /// A dial finished; `conn` is the new connection if it worked.
     DialDone {
-        peer: PublicKey,
-        previous_attempts: usize,
-        generation: Generation,
-        initial: bool,
+        attempt: Attempt,
         conn: Option<ConnId>,
     },
     /// The endpoint accepted a connection from `peer`.
@@ -123,7 +130,7 @@ pub(super) enum Event {
     },
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Effect {
     /// Dial `peer`; report with [`Event::DialDone`] within a deadline.
     Dial {
@@ -200,7 +207,6 @@ impl Links {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn live_conn(&self, peer: PublicKey) -> Option<ConnId> {
         self.live.get(&peer).map(|live| live.conn)
     }
@@ -245,21 +251,7 @@ impl Links {
                 generation,
                 initial,
             } => self.connect(peer, previous_attempts, generation, initial, &mut out),
-            Event::DialDone {
-                peer,
-                previous_attempts,
-                generation,
-                initial,
-                conn,
-            } => self.dial_done(
-                now,
-                peer,
-                previous_attempts,
-                generation,
-                initial,
-                conn,
-                &mut out,
-            ),
+            Event::DialDone { attempt, conn } => self.dial_done(now, attempt, conn, &mut out),
             Event::Incoming { peer, conn } => self.incoming(now, peer, conn, &mut out),
             Event::SyncEnded { peer, conn } => {
                 // A replaced connection's task also ends, and is ignored.
@@ -351,13 +343,16 @@ impl Links {
     fn dial_done(
         &mut self,
         now: Duration,
-        peer: PublicKey,
-        previous_attempts: usize,
-        generation: Generation,
-        initial: bool,
+        attempt: Attempt,
         conn: Option<ConnId>,
         out: &mut Vec<Effect>,
     ) {
+        let Attempt {
+            peer,
+            previous_attempts,
+            generation,
+            initial,
+        } = attempt;
         if self.generations.get(&peer) != Some(&generation) {
             if initial {
                 out.push(Effect::Answer { ok: true });
@@ -379,24 +374,21 @@ impl Links {
                 if initial {
                     out.push(Effect::Answer { ok: true });
                 }
-                if self.live.contains_key(&peer) {
-                    out.push(Effect::Close { conn });
-                } else {
+                if let Entry::Vacant(slot) = self.live.entry(peer) {
                     let redial = Some(generation);
-                    self.live.insert(
-                        peer,
-                        Live {
-                            conn,
-                            since: now,
-                            redial,
-                        },
-                    );
+                    slot.insert(Live {
+                        conn,
+                        since: now,
+                        redial,
+                    });
                     out.push(Effect::StartSync {
                         peer,
                         conn,
                         role: Role::Dialer,
                         redial,
                     });
+                } else {
+                    out.push(Effect::Close { conn });
                 }
             }
             None if initial => out.push(Effect::Answer { ok: false }),
@@ -559,10 +551,12 @@ mod tests {
             panic!("expected one dial, got {effects:?}");
         };
         let done = Event::DialDone {
-            peer,
-            previous_attempts: 0,
-            generation,
-            initial: true,
+            attempt: Attempt {
+                peer,
+                previous_attempts: 0,
+                generation,
+                initial: true,
+            },
             conn: Some(ConnId(1)),
         };
         links.step(Duration::ZERO, done);
@@ -601,10 +595,12 @@ mod tests {
         );
         let generation = links.generation(peer).expect("a generation");
         let done = Event::DialDone {
-            peer,
-            previous_attempts: 0,
-            generation,
-            initial: false,
+            attempt: Attempt {
+                peer,
+                previous_attempts: 0,
+                generation,
+                initial: false,
+            },
             conn: Some(ConnId(1)),
         };
         links.step(start, done);
@@ -661,5 +657,26 @@ mod tests {
             ),
             "{effects:?}"
         );
+    }
+
+    /// Ten connections from one peer within a minute are reported once, as a sign that two
+    /// processes share a key.
+    #[test]
+    fn rapid_reconnections_of_one_peer_are_reported_once() {
+        let (me, peer) = (key(1), key(2));
+        let mut links = Links::new(me, Duration::ZERO);
+        let mut warnings = 0;
+        for n in 0..25 {
+            let incoming = Event::Incoming {
+                peer,
+                conn: ConnId(n),
+            };
+            let effects = links.step(Duration::from_secs(n), incoming);
+            warnings += effects
+                .iter()
+                .filter(|e| matches!(e, Effect::WarnFlapping { .. }))
+                .count();
+        }
+        assert_eq!(warnings, 1);
     }
 }

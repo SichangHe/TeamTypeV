@@ -33,7 +33,7 @@ use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 use url::Url;
 
-use self::links::{CONNECT_TIMEOUT, ConnId, Effect, Event, Generation, Links, Role};
+use self::links::{Attempt, CONNECT_TIMEOUT, ConnId, Effect, Event, Generation, Links, Role};
 use self::sync::{Connection, PeerMessage, SyncActor};
 use crate::config::AppConfig;
 use crate::daemon::DocumentActorHandle;
@@ -468,10 +468,12 @@ impl EndpointActor {
                     }
                 };
                 let event = Event::DialDone {
-                    peer,
-                    previous_attempts,
-                    generation,
-                    initial: origin.response_tx.is_some(),
+                    attempt: Attempt {
+                        peer,
+                        previous_attempts,
+                        generation,
+                        initial: origin.response_tx.is_some(),
+                    },
                     conn,
                 };
                 self.apply(event, origin).await;
