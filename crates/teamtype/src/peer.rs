@@ -22,8 +22,8 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use iroh::address_lookup::DnsAddressLookup;
 use iroh::address_lookup::pkarr::PkarrPublisher;
 use iroh::endpoint::{
-    Connection as IrohEndpointConnection, RecvStream, RelayMode, RelayStatus, SendStream,
-    TransportAddrInfo, presets,
+    Connection as IrohEndpointConnection, ConnectionError, RecvStream, RelayMode, RelayStatus,
+    SendStream, TransportAddrInfo, presets,
 };
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMap, RelayUrl, SecretKey, Watcher};
 use postcard::{from_bytes, to_allocvec};
@@ -33,8 +33,10 @@ use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 use url::Url;
 
-use self::links::{Attempt, CONNECT_TIMEOUT, ConnId, Effect, Event, Generation, Links, Role};
-use self::sync::{Connection, PeerMessage, SyncActor};
+use self::links::{
+    Attempt, CONNECT_TIMEOUT, ConnId, Effect, Event, Generation, Links, Outcome, Role,
+};
+use self::sync::{Connection, DocumentGone, PeerMessage, SyncActor};
 use crate::config::AppConfig;
 use crate::daemon::DocumentActorHandle;
 use crate::perf;
@@ -62,6 +64,8 @@ fn forwarding_protocol_rejects_legacy_alpn() {
 const PEER_TIMEOUT: Duration = Duration::from_secs(6);
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// The error code with which a daemon closes a connection it refuses as a duplicate.
+const DUPLICATE_CLOSE_CODE: u32 = 1;
 const ENDPOINT_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
@@ -163,7 +167,7 @@ impl ConnectionManager {
                 generation: None,
             })
             .await
-            .expect("EndpointActor task has been killed");
+            .map_err(|_| anyhow::anyhow!("The connection manager has stopped"))?;
 
         response_rx.await??;
 
@@ -314,15 +318,25 @@ enum EndpointMessage {
         // Reconnects from an older connection must not replace a newer one.
         generation: Option<Generation>,
     },
+    /// The next attempt of the reconnect loop of `generation`.
+    Redial {
+        peer: PublicKey,
+        previous_attempts: usize,
+        generation: Generation,
+    },
     Connected {
-        secret_address: SecretAddress,
+        peer: PublicKey,
         response_tx: Option<oneshot::Sender<Result<()>>>,
         previous_attempts: usize,
         generation: Generation,
         result: Result<IrohEndpointConnection>,
     },
     /// The sync task of `conn` ended or was aborted.
-    SyncEnded { peer: PublicKey, conn: ConnId },
+    SyncEnded {
+        peer: PublicKey,
+        conn: ConnId,
+        outcome: Outcome,
+    },
     /// Test hook: whether a sync task for `peer_id` is running.
     #[cfg(test)]
     Live {
@@ -334,7 +348,6 @@ enum EndpointMessage {
 /// What the effects of one event may use: the message's own data.
 #[derive(Default)]
 struct Origin {
-    secret_address: Option<SecretAddress>,
     response_tx: Option<oneshot::Sender<Result<()>>>,
     err: Option<anyhow::Error>,
     /// New connections that no effect has claimed yet.
@@ -356,8 +369,6 @@ impl Origin {
 struct SyncTask {
     peer: PublicKey,
     abort: AbortHandle,
-    /// Where to dial again when it ends, if different from `dial_addresses`.
-    address: Option<SecretAddress>,
 }
 
 // Owns the Iroh endpoint, accepts incoming connections, and can be instructed to connect to
@@ -372,7 +383,7 @@ struct EndpointActor {
     links: Links,
     /// The sync task of each connection.
     tasks: HashMap<ConnId, SyncTask>,
-    /// The address each peer we were told to connect to was first given.
+    /// The address each peer we were told to connect to was given, updated with what we learn.
     dial_addresses: HashMap<PublicKey, SecretAddress>,
     next_conn: u64,
     forward_port: Option<u16>,
@@ -437,23 +448,33 @@ impl EndpointActor {
                     initial: response_tx.is_some(),
                 };
                 let origin = Origin {
-                    secret_address: Some(secret_address),
                     response_tx,
                     ..Origin::default()
                 };
                 self.apply(event, origin).await;
             }
+            EndpointMessage::Redial {
+                peer,
+                previous_attempts,
+                generation,
+            } => {
+                let event = Event::Connect {
+                    peer,
+                    previous_attempts,
+                    generation: Some(generation),
+                    initial: false,
+                };
+                self.apply(event, Origin::default()).await;
+            }
             EndpointMessage::Connected {
-                secret_address,
+                peer,
                 response_tx,
                 previous_attempts,
                 generation,
                 result,
             } => {
-                let peer = secret_address.endpoint_addr.id;
                 let id = self.new_conn_id();
                 let mut origin = Origin {
-                    secret_address: Some(secret_address),
                     response_tx,
                     ..Origin::default()
                 };
@@ -478,17 +499,18 @@ impl EndpointActor {
                 };
                 self.apply(event, origin).await;
             }
-            EndpointMessage::SyncEnded { peer, conn } => {
-                let mut origin = Origin::default();
-                if let Some(task) = self.tasks.remove(&conn) {
-                    origin.secret_address = task
-                        .address
-                        .or_else(|| self.dial_addresses.get(&peer).cloned());
-                    if origin.secret_address.is_some() {
-                        note_loss(peer);
-                    }
-                }
-                self.apply(Event::SyncEnded { peer, conn }, origin).await;
+            EndpointMessage::SyncEnded {
+                peer,
+                conn,
+                outcome,
+            } => {
+                self.tasks.remove(&conn);
+                let event = Event::SyncEnded {
+                    peer,
+                    conn,
+                    outcome,
+                };
+                self.apply(event, Origin::default()).await;
             }
             #[cfg(test)]
             EndpointMessage::Live {
@@ -503,18 +525,34 @@ impl EndpointActor {
     async fn perform(&mut self, effect: Effect, origin: &mut Origin) {
         match effect {
             Effect::Dial {
+                peer,
                 previous_attempts,
                 generation,
                 initial,
                 reset_dns,
-                ..
             } => {
-                let Some(secret_address) = origin.secret_address.clone() else {
-                    return;
-                };
                 if reset_dns && let Ok(resolver) = self.endpoint.dns_resolver() {
                     resolver.reset();
                 }
+                let response_tx = origin.response_tx.take();
+                let message_tx = self.message_tx.clone();
+                let Some(secret_address) = self.dial_addresses.get(&peer) else {
+                    // Cannot happen: a peer is dialed only after its address was given. If it
+                    // did, the machine hears of a failed dial and recovers.
+                    let result = Err(anyhow::anyhow!("No address is known for the peer"));
+                    tokio::spawn(async move {
+                        let _ = message_tx
+                            .send(EndpointMessage::Connected {
+                                peer,
+                                response_tx,
+                                previous_attempts,
+                                generation,
+                                result,
+                            })
+                            .await;
+                    });
+                    return;
+                };
                 let endpoint_addr = secret_address.reconnect_addr(previous_attempts);
                 let connect_timeout = if initial {
                     CONNECT_TIMEOUT
@@ -522,8 +560,6 @@ impl EndpointActor {
                     RETRY_CONNECT_TIMEOUT
                 };
                 let endpoint = self.endpoint.clone();
-                let message_tx = self.message_tx.clone();
-                let response_tx = origin.response_tx.take();
                 tokio::spawn(async move {
                     let timer = perf::timer("peer.dial");
                     let result = timeout(connect_timeout, endpoint.connect(endpoint_addr, ALPN))
@@ -536,7 +572,7 @@ impl EndpointActor {
                     ]);
                     let _ = message_tx
                         .send(EndpointMessage::Connected {
-                            secret_address,
+                            peer,
                             response_tx,
                             previous_attempts,
                             generation,
@@ -552,38 +588,42 @@ impl EndpointActor {
                 after,
             } => {
                 origin.warn_if_protocol_mismatch();
-                let Some(secret_address) = origin.secret_address.clone() else {
-                    return;
-                };
                 let message_tx = self.message_tx.clone();
                 tokio::spawn(async move {
                     sleep(after).await;
-                    debug!("Making another attempt to connect to peer {peer}...");
-                    let _ = Self::send_connect(
-                        message_tx,
-                        secret_address,
-                        previous_attempts,
-                        generation,
-                    )
-                    .await;
+                    debug!(
+                        "Making another attempt to connect to peer {}...",
+                        peer.fmt_short()
+                    );
+                    let _ = message_tx
+                        .send(EndpointMessage::Redial {
+                            peer,
+                            previous_attempts,
+                            generation,
+                        })
+                        .await;
                 });
             }
             Effect::StartSync {
                 peer, conn, role, ..
             } => {
                 let Some(iroh_conn) = origin.conns.remove(&conn) else {
+                    self.report_ended(peer, conn, Outcome::Crashed);
                     return;
                 };
-                let (auth, address) = match role {
+                let auth = match role {
                     Role::Dialer => {
                         info!(
                             "Connected to peer {}. Open files from this directory in your editor. TeamTypeV keeps syncing while it runs; press Ctrl+C to stop.",
                             iroh_conn.remote_id().fmt_short()
                         );
-                        let mut address = origin.secret_address.clone();
-                        if let (Some(address), Some(remote)) =
-                            (address.as_mut(), self.endpoint.remote_info(peer).await)
-                        {
+                        let remote = self.endpoint.remote_info(peer).await;
+                        let Some(address) = self.dial_addresses.get_mut(&peer) else {
+                            iroh_conn.close(0u32.into(), b"no passphrase");
+                            self.report_ended(peer, conn, Outcome::Crashed);
+                            return;
+                        };
+                        if let Some(remote) = remote {
                             let addrs: Vec<_> = remote
                                 .into_addrs()
                                 .map(TransportAddrInfo::into_addr)
@@ -595,49 +635,49 @@ impl EndpointActor {
                             );
                             address.endpoint_addr = EndpointAddr::from_parts(peer, addrs);
                         }
-                        let passphrase = address.as_ref().map(|a| a.passphrase.clone());
-                        (passphrase.map(PeerAuth::YourPassphrase), address)
+                        PeerAuth::YourPassphrase(address.passphrase.clone())
                     }
                     Role::Acceptor => {
                         info!("Someone connected: peer {}.", peer.fmt_short());
-                        (
-                            Some(PeerAuth::MyPassphrase(self.my_passphrase.clone())),
-                            None,
-                        )
+                        PeerAuth::MyPassphrase(self.my_passphrase.clone())
                     }
-                };
-                let Some(auth) = auth else {
-                    return;
                 };
                 let document_handle = self.document_handle.clone();
                 let message_tx = self.message_tx.clone();
-                // Whatever ends the task, even a panic, `links` hears about it.
+                // Whatever ends the task, even a panic, `links` hears about it once.
                 let task = tokio::spawn(async move {
-                    if let Err(err) = Self::handle_peer(document_handle, iroh_conn, auth).await {
-                        match role {
-                            Role::Dialer => debug!("Error while handling a peer: {err:?}"),
-                            Role::Acceptor => warn!("Incoming connection failed: {err}"),
+                    let (outcome, result) =
+                        Self::handle_peer(document_handle, iroh_conn, auth).await;
+                    if let Err(err) = result {
+                        if err.is::<DocumentGone>() {
+                            debug!(
+                                "The document stopped; ending the sync with peer {}.",
+                                peer.fmt_short()
+                            );
+                        } else {
+                            match role {
+                                Role::Dialer => debug!("Error while handling a peer: {err:?}"),
+                                Role::Acceptor => warn!("Incoming connection failed: {err}"),
+                            }
                         }
                     }
                     if role == Role::Acceptor {
                         info!("Peer {} disconnected.", peer.fmt_short());
                     }
+                    outcome
                 });
                 let abort = task.abort_handle();
                 tokio::spawn(async move {
-                    let _ = task.await;
+                    let outcome = task.await.unwrap_or(Outcome::Crashed);
                     let _ = message_tx
-                        .send(EndpointMessage::SyncEnded { peer, conn })
+                        .send(EndpointMessage::SyncEnded {
+                            peer,
+                            conn,
+                            outcome,
+                        })
                         .await;
                 });
-                self.tasks.insert(
-                    conn,
-                    SyncTask {
-                        peer,
-                        abort,
-                        address,
-                    },
-                );
+                self.tasks.insert(conn, SyncTask { peer, abort });
             }
             Effect::AbortSync { conn } => {
                 if let Some(task) = self.tasks.remove(&conn) {
@@ -651,7 +691,7 @@ impl EndpointActor {
                         "Refusing or dropping a duplicate connection from {}.",
                         conn.remote_id()
                     );
-                    conn.close(0u32.into(), b"duplicate connection");
+                    conn.close(DUPLICATE_CLOSE_CODE.into(), b"duplicate connection");
                 }
             }
             Effect::Answer { ok } => {
@@ -691,28 +731,31 @@ impl EndpointActor {
                     Err(err) => warn!("Could not refresh the disconnected endpoint: {err:#}"),
                 }
             }
+            Effect::Lost { peer } => info!(
+                "Connection to peer {} lost, will keep trying to reconnect...",
+                peer.fmt_short()
+            ),
+            Effect::WarnSharedKey => warn!(
+                "The connection dropped 10 times in a minute. Another teamtypev process probably uses this directory's .teamtypev/key, for example in a copied .teamtypev directory, and keeps replacing this connection; delete .teamtypev/key in the copy."
+            ),
             Effect::WarnFlapping { peer } => warn!(
                 "Peer {peer} connected 10 times in a minute. Two teamtypev processes probably use the same .teamtypev/key, for example in a copied .teamtypev directory, and keep replacing each other; delete .teamtypev/key in all but one."
             ),
         }
     }
 
-    async fn send_connect(
-        message_tx: mpsc::Sender<EndpointMessage>,
-        secret_address: SecretAddress,
-        previous_attempts: usize,
-        generation: Generation,
-    ) -> Result<()> {
-        // We don't need to be notified, so we don't need to use the response channel.
-        message_tx
-            .send(EndpointMessage::Connect {
-                secret_address,
-                response_tx: None,
-                previous_attempts,
-                generation: Some(generation),
-            })
-            .await?;
-        Ok(())
+    /// Tells `links` that the sync of `conn` ended without ever running.
+    fn report_ended(&self, peer: PublicKey, conn: ConnId, outcome: Outcome) {
+        let message_tx = self.message_tx.clone();
+        tokio::spawn(async move {
+            let _ = message_tx
+                .send(EndpointMessage::SyncEnded {
+                    peer,
+                    conn,
+                    outcome,
+                })
+                .await;
+        });
     }
 
     // 🧑 "Also not syncing after a while"
@@ -800,41 +843,37 @@ impl EndpointActor {
         self.apply(Event::Incoming { peer, conn: id }, origin).await;
     }
 
+    /// Runs the sync over `conn` until it ends, and says how it ended.
     async fn handle_peer(
         document_handle: DocumentActorHandle,
         conn: IrohEndpointConnection,
         auth: PeerAuth,
-    ) -> Result<()> {
+    ) -> (Outcome, Result<()>) {
+        let mut handshake_done = false;
         let result = async {
             let timer = perf::timer("peer.handshake");
             let stream =
                 timeout(PEER_TIMEOUT, PeerMessageStream::new(conn.clone(), auth)).await??;
             timer.done(&[]);
+            handshake_done = true;
             let syncer = SyncActor::new(document_handle, Box::new(stream));
             syncer.run().await
         }
         .await;
+        let refused = matches!(
+            conn.close_reason(),
+            Some(ConnectionError::ApplicationClosed(close))
+                if close.error_code == DUPLICATE_CLOSE_CODE.into()
+        );
         conn.close(0u32.into(), b"peer sync ended");
-        result
-    }
-}
-
-/// Logs a lost connection, and warns when they come too often.
-fn note_loss(peer: PublicKey) {
-    static LOSSES: std::sync::Mutex<Vec<std::time::Instant>> = std::sync::Mutex::new(Vec::new());
-    info!(
-        "Connection to peer {} lost, will keep trying to reconnect...",
-        peer.fmt_short()
-    );
-    if let Ok(mut losses) = LOSSES.lock() {
-        let now = std::time::Instant::now();
-        losses.retain(|at| now.duration_since(*at) < Duration::from_mins(1));
-        losses.push(now);
-        if losses.len() == 10 {
-            warn!(
-                "The connection dropped 10 times in a minute. Another teamtypev process probably uses this directory's .teamtypev/key, for example in a copied .teamtypev directory, and keeps replacing this connection; delete .teamtypev/key in the copy."
-            );
-        }
+        let outcome = if refused {
+            Outcome::Refused
+        } else if handshake_done {
+            Outcome::Synced
+        } else {
+            Outcome::NoHandshake
+        };
+        (outcome, result)
     }
 }
 
@@ -1114,10 +1153,7 @@ mod tests {
         let (response_tx, response_rx) = oneshot::channel();
         actor
             .handle_message(EndpointMessage::Connected {
-                secret_address: SecretAddress {
-                    endpoint_addr: EndpointAddr::new(peer_id),
-                    passphrase,
-                },
+                peer: peer_id,
                 response_tx: Some(response_tx),
                 previous_attempts: 0,
                 generation: Generation(1),
@@ -1234,6 +1270,8 @@ mod tests {
                 passphrase.clone(),
                 config,
             );
+            // Redial at once, whatever the connection's age, so that no timing margin is needed.
+            actor.links.set_short_lived(Duration::ZERO);
             let (response_tx, response_rx) = oneshot::channel();
             let initial = EndpointMessage::Connect {
                 secret_address: SecretAddress {
@@ -1278,7 +1316,13 @@ mod tests {
                 .recv()
                 .await
                 .context("No reconnect request")?;
-            assert!(matches!(&reconnect, EndpointMessage::SyncEnded { .. }));
+            assert!(matches!(
+                &reconnect,
+                EndpointMessage::SyncEnded {
+                    outcome: Outcome::Synced,
+                    ..
+                }
+            ));
             let (connected, replacement) = tokio::join!(
                 async {
                     actor.handle_message(reconnect).await;
@@ -1287,6 +1331,12 @@ mod tests {
                         .recv()
                         .await
                         .context("No reconnect result")?;
+                    anyhow::ensure!(
+                        matches!(&finished, EndpointMessage::Connected {
+                            previous_attempts: 1, generation: next, ..
+                        } if *next > generation),
+                        "the redial must be an attempt of a new generation"
+                    );
                     actor.handle_message(finished).await;
                     Ok::<_, anyhow::Error>(())
                 },
@@ -1311,6 +1361,148 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })
         .await?
+    }
+
+    /// An actor whose sync task runs on a real connection (`ConnId(7)`, we are the acceptor);
+    /// `remote` is the other end.
+    struct SyncFixture {
+        actor: EndpointActor,
+        remote: IrohEndpointConnection,
+        passphrase: SecretKey,
+        _server: Endpoint,
+        _client: Endpoint,
+        _dir: tempfile::TempDir,
+    }
+
+    const SYNC_CONN: ConnId = ConnId(7);
+
+    async fn started_sync() -> Result<SyncFixture> {
+        let server = Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .bind_addr("127.0.0.1:0")?
+            .bind()
+            .await?;
+        let client = Endpoint::builder(presets::Minimal)
+            .bind_addr("127.0.0.1:0")?
+            .bind()
+            .await?;
+        let (remote, local) = tokio::join!(client.connect(server.addr(), ALPN), async {
+            server
+                .accept()
+                .await
+                .context("No incoming connection")?
+                .await
+                .context("Accept failed")
+        });
+        let (remote, local) = (remote?, local?);
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join(".teamtypev"))?;
+        let config = AppConfig {
+            base_dir: dir.path().into(),
+            ..AppConfig::default()
+        };
+        let document_handle = DocumentActorHandle::new(&config, false, false, false);
+        let (message_tx, message_rx) = mpsc::channel(8);
+        let passphrase = SecretKey::from_bytes(&[42; 32]);
+        let mut actor = EndpointActor::new(
+            server.clone(),
+            message_rx,
+            message_tx,
+            document_handle,
+            passphrase.clone(),
+            config,
+        );
+        let mut origin = Origin::default();
+        origin.conns.insert(SYNC_CONN, local);
+        let effect = Effect::StartSync {
+            peer: client.id(),
+            conn: SYNC_CONN,
+            role: Role::Acceptor,
+            redial: None,
+        };
+        actor.perform(effect, &mut origin).await;
+        Ok(SyncFixture {
+            actor,
+            remote,
+            passphrase,
+            _server: server,
+            _client: client,
+            _dir: dir,
+        })
+    }
+
+    /// The actor hears of the end of the sync task once, with `outcome`, and of nothing more.
+    async fn assert_one_end(actor: &mut EndpointActor, expected: Outcome) -> Result<()> {
+        let message = timeout(Duration::from_secs(10), actor.message_rx.recv())
+            .await?
+            .context("The actor's channel closed")?;
+        match message {
+            EndpointMessage::SyncEnded { conn, outcome, .. } => {
+                assert_eq!(conn, SYNC_CONN);
+                assert_eq!(outcome, expected);
+            }
+            _ => anyhow::bail!("expected the end of the sync task"),
+        }
+        assert!(
+            timeout(Duration::from_millis(500), actor.message_rx.recv())
+                .await
+                .is_err(),
+            "the end of a sync task is reported once"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn aborted_sync_task_reports_its_end_once() -> Result<()> {
+        let mut fixture = started_sync().await?;
+        let mut origin = Origin::default();
+        let abort = Effect::AbortSync { conn: SYNC_CONN };
+        fixture.actor.perform(abort, &mut origin).await;
+        assert_one_end(&mut fixture.actor, Outcome::Crashed).await
+    }
+
+    #[tokio::test]
+    async fn sync_task_that_fails_its_handshake_reports_its_end_once() -> Result<()> {
+        let mut fixture = started_sync().await?;
+        fixture.remote.close(0u32.into(), b"gone");
+        assert_one_end(&mut fixture.actor, Outcome::NoHandshake).await
+    }
+
+    #[tokio::test]
+    async fn sync_task_on_a_refused_connection_reports_refusal() -> Result<()> {
+        let mut fixture = started_sync().await?;
+        fixture
+            .remote
+            .close(DUPLICATE_CLOSE_CODE.into(), b"duplicate connection");
+        assert_one_end(&mut fixture.actor, Outcome::Refused).await
+    }
+
+    #[tokio::test]
+    async fn sync_task_that_worked_reports_its_end_once() -> Result<()> {
+        let mut fixture = started_sync().await?;
+        let (mut send, _recv) = fixture.remote.open_bi().await?;
+        send.write_all(&fixture.passphrase.to_bytes()).await?;
+        // The handshake finishes once the acceptor has read the passphrase.
+        sleep(Duration::from_millis(500)).await;
+        fixture.remote.close(0u32.into(), b"done");
+        assert_one_end(&mut fixture.actor, Outcome::Synced).await
+    }
+
+    #[tokio::test]
+    async fn connecting_after_the_actor_stopped_is_an_error() -> Result<()> {
+        let (message_tx, message_rx) = mpsc::channel(1);
+        drop(message_rx);
+        let manager = ConnectionManager {
+            message_tx,
+            secret_address: String::new(),
+        };
+        let address = format!(
+            "{}#{}",
+            SecretKey::from_bytes(&[3; 32]).public(),
+            data_encoding::HEXLOWER.encode(&[4; 32])
+        );
+        assert!(manager.connect(address).await.is_err());
+        Ok(())
     }
 
     #[tokio::test]

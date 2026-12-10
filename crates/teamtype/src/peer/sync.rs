@@ -77,6 +77,18 @@ fn repeats(last: &mut Option<Vec<u8>>, message: &[u8]) -> bool {
     false
 }
 
+/// The document's task has stopped, as while the daemon stops: the sync task ends quietly.
+#[derive(Debug)]
+pub struct DocumentGone;
+
+impl std::fmt::Display for DocumentGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The document's task has stopped")
+    }
+}
+
+impl std::error::Error for DocumentGone {}
+
 impl SyncActor {
     pub fn new(
         document_handle: DocumentActorHandle,
@@ -120,9 +132,7 @@ impl SyncActor {
                         response_tx,
                     })
                     .await;
-                self.peer_state = response_rx
-                    .await
-                    .expect("Couldn't read response from Document channel");
+                self.peer_state = response_rx.await.map_err(|_| DocumentGone)?;
                 // Includes the wait for the document actor; `doc.ReceiveSyncMessage` is its share.
                 timer.done(&[("bytes", bytes)]);
             }
@@ -270,9 +280,7 @@ impl SyncActor {
                 response_tx,
             })
             .await;
-        let (ps, message) = response_rx
-            .await
-            .context("Could not read response from Document channel")?;
+        let (ps, message) = response_rx.await.map_err(|_| DocumentGone)?;
         self.peer_state = ps;
         if let Some(message) = message {
             let encoded = message.encode();
@@ -461,6 +469,35 @@ mod tests {
         async fn next(&mut self) -> Result<PeerMessage> {
             unreachable!("History checks do not use the transport")
         }
+    }
+
+    /// While the daemon stops, a sync task that is mid-message used to panic (and the panic hook
+    /// turned a clean Ctrl+C into exit code 1); it must end with a plain error.
+    #[tokio::test]
+    async fn sync_task_ends_quietly_when_the_document_task_is_gone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = AppConfig {
+            base_dir: dir.path().to_path_buf(),
+            ..AppConfig::default()
+        };
+        let mut state = AutomergeSyncState::new();
+        let mut doc = Document::default();
+        let message = doc
+            .generate_sync_message(&mut state)
+            .context("a fresh document has a sync message")?;
+        let handle = DocumentActorHandle::stopped(&config);
+        let mut syncer = SyncActor::new(handle, Box::new(UnusedConnection));
+        let err = syncer
+            .receive_peer_message(PeerMessage::Sync(message.encode()))
+            .await
+            .expect_err("nobody answers");
+        assert!(err.is::<DocumentGone>(), "{err:#}");
+        let err = syncer
+            .generate_sync_message()
+            .await
+            .expect_err("nobody answers");
+        assert!(err.is::<DocumentGone>(), "{err:#}");
+        Ok(())
     }
 
     fn fixture(base_dir: &std::path::Path, history: Option<&str>, has_files: bool) -> Result<()> {

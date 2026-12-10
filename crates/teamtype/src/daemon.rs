@@ -54,7 +54,7 @@ use crate::wormhole::put_secret_address_into_wormhole;
 
 // 🧑 "make it work for three or more people reliably"
 /// One failed address lookup must not end a join: a live three-daemon trial lost a joiner that way.
-const INITIAL_CONNECT_ATTEMPTS: usize = 5;
+pub(crate) const INITIAL_CONNECT_ATTEMPTS: usize = 5;
 /// Identifies the sharer's history; set when the sharer starts a new one.
 /// This CRDT key is not a disk path; keeping it preserves existing fork histories.
 const HISTORY_ID: &str = ".teamtype/history";
@@ -132,7 +132,7 @@ thread_local! {
     /// Test fault injection: pretend the process is killed after the save that precedes a swap.
     static KILL_BEFORE_SWAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-const INITIAL_CONNECT_RETRY_DELAY: Duration = Duration::from_secs(2);
+pub(crate) const INITIAL_CONNECT_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 pub const TEST_FILE_PATH: &str = "text";
 
@@ -2538,6 +2538,23 @@ impl DocumentActorHandle {
             ephemeral_message_tx,
             git,
             is_host,
+            base_dir: app_config.base_dir.clone(),
+            next_id: Arc::default(),
+        }
+    }
+
+    /// A handle whose document actor is already gone, as while the daemon stops.
+    #[cfg(test)]
+    pub(crate) fn stopped(app_config: &AppConfig) -> Self {
+        let (doc_message_tx, _) = mpsc::channel(1);
+        let (doc_changed_ping_tx, _) = broadcast::channel::<()>(1);
+        let (ephemeral_message_tx, _) = broadcast::channel::<EphemeralMessage>(1);
+        Self {
+            doc_message_tx,
+            doc_changed_ping_tx,
+            ephemeral_message_tx,
+            git: git_forward::GitHandle::with_policy(app_config.git_identities.clone()),
+            is_host: false,
             base_dir: app_config.base_dir.clone(),
             next_id: Arc::default(),
         }

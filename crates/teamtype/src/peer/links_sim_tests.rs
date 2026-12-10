@@ -17,22 +17,24 @@ use std::time::Duration;
 use iroh::{PublicKey, SecretKey};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
-use super::links::{Attempt, CONNECT_TIMEOUT, ConnId, Effect, Event, Links};
+use super::links::{Attempt, CONNECT_TIMEOUT, ConnId, Effect, Event, Links, Outcome};
+use super::{PEER_TIMEOUT as STALL, RECONNECT_TIMEOUT as TICK, RETRY_CONNECT_TIMEOUT};
+use crate::daemon::{INITIAL_CONNECT_ATTEMPTS, INITIAL_CONNECT_RETRY_DELAY};
 
-const TICK: Duration = Duration::from_secs(2);
-const RETRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-/// Six seconds without incoming bytes close a connection.
-const STALL: Duration = Duration::from_secs(6);
 /// Relay setup after a network outage ends by itself within this long (about 16 s backoff).
 const SELF_HEAL: Duration = Duration::from_secs(18);
-const INITIAL_CONNECT_ATTEMPTS: usize = 5;
-const INITIAL_CONNECT_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Virtual time after the last fault in which everything must settle: a daemon that restarted
 /// just before gives up on a dead id after five tries of 17 s.
 const SETTLE: Duration = Duration::from_secs(240);
-/// Dials of one daemon to one peer within one second.
-const MAX_DIALS_PER_SECOND: usize = 3;
+/// The most dials of one daemon to one peer within [`DIAL_WINDOW`]. A refused connection is
+/// redialed after one second, so a few dozen dials in that window are a connection storm.
+const MAX_DIALS: usize = 12;
+const DIAL_WINDOW: Duration = Duration::from_secs(10);
+/// A connection that ends sooner than this after it started never finished its handshake.
+const HANDSHAKE: Duration = Duration::from_millis(300);
 const STABLE_FOR: Duration = Duration::from_secs(30);
+/// Seeds in which at least one told pair is still there to be checked at the end.
+const MIN_SEEDS_WITH_PAIRS_PERCENT: usize = 80;
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -92,6 +94,11 @@ struct SimConn {
     dialer: usize,
     acceptor: usize,
     alive: bool,
+    born: Duration,
+    /// A daemon closed it as a duplicate.
+    refused: bool,
+    /// A sync task failed its handshake (wrong passphrase) and closed it.
+    bad_handshake: bool,
 }
 
 struct Task {
@@ -119,6 +126,12 @@ struct Node {
     /// When this daemon dialed each peer.
     dials: HashMap<PublicKey, Vec<Duration>>,
     initial_failures: HashMap<PublicKey, usize>,
+    /// When a sync task of this daemon ended after a finished handshake.
+    synced_ends: Vec<Duration>,
+    /// When each peer connected to this daemon.
+    arrivals: HashMap<PublicKey, Vec<Duration>>,
+    /// Why the last initial dial of each peer failed.
+    failed_because: HashMap<PublicKey, &'static str>,
     /// What the last tick saw, for the endpoint-refresh oracles.
     network_was_up: bool,
     restored_at: Option<Duration>,
@@ -147,6 +160,8 @@ pub(super) struct World {
     verbose: bool,
     violation: Option<String>,
     faults: bool,
+    /// Daemons that gave up connecting and quit.
+    exits: usize,
 }
 
 impl World {
@@ -169,6 +184,7 @@ impl World {
             verbose,
             violation: None,
             faults: true,
+            exits: 0,
         };
         for node in 0..n {
             let key = world.fresh_key(node);
@@ -186,6 +202,9 @@ impl World {
                 handshakes: 0,
                 dials: HashMap::new(),
                 initial_failures: HashMap::new(),
+                synced_ends: vec![],
+                arrivals: HashMap::new(),
+                failed_because: HashMap::new(),
                 network_was_up: true,
                 restored_at: None,
                 refreshes_since_live: 0,
@@ -267,12 +286,19 @@ impl World {
         self.now >= n.relay_ready_at && n.network_up && n.relay_up
     }
 
-    /// Whether a dial from `a` to `b` works now.
-    fn reachable(&self, a: usize, b: usize) -> bool {
-        self.usable(a)
-            && self.usable(b)
-            && !self.partitions.contains(&(a.min(b), a.max(b)))
-            && !self.blocked.contains(&(a, b))
+    /// Why a dial from `a` to `b` fails now, if it does.
+    fn why_unreachable(&self, a: usize, b: usize) -> Option<&'static str> {
+        if !self.usable(a) {
+            Some("the dialer is offline")
+        } else if !self.usable(b) {
+            Some("the target is offline")
+        } else if self.partitions.contains(&(a.min(b), a.max(b))) {
+            Some("a partition")
+        } else if self.blocked.contains(&(a, b)) {
+            Some("the dial is blocked")
+        } else {
+            None
+        }
     }
 
     fn deliver_later(&mut self, node: usize, delay: Duration, event: Event) {
@@ -290,17 +316,16 @@ impl World {
             self.log(&format!("n{node} <- {event:?}"));
         }
         let stale = self.is_stale(node, &event);
-        let (initial_peer, tick) = match &event {
+        let initial_peer = match &event {
             Event::Connect {
                 peer,
                 initial: true,
                 ..
-            } => (Some(*peer), false),
-            Event::DialDone { attempt, .. } if attempt.initial => (Some(attempt.peer), false),
-            Event::Tick { .. } => (None, true),
-            _ => (None, false),
+            } => Some(*peer),
+            Event::DialDone { attempt, .. } if attempt.initial => Some(attempt.peer),
+            _ => None,
         };
-        if let Event::Tick {
+        let tick_state = if let Event::Tick {
             network_up,
             relay_connected,
             handshakes_pending,
@@ -308,9 +333,17 @@ impl World {
         } = &event
         {
             self.check_before_tick(node, *network_up, *relay_connected, *handshakes_pending);
-        }
-        if let Event::Incoming { .. } = &event {
-            self.nodes[node].handshakes -= 1;
+            Some((*relay_connected, *handshakes_pending))
+        } else {
+            None
+        };
+        if let Event::Incoming { peer, .. } = &event {
+            let now = self.now;
+            let n = &mut self.nodes[node];
+            n.handshakes -= 1;
+            let times = n.arrivals.entry(*peer).or_default();
+            times.retain(|at| now.saturating_sub(*at) < secs(70));
+            times.push(now);
         }
         let effects = self.nodes[node].links.step(self.now, event);
         if !effects.is_empty() {
@@ -323,13 +356,17 @@ impl World {
         {
             self.fail(format!("an outdated attempt was acted upon: {effects:?}"));
         }
-        if tick {
-            self.check_after_tick(node, &effects);
+        if let Some((relay_connected, handshakes_pending)) = tick_state {
+            self.check_after_tick(node, &effects, relay_connected, handshakes_pending);
         }
+        self.check_answers(&event, stale, &effects);
         for effect in effects {
             self.perform(node, effect, initial_peer);
         }
         self.check_tasks(node);
+        if let Err(what) = self.nodes[node].links.check_bounds() {
+            self.fail(format!("n{node} keeps state it should not: {what}"));
+        }
     }
 
     fn perform(&mut self, node: usize, effect: Effect, initial_peer: Option<PublicKey>) {
@@ -372,7 +409,7 @@ impl World {
                     .tasks
                     .insert(conn, Task { peer, ended: false });
                 if !self.conns.get(&conn).is_some_and(|c| c.alive) {
-                    self.schedule_task_end(node, conn);
+                    self.schedule_task_end(node, conn, Duration::ZERO);
                 }
             }
             Effect::AbortSync { conn } => {
@@ -383,10 +420,21 @@ impl World {
                 // The task's supervisor reports it, and `Links` must ignore that.
                 let delay = self.jitter(100);
                 let peer = task.peer;
-                self.deliver_later(node, delay, Event::SyncEnded { peer, conn });
-                self.kill(conn);
+                let outcome = Outcome::Crashed;
+                let event = Event::SyncEnded {
+                    peer,
+                    conn,
+                    outcome,
+                };
+                self.deliver_later(node, delay, event);
+                self.kill(conn, Some(node));
             }
-            Effect::Close { conn } => self.kill(conn),
+            Effect::Close { conn } => {
+                if let Some(sim) = self.conns.get_mut(&conn) {
+                    sim.refused = true;
+                }
+                self.kill(conn, Some(node));
+            }
             Effect::Answer { ok } => {
                 let Some(peer) = initial_peer else {
                     self.fail("an answer without a caller".into());
@@ -395,10 +443,14 @@ impl World {
                 if ok {
                     self.nodes[node].initial_failures.remove(&peer);
                 } else {
+                    if self.nodes[node].failed_because.remove(&peer).is_none() {
+                        self.fail("an answer of failure that no failed dial explains".into());
+                    }
                     let failures = self.nodes[node].initial_failures.entry(peer).or_default();
                     *failures += 1;
                     if *failures >= INITIAL_CONNECT_ATTEMPTS {
                         self.log(&format!("n{node} gives up connecting and quits"));
+                        self.exits += 1;
                         self.take_down(node, true);
                     } else {
                         self.deliver_later(
@@ -414,7 +466,37 @@ impl World {
                     }
                 }
             }
-            Effect::ResetDns | Effect::WarnFlapping { .. } => {}
+            Effect::ResetDns | Effect::Lost { .. } => {}
+            Effect::WarnFlapping { peer } => {
+                // No two daemons share an id here: the warning needs ten real arrivals.
+                let now = self.now;
+                let real = self.nodes[node].arrivals.get(&peer).map_or(0, |times| {
+                    times
+                        .iter()
+                        .filter(|at| now.saturating_sub(**at) < secs(62))
+                        .count()
+                });
+                if real < 10 {
+                    self.fail(format!(
+                        "n{node} warned that {} reconnects too often after {real} connections",
+                        self.name(peer)
+                    ));
+                }
+            }
+            Effect::WarnSharedKey => {
+                // No two daemons share an id here: the warning needs ten real losses.
+                let now = self.now;
+                let ends = &self.nodes[node].synced_ends;
+                let real = ends
+                    .iter()
+                    .filter(|at| now.saturating_sub(**at) < secs(62))
+                    .count();
+                if real < 10 {
+                    self.fail(format!(
+                        "n{node} warned of a shared key after {real} lost connections"
+                    ));
+                }
+            }
             Effect::RefreshEndpoint => {
                 let n = &mut self.nodes[node];
                 n.refreshes_since_live += 1;
@@ -442,18 +524,21 @@ impl World {
         self.dials += 1;
         let now = self.now;
         let times = self.nodes[node].dials.entry(peer).or_default();
+        times.retain(|at| now.saturating_sub(*at) < DIAL_WINDOW);
         times.push(now);
-        let burst = times
-            .iter()
-            .filter(|at| now.saturating_sub(**at) < secs(1))
-            .count();
-        if burst > MAX_DIALS_PER_SECOND {
+        let burst = times.len();
+        if burst > MAX_DIALS {
             self.fail(format!(
-                "n{node} dialed {} {burst} times within a second",
+                "n{node} dialed {} {burst} times within {DIAL_WINDOW:?}",
                 self.name(peer)
             ));
         }
-        let Some(target) = self.slot_of(peer).filter(|&t| self.reachable(node, t)) else {
+        let target = self.slot_of(peer);
+        let why = target.map_or(Some("the id is dead"), |t| self.why_unreachable(node, t));
+        let Some(target) = target.filter(|_| why.is_none()) else {
+            if let Some(why) = why.filter(|_| attempt.initial) {
+                self.nodes[node].failed_because.insert(peer, why);
+            }
             let timeout = if attempt.initial {
                 CONNECT_TIMEOUT
             } else {
@@ -482,6 +567,9 @@ impl World {
                 dialer: node,
                 acceptor: target,
                 alive: true,
+                born: self.now,
+                refused: false,
+                bad_handshake: false,
             },
         );
         let rtt = if self.rng.random_bool(0.5) {
@@ -508,8 +596,9 @@ impl World {
         self.deliver_later(target, rtt + lag, incoming);
     }
 
-    /// The connection is gone: its tasks notice shortly.
-    fn kill(&mut self, conn: ConnId) {
+    /// The connection is gone: its tasks notice shortly. `closer` closed it, and the other end
+    /// hears of it only after the network delay.
+    fn kill(&mut self, conn: ConnId, closer: Option<usize>) {
         let Some(sim) = self.conns.get_mut(&conn) else {
             return;
         };
@@ -517,22 +606,42 @@ impl World {
             return;
         }
         sim.alive = false;
-        let ends = [sim.dialer, sim.acceptor];
+        let mut ends = vec![sim.dialer];
+        if sim.acceptor != sim.dialer {
+            ends.push(sim.acceptor);
+        }
         for node in ends {
             if self.nodes[node].tasks.get(&conn).is_some_and(|t| !t.ended) {
-                self.schedule_task_end(node, conn);
+                let travel = if closer.is_some_and(|c| c != node) {
+                    ms(20) + self.jitter(300)
+                } else {
+                    Duration::ZERO
+                };
+                self.schedule_task_end(node, conn, travel);
             }
         }
     }
 
-    fn schedule_task_end(&mut self, node: usize, conn: ConnId) {
-        let delay = ms(5) + self.jitter(200);
+    fn schedule_task_end(&mut self, node: usize, conn: ConnId, travel: Duration) {
+        let delay = travel + ms(5) + self.jitter(200);
         let epoch = self.nodes[node].epoch;
         self.at(delay, Msg::TaskEnds { node, epoch, conn });
     }
 
+    /// How the sync task of `conn` ends, as `handle_peer` tells.
+    fn outcome_of(&self, conn: ConnId) -> Outcome {
+        match self.conns.get(&conn) {
+            Some(sim) if sim.refused => Outcome::Refused,
+            Some(sim) if sim.bad_handshake || self.now.saturating_sub(sim.born) < HANDSHAKE => {
+                Outcome::NoHandshake
+            }
+            _ => Outcome::Synced,
+        }
+    }
+
     /// The task stops and its supervisor reports the end to the actor.
     fn task_ends(&mut self, node: usize, conn: ConnId) {
+        let outcome = self.outcome_of(conn);
         let Some(task) = self.nodes[node].tasks.get_mut(&conn) else {
             return;
         };
@@ -541,8 +650,19 @@ impl World {
         }
         task.ended = true;
         let peer = task.peer;
+        if outcome == Outcome::Synced {
+            let now = self.now;
+            let ends = &mut self.nodes[node].synced_ends;
+            ends.retain(|at| now.saturating_sub(*at) < secs(70));
+            ends.push(now);
+        }
         let delay = self.jitter(100);
-        self.deliver_later(node, delay, Event::SyncEnded { peer, conn });
+        let event = Event::SyncEnded {
+            peer,
+            conn,
+            outcome,
+        };
+        self.deliver_later(node, delay, event);
     }
 
     /// The daemon process stops: its connections and tasks vanish.
@@ -561,7 +681,7 @@ impl World {
             .map(|(id, _)| *id)
             .collect();
         for conn in mine {
-            self.kill(conn);
+            self.kill(conn, None);
         }
     }
 
@@ -575,6 +695,10 @@ impl World {
         n.restored_at = None;
         n.refreshes_since_live = 0;
         n.restorations_since_live = 0;
+        n.dials.clear();
+        n.synced_ends.clear();
+        n.arrivals.clear();
+        n.failed_because.clear();
         let epoch = n.epoch;
         let told = n.told.clone();
         n.relay_ready_at = self.now + delay;
@@ -590,7 +714,7 @@ impl World {
     fn inject_fault(&mut self) {
         let n = self.nodes.len();
         let node = self.rng.random_range(0..n);
-        match self.rng.random_range(0..18) {
+        match self.rng.random_range(0..22) {
             0..=2 => {
                 let to = self.rng.random_range(0..n);
                 self.tell(node, to);
@@ -608,7 +732,7 @@ impl World {
                     let conn = alive[self.rng.random_range(0..alive.len())];
                     if self.rng.random_bool(0.6) {
                         self.log(&format!("fault: connection {conn:?} lost"));
-                        self.kill(conn);
+                        self.kill(conn, None);
                     } else {
                         let at = STALL + self.jitter(3000);
                         self.log(&format!("fault: connection {conn:?} stalls"));
@@ -664,6 +788,8 @@ impl World {
                     }
                 }
             }
+            18..=19 => self.fail_a_handshake(),
+            20..=21 => self.stranger_connects(node),
             _ => {
                 let other = self.rng.random_range(0..n);
                 if other != node {
@@ -690,6 +816,65 @@ impl World {
                 }
             }
         }
+    }
+
+    /// A sync task ends at one end (a wrong passphrase, a handshake that timed out) while its
+    /// connection is still up; closing it ends the task at the other end too.
+    fn fail_a_handshake(&mut self) {
+        let mut alive: Vec<ConnId> = self
+            .conns
+            .iter()
+            .filter(|(_, c)| c.alive)
+            .map(|(id, _)| *id)
+            .collect();
+        alive.sort();
+        if alive.is_empty() {
+            return;
+        }
+        let conn = alive[self.rng.random_range(0..alive.len())];
+        let Some(sim) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        sim.bad_handshake = true;
+        let end = if self.rng.random_bool(0.5) {
+            sim.dialer
+        } else {
+            sim.acceptor
+        };
+        self.log(&format!("fault: the sync task of {conn:?} at n{end} fails"));
+        self.kill(conn, Some(end));
+    }
+
+    /// Someone not in the configuration connects to `node` and leaves again.
+    fn stranger_connects(&mut self, node: usize) {
+        if !self.usable(node) {
+            return;
+        }
+        let peer = self.fresh_key(node);
+        let conn = ConnId(self.next_conn);
+        self.next_conn += 1;
+        self.conns.insert(
+            conn,
+            SimConn {
+                dialer: node,
+                acceptor: node,
+                alive: true,
+                born: self.now,
+                refused: false,
+                bad_handshake: false,
+            },
+        );
+        self.log(&format!("fault: a stranger connects to n{node}"));
+        self.nodes[node].handshakes += 1;
+        // Some handshakes are slow: the connection is accepted long after it was made.
+        let delay = if self.rng.random_bool(0.3) {
+            secs(self.rng.random_range(0..30))
+        } else {
+            self.jitter(200)
+        };
+        self.deliver_later(node, delay, Event::Incoming { peer, conn });
+        let stay = secs(self.rng.random_range(0..20)) + self.jitter(500);
+        self.at(stay, Msg::Kill { conn });
     }
 
     fn stall_conns_of(&mut self, node: usize) {
@@ -757,7 +942,7 @@ impl World {
                     self.task_ends(node, conn);
                 }
             }
-            Msg::Kill { conn } => self.kill(conn),
+            Msg::Kill { conn } => self.kill(conn, None),
             Msg::Start { node } => {
                 if !self.nodes[node].exited {
                     self.log(&format!("n{node} starts"));
@@ -887,25 +1072,75 @@ impl World {
         }
     }
 
-    fn check_after_tick(&mut self, node: usize, effects: &[Effect]) {
+    fn check_after_tick(
+        &mut self,
+        node: usize,
+        effects: &[Effect],
+        relay_connected: bool,
+        handshakes_pending: bool,
+    ) {
         let now = self.now;
         let n = &self.nodes[node];
         let refreshed = effects.iter().any(|e| matches!(e, Effect::RefreshEndpoint));
-        if refreshed && (!n.network_was_up || !n.tasks.is_empty()) {
+        if refreshed
+            && (!n.network_was_up || relay_connected || handshakes_pending || !n.tasks.is_empty())
+        {
             self.fail(format!(
-                "n{node} refreshed its endpoint with no network or a live peer"
+                "n{node} refreshed its endpoint with no network, a connected relay, a handshake or a live peer"
             ));
             return;
         }
         if let Some(at) = n.restored_at
             && !refreshed
             && now.saturating_sub(at) > secs(18)
-            && n.links.has_generations()
+            && n.links.had_peer()
         {
             self.fail(format!(
                 "n{node} stayed disconnected {:?} after its network returned and did not refresh its endpoint",
                 now.saturating_sub(at)
             ));
+        }
+    }
+
+    /// Each initial connect is answered exactly once: at once if a connection to the peer is
+    /// live, otherwise when its dial ends (with success if the dial worked or was superseded).
+    fn check_answers(&mut self, event: &Event, stale: bool, effects: &[Effect]) {
+        let answers: Vec<bool> = effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Answer { ok } => Some(*ok),
+                _ => None,
+            })
+            .collect();
+        let dials = effects
+            .iter()
+            .any(|e| matches!(e, Effect::Dial { initial: true, .. }));
+        let wrong = match event {
+            Event::Connect { initial: true, .. } => match answers[..] {
+                [] => !dials,
+                [ok] => dials || !ok,
+                _ => true,
+            },
+            Event::DialDone { attempt, conn } if attempt.initial => {
+                answers != [stale || conn.is_some()]
+            }
+            _ => !answers.is_empty(),
+        };
+        if wrong {
+            self.fail(format!(
+                "{event:?} was answered {answers:?} (dials: {dials}): {effects:?}"
+            ));
+        }
+    }
+
+    /// Long after the last fault, no daemon keeps a record of past connections.
+    fn check_forgotten(&mut self) {
+        for (node, n) in self.nodes.iter().enumerate() {
+            if n.up && n.links.n_recent() > 0 {
+                let what = format!("n{node} still remembers recent connections after settling");
+                self.fail(what);
+                return;
+            }
         }
     }
 
@@ -1010,15 +1245,27 @@ fn initial_connect(peer: PublicKey) -> Event {
     }
 }
 
+/// What a seed checked at the end.
+#[derive(Default)]
+struct Stats {
+    /// Pairs that were told to connect and had to be joined.
+    pairs: usize,
+    /// Daemons that quit, which drops their pairs from the check.
+    exits: usize,
+}
+
 /// Runs one seed: random faults for a while, then quiet. `Err` holds the violation and a trace.
-fn run_seed(seed: u64, n: usize, fault_steps: usize, verbose: bool) -> Result<(), String> {
+fn run_seed(seed: u64, n: usize, fault_steps: usize, verbose: bool) -> Result<Stats, String> {
     let mut world = World::new(seed, n, verbose);
     for from in 0..n {
         for to in 0..n {
-            if world.rng.random_bool(0.4) {
+            if world.rng.random_bool(0.6) {
                 world.tell(from, to);
             }
         }
+    }
+    if world.nodes.iter().all(|node| node.told.is_empty()) {
+        world.tell(0, 1);
     }
     for _ in 0..fault_steps {
         let wait = secs(world.rng.random_range(0..6)) + world.jitter(500);
@@ -1030,10 +1277,31 @@ fn run_seed(seed: u64, n: usize, fault_steps: usize, verbose: bool) -> Result<()
         world.inject_fault();
     }
     world.faults = false;
-    let settled = world.now + SETTLE;
-    world.run_until(settled);
+    // Whoever quit is started again by its user, with the peers' current ids, until all stay.
+    for round in 0..4 {
+        let settled = world.now + SETTLE;
+        world.run_until(settled);
+        let keys: Vec<PublicKey> = world.nodes.iter().map(|node| node.key).collect();
+        let mut restarted = false;
+        for node in 0..n {
+            if round < 3 && world.nodes[node].exited {
+                restarted = true;
+                world.nodes[node].exited = false;
+                for (slot, key) in &mut world.nodes[node].told {
+                    *key = keys[*slot];
+                }
+                let after = world.jitter(1000);
+                world.at(after, Msg::Start { node });
+            }
+        }
+        if !restarted || world.violation.is_some() {
+            break;
+        }
+    }
+    let pairs = world.required_pairs().len();
     if world.violation.is_none() {
         world.check_settled();
+        world.check_forgotten();
     }
     // the connections stay as they are
     let before: Vec<_> = world
@@ -1063,7 +1331,10 @@ fn run_seed(seed: u64, n: usize, fault_steps: usize, verbose: bool) -> Result<()
         world.check_settled();
     }
     match world.violation.take() {
-        None => Ok(()),
+        None => Ok(Stats {
+            pairs,
+            exits: world.exits,
+        }),
         Some(what) => {
             let tail = world.trace.len().saturating_sub(150);
             Err(format!(
@@ -1120,15 +1391,30 @@ fn seed_count(default: u64) -> u64 {
 
 fn run_seeds(n: usize, default: u64, steps: usize) {
     let mut failures = vec![];
-    for seed in 0..seed_count(default) {
-        if let Err(what) = run_seed(seed, n, steps, false) {
-            failures.push(what);
-            if failures.len() == 3 {
-                break;
+    let seeds = seed_count(default);
+    let (mut with_pairs, mut exits) = (0, 0);
+    for seed in 0..seeds {
+        match run_seed(seed, n, steps, false) {
+            Ok(stats) => {
+                with_pairs += usize::from(stats.pairs > 0);
+                exits += stats.exits;
+            }
+            Err(what) => {
+                failures.push(what);
+                if failures.len() == 3 {
+                    break;
+                }
             }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n=====\n"));
+    // Quitting daemons must not hollow out the check: most seeds still join a pair.
+    println!("{n} daemons: {with_pairs} of {seeds} seeds joined pairs, {exits} daemons quit");
+    assert!(
+        with_pairs * 100
+            >= usize::try_from(seeds).unwrap_or(usize::MAX) * MIN_SEEDS_WITH_PAIRS_PERCENT,
+        "only {with_pairs} of {seeds} seeds had a pair to join ({exits} daemons quit)"
+    );
 }
 
 #[test]

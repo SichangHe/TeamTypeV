@@ -19,6 +19,8 @@ pub(super) const MAX_REFRESH_DELAY: Duration = Duration::from_mins(5);
 const FAILURES_BEFORE_ACCEPTING: usize = 3;
 const FLAPPING_WINDOW: Duration = Duration::from_mins(1);
 const FLAPPING_CONNECTIONS: usize = 10;
+/// Working connections lost within a minute that suggest two processes share one key.
+const SHARED_KEY_LOSSES: usize = 10;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Number of a connection attempt chain: a reconnect loop only continues while its generation is
@@ -85,6 +87,19 @@ struct DialInfo {
     in_flight: bool,
 }
 
+/// How a sync task ended, as far as the machine needs to tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Outcome {
+    /// The peer closed the connection as a duplicate: not a loss.
+    Refused,
+    /// The handshake did not finish: a wrong passphrase or a stalled start, not a loss.
+    NoHandshake,
+    /// The connection worked and then ended.
+    Synced,
+    /// The task panicked.
+    Crashed,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Role {
     Dialer,
@@ -118,7 +133,11 @@ pub(super) enum Event {
     /// The endpoint accepted a connection from `peer`.
     Incoming { peer: PublicKey, conn: ConnId },
     /// The sync task of `conn` has ended: the connection is gone.
-    SyncEnded { peer: PublicKey, conn: ConnId },
+    SyncEnded {
+        peer: PublicKey,
+        conn: ConnId,
+        outcome: Outcome,
+    },
     /// Periodic check of the endpoint's health.
     Tick {
         network_up: bool,
@@ -165,9 +184,16 @@ pub(super) enum Effect {
     },
     ResetDns,
     RefreshEndpoint,
+    /// A connection that worked has ended and the machine will dial again.
+    Lost {
+        peer: PublicKey,
+    },
+    /// Connections from one peer keep being replaced.
     WarnFlapping {
         peer: PublicKey,
     },
+    /// Working connections keep being lost.
+    WarnSharedKey,
 }
 
 // 🧑 "cleanly separate IO from logic, have a large core made of pure functions and connect them
@@ -186,6 +212,12 @@ pub(super) struct Links {
     dialing: HashMap<PublicKey, Generation>,
     /// Recent connection times per peer, to notice two peers that share a key.
     recent: HashMap<PublicKey, Vec<Duration>>,
+    /// Recent times at which a working connection was lost.
+    losses: Vec<Duration>,
+    /// Some peer has connected or been dialed: a daemon that shares or joins has an endpoint
+    /// worth refreshing.
+    had_peer: bool,
+    short_lived: Duration,
     recovery: RelayRecovery,
     network_was_up: bool,
 }
@@ -200,6 +232,9 @@ impl Links {
             live: HashMap::new(),
             dialing: HashMap::new(),
             recent: HashMap::new(),
+            losses: vec![],
+            had_peer: false,
+            short_lived: SHORT_LIVED,
             recovery: RelayRecovery::new(now),
             network_was_up: true,
         }
@@ -215,8 +250,43 @@ impl Links {
     }
 
     #[cfg(test)]
-    pub(super) fn has_generations(&self) -> bool {
-        !self.generations.is_empty()
+    pub(super) fn had_peer(&self) -> bool {
+        self.had_peer
+    }
+
+    /// A connection that ends sooner than this after it started is redialed after a delay.
+    #[cfg(test)]
+    pub(super) fn set_short_lived(&mut self, short_lived: Duration) {
+        self.short_lived = short_lived;
+    }
+
+    /// What the maps may hold: only peers that are live or were told to connect (and, for a
+    /// moment, strangers that connected recently).
+    #[cfg(test)]
+    pub(super) fn check_bounds(&self) -> Result<(), String> {
+        if let Some(peer) = self
+            .generations
+            .keys()
+            .find(|peer| !self.dialed.contains_key(*peer) && !self.live.contains_key(*peer))
+        {
+            return Err(format!("a generation is kept for {peer:?}, which is gone"));
+        }
+        if let Some(peer) = self.dialing.keys().find(|p| !self.dialed.contains_key(*p)) {
+            return Err(format!("a dial of {peer:?} is tracked but never was told"));
+        }
+        if let Some(peer) = self
+            .live
+            .keys()
+            .find(|p| !self.generations.contains_key(*p))
+        {
+            return Err(format!("a live connection to {peer:?} has no generation"));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn n_recent(&self) -> usize {
+        self.recent.len()
     }
 
     #[cfg(test)]
@@ -251,22 +321,16 @@ impl Links {
             } => self.connect(peer, previous_attempts, generation, initial, &mut out),
             Event::DialDone { attempt, conn } => self.dial_done(now, attempt, conn, &mut out),
             Event::Incoming { peer, conn } => self.incoming(now, peer, conn, &mut out),
-            Event::SyncEnded { peer, conn } => {
+            Event::SyncEnded {
+                peer,
+                conn,
+                outcome,
+            } => {
                 // A replaced connection's task also ends, and is ignored.
                 if self.live_conn(peer) == Some(conn)
                     && let Some(live) = self.live.remove(&peer)
-                    && let Some(generation) = live.redial
                 {
-                    if now.saturating_sub(live.since) < SHORT_LIVED {
-                        out.push(Effect::Retry {
-                            peer,
-                            previous_attempts: 1,
-                            generation,
-                            after: RETRY_DELAY,
-                        });
-                    } else {
-                        self.connect(peer, 1, Some(generation), false, &mut out);
-                    }
+                    self.sync_ended(now, peer, &live, outcome, &mut out);
                 }
             }
             Event::Tick {
@@ -280,19 +344,61 @@ impl Links {
                     out.push(Effect::ResetDns);
                 }
                 self.network_was_up = network_up;
+                self.prune_recent(now);
                 let live = !self.live.is_empty() || tunnels_live || relay_connected;
                 let pending =
                     handshakes_pending || (!self.recovery.restored && !self.dialing.is_empty());
-                if self.recovery.due(now, live, pending)
-                    && network_up
-                    && !self.generations.is_empty()
-                {
+                if self.recovery.due(now, live, pending) && network_up && self.had_peer {
                     self.recovery.attempted(now);
                     out.push(Effect::RefreshEndpoint);
                 }
             }
         }
         out
+    }
+
+    /// The live connection `live` to `peer` has ended.
+    fn sync_ended(
+        &mut self,
+        now: Duration,
+        peer: PublicKey,
+        live: &Live,
+        outcome: Outcome,
+        out: &mut Vec<Effect>,
+    ) {
+        let Some(generation) = live.redial else {
+            // A stranger that came and went: nothing to remember.
+            if !self.dialed.contains_key(&peer) {
+                self.generations.remove(&peer);
+            }
+            return;
+        };
+        if outcome == Outcome::Synced {
+            out.push(Effect::Lost { peer });
+            self.losses
+                .retain(|at| now.saturating_sub(*at) < FLAPPING_WINDOW);
+            self.losses.push(now);
+            if self.losses.len() == SHARED_KEY_LOSSES {
+                out.push(Effect::WarnSharedKey);
+            }
+        }
+        if now.saturating_sub(live.since) < self.short_lived {
+            out.push(Effect::Retry {
+                peer,
+                previous_attempts: 1,
+                generation,
+                after: RETRY_DELAY,
+            });
+        } else {
+            self.connect(peer, 1, Some(generation), false, out);
+        }
+    }
+
+    fn prune_recent(&mut self, now: Duration) {
+        self.recent.retain(|_, times| {
+            times.retain(|at| now.saturating_sub(*at) < FLAPPING_WINDOW);
+            !times.is_empty()
+        });
     }
 
     fn connect(
@@ -408,8 +514,8 @@ impl Links {
             out.push(Effect::Close { conn });
             return;
         }
+        self.prune_recent(now);
         let times = self.recent.entry(peer).or_default();
-        times.retain(|at| now.saturating_sub(*at) < FLAPPING_WINDOW);
         times.push(now);
         if times.len() == FLAPPING_CONNECTIONS {
             out.push(Effect::WarnFlapping { peer });
@@ -458,6 +564,7 @@ impl Links {
     /// Starts a new attempt chain for `peer`, replacing its live connection.
     fn start_generation(&mut self, peer: PublicKey, out: &mut Vec<Effect>) -> Generation {
         self.next_generation += 1;
+        self.had_peer = true;
         out.extend(
             self.live
                 .remove(&peer)
@@ -561,15 +668,19 @@ mod tests {
         let ended = Event::SyncEnded {
             peer,
             conn: ConnId(1),
+            outcome: Outcome::Synced,
         };
         let effects = links.step(Duration::from_secs(60), ended);
         assert!(
             matches!(
                 effects[..],
-                [Effect::Dial {
-                    previous_attempts: 1,
-                    ..
-                }]
+                [
+                    Effect::Lost { .. },
+                    Effect::Dial {
+                        previous_attempts: 1,
+                        ..
+                    }
+                ]
             ),
             "{effects:?}"
         );
@@ -605,6 +716,7 @@ mod tests {
         let ended = Event::SyncEnded {
             peer,
             conn: ConnId(1),
+            outcome: Outcome::Refused,
         };
         let effects = links.step(start + Duration::from_millis(200), ended);
         assert_eq!(
@@ -643,18 +755,159 @@ mod tests {
         let ended = Event::SyncEnded {
             peer,
             conn: ConnId(1),
+            outcome: Outcome::Synced,
         };
         let effects = links.step(Duration::from_secs(60), ended);
         assert!(
             matches!(
                 effects[..],
-                [Effect::Dial {
-                    previous_attempts: 1,
-                    ..
-                }]
+                [
+                    Effect::Lost { .. },
+                    Effect::Dial {
+                        previous_attempts: 1,
+                        ..
+                    }
+                ]
             ),
             "{effects:?}"
         );
+    }
+
+    /// Connects to `peer` and lets the dial work: its connection `conn` is live, and redialed when
+    /// it ends.
+    fn connected(links: &mut Links, now: Duration, peer: PublicKey, conn: ConnId) {
+        let connect = Event::Connect {
+            peer,
+            previous_attempts: 0,
+            generation: None,
+            initial: false,
+        };
+        links.step(now, connect);
+        let generation = links.generation(peer).expect("a generation");
+        let attempt = Attempt {
+            peer,
+            previous_attempts: 0,
+            generation,
+            initial: false,
+        };
+        let done = Event::DialDone {
+            attempt,
+            conn: Some(conn),
+        };
+        links.step(now, done);
+    }
+
+    /// Ends the connection to `peer` a minute after it started, counts what the machine says.
+    fn ends(
+        links: &mut Links,
+        now: Duration,
+        peer: PublicKey,
+        conn: ConnId,
+        outcome: Outcome,
+    ) -> Vec<Effect> {
+        let ended = Event::SyncEnded {
+            peer,
+            conn,
+            outcome,
+        };
+        links.step(now, ended)
+    }
+
+    fn count(effects: &[Effect], wanted: fn(&Effect) -> bool) -> usize {
+        effects.iter().filter(|e| wanted(e)).count()
+    }
+
+    /// Ten working connections lost within a minute are reported once, as a sign that two
+    /// processes share a key; refused or unfinished ones, however many, are not losses.
+    #[test]
+    fn only_working_connections_count_as_losses() {
+        let (me, peer) = (key(1), key(2));
+        for (outcome, warns) in [
+            (Outcome::Synced, 1),
+            (Outcome::Refused, 0),
+            (Outcome::NoHandshake, 0),
+            (Outcome::Crashed, 0),
+        ] {
+            let mut links = Links::new(me, Duration::ZERO);
+            let (mut lost, mut warnings) = (0, 0);
+            for n in 0..25 {
+                let now = Duration::from_secs(n * 2);
+                connected(&mut links, now, peer, ConnId(n));
+                let effects = ends(
+                    &mut links,
+                    now + Duration::from_secs(1),
+                    peer,
+                    ConnId(n),
+                    outcome,
+                );
+                lost += count(&effects, |e| matches!(e, Effect::Lost { .. }));
+                warnings += count(&effects, |e| matches!(e, Effect::WarnSharedKey));
+            }
+            assert_eq!(warnings, warns, "{outcome:?}");
+            assert_eq!(lost, if warns == 1 { 25 } else { 0 }, "{outcome:?}");
+        }
+    }
+
+    /// Losses spread over more than a minute are not a sign of anything.
+    #[test]
+    fn slow_losses_are_not_reported() {
+        let (me, peer) = (key(1), key(2));
+        let mut links = Links::new(me, Duration::ZERO);
+        let mut warnings = 0;
+        for n in 0..40 {
+            let now = Duration::from_secs(n * 10);
+            connected(&mut links, now, peer, ConnId(n));
+            let effects = ends(
+                &mut links,
+                now + Duration::from_secs(1),
+                peer,
+                ConnId(n),
+                Outcome::Synced,
+            );
+            warnings += count(&effects, |e| matches!(e, Effect::WarnSharedKey));
+        }
+        assert_eq!(warnings, 0);
+    }
+
+    /// Strangers that connect and leave leave nothing behind, however many there are.
+    #[test]
+    fn strangers_leave_no_state_behind() {
+        let me = key(1);
+        let mut links = Links::new(me, Duration::ZERO);
+        for n in 0..200u8 {
+            let stranger = key(n.saturating_add(2));
+            let now = Duration::from_secs(u64::from(n));
+            let incoming = Event::Incoming {
+                peer: stranger,
+                conn: ConnId(u64::from(n)),
+            };
+            links.step(now, incoming);
+            assert_eq!(links.check_bounds(), Ok(()));
+            let effects = ends(
+                &mut links,
+                now,
+                stranger,
+                ConnId(u64::from(n)),
+                Outcome::Synced,
+            );
+            assert!(
+                effects.is_empty(),
+                "a stranger's end is not a loss: {effects:?}"
+            );
+            assert_eq!(links.check_bounds(), Ok(()));
+        }
+        assert!(links.generations.is_empty());
+        assert!(links.dialed.is_empty());
+        assert!(links.had_peer());
+        // their connection times are forgotten once a tick finds them old
+        let tick = Event::Tick {
+            network_up: true,
+            relay_connected: true,
+            tunnels_live: false,
+            handshakes_pending: false,
+        };
+        links.step(Duration::from_secs(400), tick);
+        assert_eq!(links.n_recent(), 0);
     }
 
     /// Ten connections from one peer within a minute are reported once, as a sign that two
