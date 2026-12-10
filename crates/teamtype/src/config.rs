@@ -146,7 +146,7 @@ impl AppConfig {
                             )
                         })?;
                 info!(
-                    "The join code worked. From now on, `teamtypev join` without a code reconnects to this sharer from this directory; .teamtypev/config now holds only the sharer's address."
+                    "The join code worked. From now on, `teamtypev join` without a code reconnects to this sharer from this directory; .teamtypev/config now holds the sharer's address."
                 );
                 store_peer_in_config(&self.base_dir, &self.config_file(), &secret_address)?;
                 Peer::SecretAddress(secret_address)
@@ -171,10 +171,40 @@ impl AppConfig {
     }
 }
 
+/// Stores the sharer's address in the config file, keeping every other setting in it.
 pub fn store_peer_in_config(directory: &Path, config_file: &Path, peer: &str) -> Result<()> {
-    let content = format!("peer={peer}\n");
-    sandbox::write_file(directory, config_file, content.as_bytes())
-        .context("Failed to write to config file")
+    let existing = match sandbox::read_file(directory, config_file) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(error) if sandbox::is_not_found(&error) => String::new(),
+        Err(error) => return Err(error.context("Failed to read the config file")),
+    };
+    sandbox::write_file(
+        directory,
+        config_file,
+        with_peer(&existing, peer).as_bytes(),
+    )
+    .context("Failed to write to config file")
+}
+
+/// The config file's text with `peer` as the sharer's address: any address it had is replaced,
+/// and every other line (settings, comments, sections) is kept as it is.
+fn with_peer(existing: &str, peer: &str) -> String {
+    let mut text = format!("peer={peer}\n");
+    // Settings above the first section header are the general ones, where `peer` lives.
+    let mut general = true;
+    for line in existing.lines() {
+        let trimmed = line.trim_start();
+        general &= !trimmed.starts_with('[');
+        let sets_peer = trimmed
+            .split_once(['=', ':'])
+            .is_some_and(|(key, _)| key.trim() == "peer");
+        if general && sets_peer {
+            continue;
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    text
 }
 
 #[must_use]
@@ -331,4 +361,50 @@ pub fn ensure_teamtypev_is_ignored(directory: &Path) -> Result<()> {
         add_teamtypev_to_local_gitignore(directory)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Joining with a code stores the sharer's address. The name the user set for themselves,
+    /// and every other setting and comment, stay; an address stored before is replaced.
+    #[test]
+    fn storing_the_peer_keeps_the_other_settings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_file = dir.path().join(CONFIG_DIR).join(CONFIG_FILE);
+        sandbox::create_dir(dir.path(), &dir.path().join(CONFIG_DIR))?;
+        std::fs::write(
+            &config_file,
+            "# mine\nusername=ada\npeer = old\nemit_join_code=false\n[extra]\npeer=kept\n",
+        )?;
+        for address in ["first", "second"] {
+            store_peer_in_config(dir.path(), &config_file, address)?;
+            let config = AppConfig::from_config_file_and_cli(AppConfig {
+                base_dir: dir.path().to_path_buf(),
+                emit_join_code: true,
+                ..Default::default()
+            });
+            assert!(matches!(&config.peer, Some(Peer::SecretAddress(stored)) if stored == address));
+            assert_eq!(config.username.as_deref(), Some("ada"));
+            assert!(!config.emit_join_code);
+            assert_eq!(
+                std::fs::read_to_string(&config_file)?,
+                format!(
+                    "peer={address}\n# mine\nusername=ada\nemit_join_code=false\n[extra]\npeer=kept\n"
+                )
+            );
+        }
+        Ok(())
+    }
+
+    /// A directory that has no config file yet gets one that holds the address.
+    #[test]
+    fn storing_the_peer_creates_the_config_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_file = dir.path().join(CONFIG_DIR).join(CONFIG_FILE);
+        store_peer_in_config(dir.path(), &config_file, "address")?;
+        assert_eq!(std::fs::read_to_string(&config_file)?, "peer=address\n");
+        Ok(())
+    }
 }
