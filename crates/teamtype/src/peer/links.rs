@@ -67,6 +67,12 @@ impl RelayRecovery {
     }
 }
 
+struct Live {
+    conn: ConnId,
+    /// The attempt chain that restarts when the connection ends.
+    redial: Option<Generation>,
+}
+
 /// A peer this daemon was told to connect to.
 #[derive(Default)]
 struct DialInfo {
@@ -102,8 +108,8 @@ pub(super) enum Event {
     },
     /// The endpoint accepted a connection from `peer`.
     Incoming { peer: PublicKey, conn: ConnId },
-    /// The sync task of `conn` has finished.
-    TaskFinished { peer: PublicKey, conn: ConnId },
+    /// The sync task of `conn` has ended: the connection is gone.
+    SyncEnded { peer: PublicKey, conn: ConnId },
     /// Periodic check of the endpoint's health.
     Tick {
         network_up: bool,
@@ -130,8 +136,8 @@ pub(super) enum Effect {
         generation: Generation,
         after: Duration,
     },
-    /// Run the sync protocol over `conn`; when it ends and `redial` is set, send
-    /// [`Event::Connect`] of that generation.
+    /// Run the sync protocol over `conn`, then report [`Event::SyncEnded`]; `redial` is the
+    /// attempt chain that the machine restarts then.
     StartSync {
         peer: PublicKey,
         conn: ConnId,
@@ -166,7 +172,7 @@ pub(super) struct Links {
     generations: HashMap<PublicKey, Generation>,
     next_generation: u64,
     /// The connection whose sync task runs, per peer.
-    live: HashMap<PublicKey, ConnId>,
+    live: HashMap<PublicKey, Live>,
     /// Dials whose result has not been handled.
     dialing: HashMap<PublicKey, Generation>,
     /// Recent connection times per peer, to notice two peers that share a key.
@@ -192,7 +198,7 @@ impl Links {
 
     #[cfg(test)]
     pub(super) fn live_conn(&self, peer: PublicKey) -> Option<ConnId> {
-        self.live.get(&peer).copied()
+        self.live.get(&peer).map(|live| live.conn)
     }
 
     #[cfg(test)]
@@ -243,9 +249,13 @@ impl Links {
                 conn,
             } => self.dial_done(peer, previous_attempts, generation, initial, conn, &mut out),
             Event::Incoming { peer, conn } => self.incoming(now, peer, conn, &mut out),
-            Event::TaskFinished { peer, conn } => {
-                if self.live.get(&peer) == Some(&conn) {
-                    self.live.remove(&peer);
+            Event::SyncEnded { peer, conn } => {
+                // A replaced connection's task also ends, and is ignored.
+                if self.live_conn(peer) == Some(conn)
+                    && let Some(live) = self.live.remove(&peer)
+                    && let Some(generation) = live.redial
+                {
+                    self.connect(peer, 1, Some(generation), false, &mut out);
                 }
             }
             Event::Tick {
@@ -337,12 +347,13 @@ impl Links {
                 if self.live.contains_key(&peer) {
                     out.push(Effect::Close { conn });
                 } else {
-                    self.live.insert(peer, conn);
+                    let redial = Some(generation);
+                    self.live.insert(peer, Live { conn, redial });
                     out.push(Effect::StartSync {
                         peer,
                         conn,
                         role: Role::Dialer,
-                        redial: Some(generation),
+                        redial,
                     });
                 }
             }
@@ -377,14 +388,14 @@ impl Links {
             out.extend(
                 self.live
                     .remove(&peer)
-                    .map(|conn| Effect::AbortSync { conn }),
+                    .map(|live| Effect::AbortSync { conn: live.conn }),
             );
             self.generations.get(&peer).copied()
         } else {
             self.start_generation(peer, out);
             None
         };
-        self.live.insert(peer, conn);
+        self.live.insert(peer, Live { conn, redial });
         out.push(Effect::StartSync {
             peer,
             conn,
@@ -411,7 +422,7 @@ impl Links {
         out.extend(
             self.live
                 .remove(&peer)
-                .map(|conn| Effect::AbortSync { conn }),
+                .map(|live| Effect::AbortSync { conn: live.conn }),
         );
         let generation = Generation(self.next_generation);
         self.generations.insert(peer, generation);
@@ -475,5 +486,51 @@ mod tests {
         recovery.attempted(now);
         assert!(!recovery.restored);
         assert!(!recovery.due(now, false, false));
+    }
+
+    fn key(n: u8) -> PublicKey {
+        iroh::SecretKey::from_bytes(&[n; 32]).public()
+    }
+
+    /// A connection ends while the task that reports it is, in the actor, not yet counted as
+    /// finished: the machine must still start the next attempt (it once ignored the request,
+    /// leaving the pair disconnected for good).
+    #[test]
+    fn lost_connection_is_redialed_when_its_end_is_reported() {
+        let (me, peer) = (key(1), key(2));
+        let mut links = Links::new(me, Duration::ZERO);
+        let connect = Event::Connect {
+            peer,
+            previous_attempts: 0,
+            generation: None,
+            initial: true,
+        };
+        let effects = links.step(Duration::ZERO, connect);
+        let [Effect::Dial { generation, .. }] = effects[..] else {
+            panic!("expected one dial, got {effects:?}");
+        };
+        let done = Event::DialDone {
+            peer,
+            previous_attempts: 0,
+            generation,
+            initial: true,
+            conn: Some(ConnId(1)),
+        };
+        links.step(Duration::ZERO, done);
+        let ended = Event::SyncEnded {
+            peer,
+            conn: ConnId(1),
+        };
+        let effects = links.step(Duration::from_secs(60), ended);
+        assert!(
+            matches!(
+                effects[..],
+                [Effect::Dial {
+                    previous_attempts: 1,
+                    ..
+                }]
+            ),
+            "{effects:?}"
+        );
     }
 }

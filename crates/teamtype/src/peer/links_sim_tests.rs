@@ -7,8 +7,8 @@
 //! dials, accepted connections, simultaneous mutual dials, lost and stalled connections, daemon
 //! restarts (same id or a new one), network and relay outages, partitions and timer ticks.
 //!
-//! The world performs the effects the way `EndpointActor` does, including that a sync task keeps
-//! counting as running until it has finished, which is seen only when the next event arrives.
+//! The world performs the effects the way `EndpointActor` does: a sync task whose connection is
+//! gone still counts as running until the actor has handled its report.
 //! After the faults stop and timers fire, every pair of daemons that was told to connect must be
 //! joined by exactly one live connection, with one sync task at each end. `LINKS_SEEDS` sets the
 //! number of seeds per test; `LINKS_SEED` runs one seed with its trace printed.
@@ -19,7 +19,7 @@ use std::time::Duration;
 use iroh::{PublicKey, SecretKey};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
-use super::links::{CONNECT_TIMEOUT, ConnId, Effect, Event, Generation, Links, Role};
+use super::links::{CONNECT_TIMEOUT, ConnId, Effect, Event, Links};
 
 const TICK: Duration = Duration::from_secs(2);
 const RETRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -64,12 +64,6 @@ enum Msg {
         epoch: u64,
         conn: ConnId,
     },
-    /// The task is finished for good (what `JoinHandle::is_finished` reports).
-    TaskFinishes {
-        node: usize,
-        epoch: u64,
-        conn: ConnId,
-    },
     Kill {
         conn: ConnId,
     },
@@ -96,12 +90,8 @@ struct SimConn {
 
 struct Task {
     peer: PublicKey,
-    role: Role,
-    redial: Option<Generation>,
-    /// The connection is gone and the task runs its tail.
+    /// The connection is gone and the task has stopped; `Links` has not heard yet.
     ended: bool,
-    /// The task has finished, and `Links` has not been told yet.
-    finished: bool,
 }
 
 struct Node {
@@ -125,7 +115,6 @@ struct Node {
     restored_at: Option<Duration>,
     refreshes_since_live: usize,
     restorations_since_live: usize,
-    dials: HashMap<PublicKey, Vec<Duration>>,
 }
 
 pub(super) struct World {
@@ -143,8 +132,6 @@ pub(super) struct World {
     verbose: bool,
     violation: Option<String>,
     faults: bool,
-    /// Dials of one daemon to one peer within one second.
-    max_dial_burst: usize,
 }
 
 impl World {
@@ -164,7 +151,6 @@ impl World {
             verbose,
             violation: None,
             faults: true,
-            max_dial_burst: 0,
         };
         for node in 0..n {
             let key = world.fresh_key(node);
@@ -185,7 +171,6 @@ impl World {
                 restored_at: None,
                 refreshes_since_live: 0,
                 restorations_since_live: 0,
-                dials: HashMap::new(),
             });
             world.at(ms(1), Msg::Tick { node, epoch: 0 });
         }
@@ -255,33 +240,10 @@ impl World {
 
     // ---- the shell: performs effects ----
 
-    /// Tells the state machine of `node` about the tasks that have finished.
-    fn poll_finished(&mut self, node: usize) {
-        let finished: Vec<ConnId> = self.nodes[node]
-            .tasks
-            .iter()
-            .filter(|(_, task)| task.finished)
-            .map(|(conn, _)| *conn)
-            .collect();
-        for conn in finished {
-            let Some(task) = self.nodes[node].tasks.remove(&conn) else {
-                continue;
-            };
-            let effects = self.nodes[node].links.step(
-                self.now,
-                Event::TaskFinished {
-                    peer: task.peer,
-                    conn,
-                },
-            );
-            if !effects.is_empty() {
-                self.fail(format!("a finished task caused effects {effects:?}"));
-            }
-        }
-    }
-
     fn feed(&mut self, node: usize, event: Event) {
-        self.poll_finished(node);
+        if let Event::SyncEnded { conn, .. } = &event {
+            self.nodes[node].tasks.remove(conn);
+        }
         if !matches!(event, Event::Tick { .. }) {
             self.log(format!("n{node} <- {event:?}"));
         }
@@ -344,10 +306,6 @@ impl World {
                 if self.nodes[node].links.generation(peer) != Some(generation) {
                     self.fail(format!("dial of a stale generation {generation:?}"));
                 }
-                let times = self.nodes[node].dials.entry(peer).or_default();
-                times.push(self.now);
-                let burst = times.iter().filter(|at| self.now - **at < secs(1)).count();
-                self.max_dial_burst = self.max_dial_burst.max(burst);
                 let timeout = if initial {
                     CONNECT_TIMEOUT
                 } else {
@@ -420,33 +378,26 @@ impl World {
                     initial: false,
                 },
             ),
-            Effect::StartSync {
-                peer,
-                conn,
-                role,
-                redial,
-            } => {
+            Effect::StartSync { peer, conn, .. } => {
                 if self.nodes[node].tasks.values().any(|t| t.peer == peer) {
                     self.fail(format!("second sync task for {}", self.name(peer)));
                 }
-                self.nodes[node].tasks.insert(
-                    conn,
-                    Task {
-                        peer,
-                        role,
-                        redial,
-                        ended: false,
-                        finished: false,
-                    },
-                );
+                self.nodes[node]
+                    .tasks
+                    .insert(conn, Task { peer, ended: false });
                 if !self.conns.get(&conn).is_some_and(|c| c.alive) {
                     self.schedule_task_end(node, conn);
                 }
             }
             Effect::AbortSync { conn } => {
-                if self.nodes[node].tasks.remove(&conn).is_none() {
+                let Some(task) = self.nodes[node].tasks.remove(&conn) else {
                     self.fail("aborted a sync task that does not run".into());
-                }
+                    return;
+                };
+                // The task's supervisor reports it, and `Links` must ignore that.
+                let delay = self.jitter(100);
+                let peer = task.peer;
+                self.deliver_later(node, delay, Event::SyncEnded { peer, conn });
                 self.kill(conn);
             }
             Effect::Close { conn } => self.kill(conn),
@@ -516,8 +467,7 @@ impl World {
         self.at(delay, Msg::TaskEnds { node, epoch, conn });
     }
 
-    /// The tail of a sync task: it asks for a new attempt, then finishes. The request is put in
-    /// the actor's queue at one time, handled at another, and the task finishes at a third.
+    /// The task stops and its supervisor reports the end to the actor.
     fn task_ends(&mut self, node: usize, conn: ConnId) {
         let Some(task) = self.nodes[node].tasks.get_mut(&conn) else {
             return;
@@ -526,24 +476,9 @@ impl World {
             return;
         }
         task.ended = true;
-        let (peer, redial) = (task.peer, task.redial);
-        let epoch = self.nodes[node].epoch;
-        let enqueued = self.jitter(30);
-        if let Some(generation) = redial {
-            let handled = self.jitter(100);
-            self.deliver_later(
-                node,
-                enqueued + handled,
-                Event::Connect {
-                    peer,
-                    previous_attempts: 1,
-                    generation: Some(generation),
-                    initial: false,
-                },
-            );
-        }
-        let finished = self.jitter(100);
-        self.at(enqueued + finished, Msg::TaskFinishes { node, epoch, conn });
+        let peer = task.peer;
+        let delay = self.jitter(100);
+        self.deliver_later(node, delay, Event::SyncEnded { peer, conn });
     }
 
     /// The daemon process stops: its connections and tasks vanish.
@@ -737,13 +672,6 @@ impl World {
                     self.task_ends(node, conn);
                 }
             }
-            Msg::TaskFinishes { node, epoch, conn } => {
-                if self.nodes[node].epoch == epoch
-                    && let Some(task) = self.nodes[node].tasks.get_mut(&conn)
-                {
-                    task.finished = true;
-                }
-            }
             Msg::Kill { conn } => self.kill(conn),
             Msg::Start { node } => {
                 if !self.nodes[node].exited {
@@ -827,7 +755,7 @@ impl World {
                 self.fail(what);
                 return;
             }
-            if !task.finished && n.links.live_conn(task.peer) != Some(*conn) {
+            if n.links.live_conn(task.peer) != Some(*conn) {
                 let what = format!("n{node} runs a sync task that its state does not know");
                 self.fail(what);
                 return;
@@ -972,10 +900,7 @@ impl World {
             return;
         }
         for (node, n) in self.nodes.iter().enumerate() {
-            for (conn, task) in &n.tasks {
-                if self.conns.get(conn).is_none_or(|c| !c.alive) && task.finished {
-                    continue;
-                }
+            for conn in n.tasks.keys() {
                 if self.conns.get(conn).is_none_or(|c| !c.alive) {
                     let what = format!("n{node} still runs a task on the dead connection {conn:?}");
                     self.fail(what);

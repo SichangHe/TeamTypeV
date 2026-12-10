@@ -28,7 +28,7 @@ use iroh::endpoint::{
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMap, RelayUrl, SecretKey, Watcher};
 use postcard::{from_bytes, to_allocvec};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 use url::Url;
@@ -321,6 +321,8 @@ enum EndpointMessage {
         generation: Generation,
         result: Result<IrohEndpointConnection>,
     },
+    /// The sync task of `conn` ended or was aborted.
+    SyncEnded { peer: PublicKey, conn: ConnId },
     /// Test hook: whether a sync task for `peer_id` is running.
     #[cfg(test)]
     Live {
@@ -335,6 +337,8 @@ struct Origin {
     secret_address: Option<SecretAddress>,
     response_tx: Option<oneshot::Sender<Result<()>>>,
     err: Option<anyhow::Error>,
+    /// The event reports a lost connection.
+    lost: bool,
     /// New connections that no effect has claimed yet.
     conns: HashMap<ConnId, IrohEndpointConnection>,
 }
@@ -351,6 +355,13 @@ impl Origin {
     }
 }
 
+struct SyncTask {
+    peer: PublicKey,
+    abort: AbortHandle,
+    /// Where to dial again when it ends.
+    address: Option<SecretAddress>,
+}
+
 // Owns the Iroh endpoint, accepts incoming connections, and can be instructed to connect to
 // another daemon. All decisions about connections are made by `links`; this performs them.
 struct EndpointActor {
@@ -361,8 +372,8 @@ struct EndpointActor {
     document_handle: DocumentActorHandle,
     my_passphrase: SecretKey,
     links: Links,
-    /// The sync task of each connection, with its peer.
-    tasks: HashMap<ConnId, (PublicKey, JoinHandle<()>)>,
+    /// The sync task of each connection.
+    tasks: HashMap<ConnId, SyncTask>,
     /// The address each peer we were told to connect to was first given.
     dial_addresses: HashMap<PublicKey, SecretAddress>,
     next_conn: u64,
@@ -400,24 +411,8 @@ impl EndpointActor {
         ConnId(self.next_conn)
     }
 
-    /// Tells `links` which sync tasks have finished.
-    fn poll_finished_tasks(&mut self) {
-        let finished: Vec<_> = self
-            .tasks
-            .iter()
-            .filter(|(_, (_, task))| task.is_finished())
-            .map(|(conn, (peer, _))| (*conn, *peer))
-            .collect();
-        for (conn, peer) in finished {
-            self.tasks.remove(&conn);
-            self.links
-                .step(self.started.elapsed(), Event::TaskFinished { peer, conn });
-        }
-    }
-
     /// Gives `event` to `links` and performs the effects.
     async fn apply(&mut self, event: Event, mut origin: Origin) {
-        self.poll_finished_tasks();
         for effect in self.links.step(self.started.elapsed(), event) {
             self.perform(effect, &mut origin).await;
         }
@@ -477,12 +472,19 @@ impl EndpointActor {
                 };
                 self.apply(event, origin).await;
             }
+            EndpointMessage::SyncEnded { peer, conn } => {
+                let mut origin = Origin::default();
+                if let Some(task) = self.tasks.remove(&conn) {
+                    origin.secret_address = task.address;
+                    origin.lost = true;
+                }
+                self.apply(Event::SyncEnded { peer, conn }, origin).await;
+            }
             #[cfg(test)]
             EndpointMessage::Live {
                 peer_id,
                 response_tx,
             } => {
-                self.poll_finished_tasks();
                 let _ = response_tx.send(self.links.is_live(peer_id));
             }
         }
@@ -505,6 +507,9 @@ impl EndpointActor {
                     .or_insert_with(|| secret_address.clone());
                 if reset_dns && let Ok(resolver) = self.endpoint.dns_resolver() {
                     resolver.reset();
+                }
+                if origin.lost {
+                    note_loss(peer);
                 }
                 let endpoint_addr = secret_address.reconnect_addr(previous_attempts);
                 let connect_timeout = if initial {
@@ -605,6 +610,7 @@ impl EndpointActor {
                 };
                 let document_handle = self.document_handle.clone();
                 let message_tx = self.message_tx.clone();
+                // Whatever ends the task, even a panic, `links` hears about it.
                 let task = tokio::spawn(async move {
                     if let Err(err) = Self::handle_peer(document_handle, iroh_conn, auth).await {
                         match role {
@@ -615,18 +621,28 @@ impl EndpointActor {
                     if role == Role::Acceptor {
                         info!("Peer disconnected: {peer}");
                     }
-                    if let (Some(generation), Some(address)) = (redial, address)
-                        && let Err(error) = Self::reconnect(message_tx, address, generation).await
-                    {
-                        debug!("Failed to initiate reconnection: {error:#}");
-                    }
                 });
-                self.tasks.insert(conn, (peer, task));
+                let abort = task.abort_handle();
+                tokio::spawn(async move {
+                    let _ = task.await;
+                    let _ = message_tx
+                        .send(EndpointMessage::SyncEnded { peer, conn })
+                        .await;
+                });
+                let address = address.filter(|_| redial.is_some());
+                self.tasks.insert(
+                    conn,
+                    SyncTask {
+                        peer,
+                        abort,
+                        address,
+                    },
+                );
             }
             Effect::AbortSync { conn } => {
-                if let Some((peer, task)) = self.tasks.remove(&conn) {
-                    task.abort();
-                    debug!("Replaced an existing connection to peer {peer}.");
+                if let Some(task) = self.tasks.remove(&conn) {
+                    task.abort.abort();
+                    debug!("Replaced an existing connection to peer {}.", task.peer);
                 }
             }
             Effect::Close { conn } => {
@@ -697,31 +713,6 @@ impl EndpointActor {
             })
             .await?;
         Ok(())
-    }
-
-    /// The connection of `generation` was lost: ask for a new attempt right away.
-    async fn reconnect(
-        message_tx: mpsc::Sender<EndpointMessage>,
-        secret_address: SecretAddress,
-        generation: Generation,
-    ) -> Result<()> {
-        static LOSSES: std::sync::Mutex<Vec<std::time::Instant>> =
-            std::sync::Mutex::new(Vec::new());
-        info!(
-            "Connection to peer {} lost, will keep trying to reconnect...",
-            secret_address.endpoint_addr.id
-        );
-        if let Ok(mut losses) = LOSSES.lock() {
-            let now = std::time::Instant::now();
-            losses.retain(|at| now.duration_since(*at) < Duration::from_mins(1));
-            losses.push(now);
-            if losses.len() == 10 {
-                warn!(
-                    "The connection dropped 10 times in a minute. Another teamtypev process probably uses this directory's .teamtypev/key, for example in a copied .teamtypev directory, and keeps replacing this connection; delete .teamtypev/key in the copy."
-                );
-            }
-        }
-        Self::send_connect(message_tx, secret_address, 1, generation).await
     }
 
     // 🧑 "Also not syncing after a while"
@@ -825,6 +816,22 @@ impl EndpointActor {
         .await;
         conn.close(0u32.into(), b"peer sync ended");
         result
+    }
+}
+
+/// Logs a lost connection, and warns when they come too often.
+fn note_loss(peer: PublicKey) {
+    static LOSSES: std::sync::Mutex<Vec<std::time::Instant>> = std::sync::Mutex::new(Vec::new());
+    info!("Connection to peer {peer} lost, will keep trying to reconnect...");
+    if let Ok(mut losses) = LOSSES.lock() {
+        let now = std::time::Instant::now();
+        losses.retain(|at| now.duration_since(*at) < Duration::from_mins(1));
+        losses.push(now);
+        if losses.len() == 10 {
+            warn!(
+                "The connection dropped 10 times in a minute. Another teamtypev process probably uses this directory's .teamtypev/key, for example in a copied .teamtypev directory, and keeps replacing this connection; delete .teamtypev/key in the copy."
+            );
+        }
     }
 }
 
@@ -1268,9 +1275,7 @@ mod tests {
                 .recv()
                 .await
                 .context("No reconnect request")?;
-            assert!(matches!(&reconnect, EndpointMessage::Connect {
-                previous_attempts: 1, generation: Some(previous), ..
-            } if *previous == generation));
+            assert!(matches!(&reconnect, EndpointMessage::SyncEnded { .. }));
             let (connected, replacement) = tokio::join!(
                 async {
                     actor.handle_message(reconnect).await;
@@ -1297,8 +1302,8 @@ mod tests {
             let (_send, mut receive) = replacement.accept_bi().await?;
             receive.read_exact(&mut received_passphrase).await?;
             assert_eq!(received_passphrase, passphrase.to_bytes());
-            for (_, task) in actor.tasks.values() {
-                task.abort();
+            for task in actor.tasks.values() {
+                task.abort.abort();
             }
             Ok::<_, anyhow::Error>(())
         })
