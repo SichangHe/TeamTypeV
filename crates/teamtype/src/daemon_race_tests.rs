@@ -11,14 +11,145 @@ use crate::editor_protocol::JSONRPCId;
 use crate::document::Content;
 use crate::types::{EditorTextDelta, EditorTextOp, Position, Range};
 use crate::trash;
+use crate::sandbox::Disk as _;
+use crate::sim_disk::SimDisk;
+
+/// Which disk a world's daemons use: the real one (a temporary directory, the cross-check) or
+/// the in-memory one (`sim_disk`: deterministic, faster, and the other programs can act between
+/// the steps of the daemon's disk access).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DiskKind {
+    Real,
+    Sim,
+}
+
+/// A peer's shared directory as another program sees it: whole files read and written in one
+/// step, never a point of the daemon's disk access. Cheap to clone into the closure of a fault.
+#[derive(Clone)]
+enum Medium {
+    Real(PathBuf),
+    Sim(SimDisk),
+}
+
+impl Medium {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Real(path) => path,
+            Self::Sim(sim) => sim.base(),
+        }
+    }
+
+    fn read(&self, name: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Real(path) => std::fs::read(path.join(name)).ok(),
+            Self::Sim(sim) => sim.raw_read(name),
+        }
+    }
+
+    fn read_to_string(&self, name: &str) -> Option<String> {
+        String::from_utf8(self.read(name)?).ok()
+    }
+
+    fn write(&self, name: &str, bytes: impl AsRef<[u8]>) {
+        match self {
+            Self::Real(path) => std::fs::write(path.join(name), bytes).expect("the other program writes the file"),
+            Self::Sim(sim) => sim.raw_write(name, bytes.as_ref()),
+        }
+    }
+
+    fn mkdir(&self, name: &str) {
+        match self {
+            Self::Real(path) => std::fs::create_dir(path.join(name)).expect("the directory is made"),
+            Self::Sim(sim) => sim.raw_mkdir(name),
+        }
+    }
+
+    fn remove(&self, name: &str) -> bool {
+        match self {
+            Self::Real(path) => std::fs::remove_file(path.join(name)).is_ok(),
+            Self::Sim(sim) => sim.raw_remove(name),
+        }
+    }
+
+    fn exists(&self, name: &str) -> bool {
+        match self {
+            Self::Real(path) => path.join(name).exists(),
+            Self::Sim(sim) => sim.raw_exists(name),
+        }
+    }
+
+    /// The names in a directory, sorted.
+    #[expect(dead_code, reason = "used by the worlds of the next commit")]
+    fn list(&self, dir: &str) -> Vec<String> {
+        match self {
+            Self::Real(path) => {
+                let mut names: Vec<String> = std::fs::read_dir(path.join(dir))
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                names
+            }
+            Self::Sim(sim) => sim.raw_list(dir),
+        }
+    }
+
+    fn canonical(&self) -> PathBuf {
+        std::fs::canonicalize(self.path()).unwrap_or_else(|_| self.path().to_path_buf())
+    }
+
+    /// What a daemon on this directory uses to reach it.
+    fn disk(&self) -> Box<dyn sandbox::Disk> {
+        match self {
+            Self::Real(path) => sandbox::real(path),
+            Self::Sim(sim) => Box::new(sandbox::Faulted(sim.clone())),
+        }
+    }
+}
+
+/// A peer's directory; a real one is removed when this is dropped.
+struct Dir {
+    medium: Medium,
+    _temp: Option<TempDir>,
+}
+
+impl Dir {
+    fn new(kind: DiskKind, world: u64, peer: usize) -> Self {
+        match kind {
+            DiskKind::Real => {
+                let temp = tempdir().unwrap();
+                Self {
+                    medium: Medium::Real(temp.path().to_path_buf()),
+                    _temp: Some(temp),
+                }
+            }
+            DiskKind::Sim => Self {
+                // Nothing is there on the real disk: a daemon that reached past its disk would
+                // find no file.
+                medium: Medium::Sim(SimDisk::new(Path::new(&format!("/teamtypev-sim-disk/{world}/{peer}")))),
+                _temp: None,
+            },
+        }
+    }
+}
+
+impl std::ops::Deref for Dir {
+    type Target = Medium;
+
+    fn deref(&self) -> &Medium {
+        &self.medium
+    }
+}
 
 /// Another program inserts `token` somewhere in the file (or creates the file with it): like a
 /// user's editor, it reads the file and writes it back with its change.
-fn outside_insert(file: &Path, token: char, at: usize) {
-    let old = std::fs::read_to_string(file).unwrap_or_default();
+fn outside_insert(dir: &Medium, name: &str, token: char, at: usize) {
+    let old = dir.read_to_string(name).unwrap_or_default();
     let at = at % (old.chars().count() + 1);
     let new: String = old.chars().take(at).chain([token]).chain(old.chars().skip(at)).collect();
-    std::fs::write(file, new).expect("the other program writes the file");
+    dir.write(name, new);
 }
 
 /// Applies simultaneous edits (all ranges refer to the original text), like an editor does.
@@ -81,7 +212,7 @@ struct EditorClient {
 }
 
 struct Peer {
-    dir: TempDir,
+    dir: Dir,
     actor: DocumentActor,
     editors: [Option<EditorClient>; 2],
     /// Watcher events not yet delivered.
@@ -124,6 +255,9 @@ enum Armed {
 
 #[expect(clippy::struct_excessive_bools)]
 struct World {
+    kind: DiskKind,
+    /// Per peer, the heads of the document at the last comparison of its cache with its CRDT.
+    verified_heads: Vec<Option<Vec<ChangeHash>>>,
     tokens: Option<Tokens>,
     /// Daemons keep their documents on disk and may be killed and restarted.
     persist: bool,
@@ -158,16 +292,17 @@ struct World {
 }
 
 fn peer_actor(dir: &TempDir, is_host: bool) -> DocumentActor {
-    peer_actor_with(dir, is_host, true, false)
+    peer_actor_with(&Medium::Real(dir.path().to_path_buf()), is_host, true, false)
 }
 
 /// A daemon actor over `dir`. With `init`, it starts from the files in `dir`; otherwise, as after a
 /// restart, from the document it saved there (`persist`).
-fn peer_actor_with(dir: &TempDir, is_host: bool, init: bool, persist: bool) -> DocumentActor {
+fn peer_actor_with(dir: &Medium, is_host: bool, init: bool, persist: bool) -> DocumentActor {
     let (_tx, rx) = mpsc::channel(1);
     let (ping, _r) = broadcast::channel::<()>(1);
     let (eph, _e) = broadcast::channel::<EphemeralMessage>(100);
-    DocumentActor::new(
+    DocumentActor::with_disk(
+        dir.disk(),
         rx,
         ping,
         eph,
@@ -194,10 +329,22 @@ impl World {
     /// Like `named`. With `initial_file`, peer 0 starts with the file; without, nobody has it.
     /// With `persist`, daemons keep their documents on disk, so they can be killed and restarted.
     async fn with(seed: u64, peers: usize, name: &str, initial_file: bool, persist: bool) -> Self {
+        Self::on(DiskKind::Real, seed, peers, name, initial_file, persist).await
+    }
+
+    /// Like `with`, on the given kind of disk.
+    async fn on(
+        kind: DiskKind,
+        seed: u64,
+        peers: usize,
+        name: &str,
+        initial_file: bool,
+        persist: bool,
+    ) -> Self {
         let path = RelativePath::new(name);
         let mut ps = vec![];
         for i in 0..peers {
-            let dir = tempdir().unwrap();
+            let dir = Dir::new(kind, seed, i);
             // Which of several concurrently created objects wins depends on the actor ids: make
             // them follow from the seed, so that a failing seed fails again.
             let actor_id = format!(
@@ -205,12 +352,11 @@ impl World {
                 seed.wrapping_mul(0x9E37_79B9).wrapping_add(i as u64 * 0x85EB_CA6B) & 0xFFFF_FFFF
             );
             if persist {
-                std::fs::create_dir(dir.path().join(".teamtypev")).unwrap();
-                let here = std::fs::canonicalize(dir.path()).unwrap();
-                std::fs::write(dir.path().join(".teamtypev/marker-id"), format!("{actor_id}\n{}", here.display())).unwrap();
+                dir.mkdir(".teamtypev");
+                dir.write(".teamtypev/marker-id", format!("{actor_id}\n{}", dir.canonical().display()));
             }
             if i == 0 && initial_file {
-                std::fs::write(dir.path().join(name), "one\ntwo\nthree\n").unwrap();
+                dir.write(name, "one\ntwo\nthree\n");
             }
             let mut actor = peer_actor_with(&dir, i == 0, true, persist);
             if !persist {
@@ -225,6 +371,8 @@ impl World {
             });
         }
         let mut w = Self {
+            kind,
+            verified_heads: vec![None; peers],
             states: vec![vec![SyncState::new(); peers]; peers],
             wire: vec![vec![VecDeque::new(); peers]; peers],
             peers: ps,
@@ -264,6 +412,15 @@ impl World {
         }
         for p in 0..self.peers.len() {
             let actor = &mut self.peers[p].actor;
+            // The in-memory disk runs many more seeds: a document that no change touched since
+            // the last comparison cannot have a different cache.
+            if self.kind == DiskKind::Sim {
+                let heads = actor.crdt_doc.get_heads();
+                if self.verified_heads[p].as_ref() == Some(&heads) {
+                    continue;
+                }
+                self.verified_heads[p] = Some(heads);
+            }
             let cache = actor.current_file_content(&self.path).cloned();
             let real = Document::load(&actor.crdt_doc.save_copy())
                 .current_file_content(&self.path)
@@ -379,7 +536,7 @@ impl World {
     }
 
     async fn open_editor(&mut self, p: usize, e: usize) {
-        if self.peers[p].editors[e].is_some() || !self.peers[p].dir.path().join(&self.name).exists() {
+        if self.peers[p].editors[e].is_some() || !self.peers[p].dir.exists(&self.name) {
             return;
         }
         let path = self.path.clone();
@@ -396,8 +553,7 @@ impl World {
         );
         // The editor reads the file, then opens it. As in the plugin, it opens with the content
         // it read.
-        let content = std::fs::read_to_string(self.peers[p].dir.path().join(&self.name))
-            .unwrap_or_default();
+        let content = self.peers[p].dir.read_to_string(&self.name).unwrap_or_default();
         self.trace.push(format!("open {p} with {content:?}"));
         let id = 0;
         self.peers[p]
@@ -538,8 +694,7 @@ impl World {
 
     async fn disk_write(&mut self, p: usize) {
         let text = self.random_text();
-        let file = self.peers[p].dir.path().join(&self.name);
-        let old = std::fs::read_to_string(&file).unwrap_or_default();
+        let old = self.peers[p].dir.read_to_string(&self.name).unwrap_or_default();
         let new = if self.tokens.is_some() {
             // Like a user's editor saving: the token lands anywhere in the file.
             let at = self.rng.random_range(0..=old.chars().count());
@@ -553,25 +708,23 @@ impl World {
         } else {
             format!("{text}{old}")
         };
-        std::fs::write(&file, &new).unwrap();
+        self.peers[p].dir.write(&self.name, &new);
         self.trace.push(format!("disk write {p}: {new:?}"));
         self.peers[p].watcher.push_back(WatcherEventType::Changed);
     }
 
     fn disk_remove(&mut self, p: usize) {
-        let file = self.peers[p].dir.path().join(&self.name);
-        if std::fs::remove_file(&file).is_ok() {
+        if self.peers[p].dir.remove(&self.name) {
             self.trace.push(format!("disk remove {p}"));
             self.peers[p].watcher.push_back(WatcherEventType::Removed);
         }
     }
 
     fn disk_create(&mut self, p: usize) {
-        let file = self.peers[p].dir.path().join(&self.name);
-        if !file.exists() {
+        if !self.peers[p].dir.exists(&self.name) {
             let text = self.random_text();
             self.trace.push(format!("disk create {p}: {text:?}"));
-            std::fs::write(&file, text).unwrap();
+            self.peers[p].dir.write(&self.name, text);
             self.peers[p].watcher.push_back(WatcherEventType::Created);
         }
     }
@@ -579,8 +732,7 @@ impl World {
     /// The file is deleted and written again, as an editor-less tool or `git checkout` does:
     /// the daemon sees the removal first, so the shared file gets a new text (or bytes) object.
     async fn disk_replace(&mut self, p: usize, binary: bool) {
-        let file = self.peers[p].dir.path().join("a");
-        if std::fs::remove_file(&file).is_ok() {
+        if self.peers[p].dir.remove("a") {
             self.fire(p, WatcherEventType::Removed).await;
         }
         let content: Vec<u8> = if binary {
@@ -589,7 +741,7 @@ impl World {
             self.random_text().into_bytes()
         };
         self.trace.push(format!("replace {p} with {content:?}"));
-        std::fs::write(&file, content).unwrap();
+        self.peers[p].dir.write("a", content);
         if self.rng.random_bool(0.7) {
             self.fire(p, WatcherEventType::Created).await;
         } else {
@@ -680,7 +832,7 @@ impl World {
         if self.tokens.is_some() {
             // Edits the daemon applied but could not save (saving failed, then the process died)
             // are still in the editor's buffer; the simulation drops the editor.
-            let saved = std::fs::read(self.peers[p].dir.path().join(".teamtypev/doc")).unwrap_or_default();
+            let saved = self.peers[p].dir.read(".teamtypev/doc").unwrap_or_default();
             let saved_text = match Document::try_load(&saved).unwrap_or_default().current_file_content(&self.path) {
                 Some(Content::String(text)) => text.clone(),
                 _ => String::new(),
@@ -706,9 +858,9 @@ impl World {
         // The new process starts on a working disk.
         sandbox::fault::disarm();
         if std::env::var_os("RACE_DEBUG").is_some() {
-            let dir = self.peers[p].dir.path().to_path_buf();
-            let saved = std::fs::read(dir.join(".teamtypev/doc")).unwrap_or_default();
-            let disk = std::fs::read_to_string(dir.join(&self.name)).ok();
+            let dir = &self.peers[p].dir;
+            let saved = dir.read(".teamtypev/doc").unwrap_or_default();
+            let disk = dir.read_to_string(&self.name);
             let actor = &mut self.peers[p].actor;
             let pending: Vec<_> = actor
                 .read_pending()
@@ -735,6 +887,7 @@ impl World {
             }
         }
         self.peers[p].actor = peer_actor_with(&self.peers[p].dir, p == 0, false, true);
+        self.verified_heads[p] = None;
         self.verify_cache("restart");
     }
 
@@ -899,9 +1052,9 @@ impl World {
             1 => (Armed::Crash, Action::Crash),
             _ => {
                 let token = self.tokens.as_mut().expect("a world with tokens").fresh();
-                let file = self.peers[p].dir.path().join(&self.name);
+                let (dir, name) = (self.peers[p].dir.medium.clone(), self.name.clone());
                 let at = self.rng.random_range(0..1000);
-                (Armed::Outside(token), Action::Outside(Box::new(move || outside_insert(&file, token, at))))
+                (Armed::Outside(token), Action::Outside(Box::new(move || outside_insert(&dir, &name, token, at))))
             }
         };
         self.trace.push(format!("arm {} at disk access {after} of {p}", match armed {
@@ -1109,14 +1262,14 @@ impl World {
                 return Err(format!("peer {p}: {cache:?} != peer 0 {reference:?}"));
             }
             if cache.is_none()
-                && self.peers[p].dir.path().join(&self.name).exists() {
+                && self.peers[p].dir.exists(&self.name) {
                     return Err(format!("peer {p}: file removed in crdt but on disk"));
                 }
             if self.replace
                 && let Some(Content::Bytes(bytes)) = &cache
                 && self.peers[p].editors.iter().all(Option::is_none)
             {
-                let disk = std::fs::read(self.peers[p].dir.path().join("a")).unwrap_or_default();
+                let disk = self.peers[p].dir.read("a").unwrap_or_default();
                 if &disk != bytes {
                     return Err(format!("peer {p}: disk {disk:?} != crdt bytes {bytes:?}"));
                 }
@@ -1138,9 +1291,11 @@ impl World {
                     continue;
                 }
                 // A file the user deleted under an open editor stays deleted while its text is empty.
-                let disk = std::fs::read_to_string(self.peers[p].dir.path().join(&self.name))
-                    .or_else(|e| if text.is_empty() { Ok(String::new()) } else { Err(e) })
-                    .map_err(|e| format!("peer {p}: disk: {e}"))?;
+                let disk = self.peers[p]
+                    .dir
+                    .read_to_string(&self.name)
+                    .or_else(|| text.is_empty().then(String::new))
+                    .ok_or_else(|| format!("peer {p}: disk: no such file"))?;
                 if &disk != text {
                     return Err(format!("peer {p}: disk {disk:?} != crdt {text:?}"));
                 }
@@ -1179,7 +1334,7 @@ impl World {
     fn duplicated_token(&mut self) -> Option<String> {
         self.tokens.as_ref()?;
         for p in 0..self.peers.len() {
-            let on_disk = std::fs::read_to_string(self.peers[p].dir.path().join(&self.name)).ok();
+            let on_disk = self.peers[p].dir.read_to_string(&self.name);
             let shared = self.text_with_conflict_copies(p);
             let tokens = self.tokens.as_ref()?;
             for (place, text) in [("shared text", shared), ("file", on_disk)] {
@@ -1228,16 +1383,18 @@ impl World {
 /// Insert-only seeds with the lost-edit check. `persist` adds killed and restarted daemons;
 /// without `initial_file`, peers create the file concurrently.
 async fn run_token_seed(
+    kind: DiskKind,
     seed: u64,
     peers: usize,
     steps: usize,
     persist: bool,
     initial_file: bool,
 ) -> Result<(), String> {
-    run_token_seed_with(seed, peers, steps, persist, initial_file, false).await
+    run_token_seed_with(kind, seed, peers, steps, persist, initial_file, false).await
 }
 
 async fn run_token_seed_with(
+    kind: DiskKind,
     seed: u64,
     peers: usize,
     steps: usize,
@@ -1245,16 +1402,17 @@ async fn run_token_seed_with(
     initial_file: bool,
     faults: bool,
 ) -> Result<(), String> {
-    run_token_seed_full(seed, peers, steps, persist, initial_file, faults, false).await
+    run_token_seed_full(kind, seed, peers, steps, persist, initial_file, faults, false).await
 }
 
-async fn run_any_point_seed(seed: u64) -> Result<(), String> {
+async fn run_any_point_seed(kind: DiskKind, seed: u64) -> Result<(), String> {
     let initial_file = !seed.to_string().starts_with("29");
-    run_token_world(seed, 3, 100, true, initial_file, true, true, true).await
+    run_token_world(kind, seed, 3, 100, true, initial_file, true, true, true).await
 }
 
-#[expect(clippy::fn_params_excessive_bools)]
+#[expect(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
 async fn run_token_seed_full(
+    kind: DiskKind,
     seed: u64,
     peers: usize,
     steps: usize,
@@ -1263,11 +1421,12 @@ async fn run_token_seed_full(
     faults: bool,
     io_faults: bool,
 ) -> Result<(), String> {
-    run_token_world(seed, peers, steps, persist, initial_file, faults, io_faults, false).await
+    run_token_world(kind, seed, peers, steps, persist, initial_file, faults, io_faults, false).await
 }
 
 #[expect(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
 async fn run_token_world(
+    kind: DiskKind,
     seed: u64,
     peers: usize,
     steps: usize,
@@ -1277,7 +1436,7 @@ async fn run_token_world(
     io_faults: bool,
     any_point_faults: bool,
 ) -> Result<(), String> {
-    let mut w = World::with(seed, peers, "a", initial_file, persist).await;
+    let mut w = World::on(kind, seed, peers, "a", initial_file, persist).await;
     w.io_faults = io_faults;
     w.any_point_faults = any_point_faults;
     w.disk_writes = true;
@@ -1325,49 +1484,105 @@ async fn run_token_world(
     Ok(())
 }
 
-#[tokio::test]
-async fn no_edit_is_lost_or_applied_twice_two_peers() {
-    for seed in 0..seed_count(60) {
-        if let Err(e) = run_token_seed(20_000 + seed, 2, 60, false, true).await {
-            panic!("{e}");
+/// How many seeds of a world run on the real disk: `RACE_SEEDS` overrides `default`.
+fn seed_count(default: u64) -> u64 {
+    std::env::var("RACE_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
+}
+
+/// How many seeds of a world run on the in-memory disk: `RACE_SIM_SEEDS`, else `RACE_SEEDS`,
+/// overrides `default`.
+fn sim_seed_count(default: u64) -> u64 {
+    std::env::var("RACE_SIM_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| seed_count(default))
+}
+
+/// A test of a world on the real disk (the cross-check, with `$real` seeds) and a test of it on
+/// the in-memory disk (with `$sim` seeds, from the same first seed on).
+macro_rules! on_both_disks {
+    ($real_test:ident, $sim_test:ident, $world:ident, $real:expr, $sim:expr) => {
+        #[tokio::test]
+        async fn $real_test() {
+            $world(DiskKind::Real, seed_count($real)).await;
+        }
+
+        #[tokio::test]
+        async fn $sim_test() {
+            $world(DiskKind::Sim, sim_seed_count($sim)).await;
+        }
+    };
+}
+
+async fn two_peers_world(kind: DiskKind, seeds: u64) {
+    for seed in 0..seeds {
+        if let Err(e) = run_token_seed(kind, 20_000 + seed, 2, 60, false, true).await {
+            panic!("{kind:?}: {e}");
         }
     }
 }
+on_both_disks!(
+    no_edit_is_lost_or_applied_twice_two_peers,
+    no_edit_is_lost_or_applied_twice_two_peers_in_memory,
+    two_peers_world,
+    60,
+    60
+);
 
-#[tokio::test]
-async fn no_edit_is_lost_or_applied_twice_three_peers() {
-    for seed in 0..seed_count(40) {
-        if let Err(e) = run_token_seed(21_000 + seed, 3, 80, false, true).await {
-            panic!("{e}");
+async fn three_peers_world(kind: DiskKind, seeds: u64) {
+    for seed in 0..seeds {
+        if let Err(e) = run_token_seed(kind, 21_000 + seed, 3, 80, false, true).await {
+            panic!("{kind:?}: {e}");
         }
     }
 }
+on_both_disks!(
+    no_edit_is_lost_or_applied_twice_three_peers,
+    no_edit_is_lost_or_applied_twice_three_peers_in_memory,
+    three_peers_world,
+    40,
+    40
+);
 
-#[tokio::test]
-async fn no_edit_is_lost_when_peers_create_the_file_concurrently() {
+async fn creation_world(kind: DiskKind, seeds: u64) {
     let first = std::env::var("RACE_FIRST").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-    for seed in first..first + seed_count(60) {
-        if let Err(e) = run_token_seed(22_000 + seed, 3, 60, false, false).await {
-            panic!("{e}");
+    for seed in first..first + seeds {
+        if let Err(e) = run_token_seed(kind, 22_000 + seed, 3, 60, false, false).await {
+            panic!("{kind:?}: {e}");
         }
     }
 }
+on_both_disks!(
+    no_edit_is_lost_when_peers_create_the_file_concurrently,
+    no_edit_is_lost_when_peers_create_the_file_concurrently_in_memory,
+    creation_world,
+    60,
+    60
+);
 
-#[tokio::test]
-async fn no_edit_is_lost_with_git_commands_and_failing_saves() {
-    for seed in 0..seed_count(60) {
-        if let Err(e) = run_token_seed_with(24_000 + seed, 3, 120, true, true, true).await {
-            panic!("{e}");
+async fn git_world(kind: DiskKind, seeds: u64) {
+    for seed in 0..seeds {
+        if let Err(e) = run_token_seed_with(kind, 24_000 + seed, 3, 120, true, true, true).await {
+            panic!("{kind:?}: {e}");
         }
     }
 }
+on_both_disks!(
+    no_edit_is_lost_with_git_commands_and_failing_saves,
+    no_edit_is_lost_with_git_commands_and_failing_saves_in_memory,
+    git_world,
+    60,
+    60
+);
 
 /// Editors that send arbitrary messages between ordinary editing: no daemon crashes, writes
 /// outside its directory, or breaks its invariants, and all copies still agree afterwards.
-#[tokio::test]
-async fn hostile_editor_messages_do_not_crash_or_corrupt_the_daemon() {
-    for seed in 0..seed_count(80) {
-        let mut w = World::with(25_000 + seed, 2, "a", true, true).await;
+async fn hostile_world(kind: DiskKind, seeds: u64) {
+    for seed in 0..seeds {
+        let mut w = World::on(kind, 25_000 + seed, 2, "a", true, true).await;
         w.disk_writes = true;
         w.hostile = true;
         for _ in 0..80 {
@@ -1377,7 +1592,7 @@ async fn hostile_editor_messages_do_not_crash_or_corrupt_the_daemon() {
         w.quiesce().await;
         let outside = w.peers[0].dir.path().parent().unwrap().join("escape-hostile-sim");
         assert!(!outside.exists(), "seed {seed}: a path outside the directory was written");
-        let fail = |w: &World, e: String| format!("seed {seed}: {e}\ntrace:\n{}", w.trace.join("\n"));
+        let fail = |w: &World, e: String| format!("{kind:?} seed {seed}: {e}\ntrace:\n{}", w.trace.join("\n"));
         if let Some(v) = &w.violation {
             panic!("{}", fail(&w, v.clone()));
         }
@@ -1392,38 +1607,63 @@ async fn hostile_editor_messages_do_not_crash_or_corrupt_the_daemon() {
         }
     }
 }
+on_both_disks!(
+    hostile_editor_messages_do_not_crash_or_corrupt_the_daemon,
+    hostile_editor_messages_do_not_crash_or_corrupt_the_daemon_in_memory,
+    hostile_world,
+    80,
+    80
+);
 
 /// Peers create the file concurrently while daemons are killed and restarted: the text that a
 /// peer's file displaces is saved in a file of its own, in the same change that displaces it.
-#[tokio::test]
-async fn no_edit_is_lost_when_peers_create_the_file_and_daemons_restart() {
-    for seed in 0..seed_count(60) {
-        if let Err(e) = run_token_seed(26_000 + seed, 3, 90, true, false).await {
-            panic!("{e}");
+async fn creation_and_restart_world(kind: DiskKind, seeds: u64) {
+    for seed in 0..seeds {
+        if let Err(e) = run_token_seed(kind, 26_000 + seed, 3, 90, true, false).await {
+            panic!("{kind:?}: {e}");
         }
     }
 }
+on_both_disks!(
+    no_edit_is_lost_when_peers_create_the_file_and_daemons_restart,
+    no_edit_is_lost_when_peers_create_the_file_and_daemons_restart_in_memory,
+    creation_and_restart_world,
+    60,
+    60
+);
 
 /// A change of the disk fails, or the daemon dies, at a random one of its changes of the disk
 /// (the document's save, a file's replacement, the pending record, ...): nothing sent to a peer,
 /// no edit of an editor that reached the daemon, is lost or applied twice.
-#[tokio::test]
-async fn no_edit_is_lost_at_any_failing_or_crashing_disk_change() {
-    for seed in 0..seed_count(80) {
-        if let Err(e) = run_token_seed_full(27_000 + seed, 3, 100, true, true, true, true).await {
-            panic!("{e}");
+async fn failing_change_world(kind: DiskKind, seeds: u64) {
+    for seed in 0..seeds {
+        if let Err(e) = run_token_seed_full(kind, 27_000 + seed, 3, 100, true, true, true, true).await {
+            panic!("{kind:?}: {e}");
         }
     }
 }
+on_both_disks!(
+    no_edit_is_lost_at_any_failing_or_crashing_disk_change,
+    no_edit_is_lost_at_any_failing_or_crashing_disk_change_in_memory,
+    failing_change_world,
+    80,
+    80
+);
 
-#[tokio::test]
-async fn no_edit_is_lost_when_daemons_are_killed_and_restarted() {
-    for seed in 0..seed_count(60) {
-        if let Err(e) = run_token_seed(23_000 + seed, 3, 90, true, true).await {
-            panic!("{e}");
+async fn restart_world(kind: DiskKind, seeds: u64) {
+    for seed in 0..seeds {
+        if let Err(e) = run_token_seed(kind, 23_000 + seed, 3, 90, true, true).await {
+            panic!("{kind:?}: {e}");
         }
     }
 }
+on_both_disks!(
+    no_edit_is_lost_when_daemons_are_killed_and_restarted,
+    no_edit_is_lost_when_daemons_are_killed_and_restarted_in_memory,
+    restart_world,
+    60,
+    60
+);
 
 // Seeds that failed before the fixes: 23033 (a change merged from a file was sent to a peer
 // before it was saved; the crash lost it here, the restart merged the same text again, and both
@@ -1431,28 +1671,39 @@ async fn no_edit_is_lost_when_daemons_are_killed_and_restarted() {
 // the file did not have yet, and the restart deleted that change for everyone).
 #[tokio::test]
 async fn crash_regression_seeds() {
-    for seed in [23_033, 23_102] {
-        if let Err(e) = run_token_seed(seed, 3, 90, true, true).await {
-            panic!("{e}");
+    for kind in [DiskKind::Real, DiskKind::Sim] {
+        for seed in [23_033, 23_102] {
+            if let Err(e) = run_token_seed(kind, seed, 3, 90, true, true).await {
+                panic!("{kind:?}: {e}");
+            }
         }
     }
 }
 
 #[tokio::test]
 async fn fault_regression_seeds() {
-    for seed in [25_218] {
-        if let Err(e) = run_token_seed_with(seed, 3, 120, true, true, true).await {
-            panic!("{e}");
+    for kind in [DiskKind::Real, DiskKind::Sim] {
+        for seed in [25_218] {
+            if let Err(e) = run_token_seed_with(kind, seed, 3, 120, true, true, true).await {
+                panic!("{kind:?}: {e}");
+            }
         }
     }
 }
 
-async fn run_seed(seed: u64, peers: usize, steps: usize, disk_writes: bool) -> Result<(), String> {
-    run_seed_with(seed, peers, steps, disk_writes, false).await
+async fn run_seed(kind: DiskKind, seed: u64, peers: usize, steps: usize, disk_writes: bool) -> Result<(), String> {
+    run_seed_with(kind, seed, peers, steps, disk_writes, false).await
 }
 
-async fn run_seed_with(seed: u64, peers: usize, steps: usize, disk_writes: bool, replace: bool) -> Result<(), String> {
-    let mut w = World::new(seed, peers).await;
+async fn run_seed_with(
+    kind: DiskKind,
+    seed: u64,
+    peers: usize,
+    steps: usize,
+    disk_writes: bool,
+    replace: bool,
+) -> Result<(), String> {
+    let mut w = World::on(kind, seed, peers, "a", true, false).await;
     w.disk_writes = disk_writes;
     w.replace = replace;
     for _ in 0..steps {
@@ -1479,7 +1730,7 @@ async fn run_seed_with(seed: u64, peers: usize, steps: usize, disk_writes: bool,
             w.sync_all_rounds(1).await;
             for p in 0..peers {
                 let c = w.peers[p].actor.current_file_content(&w.path).cloned();
-                let d = std::fs::read_to_string(w.peers[p].dir.path().join(&w.name)).ok();
+                let d = w.peers[p].dir.read_to_string(&w.name);
                 let heads = w.peers[p].actor.crdt_doc.get_heads();
                 let files = w.peers[p].actor.crdt_doc.files();
                 w.trace.push(format!("round {round} peer {p}: crdt {c:?} disk {d:?} editor {} heads {heads:?} files {files:?}", w.peers[p].editors.iter().any(Option::is_some)));
@@ -1490,41 +1741,65 @@ async fn run_seed_with(seed: u64, peers: usize, steps: usize, disk_writes: bool,
     w.check().map_err(|e| format!("seed {seed}: {e}\ntrace:\n{}", w.trace.join("\n")))
 }
 
-#[tokio::test]
-async fn random_interleavings_converge_two_peers() {
-    for seed in 0..seed_count(60) {
-        if let Err(e) = run_seed(seed, 2, 60, true).await {
-            panic!("{e}");
+async fn interleavings_two_peers_world(kind: DiskKind, seeds: u64) {
+    for seed in 0..seeds {
+        if let Err(e) = run_seed(kind, seed, 2, 60, true).await {
+            panic!("{kind:?}: {e}");
         }
     }
 }
+on_both_disks!(
+    random_interleavings_converge_two_peers,
+    random_interleavings_converge_two_peers_in_memory,
+    interleavings_two_peers_world,
+    60,
+    60
+);
 
-#[tokio::test]
-async fn random_interleavings_converge_three_peers() {
-    for seed in 0..seed_count(40) {
-        if let Err(e) = run_seed(1000 + seed, 3, 80, true).await {
-            panic!("{e}");
+async fn interleavings_three_peers_world(kind: DiskKind, seeds: u64) {
+    for seed in 0..seeds {
+        if let Err(e) = run_seed(kind, 1000 + seed, 3, 80, true).await {
+            panic!("{kind:?}: {e}");
         }
     }
 }
+on_both_disks!(
+    random_interleavings_converge_three_peers,
+    random_interleavings_converge_three_peers_in_memory,
+    interleavings_three_peers_world,
+    40,
+    40
+);
 
-#[tokio::test]
-async fn random_replacements_converge_two_peers() {
-    for seed in 0..seed_count(150) {
-        if let Err(e) = run_seed_with(5000 + seed, 2, 70, true, true).await {
-            panic!("{e}");
+async fn replacements_two_peers_world(kind: DiskKind, seeds: u64) {
+    for seed in 0..seeds {
+        if let Err(e) = run_seed_with(kind, 5000 + seed, 2, 70, true, true).await {
+            panic!("{kind:?}: {e}");
         }
     }
 }
+on_both_disks!(
+    random_replacements_converge_two_peers,
+    random_replacements_converge_two_peers_in_memory,
+    replacements_two_peers_world,
+    150,
+    150
+);
 
-#[tokio::test]
-async fn random_replacements_converge_three_peers() {
-    for seed in 0..seed_count(100) {
-        if let Err(e) = run_seed_with(8000 + seed, 3, 90, true, true).await {
-            panic!("{e}");
+async fn replacements_three_peers_world(kind: DiskKind, seeds: u64) {
+    for seed in 0..seeds {
+        if let Err(e) = run_seed_with(kind, 8000 + seed, 3, 90, true, true).await {
+            panic!("{kind:?}: {e}");
         }
     }
 }
+on_both_disks!(
+    random_replacements_converge_three_peers,
+    random_replacements_converge_three_peers_in_memory,
+    replacements_three_peers_world,
+    100,
+    100
+);
 
 // Seeds that failed before the fixes: 8067 (a text object that lost a concurrent replacement
 // becomes visible when the winner is deleted, with none of its text reported as patches, so
@@ -1533,18 +1808,13 @@ async fn random_replacements_converge_three_peers() {
 // replacements: the cache took the losing value).
 #[tokio::test]
 async fn replacement_regression_seeds() {
-    for seed in [8067, 8189, 8789] {
-        if let Err(e) = run_seed_with(seed, 3, 90, true, true).await {
-            panic!("{e}");
+    for kind in [DiskKind::Real, DiskKind::Sim] {
+        for seed in [8067, 8189, 8789] {
+            if let Err(e) = run_seed_with(kind, seed, 3, 90, true, true).await {
+                panic!("{kind:?}: {e}");
+            }
         }
     }
-}
-
-fn seed_count(default: u64) -> u64 {
-    std::env::var("RACE_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default)
 }
 
 #[tokio::test]
@@ -1555,8 +1825,17 @@ async fn single_seed_debug() {
     };
     let peers = std::env::var("RACE_PEERS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
     let steps = std::env::var("RACE_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(80);
-    if let Err(e) = run_seed(seed, peers, steps, true).await {
+    if let Err(e) = run_seed(disk_kind_from_env(), seed, peers, steps, true).await {
         panic!("{e}");
+    }
+}
+
+/// The disk a single-seed re-run uses: `RACE_DISK=sim` for the in-memory disk.
+fn disk_kind_from_env() -> DiskKind {
+    if std::env::var("RACE_DISK").is_ok_and(|disk| disk == "sim") {
+        DiskKind::Sim
+    } else {
+        DiskKind::Real
     }
 }
 
@@ -1774,30 +2053,42 @@ async fn deferred_git_removal_keeps_an_outside_write() {
 /// it and between the system calls of one change; also while a killed daemon starts again),
 /// the access fails, or the daemon dies, or another program writes the file: no edit is lost or
 /// applied twice.
-#[tokio::test]
-async fn no_edit_is_lost_at_any_point_of_disk_access() {
-    sweep_any_point_seeds(28_000, 60).await;
+async fn any_point_world(kind: DiskKind, seeds: u64) {
+    sweep_any_point_seeds(kind, 28_000, seeds).await;
 }
+on_both_disks!(
+    no_edit_is_lost_at_any_point_of_disk_access,
+    no_edit_is_lost_at_any_point_of_disk_access_in_memory,
+    any_point_world,
+    60,
+    60
+);
 
 /// The same, with peers that create the file concurrently.
-#[tokio::test]
-async fn no_edit_is_lost_at_any_point_of_disk_access_when_peers_create_the_file() {
-    sweep_any_point_seeds(29_000, 40).await;
+async fn any_point_creation_world(kind: DiskKind, seeds: u64) {
+    sweep_any_point_seeds(kind, 29_000, seeds).await;
 }
+on_both_disks!(
+    no_edit_is_lost_at_any_point_of_disk_access_when_peers_create_the_file,
+    no_edit_is_lost_at_any_point_of_disk_access_when_peers_create_the_file_in_memory,
+    any_point_creation_world,
+    40,
+    40
+);
 
 /// Runs seeds from `first` on (after a thousand, from `first` times a thousand on) and reports
 /// all that fail. Seeds whose number starts with 29 start without the file.
-async fn sweep_any_point_seeds(first: u64, default_count: u64) {
+async fn sweep_any_point_seeds(kind: DiskKind, first: u64, count: u64) {
     let mut failures = vec![];
-    for n in 0..seed_count(default_count) {
+    for n in 0..count {
         let seed = if n < 1000 { first + n } else { first * 1000 + n };
-        if let Err(e) = run_any_point_seed(seed).await {
+        if let Err(e) = run_any_point_seed(kind, seed).await {
             failures.push(e);
         }
     }
     if let Some(first) = failures.first() {
         let heads: Vec<&str> = failures.iter().filter_map(|e| e.lines().next()).collect();
-        panic!("{} seeds failed:\n{}\n\n{first}", failures.len(), heads.join("\n"));
+        panic!("{kind:?}: {} seeds failed:\n{}\n\n{first}", failures.len(), heads.join("\n"));
     }
 }
 
@@ -1812,9 +2103,11 @@ async fn sweep_any_point_seeds(first: u64, default_count: u64) {
 /// fix: a crash right after such an open must not make the restart delete the file.
 #[tokio::test]
 async fn any_point_regression_seeds() {
-    for seed in [28_365, 28_892, 29_002, 29_008, 29_026] {
-        if let Err(e) = run_any_point_seed(seed).await {
-            panic!("{e}");
+    for kind in [DiskKind::Real, DiskKind::Sim] {
+        for seed in [28_365, 28_892, 29_002, 29_008, 29_026] {
+            if let Err(e) = run_any_point_seed(kind, seed).await {
+                panic!("{kind:?}: {e}");
+            }
         }
     }
 }
@@ -1851,7 +2144,7 @@ async fn seed_of_the_any_point_world() {
     let Some(seed) = std::env::var("RACE_SEED").ok().and_then(|s| s.parse().ok()) else {
         return;
     };
-    if let Err(e) = run_any_point_seed(seed).await {
+    if let Err(e) = run_any_point_seed(disk_kind_from_env(), seed).await {
         panic!("{e}");
     }
 }
@@ -1862,7 +2155,7 @@ async fn seed_of_the_disk_fault_world() {
     let Some(seed) = std::env::var("RACE_SEED").ok().and_then(|s| s.parse().ok()) else {
         return;
     };
-    if let Err(e) = run_token_seed_full(seed, 3, 100, true, true, true, true).await {
+    if let Err(e) = run_token_seed_full(disk_kind_from_env(), seed, 3, 100, true, true, true, true).await {
         panic!("{e}");
     }
 }
@@ -1871,8 +2164,10 @@ async fn seed_of_the_disk_fault_world() {
 /// `dissimilar::diff` the rewrite repeated a character of the old text; the exact diff does not.
 #[tokio::test]
 async fn rewriting_a_file_on_disk_repeats_no_character_of_the_old_text() {
-    if let Err(e) = run_token_seed(23_371, 3, 60, false, false).await {
-        panic!("{e}");
+    for kind in [DiskKind::Real, DiskKind::Sim] {
+        if let Err(e) = run_token_seed(kind, 23_371, 3, 60, false, false).await {
+            panic!("{kind:?}: {e}");
+        }
     }
 }
 

@@ -26,6 +26,8 @@ pub mod peer;
 pub mod perf;
 pub mod sandbox;
 #[cfg(test)]
+mod sim_disk;
+#[cfg(test)]
 mod sync_liveness_tests;
 pub mod trash;
 pub mod types;
