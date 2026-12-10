@@ -113,6 +113,8 @@ struct GitWorld {
     /// Changes of the disk fail or crash the daemon at random: its file may then lag behind the
     /// shared text until the next rescan.
     io_faults: bool,
+    /// Git may delete the file (`rm`, reverting the commit that added it).
+    deletions: bool,
 }
 
 impl GitWorld {
@@ -161,6 +163,7 @@ impl GitWorld {
             seen_restarts: vec![0; n],
             verbose: true,
             io_faults,
+            deletions: false,
         }
     }
 
@@ -230,9 +233,9 @@ impl GitWorld {
             let command = read_only[rng.random_range(0..read_only.len())];
             return VecDeque::from([command.iter().map(ToString::to_string).collect()]);
         }
-        // (No `rm`: a file deleted for everyone loses concurrent edits of it, like any deletion;
-        // the world's other deletions are left out for the same reason.)
-        let pool: Vec<Vec<&str>> = vec![
+        // (`rm` only with `deletions`: a file deleted for everyone loses what other peers typed
+        // meanwhile, like any deletion.)
+        let mut pool: Vec<Vec<&str>> = vec![
             vec!["fetch", "-q", "origin"],
             vec!["fetch", "-q", "origin"],
             vec!["fetch", "-q", "origin"],
@@ -267,6 +270,9 @@ impl GitWorld {
             vec!["revert", "--no-edit", "HEAD"],
             vec!["restore", "a"],
         ];
+        if self.deletions {
+            pool.push(vec!["rm", "-q", "a"]);
+        }
         // What people run after each other: bring upstream in, with local changes kept or not.
         let fetch = vec!["fetch", "-q", "origin"];
         let commit = vec!["commit", "-q", "-a", "-m", "c"];
@@ -286,14 +292,14 @@ impl GitWorld {
                 .collect();
         }
         let n = rng.random_range(1..=3);
-        (0..n)
-            .map(|_| {
-                pool[rng.random_range(0..pool.len())]
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .collect()
+        repeat_with(|| {
+            pool[rng.random_range(0..pool.len())]
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        })
+        .take(n)
+        .collect()
     }
 
     /// A peer asks the sharer to run Git.
@@ -333,7 +339,7 @@ impl GitWorld {
         match self.world.rng.random_range(0..8) {
             0 => self.end(false).await,
             _ if job.commands.is_empty() => self.end(true).await,
-            _ => self.run_next_command().await,
+            _ => self.run_next_command(),
         }
     }
 
@@ -406,7 +412,7 @@ impl GitWorld {
         };
         let disk = self.host_disk();
         if shared != disk {
-            self.world.violation.get_or_insert(format!(
+            self.world.violation.get_or_insert_with(|| format!(
                 "Git started on {:?} but the shared text is {:?}",
                 disk.map(|d| String::from_utf8_lossy(&d).into_owned()),
                 shared.map(|d| String::from_utf8_lossy(&d).into_owned()),
@@ -420,7 +426,7 @@ impl GitWorld {
                 && !on_disk.contains_key(&token)
                 && !self.lost_with_editor(token)
             {
-                self.world.violation.get_or_insert(format!(
+                self.world.violation.get_or_insert_with(|| format!(
                     "Git started without {token:?}, which peer {requester} had when it asked"
                 ));
             }
@@ -435,7 +441,7 @@ impl GitWorld {
             .is_some_and(|tokens| tokens.lost_with_the_editor.contains(&token))
     }
 
-    async fn run_next_command(&mut self) {
+    fn run_next_command(&mut self) {
         let Some(job) = self.jobs.front_mut() else {
             return;
         };
@@ -446,7 +452,8 @@ impl GitWorld {
         let host = self.world.peers[0].dir.path().to_path_buf();
         let b_before = std::fs::read(host.join("b")).ok();
         // Reverting the commit that added the file would delete it.
-        if args[0] == "revert" && run_git(&host, &["rev-list", "--count", "HEAD"]).1.trim() == "1" {
+        if !self.deletions
+            && args[0] == "revert" && run_git(&host, &["rev-list", "--count", "HEAD"]).1.trim() == "1" {
             self.note("git revert skipped: it would delete the file".into());
             return;
         }
@@ -520,7 +527,7 @@ impl GitWorld {
         self.note(format!("git ends (done {done}): {result:?}"));
         self.check_not_deferring("after a job ended");
         // Ending a deferring job rescans the directory; other writes wait for their watcher events.
-        if let Some(Ok(())) = result
+        if matches!(result, Some(Ok(())))
             && (job.defer || self.world.peers[0].watcher.is_empty())
         {
             self.check_disk_is_shared("after a job ended");
@@ -544,7 +551,7 @@ impl GitWorld {
         let ready = self
             .ask(requester, |response_tx| DocMessage::GitReady { heads, response_tx })
             .await;
-        if let Some(Ok(true)) = ready {
+        if matches!(ready, Some(Ok(true))) {
             self.barriers.remove(at);
             self.note(format!("barrier of {requester} passes"));
             if requester != 0 && self.world.peers[requester].watcher.is_empty() {
@@ -559,7 +566,7 @@ impl GitWorld {
         if actor.git_running != deferring {
             self.world
                 .violation
-                .get_or_insert(format!("{when}: actor defers writes: {}, should: {deferring}", actor.git_running));
+                .get_or_insert_with(|| format!("{when}: actor defers writes: {}, should: {deferring}", actor.git_running));
         }
     }
 
@@ -577,7 +584,7 @@ impl GitWorld {
         };
         let disk = std::fs::read(self.world.peers[p].dir.path().join("a")).ok();
         if shared != disk && !(shared.as_deref() == Some(b"") && disk.is_none()) {
-            self.world.violation.get_or_insert(format!(
+            self.world.violation.get_or_insert_with(|| format!(
                 "{when}: peer {p} file {:?} != shared text {:?}",
                 disk.map(|d| String::from_utf8_lossy(&d).into_owned()),
                 shared.map(|d| String::from_utf8_lossy(&d).into_owned()),
@@ -627,7 +634,7 @@ impl GitWorld {
         if let Some(window) = &mut self.window {
             if deferring && !outside && window.disk != disk {
                 let expected = window.disk.as_deref().map(String::from_utf8_lossy).map(String::from);
-                self.world.violation.get_or_insert(format!(
+                self.world.violation.get_or_insert_with(|| format!(
                     "the actor changed the file while Git ran: {expected:?} -> {:?}",
                     disk.as_deref().map(String::from_utf8_lossy)
                 ));
@@ -658,7 +665,7 @@ impl GitWorld {
             if !matches!(ready, Some(Ok(true))) {
                 self.world
                     .violation
-                    .get_or_insert(format!("peer {requester} never got the sharer's heads"));
+                    .get_or_insert_with(|| format!("peer {requester} never got the sharer's heads"));
             }
         }
         self.check_not_deferring("at the end");
@@ -677,9 +684,9 @@ impl GitWorld {
     fn check_other_file(&mut self) -> Result<(), String> {
         let path = RelativePath::new("b");
         let host = std::fs::read(self.world.peers[0].dir.path().join("b")).ok();
-        for p in 0..self.world.peers.len() {
-            let disk = std::fs::read(self.world.peers[p].dir.path().join("b")).ok();
-            let shared = match self.world.peers[p].actor.current_file_content(&path) {
+        for (p, peer) in self.world.peers.iter_mut().enumerate() {
+            let disk = std::fs::read(peer.dir.path().join("b")).ok();
+            let shared = match peer.actor.current_file_content(&path) {
                 Some(Content::String(text)) => Some(text.clone().into_bytes()),
                 _ => None,
             };
@@ -727,8 +734,10 @@ async fn run_git_world(
     steps: usize,
     persist: bool,
     io_faults: bool,
+    deletions: bool,
 ) -> Result<(), String> {
     let mut w = GitWorld::new(seed, peers, persist, io_faults).await;
+    w.deletions = deletions;
     for _ in 0..steps {
         w.step().await;
         if let Some(duplicate) = w.world.duplicated_token() {
@@ -760,7 +769,7 @@ async fn run_git_world(
 #[tokio::test]
 async fn git_commands_lose_and_repeat_no_edit_two_peers() {
     for seed in 0..seed_count(8) {
-        if let Err(e) = run_git_world(60_000 + seed, 2, 150, false, false).await {
+        if let Err(e) = run_git_world(60_000 + seed, 2, 150, false, false, false).await {
             panic!("{e}");
         }
     }
@@ -769,7 +778,7 @@ async fn git_commands_lose_and_repeat_no_edit_two_peers() {
 #[tokio::test]
 async fn git_commands_lose_and_repeat_no_edit_three_peers_with_restarts() {
     for seed in 0..seed_count(8) {
-        if let Err(e) = run_git_world(61_000 + seed, 3, 200, true, false).await {
+        if let Err(e) = run_git_world(61_000 + seed, 3, 200, true, false, false).await {
             panic!("{e}");
         }
     }
@@ -778,14 +787,25 @@ async fn git_commands_lose_and_repeat_no_edit_three_peers_with_restarts() {
 #[tokio::test]
 async fn git_commands_lose_and_repeat_no_edit_when_disk_changes_fail_or_crash() {
     for seed in 0..seed_count(8) {
-        if let Err(e) = run_git_world(62_000 + seed, 3, 200, true, true).await {
+        if let Err(e) = run_git_world(62_000 + seed, 3, 200, true, true, false).await {
+            panic!("{e}");
+        }
+    }
+}
+
+/// Git deletes the file (`rm`, a branch without it) while the sharer's editor types into it: the
+/// typed text survives the deletion and is written back, as the actor promises for open editors.
+#[tokio::test]
+async fn a_file_that_git_deletes_keeps_what_the_sharers_editor_typed_meanwhile() {
+    for seed in 0..seed_count(8) {
+        if let Err(e) = run_git_world(63_000 + seed, 1, 150, false, false, true).await {
             panic!("{e}");
         }
     }
 }
 
 /// Reruns one seed of the Git world for debugging: `GIT_WORLD_SEED`, optionally
-/// `GIT_WORLD_PEERS`, `GIT_WORLD_STEPS`, `GIT_WORLD_PERSIST` and `GIT_WORLD_IO_FAULTS`.
+/// `GIT_WORLD_PEERS`, `GIT_WORLD_STEPS`, `GIT_WORLD_PERSIST`, `GIT_WORLD_IO_FAULTS` and `GIT_WORLD_DELETIONS`.
 #[tokio::test]
 async fn single_git_world_seed() {
     let var = |name: &str| std::env::var(name).ok().and_then(|s| s.parse::<u64>().ok());
@@ -796,7 +816,8 @@ async fn single_git_world_seed() {
     let steps = var("GIT_WORLD_STEPS").unwrap_or(90) as usize;
     let persist = var("GIT_WORLD_PERSIST").unwrap_or(0) != 0;
     let io_faults = var("GIT_WORLD_IO_FAULTS").unwrap_or(0) != 0;
-    if let Err(e) = run_git_world(seed, peers, steps, persist, io_faults).await {
+    let deletions = var("GIT_WORLD_DELETIONS").unwrap_or(0) != 0;
+    if let Err(e) = run_git_world(seed, peers, steps, persist, io_faults, deletions).await {
         panic!("{e}");
     }
 }

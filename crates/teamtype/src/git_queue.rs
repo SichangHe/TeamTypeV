@@ -70,29 +70,23 @@ mod tests {
             if arrive && state.as_ref().is_none_or(Running::has_room) {
                 let job = n_arrived;
                 n_arrived += 1;
-                match state.as_mut() {
-                    Some(busy) => {
-                        busy.wait(job);
-                        model.push_back(job);
-                    }
-                    None => {
-                        state = Some(Running::default());
-                        running = Some(job);
-                        started.push(job);
-                    }
+                if let Some(busy) = state.as_mut() {
+                    busy.wait(job);
+                    model.push_back(job);
+                } else {
+                    state = Some(Running::default());
+                    running = Some(job);
+                    started.push(job);
                 }
             } else if let Some(busy) = state.take() {
-                match busy.ended() {
-                    Some((next, busy)) => {
-                        assert_eq!(model.pop_front(), Some(next), "seed {seed}: not in order");
-                        state = Some(busy);
-                        running = Some(next);
-                        started.push(next);
-                    }
-                    None => {
-                        assert!(model.is_empty(), "seed {seed}: idle with waiting jobs");
-                        running = None;
-                    }
+                if let Some((next, busy)) = busy.ended() {
+                    assert_eq!(model.pop_front(), Some(next), "seed {seed}: not in order");
+                    state = Some(busy);
+                    running = Some(next);
+                    started.push(next);
+                } else {
+                    assert!(model.is_empty(), "seed {seed}: idle with waiting jobs");
+                    running = None;
                 }
             }
             assert_eq!(state.is_some(), running.is_some(), "seed {seed}");

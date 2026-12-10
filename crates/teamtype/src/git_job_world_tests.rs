@@ -35,6 +35,7 @@ enum JobKind {
     Panic,
 }
 
+#[expect(clippy::struct_excessive_bools)]
 struct SimJob {
     seq: usize,
     kind: JobKind,
@@ -66,18 +67,16 @@ impl JobWorld {
     async fn new(seed: u64) -> Result<Self> {
         let root = tempfile::tempdir()?;
         std::fs::create_dir(root.path().join(".teamtypev"))?;
-        let repository = git2::Repository::init(root.path())?;
-        let mut config = repository.config()?;
-        config.set_str(
-            "alias.gate",
-            "!f() { printf \"start$1 \"; read r; }; f",
-        )?;
-        config.set_str(
-            "alias.gate-write",
-            "!f() { printf '%s\\n' \"$2\" >> text; printf \"start$1 \"; read r; }; f",
-        )?;
-        config.set_str("user.name", "world")?;
-        config.set_str("user.email", "world@example.org")?;
+        {
+            let mut config = git2::Repository::init(root.path())?.config()?;
+            config.set_str("alias.gate", "!f() { printf \"start$1 \"; read r; }; f")?;
+            config.set_str(
+                "alias.gate-write",
+                "!f() { printf '%s\\n' \"$2\" >> text; printf \"start$1 \"; read r; }; f",
+            )?;
+            config.set_str("user.name", "world")?;
+            config.set_str("user.email", "world@example.org")?;
+        }
         std::fs::write(root.path().join("text"), "base\n")?;
         let app_config = crate::config::AppConfig {
             base_dir: root.path().to_path_buf(),
@@ -115,7 +114,7 @@ impl JobWorld {
             JobKind::Panic,
         ][self.rng.random_range(0..8)];
         let token = format!("g{seq}");
-        let id = 1_000 + seq as u64 | if kind == JobKind::Panic { PANIC_BIT } else { 0 };
+        let id = (1_000 + seq as u64) | if kind == JobKind::Panic { PANIC_BIT } else { 0 };
         let words: &[&str] = match kind {
             JobKind::Read => &["status"],
             JobKind::Fail | JobKind::Panic => &["commit", "--allow-empty", "-m", "x"],
@@ -167,23 +166,16 @@ impl JobWorld {
             let Some(responses) = &mut job.responses else {
                 continue;
             };
-            loop {
-                match responses.try_recv() {
-                    Ok(response) => {
-                        if job.answer.is_some() {
-                            found.push(format!("job {} got {response:?} after its answer", job.seq));
-                        }
-                        match response {
-                            Response::Stdout(bytes)
-                                if String::from_utf8_lossy(&bytes).contains("start") =>
-                            {
-                                job.started = true;
-                            }
-                            Response::Exit(..) | Response::Error(_) => job.answer = Some(response),
-                            _ => {}
-                        }
+            while let Ok(response) = responses.try_recv() {
+                if job.answer.is_some() {
+                    found.push(format!("job {} got {response:?} after its answer", job.seq));
+                }
+                match response {
+                    Response::Stdout(bytes) if String::from_utf8_lossy(&bytes).contains("start") => {
+                        job.started = true;
                     }
-                    Err(_) => break,
+                    Response::Exit(..) | Response::Error(_) => job.answer = Some(response),
+                    _ => {}
                 }
             }
         }
@@ -357,7 +349,7 @@ impl JobWorld {
                 JobKind::BadArgs => matches!(answer, Response::Exit(129, _)),
             };
             if !fine {
-                self.violation.get_or_insert(format!(
+                self.violation.get_or_insert_with(|| format!(
                     "job {} ({:?}) answered {answer:?}",
                     job.seq, job.kind
                 ));
@@ -420,7 +412,7 @@ impl JobWorld {
         let count = |token: &str| lines.iter().filter(|line| **line == token).count();
         for token in &self.typed {
             if count(token) != 1 {
-                self.violation.get_or_insert(format!(
+                self.violation.get_or_insert_with(|| format!(
                     "typed line {token} is {} times in {shared:?}",
                     count(token)
                 ));
@@ -432,7 +424,7 @@ impl JobWorld {
             // A job the client left before Git ran its alias may not have written.
             let required = wrote && job.started;
             if (!wrote && n != 0) || n > 1 || (required && n != 1) {
-                self.violation.get_or_insert(format!(
+                self.violation.get_or_insert_with(|| format!(
                     "line of job {} ({:?}, started {}) is {n} times in {shared:?}",
                     job.seq, job.kind, job.started
                 ));
@@ -459,10 +451,9 @@ async fn run_job_world(seed: u64, steps: usize) -> Result<(), String> {
     if let Err(error) = result {
         return Err(format!("seed {seed}: {error:#}\njobs: {:?}", world.jobs.iter().map(|job| (job.seq, job.kind, job.started, job.left, job.answer.is_some())).collect::<Vec<_>>()));
     }
-    match world.violation {
-        Some(violation) => Err(format!("seed {seed}: {violation}")),
-        None => Ok(()),
-    }
+    world
+        .violation
+        .map_or(Ok(()), |violation| Err(format!("seed {seed}: {violation}")))
 }
 
 #[tokio::test]

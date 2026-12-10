@@ -351,7 +351,7 @@ async fn run(
     let job_timer = perf::timer("git.job");
     let mut task = tokio::spawn({
         let (handle, job) = (handle.clone(), job.clone());
-        async move { execute(&handle, &job).await }
+        async move { Box::pin(execute(&handle, &job)).await }
     });
     let ending = loop {
         tokio::select! {
