@@ -60,7 +60,7 @@ User setup, direnv activation, and terminal behavior are documented in
   - the shared root must own the repository; discovery cannot reach a parent repository
 - `git_queue` holds the order of jobs as a pure state machine; `git_forward::work` only carries it out
   - one job runs at a time; later ones wait in arrival order, at most 32, and a job whose client left is skipped
-  - each job runs in its own task: an error, a panic or a disconnect ends that job only, reconciles files with `GitFinished`, and the next job runs
+  - each job runs in its own task: an error, a panic or a disconnect ends that job only; the worker then stops the job's process group (SIGTERM, then SIGKILL, each followed by a bounded wait and a reap), reconciles files with `GitFinished`, and only then the next job runs
 - commands have no execution deadline
   - waiting clients see the active command they are queued behind
   - an output send blocked for three minutes cancels the process group
@@ -93,7 +93,7 @@ User setup, direnv activation, and terminal behavior are documented in
     - oracles: Git sees the shared text when it starts; the actor writes nothing while Git defers; the file equals the shared text when a job ends; no edit is lost or repeated unless Git itself removed it
     - `RACE_SEEDS` sets the seed count; `GIT_WORLD_SEED` (with `GIT_WORLD_PEERS`, `_STEPS`, `_PERSIST`, `_IO_FAULTS`, `_DELETIONS`, `GIT_WORLD_TRACE`) reruns one seed
     - a file Git deletes loses what was typed meanwhile unless an editor of the sharer still holds the file open, like any deletion; text typed after the deletion survives (`a_file_that_git_deletes_and_restores_loses_only_what_was_typed_meanwhile`)
-  - `git_job_world_tests` runs random jobs (gated, writing, failing, refused, panicking, disconnecting) through the real worker, queue and document actor with an editor typing: one answer per job, start order, no stall, no deferral left
+  - `git_job_world_tests` runs random jobs (gated, writing, failing, refused, panicking, disconnecting) through the real worker, queue and document actor with an editor typing: one answer per job, start order, no stall, no deferral left, no file write by the daemon while a job ran
   - `verification/daemon_proof/git_queue.rs` proves the queue invariant in Verus
   - `slow_stdin_upload_keeps_document_sync_responsive` runs real actors, Git, and Unix streams with a throttled connection
   - `git_save_tests` pauses a real Git child with an open writer during editor typing and saving, checks cancellation, and exercises checkout refusal and explicit restoration
