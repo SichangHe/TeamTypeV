@@ -577,8 +577,8 @@ impl EndpointActor {
                 let (auth, address) = match role {
                     Role::Dialer => {
                         info!(
-                            "Connected to peer: {}. TeamTypeV keeps syncing while it runs; press Ctrl+C to stop.",
-                            iroh_conn.remote_id()
+                            "Connected to peer {}. Open files from this directory in your editor. TeamTypeV keeps syncing while it runs; press Ctrl+C to stop.",
+                            iroh_conn.remote_id().fmt_short()
                         );
                         let mut address = origin.secret_address.clone();
                         if let (Some(address), Some(remote)) =
@@ -599,7 +599,7 @@ impl EndpointActor {
                         (passphrase.map(PeerAuth::YourPassphrase), address)
                     }
                     Role::Acceptor => {
-                        info!("Peer connected: {peer}");
+                        info!("Someone connected: peer {}.", peer.fmt_short());
                         (
                             Some(PeerAuth::MyPassphrase(self.my_passphrase.clone())),
                             None,
@@ -620,7 +620,7 @@ impl EndpointActor {
                         }
                     }
                     if role == Role::Acceptor {
-                        info!("Peer disconnected: {peer}");
+                        info!("Peer {} disconnected.", peer.fmt_short());
                     }
                 });
                 let abort = task.abort_handle();
@@ -822,7 +822,10 @@ impl EndpointActor {
 /// Logs a lost connection, and warns when they come too often.
 fn note_loss(peer: PublicKey) {
     static LOSSES: std::sync::Mutex<Vec<std::time::Instant>> = std::sync::Mutex::new(Vec::new());
-    info!("Connection to peer {peer} lost, will keep trying to reconnect...");
+    info!(
+        "Connection to peer {} lost, will keep trying to reconnect...",
+        peer.fmt_short()
+    );
     if let Ok(mut losses) = LOSSES.lock() {
         let now = std::time::Instant::now();
         losses.retain(|at| now.duration_since(*at) < Duration::from_mins(1));
