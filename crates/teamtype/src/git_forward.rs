@@ -26,6 +26,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
 
 use crate::daemon::DocumentActorHandle;
+use crate::git_queue::Running;
 use tracing::warn;
 
 use crate::perf;
@@ -276,7 +277,7 @@ pub fn start(handle: DocumentActorHandle) -> Result<()> {
     if !handle.is_host() {
         install_wrapper(handle.base_dir())?;
     }
-    let (queue, mut receiver) = mpsc::channel::<Job>(32);
+    let (queue, receiver) = mpsc::channel::<Job>(32);
     handle
         .git
         .queue
@@ -284,55 +285,9 @@ pub fn start(handle: DocumentActorHandle) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("Git listener already started"))?;
     let worker_handle = handle.clone();
     let supervisor_handle = handle.clone();
-    let worker = tokio::spawn(async move {
-        let mut waiting = std::collections::VecDeque::new();
-        loop {
-            let job = match waiting.pop_front() {
-                Some(job) => job,
-                None => match receiver.recv().await {
-                    Some(job) => job,
-                    None => break,
-                },
-            };
-            if job.response.is_closed() {
-                continue;
-            }
-            let command = job
-                .request
-                .args
-                .iter()
-                .map(|arg| String::from_utf8_lossy(arg))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let job_timer = perf::timer("git.job");
-            let execution = execute(&worker_handle, &job);
-            tokio::pin!(execution);
-            let result = loop {
-                tokio::select! {
-                    result = &mut execution => break result,
-                    Some(queued) = receiver.recv(), if waiting.len() < 32 => {
-                        let _ = queued.response.try_send(Response::Queued(command.clone()));
-                        waiting.push_back(queued);
-                    }
-                }
-            };
-            job_timer.done(&[("failed", u64::from(result.is_err()))]);
-            if let Err(error) = result {
-                let error = match worker_handle.git_finished().await {
-                    Ok(()) => error,
-                    Err(cleanup) => {
-                        error.context(format!("Could not reconcile Git files: {cleanup:#}"))
-                    }
-                };
-                let _ = timeout(
-                    CONNECT_TIMEOUT,
-                    job.response.send(Response::Error(format!("{error:#}"))),
-                )
-                .await;
-            }
-        }
-    });
-    // A panic in the worker would leave the daemon deferring every file write for good.
+    let worker = tokio::spawn(work(worker_handle, receiver));
+    // A panic in the worker itself (jobs run in their own tasks) would leave the daemon deferring
+    // every file write for good.
     tokio::spawn(async move {
         if worker.await.is_err() {
             let _ = supervisor_handle.git_finished().await;
@@ -350,6 +305,81 @@ pub fn start(handle: DocumentActorHandle) -> Result<()> {
         }
     });
     Ok(())
+}
+
+/// How a job ended, as far as the worker can tell.
+enum Ending {
+    Finished,
+    Failed(anyhow::Error),
+    /// `execute` panicked.
+    Panicked,
+}
+
+/// The worker: runs the jobs of `receiver` one at a time, in the order of `git_queue`. A job
+/// whose client left before it started is skipped. Each job runs in its own task, so a panic ends
+/// that job only.
+async fn work(handle: DocumentActorHandle, mut receiver: mpsc::Receiver<Job>) {
+    while let Some(first) = receiver.recv().await {
+        let mut next = Some((first, Running::default()));
+        while let Some((job, mut running)) = next.take() {
+            if !job.response.is_closed() {
+                run(&handle, &job, &mut running, &mut receiver).await;
+            }
+            next = running.ended();
+        }
+    }
+}
+
+/// Runs `job`; jobs that arrive meanwhile wait in `running` and learn what they wait for. When the
+/// job does not finish, the files it deferred are reconciled and its client gets the error.
+async fn run(
+    handle: &DocumentActorHandle,
+    job: &Job,
+    running: &mut Running<Job>,
+    receiver: &mut mpsc::Receiver<Job>,
+) {
+    let command = job
+        .request
+        .args
+        .iter()
+        .map(|arg| String::from_utf8_lossy(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let job_timer = perf::timer("git.job");
+    let mut task = tokio::spawn({
+        let (handle, job) = (handle.clone(), job.clone());
+        async move { execute(&handle, &job).await }
+    });
+    let ending = loop {
+        tokio::select! {
+            ended = &mut task => break match ended {
+                Ok(Ok(())) => Ending::Finished,
+                Ok(Err(error)) => Ending::Failed(error),
+                Err(_) => Ending::Panicked,
+            },
+            Some(queued) = receiver.recv(), if running.has_room() => {
+                let _ = queued.response.try_send(Response::Queued(command.clone()));
+                running.wait(queued);
+            }
+        }
+    };
+    job_timer.done(&[("failed", u64::from(!matches!(ending, Ending::Finished)))]);
+    let error = match ending {
+        Ending::Finished => return,
+        Ending::Failed(error) => error,
+        Ending::Panicked => anyhow::anyhow!(
+            "The Git command crashed inside the daemon; Git may have run. Check status before retrying"
+        ),
+    };
+    let error = match handle.git_finished().await {
+        Ok(()) => error,
+        Err(cleanup) => error.context(format!("Could not reconcile Git files: {cleanup:#}")),
+    };
+    let _ = timeout(
+        CONNECT_TIMEOUT,
+        job.response.send(Response::Error(format!("{error:#}"))),
+    )
+    .await;
 }
 
 // 🧑 "Is there a way to get git working directly by having something like a virtual environment?"
@@ -1476,6 +1506,39 @@ mod tests {
         })
         .await
         .context("git_running stayed set after the worker panicked")?;
+        // The probe above took the deferral itself; a panic ends the job only, so the next
+        // command runs.
+        host.git_finished().await?;
+        let (input, _input_writer) = Input::new()?;
+        let (response, mut responses) = mpsc::channel(8);
+        host.git
+            .enqueue(Job {
+                request: Request {
+                    id: 987_653,
+                    args: vec![b"status".to_vec()],
+                    cwd: vec![],
+                    heads: host.git_heads().await,
+                    terminal: None,
+                    identity: None,
+                },
+                response,
+                input,
+            })
+            .await
+            .context("the queue died with the panicking job")?;
+        timeout(Duration::from_secs(10), async {
+            while let Some(message) = responses.recv().await {
+                if matches!(message, Response::Exit(0, _)) {
+                    return Ok(());
+                }
+                if let Response::Error(error) = message {
+                    bail!("{error}");
+                }
+            }
+            bail!("no exit")
+        })
+        .await
+        .context("the command after the panicking one never ran")??;
         Ok(())
     }
 

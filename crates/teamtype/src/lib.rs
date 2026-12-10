@@ -14,6 +14,7 @@ pub mod editor_connection;
 pub mod editor_protocol;
 pub mod git_forward;
 pub mod git_identity;
+mod git_queue;
 pub mod guide;
 pub mod history;
 pub mod jsonrpc_forwarder;
