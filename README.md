@@ -27,7 +27,7 @@ TeamTypeV uses the `teamtypev` command, `.teamtypev` state directory, `.teamtype
 Install the latest nightly build into `~/.local/bin` on Linux or macOS. In a terminal, the installer also asks which editor to set up:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/SichangHe/TeamTypeV/live-multi-editor/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/SichangHe/TeamTypeV/main/install.sh | sh
 ```
 
 To choose directly, replace `sh` with `sh -s -- --editor emacs`, `sh -s -- --editor code` (VS Code), `sh -s -- --editor codium`, or `sh -s -- --editor nvim`. Select several with repeated options, such as `sh -s -- --editor emacs --editor code`, or enter space-separated choices in the menu. Use `sh -s -- --no-editor` to install only the executable.
@@ -40,7 +40,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 Add that line to your shell's startup configuration to keep it for future terminals. Restart your editor. The VS Code extension also finds the executable in `~/.local/bin` by itself; for another location, launch VS Code with `code .` from a terminal with this PATH.
 
-To build from source, clone this repository, check out `live-multi-editor`, and run `cargo build --locked --release`. The executable is `target/release/teamtypev`.
+To build from source, clone this repository and run `cargo build --locked --release`. The executable is `target/release/teamtypev`.
 
 ## Share or join
 

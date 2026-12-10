@@ -21,7 +21,7 @@ It is mainly meant to be used with TeamTypeV, but can also be configured to work
 Install the executable and plugin together, then restart Neovim:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/SichangHe/TeamTypeV/live-multi-editor/install.sh | sh -s -- --editor nvim
+curl -fsSL https://raw.githubusercontent.com/SichangHe/TeamTypeV/main/install.sh | sh -s -- --editor nvim
 ```
 
 ### Manual installation
@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/SichangHe/TeamTypeV/live-multi-edit
 Clone TeamTypeV and link its bundled plugin into Neovim's package directory:
 
 ```
-git clone --branch live-multi-editor https://github.com/SichangHe/TeamTypeV "$HOME/TeamTypeV"
+git clone https://github.com/SichangHe/TeamTypeV "$HOME/TeamTypeV"
 mkdir -p "$HOME/.local/share/nvim/site/pack/plugins/start"
 ln -s "$HOME/TeamTypeV/nvim-plugin" "$HOME/.local/share/nvim/site/pack/plugins/start/teamtypev"
 ```

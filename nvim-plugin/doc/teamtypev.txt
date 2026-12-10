@@ -8,7 +8,7 @@ collaborative software speaking the same protocol.
 ==============================================================================
 INSTALLATION                                             *teamtypev-installation*
 
-See |https://github.com/SichangHe/TeamTypeV/blob/live-multi-editor/nvim-plugin/README.md|.
+See |https://github.com/SichangHe/TeamTypeV/blob/main/nvim-plugin/README.md|.
 
 ==============================================================================
 CONFIGURATION                                           *teamtypev-configuration*

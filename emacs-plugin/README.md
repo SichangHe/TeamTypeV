@@ -13,7 +13,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 Install the executable and Emacs plugin together:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/SichangHe/TeamTypeV/live-multi-editor/install.sh | sh -s -- --editor emacs
+curl -fsSL https://raw.githubusercontent.com/SichangHe/TeamTypeV/main/install.sh | sh -s -- --editor emacs
 ```
 
 The installer adds a loader to your Emacs init file, configures Emacs to find the executable, and prints the init file's location. Restart Emacs.
