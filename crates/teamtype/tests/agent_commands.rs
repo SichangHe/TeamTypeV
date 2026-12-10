@@ -225,7 +225,6 @@ fn blocked_read_snapshots_only_the_bytes_printed() {
 /// The daemon stopped then (a panic); it must go on and take connections once some have closed.
 #[test]
 fn daemon_survives_more_editor_connections_than_it_can_hold() {
-    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
 
     let dir = tempfile::tempdir().expect("project");
@@ -242,15 +241,7 @@ fn daemon_survives_more_editor_connections_than_it_can_hold() {
         .spawn()
         .expect("daemon");
     let socket = metadata.join("socket");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while UnixStream::connect(&socket).is_err() {
-        assert!(Instant::now() < deadline, "the daemon never listened");
-        assert!(
-            child.try_wait().expect("daemon status").is_none(),
-            "daemon stopped before listening"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_until_listening(&mut child, &socket);
 
     // More than the limit: the first ones are taken, the rest wait in the socket's queue.
     let held: Vec<UnixStream> =
@@ -269,23 +260,70 @@ fn daemon_survives_more_editor_connections_than_it_can_hold() {
     }
     drop(held);
 
-    // A new connection is served: the daemon answers a line that is no request.
-    let mut editor = UnixStream::connect(&socket).expect("connection after the crowd left");
+    assert_serves_editors(&mut child, &socket);
+    child.kill().expect("stop daemon");
+    let _ = child.wait();
+}
+
+/// A daemon whose output nobody reads any more (its terminal is gone, the program it was piped
+/// into has ended) stopped at its next log line: printing failed, which is a panic.
+#[test]
+fn daemon_survives_losing_the_reader_of_its_output() {
+    let dir = tempfile::tempdir().expect("project");
+    let metadata = dir.path().join(".teamtypev");
+    std::fs::create_dir(&metadata).expect("metadata");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_teamtypev"))
+        .arg("--directory")
+        .arg(dir.path())
+        .args(["share", "--no-join-code"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("daemon");
+    let socket = metadata.join("socket");
+    wait_until_listening(&mut child, &socket);
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+
+    // Each editor connection is a log line.
+    for _ in 0..3 {
+        assert_serves_editors(&mut child, &socket);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert_serves_editors(&mut child, &socket);
+    child.kill().expect("stop daemon");
+    let _ = child.wait();
+}
+
+fn wait_until_listening(daemon: &mut std::process::Child, socket: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while std::os::unix::net::UnixStream::connect(socket).is_err() {
+        assert!(Instant::now() < deadline, "the daemon never listened");
+        assert!(
+            daemon.try_wait().expect("daemon status").is_none(),
+            "daemon stopped before listening"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A new connection is served: the daemon answers a line that is no request.
+fn assert_serves_editors(daemon: &mut std::process::Child, socket: &Path) {
+    use std::io::{BufRead, BufReader, Write};
+
+    let mut editor = std::os::unix::net::UnixStream::connect(socket).expect("connection");
     editor
         .set_read_timeout(Some(Duration::from_secs(20)))
         .expect("timeout");
     editor.write_all(b"not a request\n").expect("write");
     let mut answer = String::new();
-    BufReader::new(&editor)
-        .read_line(&mut answer)
-        .expect("an answer");
-    assert!(answer.contains("Invalid request"), "{answer}");
+    let read = BufReader::new(&editor).read_line(&mut answer);
     assert!(
-        child.try_wait().expect("daemon status").is_none(),
+        daemon.try_wait().expect("daemon status").is_none(),
         "daemon stopped"
     );
-    child.kill().expect("stop daemon");
-    let _ = child.wait();
+    read.expect("an answer");
+    assert!(answer.contains("Invalid request"), "{answer}");
 }
 
 #[test]

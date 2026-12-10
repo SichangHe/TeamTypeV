@@ -28,6 +28,10 @@ pub fn initialize() -> Result<()> {
             .with_env_filter(EnvFilter::new("teamtypev=info,fuzzer=info"))
             // Colors only for a terminal: redirected output and editors' logs stay plain text.
             .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+            // A line that cannot be written is dropped. The default reports the failure by
+            // printing, which panics when that fails too: a daemon whose terminal is gone, or
+            // whose output went to a program that ended, would stop at its next line.
+            .log_internal_errors(false)
             .event_format(ColoredLine)
             .finish();
         subscriber::set_global_default(subscriber).expect("Setting default log subscriber failed");
@@ -42,6 +46,7 @@ pub fn initialize() -> Result<()> {
             .with_timer(timer)
             .with_level(true)
             .pretty()
+            .log_internal_errors(false)
             .finish();
         subscriber::set_global_default(subscriber).expect("Setting default log subscriber failed");
     }
