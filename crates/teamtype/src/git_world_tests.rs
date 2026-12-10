@@ -802,6 +802,19 @@ async fn a_file_that_git_deletes_keeps_what_the_sharers_editor_typed_meanwhile()
     }
 }
 
+/// Seeds that once failed: (seed, peers, steps, persist, io_faults, deletions).
+#[tokio::test]
+async fn git_world_regression_seeds() {
+    // The editor opened a file that was created while Git ran, whose text then changed outside:
+    // the daemon had no record of the file on disk and merged the change as a second creation of
+    // the same file, repeating the text.
+    for (seed, peers, steps, persist, io_faults, deletions) in [(63_131, 1, 150, false, false, true)] {
+        if let Err(e) = run_git_world(seed, peers, steps, persist, io_faults, deletions).await {
+            panic!("{e}");
+        }
+    }
+}
+
 /// Reruns one seed of the Git world for debugging: `GIT_WORLD_SEED`, optionally
 /// `GIT_WORLD_PEERS`, `GIT_WORLD_STEPS`, `GIT_WORLD_PERSIST`, `GIT_WORLD_IO_FAULTS` and `GIT_WORLD_DELETIONS`.
 #[tokio::test]
