@@ -92,7 +92,7 @@ User setup, direnv activation, and terminal behavior are documented in
   - `git_world_tests` is a seeded simulation of real Git (checkout, stash, reset, commit, merge, rebase, pull) on the sharer's directory among editors, peers, outside writes, delayed watcher events, disconnecting requesters, daemon restarts and failing disk changes
     - oracles: Git sees the shared text when it starts; the actor writes nothing while Git defers; the file equals the shared text when a job ends; no edit is lost or repeated unless Git itself removed it
     - `RACE_SEEDS` sets the seed count; `GIT_WORLD_SEED` (with `GIT_WORLD_PEERS`, `_STEPS`, `_PERSIST`, `_IO_FAULTS`, `_DELETIONS`, `GIT_WORLD_TRACE`) reruns one seed
-    - a file Git deletes loses what other peers typed meanwhile, like any deletion; only the sharer's own editor keeps its typing (`a_file_that_git_deletes_keeps_what_the_sharers_editor_typed_meanwhile`)
+    - a file Git deletes loses what was typed meanwhile unless an editor of the sharer still holds the file open, like any deletion; text typed after the deletion survives (`a_file_that_git_deletes_and_restores_loses_only_what_was_typed_meanwhile`)
   - `git_job_world_tests` runs random jobs (gated, writing, failing, refused, panicking, disconnecting) through the real worker, queue and document actor with an editor typing: one answer per job, start order, no stall, no deferral left
   - `verification/daemon_proof/git_queue.rs` proves the queue invariant in Verus
   - `slow_stdin_upload_keeps_document_sync_responsive` runs real actors, Git, and Unix streams with a throttled connection

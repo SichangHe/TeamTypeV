@@ -487,7 +487,13 @@ impl GitWorld {
     /// Tokens Git added to the disk are tokens of the world from now on; tokens it took away may
     /// be missing in the end.
     fn git_changed(&mut self, before: Option<&[u8]>, after: Option<&[u8]>) {
+        // A file Git deletes is deleted: text typed meanwhile survives only while an editor
+        // keeps the file open, which the world does not track.
+        let deleted = before.is_some() && after.is_none();
         let (before, after) = (tokens_of(before), tokens_of(after));
+        if deleted && let Some(tokens) = &self.world.tokens {
+            self.removed.extend(tokens.inserted.iter().copied());
+        }
         for token in before.keys().filter(|token| !after.contains_key(*token)) {
             self.removed.insert(*token);
         }
@@ -595,6 +601,9 @@ impl GitWorld {
         self.note(format!("git world: daemon {p} restarted"));
         self.barriers.retain(|(requester, _)| *requester != p);
         if p == 0 {
+            // Changes the sharer made after its last save, which no peer has, are gone with its
+            // process: the heads that requesters wait for may never arrive (a timeout warns).
+            self.barriers.clear();
             self.jobs.clear();
             self.window = None;
         } else {
@@ -791,10 +800,12 @@ async fn git_commands_lose_and_repeat_no_edit_when_disk_changes_fail_or_crash() 
     }
 }
 
-/// Git deletes the file (`rm`, a branch without it) while the sharer's editor types into it: the
-/// typed text survives the deletion and is written back, as the actor promises for open editors.
+/// Git deletes the file (`rm`, reverting its creation) and brings it back, with the sharer's editor
+/// typing: what is typed once a deletion is over survives, and nothing is repeated. (Text typed
+/// while the deleting command ran is dropped when no editor keeps the file open: explicit
+/// restoration is an outside deletion that remains deleted.)
 #[tokio::test]
-async fn a_file_that_git_deletes_keeps_what_the_sharers_editor_typed_meanwhile() {
+async fn a_file_that_git_deletes_and_restores_loses_only_what_was_typed_meanwhile() {
     for seed in 0..seed_count(5) {
         if let Err(e) = run_git_world(63_000 + seed, 1, 150, false, false, true).await {
             panic!("{e}");

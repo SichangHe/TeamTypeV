@@ -514,7 +514,10 @@ impl World {
         let id = ed.next_request;
         ed.next_request += 1;
         let uri = ed.uri.clone();
-        self.trace.push(format!("deliver edit {p} rev {revision}"));
+        self.trace.push(format!(
+            "deliver edit {p}.{e} rev {revision}: {:?}",
+            delta.0.iter().map(|op| op.replacement.as_str()).collect::<Vec<_>>()
+        ));
         self.peers[p]
             .actor
             .handle_message(DocMessage::FromEditor(
