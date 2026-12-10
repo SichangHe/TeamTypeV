@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Sichang He
-//
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! A deterministic world for the connection state machine ([`Links`]): several daemons, each a

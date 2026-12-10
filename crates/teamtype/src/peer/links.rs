@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Sichang He
-//
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The connection bookkeeping of one daemon as a pure state machine: [`Links::step`] takes an
