@@ -40,6 +40,8 @@ use crate::daemon::DocumentActorHandle;
 use crate::perf;
 
 mod links;
+#[cfg(test)]
+mod links_sim_tests;
 pub(crate) mod sync;
 mod tunnel;
 

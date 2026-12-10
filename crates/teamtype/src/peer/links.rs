@@ -191,8 +191,18 @@ impl Links {
     }
 
     #[cfg(test)]
+    pub(super) fn live_conn(&self, peer: PublicKey) -> Option<ConnId> {
+        self.live.get(&peer).copied()
+    }
+
+    #[cfg(test)]
     pub(super) fn is_live(&self, peer: PublicKey) -> bool {
-        self.live.contains_key(&peer)
+        self.live_conn(peer).is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_generations(&self) -> bool {
+        !self.generations.is_empty()
     }
 
     #[cfg(test)]
