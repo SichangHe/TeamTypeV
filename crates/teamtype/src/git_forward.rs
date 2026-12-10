@@ -601,6 +601,8 @@ async fn execute(handle: &DocumentActorHandle, job: &Job, group_pid: &AtomicU32)
     }
     if let Some(terminal) = &job.request.terminal {
         let code = terminal::execute(job, git_program()?, &root, &cwd, terminal, group_pid).await?;
+        // Reaped: a later failure must not signal a group id that another process may get.
+        group_pid.store(0, Ordering::SeqCst);
         handle.git_finished().await?;
         Output::new(&job.response)
             .finish(Response::Exit(code, handle.git_heads().await))
