@@ -29,8 +29,9 @@ const STALL: Duration = Duration::from_secs(6);
 const SELF_HEAL: Duration = Duration::from_secs(18);
 const INITIAL_CONNECT_ATTEMPTS: usize = 5;
 const INITIAL_CONNECT_RETRY_DELAY: Duration = Duration::from_secs(2);
-/// Virtual time after the last fault in which everything must settle.
-const SETTLE: Duration = Duration::from_mins(15);
+/// Virtual time after the last fault in which everything must settle: a daemon that restarted
+/// just before gives up on a dead id after five tries of 17 s.
+const SETTLE: Duration = Duration::from_secs(240);
 /// Dials of one daemon to one peer within one second.
 const MAX_DIALS_PER_SECOND: usize = 3;
 const STABLE_FOR: Duration = Duration::from_secs(30);
@@ -225,6 +226,15 @@ impl World {
         ms(self.rng.random_range(0..=max_ms * scale))
     }
 
+    /// Often none, so that the two ends of a mutual dial act at the same moment.
+    fn lag(&mut self) -> Duration {
+        if self.rng.random_bool(0.5) {
+            Duration::ZERO
+        } else {
+            self.jitter(100)
+        }
+    }
+
     fn slot_of(&self, key: PublicKey) -> Option<usize> {
         self.nodes.iter().position(|node| node.key == key)
     }
@@ -338,7 +348,11 @@ impl World {
                                 alive: true,
                             },
                         );
-                        let rtt = ms(20) + self.jitter(300);
+                        let rtt = if self.rng.random_bool(0.5) {
+                            ms(100)
+                        } else {
+                            ms(20) + self.jitter(300)
+                        };
                         let done = Event::DialDone {
                             peer,
                             previous_attempts,
@@ -346,10 +360,10 @@ impl World {
                             initial,
                             conn: Some(id),
                         };
-                        let lag = self.jitter(100);
+                        let lag = self.lag();
                         self.deliver_later(node, rtt + lag, done);
                         let dialer_key = self.nodes[node].key;
-                        let lag = self.jitter(100);
+                        let lag = self.lag();
                         self.nodes[target].handshakes += 1;
                         self.deliver_later(
                             target,
@@ -651,7 +665,11 @@ impl World {
         }
         self.log(format!("fault: n{from} is told to connect to n{to}"));
         self.nodes[from].told.push((to, key));
-        let delay = self.jitter(200);
+        let delay = if self.rng.random_bool(0.5) {
+            ms(100)
+        } else {
+            self.jitter(200)
+        };
         self.deliver_later(from, delay, initial_connect(key));
     }
 
