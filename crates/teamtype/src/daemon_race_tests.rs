@@ -12,6 +12,15 @@ use crate::document::Content;
 use crate::types::{EditorTextDelta, EditorTextOp, Position, Range};
 use crate::trash;
 
+/// Another program inserts `token` somewhere in the file (or creates the file with it): like a
+/// user's editor, it reads the file and writes it back with its change.
+fn outside_insert(file: &Path, token: char, at: usize) {
+    let old = std::fs::read_to_string(file).unwrap_or_default();
+    let at = at % (old.chars().count() + 1);
+    let new: String = old.chars().take(at).chain([token]).chain(old.chars().skip(at)).collect();
+    std::fs::write(file, new).expect("the other program writes the file");
+}
+
 /// Applies simultaneous edits (all ranges refer to the original text), like an editor does.
 fn apply_editor_delta(text: &str, delta: &EditorTextDelta) -> String {
     let chars: Vec<char> = text.chars().collect();
@@ -104,6 +113,15 @@ impl Tokens {
     }
 }
 
+/// A fault armed in `sandbox::fault`.
+#[derive(Clone)]
+enum Armed {
+    Failure,
+    Crash,
+    /// Another program writes this character into the file.
+    Outside(char),
+}
+
 #[expect(clippy::struct_excessive_bools)]
 struct World {
     tokens: Option<Tokens>,
@@ -115,8 +133,12 @@ struct World {
     hostile: bool,
     /// Changes of one daemon's disk fail at a random point, or the daemon dies there: the peer
     /// armed, and whether the fault is a crash.
-    armed_peer: Option<(usize, bool)>,
+    armed_peer: Option<(usize, Armed)>,
     io_faults: bool,
+    /// The faults go off at any point of a daemon's disk access (also between the system calls
+    /// of one change, and while a killed daemon starts again), and one kind of fault is another
+    /// program writing the file at that very point.
+    any_point_faults: bool,
     /// Files are only created on disk, never rewritten there: a rewrite is merged into a text
     /// from the difference between two texts, which can repeat a character when that text was
     /// replaced by a peer's meanwhile.
@@ -208,6 +230,7 @@ impl World {
             hostile: false,
             armed_peer: None,
             io_faults: false,
+            any_point_faults: false,
             creations_only: false,
             rng: StdRng::seed_from_u64(seed),
             path,
@@ -647,7 +670,7 @@ impl World {
             // Edits the daemon applied but could not save (saving failed, then the process died)
             // are still in the editor's buffer; the simulation drops the editor.
             let saved = std::fs::read(self.peers[p].dir.path().join(".teamtypev/doc")).unwrap_or_default();
-            let saved_text = match Document::load(&saved).current_file_content(&self.path) {
+            let saved_text = match Document::try_load(&saved).unwrap_or_default().current_file_content(&self.path) {
                 Some(Content::String(text)) => text.clone(),
                 _ => String::new(),
             };
@@ -687,8 +710,18 @@ impl World {
             eprintln!(
                 "KILL {p}: live {:?} saved {:?} disk {disk:?} record {record:?} pending {pending:?}",
                 actor.current_file_content(&self.path),
-                Document::load(&saved).current_file_content(&self.path),
+                Document::try_load(&saved).unwrap_or_default().current_file_content(&self.path),
             );
+        }
+        // The new process may die too, anywhere in its recovery, before the one that stays.
+        while self.any_point_faults && self.rng.random_range(0..3) == 0 {
+            let after = self.rng.random_range(0..60);
+            self.trace.push(format!("restart of {p} dies at disk access {after}"));
+            sandbox::fault::arm_at_any_point(self.peers[p].dir.path(), after, sandbox::fault::Action::Crash);
+            drop(peer_actor_with(&self.peers[p].dir, p == 0, false, true));
+            if !sandbox::fault::disarm() {
+                self.trace.push("it did not get that far".to_owned());
+            }
         }
         self.peers[p].actor = peer_actor_with(&self.peers[p].dir, p == 0, false, true);
         self.verify_cache("restart");
@@ -743,8 +776,12 @@ impl World {
 
     /// Every Git command ends and saving works, so that the daemons can settle.
     async fn end_faults(&mut self) {
+        self.settle_io_fault().await;
         sandbox::fault::disarm();
-        self.armed_peer = None;
+        if let (Some((_, Armed::Outside(token))), Some(tokens)) = (self.armed_peer.take(), &mut self.tokens) {
+            // Never written.
+            tokens.inserted.retain(|inserted| *inserted != token);
+        }
         for p in 0..self.peers.len() {
             self.peers[p].actor.persist_successes_left = None;
             if self.peers[p].git {
@@ -839,12 +876,35 @@ impl World {
         let crash = self.rng.random_bool(0.6);
         self.trace.push(format!("arm {} at disk change {after} of {p}", if crash { "crash" } else { "failure" }));
         sandbox::fault::arm(self.peers[p].dir.path(), after, crash);
-        self.armed_peer = Some((p, crash));
+        self.armed_peer = Some((p, if crash { Armed::Crash } else { Armed::Failure }));
+    }
+
+    fn arm_fault_at_any_point(&mut self) {
+        use sandbox::fault::Action;
+        let p = self.rng.random_range(0..self.peers.len());
+        let after = self.rng.random_range(0..40);
+        let (armed, action) = match self.rng.random_range(0..4) {
+            0 => (Armed::Failure, Action::Fail),
+            1 => (Armed::Crash, Action::Crash),
+            _ => {
+                let token = self.tokens.as_mut().expect("a world with tokens").fresh();
+                let file = self.peers[p].dir.path().join(&self.name);
+                let at = self.rng.random_range(0..1000);
+                (Armed::Outside(token), Action::Outside(Box::new(move || outside_insert(&file, token, at))))
+            }
+        };
+        self.trace.push(format!("arm {} at disk access {after} of {p}", match armed {
+            Armed::Failure => "failure".to_owned(),
+            Armed::Crash => "crash".to_owned(),
+            Armed::Outside(token) => format!("outside write of {token:?}"),
+        }));
+        sandbox::fault::arm_at_any_point(self.peers[p].dir.path(), after, action);
+        self.armed_peer = Some((p, armed));
     }
 
     /// After a step: a fault that went off ends the process (a crash), or just failed one change.
     async fn settle_io_fault(&mut self) {
-        let Some((p, crash)) = self.armed_peer else {
+        let Some((p, armed)) = self.armed_peer.clone() else {
             return;
         };
         if !sandbox::fault::fired() {
@@ -852,16 +912,23 @@ impl World {
         }
         sandbox::fault::disarm();
         self.armed_peer = None;
-        if crash {
-            self.kill_restart(p, false).await;
-        } else {
-            self.trace.push(format!("a disk change of {p} failed"));
+        match armed {
+            Armed::Crash => self.kill_restart(p, false).await,
+            Armed::Failure => self.trace.push(format!("a disk change of {p} failed")),
+            Armed::Outside(token) => {
+                self.trace.push(format!("outside write of {token:?} landed at {p}"));
+                self.peers[p].watcher.push_back(WatcherEventType::Changed);
+            }
         }
     }
 
     async fn step(&mut self) {
         if self.io_faults && self.armed_peer.is_none() && self.rng.random_range(0..12) == 0 {
-            self.arm_io_fault();
+            if self.any_point_faults {
+                self.arm_fault_at_any_point();
+            } else {
+                self.arm_io_fault();
+            }
         }
         self.step_without_io_faults().await;
         self.settle_io_fault().await;
@@ -1170,6 +1237,10 @@ async fn run_token_seed_with(
     run_token_seed_full(seed, peers, steps, persist, initial_file, faults, false).await
 }
 
+async fn run_any_point_seed(seed: u64) -> Result<(), String> {
+    run_token_world(seed, 3, 100, true, true, true, true, true).await
+}
+
 #[expect(clippy::fn_params_excessive_bools)]
 async fn run_token_seed_full(
     seed: u64,
@@ -1180,8 +1251,23 @@ async fn run_token_seed_full(
     faults: bool,
     io_faults: bool,
 ) -> Result<(), String> {
+    run_token_world(seed, peers, steps, persist, initial_file, faults, io_faults, false).await
+}
+
+#[expect(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
+async fn run_token_world(
+    seed: u64,
+    peers: usize,
+    steps: usize,
+    persist: bool,
+    initial_file: bool,
+    faults: bool,
+    io_faults: bool,
+    any_point_faults: bool,
+) -> Result<(), String> {
     let mut w = World::with(seed, peers, "a", initial_file, persist).await;
     w.io_faults = io_faults;
+    w.any_point_faults = any_point_faults;
     w.disk_writes = true;
     w.creations_only = std::env::var_os("RACE_CREATIONS_ONLY").is_some();
     w.faults = faults;
@@ -1671,6 +1757,30 @@ async fn deferred_git_removal_keeps_an_outside_write() {
     );
 }
 
+
+/// At any point of a daemon's disk access (before every look at the disk, before every change of
+/// it and between the system calls of one change; also while a killed daemon starts again),
+/// the access fails, or the daemon dies, or another program writes the file: no edit is lost or
+/// applied twice.
+#[tokio::test]
+async fn no_edit_is_lost_at_any_point_of_disk_access() {
+    for seed in 0..seed_count(60) {
+        if let Err(e) = run_any_point_seed(28_000 + seed).await {
+            panic!("{e}");
+        }
+    }
+}
+
+/// Re-runs one seed of that world: `RACE_SEED=28005 cargo test seed_of_the_any_point_world`.
+#[tokio::test]
+async fn seed_of_the_any_point_world() {
+    let Some(seed) = std::env::var("RACE_SEED").ok().and_then(|s| s.parse().ok()) else {
+        return;
+    };
+    if let Err(e) = run_any_point_seed(seed).await {
+        panic!("{e}");
+    }
+}
 
 /// Re-runs one seed of the disk-fault world: `RACE_SEED=27005 cargo test seed_of_the_disk_fault_world`.
 #[tokio::test]

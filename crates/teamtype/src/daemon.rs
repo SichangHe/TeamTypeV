@@ -760,7 +760,7 @@ impl DocumentActor {
                 return Ok(());
             }
             for kept in std::mem::take(&mut self.displaced_unsaved) {
-                sandbox::remove_displaced(&kept);
+                sandbox::remove_displaced(&self.app_config.base_dir, &kept);
                 if let Some(token) = kept.file_name().and_then(|name| name.to_str()) {
                     self.crdt_doc.remove_file(&merged_marker(token));
                 }
@@ -1679,7 +1679,7 @@ impl DocumentActor {
             }
         }
         if let Some(kept) = kept {
-            sandbox::remove_displaced(&kept);
+            sandbox::remove_displaced(&self.app_config.base_dir, &kept);
         }
         self.disk_content.insert(file_path.clone(), bytes.to_vec());
         Ok(())
@@ -1688,11 +1688,11 @@ impl DocumentActor {
     /// Removes displaced files that hold the bytes the document itself had: a kill before the
     /// swap left the staged new bytes behind. Must run before anything changes the document.
     fn drop_staged_displaced(&self) {
-        let Ok(entries) = std::fs::read_dir(self.app_config.base_dir.join(".teamtypev")) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+        let dir = self.app_config.base_dir.join(".teamtypev");
+        for entry in sandbox::list_dir(&self.app_config.base_dir, &dir) {
+            let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
             if Path::new(&name)
                 .extension()
                 .is_some_and(|ext| ext == "base")
@@ -1713,8 +1713,8 @@ impl DocumentActor {
                     document::Content::String(text) => text.as_bytes().to_vec(),
                     document::Content::Bytes(bytes) => bytes.clone(),
                 });
-            if std::fs::read(entry.path()).ok() == shared {
-                sandbox::remove_displaced(&entry.path());
+            if sandbox::read_file(&self.app_config.base_dir, &entry).ok() == shared {
+                sandbox::remove_displaced(&self.app_config.base_dir, &entry);
             }
         }
     }
@@ -1724,11 +1724,10 @@ impl DocumentActor {
     /// base is the common ancestor. Without a base the bytes are kept apart, never dropped.
     fn recover_displaced(&mut self, pending_before: &HashMap<RelativePath, Option<Vec<u8>>>) {
         let dir = self.app_config.base_dir.join(".teamtypev");
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+        for entry in sandbox::list_dir(&self.app_config.base_dir, &dir) {
+            let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
             if Path::new(&name)
                 .extension()
                 .is_some_and(|ext| ext == "base")
@@ -1744,7 +1743,7 @@ impl DocumentActor {
             let Ok(path) = RelativePath::try_new(&path) else {
                 continue;
             };
-            let Ok(bytes) = std::fs::read(entry.path()) else {
+            let Ok(bytes) = sandbox::read_file(&self.app_config.base_dir, &entry) else {
                 continue;
             };
             let on_disk = sandbox::read_file(
@@ -1759,22 +1758,24 @@ impl DocumentActor {
                     document::Content::Bytes(bytes) => bytes.clone(),
                 });
             // The saved document records that this file was merged: only the cleanup is left.
-            if self.crdt_doc.file_exists(&merged_marker(&name)) {
-                sandbox::remove_displaced(&entry.path());
-                self.crdt_doc.remove_file(&merged_marker(&name));
+            if self.crdt_doc.file_exists(&merged_marker(name)) {
+                sandbox::remove_displaced(&self.app_config.base_dir, &entry);
+                self.crdt_doc.remove_file(&merged_marker(name));
                 continue;
             }
             // Equal to what we were writing (killed before the swap).
             if shared.as_ref() == Some(&bytes) || on_disk.as_ref() == Some(&bytes) {
-                sandbox::remove_displaced(&entry.path());
+                sandbox::remove_displaced(&self.app_config.base_dir, &entry);
                 continue;
             }
             // The base is what the daemon had last read from the file; the pending record's base
             // is older and would apply edits the daemon had already merged a second time.
             let stored_base = {
-                let mut base = entry.path().into_os_string();
+                let mut base = entry.clone().into_os_string();
                 base.push(".base");
-                std::fs::read(base).ok().map(Some)
+                sandbox::read_file(&self.app_config.base_dir, Path::new(&base))
+                    .ok()
+                    .map(Some)
             };
             if let (Some(base), true, Some(on_disk)) = (
                 stored_base.as_ref().or_else(|| pending_before.get(&path)),
@@ -1791,10 +1792,10 @@ impl DocumentActor {
                     self.disk_content.insert(path.clone(), on_disk);
                     self.crdt_doc.set_file(
                         document::Content::String(String::new()),
-                        &merged_marker(&name),
+                        &merged_marker(name),
                     );
                     // Removed once a save of the document includes the merge.
-                    self.displaced_unsaved.push(entry.path());
+                    self.displaced_unsaved.push(entry.clone());
                     if let Err(error) = self.try_write_file(&path) {
                         warn!("Could not write {path} after merging a displaced edit: {error:#}");
                     }
@@ -1802,7 +1803,7 @@ impl DocumentActor {
             } else {
                 {
                     let kept = dir.join(format!("lost-{name}"));
-                    let _ = std::fs::rename(entry.path(), &kept);
+                    let _ = sandbox::rename_file(&self.app_config.base_dir, &entry, &kept);
                     warn!(
                         "{path} was replaced while another program changed it; the other \
                          version is kept at {}",
