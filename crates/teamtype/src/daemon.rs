@@ -235,6 +235,17 @@ type DocChangedReceiver = broadcast::Receiver<()>;
 type EphemeralMessageSender = broadcast::Sender<EphemeralMessage>;
 type EphemeralMessageReceiver = broadcast::Receiver<EphemeralMessage>;
 
+/// The files the shared document changed but the disk may not reflect yet (see
+/// `DocumentActor::mark_pending`). The daemon decides from `list`; the file
+/// `.teamtypev/pending-writes` is its copy for the next run. A copy that kept a record of a
+/// finished write would give the next run a base older than what the document already merged,
+/// and the same outside change would be merged a second time.
+struct PendingWrites {
+    list: HashMap<RelativePath, Option<Vec<u8>>>,
+    /// The file does not hold `list`: writing it failed.
+    unsaved: bool,
+}
+
 /// This Actor is responsible for applying changes to the document asynchronously.
 ///
 /// Any `DocMessage` that is emitted via `DocumentActorHandle` should have an effect eventually.
@@ -251,10 +262,7 @@ pub struct DocumentActor {
     app_config: AppConfig,
     save_fully: bool,
     persist: bool,
-    /// Files whose pending record could not be written: nothing is saved until it is.
-    unrecorded: std::cell::RefCell<HashSet<RelativePath>>,
-    /// Bases that `rebase_pending` could not write.
-    unrecorded_rebases: std::cell::RefCell<HashMap<RelativePath, Vec<u8>>>,
+    pending: std::cell::RefCell<PendingWrites>,
     /// The startup scan is done. From then on, a file on disk that the daemon has no record of
     /// is new (created outside while the daemon runs), not older than the document.
     started: bool,
@@ -352,8 +360,11 @@ impl DocumentActor {
             save_fully: true,
             persist,
             started: false,
-            unrecorded: std::cell::RefCell::new(HashSet::new()),
-            unrecorded_rebases: std::cell::RefCell::new(HashMap::new()),
+            // A fresh start takes the files as they are: records of an earlier run are void.
+            pending: std::cell::RefCell::new(PendingWrites {
+                list: HashMap::new(),
+                unsaved: persist && init,
+            }),
             marker_owner: std::cell::OnceCell::new(),
             files_open_in_editors: HashSet::default(),
             disk_content: HashMap::new(),
@@ -396,7 +407,8 @@ impl DocumentActor {
         if persistence_file_exists && persist {
             if !init {
                 s.check_files_left_open();
-                let pending_before = s.read_pending();
+                let pending_before = s.load_pending();
+                s.pending.borrow_mut().list.clone_from(&pending_before);
                 s.drop_staged_displaced();
                 s.apply_pending_writes();
                 s.recover_displaced(&pending_before);
@@ -783,43 +795,15 @@ impl DocumentActor {
         if !self.persist {
             return;
         }
-        let mut list = self.read_pending();
-        let before = list.len();
-        let mut marked = vec![];
+        let mut pending = self.pending.borrow_mut();
+        let before = pending.list.len();
         for path in paths {
-            let base = self.disk_content.get(&path).cloned();
-            list.entry(path.clone()).or_insert(base);
-            marked.push(path);
+            let base = || self.disk_content.get(&path).cloned();
+            pending.list.entry(path.clone()).or_insert_with(base);
         }
-        if list.len() != before && !self.write_pending(&list) {
-            // The document must not be saved with a change whose record is missing: after a
-            // crash the restart would take the file for older than the document's text, and
-            // replace the document's change by the file's text. `persist` retries the record.
-            self.unrecorded.borrow_mut().extend(marked);
+        if pending.list.len() != before {
+            self.save_pending(&mut pending);
         }
-    }
-
-    /// Writes the records that `mark_pending` could not write; whether none is left.
-    fn record_unrecorded(&self) -> bool {
-        let paths: Vec<RelativePath> = self.unrecorded.borrow().iter().cloned().collect();
-        let rebases = self.unrecorded_rebases.borrow().clone();
-        if paths.is_empty() && rebases.is_empty() {
-            return true;
-        }
-        let mut list = self.read_pending();
-        for path in &paths {
-            let base = self.disk_content.get(path).cloned();
-            list.entry(path.clone()).or_insert(base);
-        }
-        for (path, base) in rebases {
-            list.insert(path, Some(base));
-        }
-        if self.write_pending(&list) {
-            self.unrecorded.borrow_mut().clear();
-            self.unrecorded_rebases.borrow_mut().clear();
-            return true;
-        }
-        false
     }
 
     /// Makes the pending record's base the bytes the disk now holds (creating the record if needed).
@@ -827,20 +811,15 @@ impl DocumentActor {
         if !self.persist {
             return;
         }
-        let mut list = self.read_pending();
-        list.insert(path.clone(), Some(base.to_vec()));
-        if !self.write_pending(&list) {
-            // Like an unwritten record: nothing is saved until this one is.
-            self.unrecorded_rebases
-                .borrow_mut()
-                .insert(path.clone(), base.to_vec());
-        }
+        let mut pending = self.pending.borrow_mut();
+        pending.list.insert(path.clone(), Some(base.to_vec()));
+        self.save_pending(&mut pending);
     }
 
     /// While a write is pending, saves the disk bytes just merged into the document together with
     /// the merge, so that after a kill the same bytes are not merged in a second time.
     fn record_merged_base(&mut self, path: &RelativePath, bytes: &[u8]) {
-        if self.persist && self.read_pending().contains_key(path) {
+        if self.persist && self.pending.borrow().list.contains_key(path) {
             self.crdt_doc.set_file(
                 document::Content::Bytes(bytes.to_vec()),
                 &self.base_marker(path),
@@ -867,28 +846,27 @@ impl DocumentActor {
             return;
         }
         let timer = perf::timer("pending.unmark_many");
-        let mut list = self.read_pending();
-        let before = list.len();
+        let mut pending = self.pending.borrow_mut();
+        let before = pending.list.len();
         for path in paths {
-            list.remove(path);
+            pending.list.remove(path);
         }
-        if list.len() != before {
-            self.write_pending(&list);
+        if pending.list.len() != before {
+            self.save_pending(&mut pending);
         }
         timer.done(&[("files", paths.len() as u64)]);
     }
 
     fn unmark_pending(&self, path: &RelativePath) {
-        if !self.persist {
-            return;
-        }
-        let mut list = self.read_pending();
-        if list.remove(path).is_some() {
-            self.write_pending(&list);
-        }
+        self.unmark_pending_many(std::slice::from_ref(path));
     }
 
     fn read_pending(&self) -> HashMap<RelativePath, Option<Vec<u8>>> {
+        self.pending.borrow().list.clone()
+    }
+
+    /// The records as the last run left them on disk.
+    fn load_pending(&self) -> HashMap<RelativePath, Option<Vec<u8>>> {
         sandbox::read_file(&self.app_config.base_dir, &self.pending_list())
             .ok()
             .and_then(|bytes| postcard::from_bytes::<Vec<(String, Option<Vec<u8>>)>>(&bytes).ok())
@@ -898,8 +876,11 @@ impl DocumentActor {
             .collect()
     }
 
-    fn write_pending(&self, list: &HashMap<RelativePath, Option<Vec<u8>>>) -> bool {
-        let entries: Vec<(String, Option<Vec<u8>>)> = list
+    /// Writes the records to disk. A failure is remembered: `persist` retries, and saves nothing
+    /// until the disk has the records.
+    fn save_pending(&self, pending: &mut PendingWrites) {
+        let entries: Vec<(String, Option<Vec<u8>>)> = pending
+            .list
             .iter()
             .map(|(path, base)| (path.display().to_string(), base.clone()))
             .collect();
@@ -911,7 +892,16 @@ impl DocumentActor {
         if let Err(error) = &result {
             error!("Could not record pending file writes: {error:#}");
         }
-        result.is_ok()
+        pending.unsaved = result.is_err();
+    }
+
+    /// Writes the records that could not be written before; whether the disk has them now.
+    fn record_unrecorded(&self) -> bool {
+        let mut pending = self.pending.borrow_mut();
+        if pending.unsaved {
+            self.save_pending(&mut pending);
+        }
+        !pending.unsaved
     }
 
     /// After a restart, brings files the document is ahead on up to date, before the scan could
@@ -3110,7 +3100,7 @@ mod tests {
                 postcard::to_allocvec(&pending).expect("encode"),
             )
             .expect("pending");
-            assert!(actor.read_pending().is_empty());
+            assert!(actor.load_pending().is_empty());
         }
 
         #[tokio::test]

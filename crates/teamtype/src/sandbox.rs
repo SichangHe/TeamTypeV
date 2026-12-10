@@ -25,7 +25,7 @@ use crate::config::AppConfig;
 
 /// A point in the daemon's disk access where tests can inject a fault.
 #[cfg_attr(not(test), expect(dead_code))]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Point {
     /// Before a change of the disk.
     Change,
@@ -120,6 +120,15 @@ pub mod fault {
                 return Ok(None);
             }
             armed.fired = true;
+            if std::env::var_os("RACE_DEBUG").is_some() {
+                let trace = std::backtrace::Backtrace::force_capture().to_string();
+                let frames: Vec<&str> = trace
+                    .lines()
+                    .filter(|line| line.contains("teamtypev::") && !line.contains("fault"))
+                    .take(8)
+                    .collect();
+                eprintln!("FAULT at a {point:?} point:\n{}", frames.join("\n"));
+            }
             match armed.action.take() {
                 Some(Action::Outside(outside)) => Ok(Some(outside)),
                 action => {
@@ -242,7 +251,9 @@ pub fn replace_file_keeping(
         .prefix(keep_prefix.unwrap_or(".tmp"))
         .tempfile_in(&metadata_dir)?
         .keep()?;
-    let sidecar = keep_prefix.and(base).map(|base| (sidecar_of(&staged), base));
+    let sidecar = keep_prefix
+        .and(base)
+        .map(|base| (sidecar_of(&staged), base));
     let mut holds = Staged::New;
     let result = exchange(
         absolute_base_dir,
@@ -250,7 +261,9 @@ pub fn replace_file_keeping(
         content,
         file,
         &staged,
-        sidecar.as_ref().map(|(sidecar, base)| (sidecar.as_path(), *base)),
+        sidecar
+            .as_ref()
+            .map(|(sidecar, base)| (sidecar.as_path(), *base)),
         &mut holds,
     );
     // Displaced bytes the caller asked to keep stay also when they could not be read back: they
@@ -301,13 +314,8 @@ fn exchange(
     ))]
     loop {
         mid_point(absolute_base_dir)?;
-        match rustix::fs::renameat_with(
-            CWD,
-            staged,
-            &dir,
-            &name,
-            rustix::fs::RenameFlags::EXCHANGE,
-        ) {
+        match rustix::fs::renameat_with(CWD, staged, &dir, &name, rustix::fs::RenameFlags::EXCHANGE)
+        {
             Ok(()) => {
                 *holds = Staged::Displaced;
                 mid_point(absolute_base_dir)?;
@@ -481,13 +489,7 @@ fn put_back(taken: &Path, dir: &OwnedFd, name: &Path) {
         target_vendor = "apple",
         target_os = "redox"
     ))]
-    let _ = rustix::fs::renameat_with(
-        CWD,
-        taken,
-        dir,
-        name,
-        rustix::fs::RenameFlags::NOREPLACE,
-    );
+    let _ = rustix::fs::renameat_with(CWD, taken, dir, name, rustix::fs::RenameFlags::NOREPLACE);
     #[cfg(not(any(
         target_os = "linux",
         target_os = "android",

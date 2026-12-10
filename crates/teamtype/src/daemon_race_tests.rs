@@ -198,19 +198,23 @@ impl World {
         let mut ps = vec![];
         for i in 0..peers {
             let dir = tempdir().unwrap();
+            // Which of several concurrently created objects wins depends on the actor ids: make
+            // them follow from the seed, so that a failing seed fails again.
+            let actor_id = format!(
+                "{:08x}{i:08x}",
+                seed.wrapping_mul(0x9E37_79B9).wrapping_add(i as u64 * 0x85EB_CA6B) & 0xFFFF_FFFF
+            );
             if persist {
                 std::fs::create_dir(dir.path().join(".teamtypev")).unwrap();
+                let here = std::fs::canonicalize(dir.path()).unwrap();
+                std::fs::write(dir.path().join(".teamtypev/marker-id"), format!("{actor_id}\n{}", here.display())).unwrap();
             }
             if i == 0 && initial_file {
                 std::fs::write(dir.path().join(name), "one\ntwo\nthree\n").unwrap();
             }
             let mut actor = peer_actor_with(&dir, i == 0, true, persist);
-            // Which of several concurrently created objects wins depends on the actor ids: make
-            // them follow from the seed, so that a failing seed fails again.
             if !persist {
-                let id = seed.wrapping_mul(0x9E37_79B9).wrapping_add(i as u64 * 0x85EB_CA6B)
-                    & 0xFFFF_FFFF;
-                actor.crdt_doc.set_actor_from_hex(&format!("{id:08x}{i:08x}"));
+                actor.crdt_doc.set_actor_from_hex(&actor_id);
             }
             ps.push(Peer {
                 dir,
@@ -1766,6 +1770,18 @@ async fn deferred_git_removal_keeps_an_outside_write() {
 async fn no_edit_is_lost_at_any_point_of_disk_access() {
     for seed in 0..seed_count(60) {
         if let Err(e) = run_any_point_seed(28_000 + seed).await {
+            panic!("{e}");
+        }
+    }
+}
+
+/// Seed 28365: clearing the pending record of a finished write failed, and the record stayed on
+/// disk. A later change of the file and a kill before its write made the restart merge the file
+/// from that record's base, older than what the document had merged: a character twice.
+#[tokio::test]
+async fn any_point_regression_seeds() {
+    for seed in [28_365] {
+        if let Err(e) = run_any_point_seed(seed).await {
             panic!("{e}");
         }
     }
