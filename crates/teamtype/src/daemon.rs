@@ -2765,8 +2765,12 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         debug!("Daemon dropped, removing socket");
 
-        sandbox::remove_file(Path::new(&self.app_config.base_dir), &self.socket_path)
-            .expect("Could not remove socket");
+        // The socket may be gone already, with `.teamtypev` or without: stopping goes on.
+        if let Err(error) =
+            sandbox::remove_file(Path::new(&self.app_config.base_dir), &self.socket_path)
+        {
+            debug!("Could not remove the editors' socket: {error:#}");
+        }
     }
 }
 

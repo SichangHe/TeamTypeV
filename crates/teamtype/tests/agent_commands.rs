@@ -295,6 +295,47 @@ fn daemon_survives_losing_the_reader_of_its_output() {
     let _ = child.wait();
 }
 
+/// Something else removed the daemon's files, as `git clean -fdx` does. Stopping then ended
+/// with a panic about the socket that could not be removed.
+#[test]
+fn daemon_stops_cleanly_after_its_directory_was_removed() {
+    let dir = tempfile::tempdir().expect("project");
+    let metadata = dir.path().join(".teamtypev");
+    std::fs::create_dir(&metadata).expect("metadata");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_teamtypev"))
+        .arg("--directory")
+        .arg(dir.path())
+        .args(["share", "--no-join-code"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("daemon");
+    wait_until_listening(&mut child, &metadata.join("socket"));
+    // The daemon handles the signal to stop only once it has said that it shares.
+    let mut output = BufReader::new(child.stdout.take().expect("output"));
+    let mut log = String::new();
+    while !log.contains("Keep this running") {
+        let read = output.read_line(&mut log).expect("a line");
+        assert!(read > 0, "daemon stopped: {log}");
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::remove_dir_all(&metadata).expect("remove the daemon's files");
+
+    let stop = Command::new("kill")
+        .arg(child.id().to_string())
+        .status()
+        .expect("kill");
+    assert!(stop.success());
+    output
+        .read_to_string(&mut log)
+        .expect("the rest of the output");
+    let rest = child.wait_with_output().expect("daemon output");
+    let log = log + &String::from_utf8_lossy(&rest.stderr);
+    assert!(log.contains("shutting down"), "{log}");
+    assert!(!log.contains("panicked"), "{log}");
+    assert_eq!(rest.status.code(), Some(0), "{log}");
+}
+
 fn wait_until_listening(daemon: &mut std::process::Child, socket: &Path) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while std::os::unix::net::UnixStream::connect(socket).is_err() {
