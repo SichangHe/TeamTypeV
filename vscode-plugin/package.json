@@ -15,6 +15,14 @@
     "contributes": {
         "commands": [
             {
+                "command": "teamtypev.share",
+                "title": "TeamTypeV: Share This Folder"
+            },
+            {
+                "command": "teamtypev.join",
+                "title": "TeamTypeV: Join a Shared Folder…"
+            },
+            {
                 "command": "teamtypev.showCursors",
                 "title": "TeamTypeV: List other cursor positions"
             }

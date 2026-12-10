@@ -11,6 +11,7 @@ import * as fs from "fs"
 var Mutex = require("async-mutex").Mutex
 
 import {setCursor, getCursorInfo, drawCursors} from "./cursor"
+import {disposeStatus, join, offerRestart, resolveLocalCommand, restart, share, showStatus} from "./start"
 
 function findMarkerDirectory(dir: string, marker: string) {
     if (fs.existsSync(path.join(dir, marker))) {
@@ -81,23 +82,30 @@ class Client {
     process: cp.ChildProcess
     connection: rpc.MessageConnection
     directory: string
+    /** The process ended or never started, so nothing reaches the daemon through this client. */
+    lost = false
 
     constructor(name: string, cmd: string[], directory: string) {
         this.name = name
         this.directory = directory
 
+        cmd = resolveLocalCommand(cmd)
         this.process = cp.spawn(cmd[0], cmd.slice(1), {cwd: directory})
 
         this.process.on("error", (err) => {
+            this.forget()
             vscode.window.showErrorMessage(
-                `Failed to start TeamTypeV client. Maybe the command is not in your PATH?: ${err.message}`,
+                `TeamTypeV could not run its program "${cmd[0]}": ${err.message}. Install TeamTypeV, or put the program's full path in the setting "teamtypev.configs", then reopen the file.`,
             )
         })
 
         this.process.on("exit", () => {
-            vscode.window.showErrorMessage(
-                `Connection to TeamTypeV daemon in '${directory}' lost or failed to initiate. Maybe there's no daemon running there?`,
-            )
+            if (deactivating || this.lost) {
+                return
+            }
+            this.forget()
+            showStatus(false, directory)
+            offerRestart(directory)
         })
 
         if (!this.process.stdout || !this.process.stdin) {
@@ -115,10 +123,22 @@ class Client {
         // Start the connection
         this.connection.listen()
     }
+
+    /**
+     * Marks the client lost. One without open files holds nothing, so it is also dropped: a file
+     * opened after TeamTypeV has started then gets a new connection without reloading the window.
+     */
+    private forget() {
+        this.lost = true
+        if (Object.keys(this.ot_states).length === 0) {
+            clients = clients.filter((client) => client !== this)
+        }
+    }
 }
 
 let configurations: {[key: string]: Configuration} = {}
 let clients: Client[] = []
+let deactivating = false
 
 // TODO: if we load from disk, this will also cause edits :-/
 let t0 = Date.now()
@@ -459,6 +479,8 @@ async function applyEdit(client: Client, document: vscode.TextDocument, edit: Ed
 }
 
 function findOrCreateClient(name: string, directory: string): Client {
+    // A lost client whose last tab closed holds nothing any more.
+    clients = clients.filter((client) => !client.lost || Object.keys(client.ot_states).length > 0)
     // We re-use clients for configs with the same name and directory.
     for (let client of clients) {
         if (client.name === name && client.directory === directory) {
@@ -510,6 +532,13 @@ export async function openSharedDocument(name: string, document: vscode.TextDocu
         return
     }
     let client = findOrCreateClient(name, directory)
+    if (client.lost) {
+        // Tabs of the ended connection are still open; only a reload detaches them.
+        vscode.window.showErrorMessage(
+            `TeamTypeV stopped while files of '${directory}' were connected, so this file is not shared. Start TeamTypeV again, then run "Developer: Reload Window".`,
+        )
+        return
+    }
     try {
         const onDisk = new TextDecoder("utf-8", {fatal: true}).decode(fs.readFileSync(original.uri.fsPath))
         // VS Code ends a line at a lone CR; the daemon, Neovim and Emacs do not. Positions would disagree.
@@ -519,9 +548,13 @@ export async function openSharedDocument(name: string, document: vscode.TextDocu
             )
         }
         await client.connection.sendRequest("daemonWriter", {})
+        showStatus(true, directory)
         await prepareNativeHandoff(original)
     } catch (error) {
-        vscode.window.showErrorMessage(`TeamTypeV cannot share this file: ${error}`)
+        // A lost client has said itself that TeamTypeV is not running.
+        if (!client.lost) {
+            vscode.window.showErrorMessage(`TeamTypeV cannot share this file: ${error}`)
+        }
         return
     }
     rememberNativeCleanContent(original)
@@ -796,6 +829,9 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.window.onDidChangeTextEditorSelection(processSelection),
         vscode.window.onDidChangeActiveTextEditor(drawCursors),
         vscode.commands.registerCommand("teamtypev.showCursors", showCursorNotification),
+        vscode.commands.registerCommand("teamtypev.share", share),
+        vscode.commands.registerCommand("teamtypev.join", join),
+        vscode.commands.registerCommand("teamtypev.restart", restart),
     )
 
     openCurrentTextDocuments()
@@ -804,6 +840,8 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 export function deactivate() {
+    deactivating = true
+    disposeStatus()
     clients.forEach((client) => {
         client.connection.dispose()
         client.process.kill()

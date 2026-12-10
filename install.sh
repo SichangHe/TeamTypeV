@@ -169,10 +169,16 @@ code | codium)
     download "$assets/teamtypev.vsix" "$work/teamtypev.vsix"
     "$editor" --install-extension "$work/teamtypev.vsix" --force
     echo "Installed TeamTypeV for $editor. Restart the editor."
-    echo "The editor must find $dir/teamtypev: launch it from a terminal with that directory in PATH."
+    # The extension itself looks in ~/.local/bin when PATH lacks teamtypev.
+    if [ "$dir" != "$HOME/.local/bin" ]; then
+        echo "The editor must find $dir/teamtypev: launch it from a terminal with that directory in PATH."
+    fi
     ;;
 esac
 done
-echo "In a project directory, run: teamtypev share"
-echo "On another machine, run the teamtypev join command printed by the sharer."
-echo "Then open files in that directory with your configured editor."
+echo
+echo "Next:"
+echo "  to share a directory, run in it:    teamtypev share"
+echo "  to join, run in an empty directory: teamtypev join CODE   (the sharer's terminal shows the code)"
+echo "  then open files from that directory in your editor."
+echo "A walk-through: teamtypev guide start"

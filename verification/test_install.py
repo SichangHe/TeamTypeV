@@ -389,6 +389,15 @@ printf '%s\\n' "$0" > "$TEST_ROOT/editor"
                 self.assertIn(
                     "/nightly/teamtypev.vsix", (self.root / "url").read_text()
                 )
+                # The extension finds ~/.local/bin itself; only another directory needs PATH.
+                self.assertNotIn("The editor must find", result.stdout)
+                self.assertIn("teamtypev guide start", result.stdout)
+                custom = self.root / "custom bin"
+                result = self.run_install("--editor", editor, "--dir", str(custom))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(
+                    f"The editor must find {custom}/teamtypev", result.stdout
+                )
 
     def test_missing_code_command_explains_recovery(self) -> None:
         result = self.run_install("--editor", "code")

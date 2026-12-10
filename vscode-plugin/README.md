@@ -36,11 +36,18 @@ The extension ID is `SichangHe.teamtypev`. It uses separate `teamtypev.*` settin
 
 ## Start editing
 
-Run [`teamtypev share` or `teamtypev join CODE`](../README.md#share-or-join) in a terminal and leave it running. Open that directory with `code .`, then open a text file. The extension finds `.teamtypev` and connects automatically. It replaces the ordinary file tab with a shared tab; edit there. Edits appear in other connected editors without saving, and Save asks the daemon to save the file.
+Open the folder in VS Code (**File > Open Folder**), then start TeamTypeV from the Command Palette (F1):
 
-If the file was already open before starting the daemon, close it and reopen it. After changing extension settings, run **Developer: Reload Window**.
+- **TeamTypeV: Share This Folder** runs `teamtypev share` in a terminal panel. Send the join code it prints to the other person.
+- **TeamTypeV: Join a Shared Folder…** asks for the join code and runs `teamtypev join CODE`. Open an empty folder first.
 
-If the extension reports that `teamtypev` is not in your `PATH`, fully quit VS Code and start it from a terminal where `teamtypev --version` works. Alternatively, set `cmd` below to the full executable path followed by `"client"`. In SSH, WSL, or container windows, install both the extension and executable in that remote environment, where the shared directory and daemon run.
+Answer the questions TeamTypeV asks in the terminal panel, and keep the panel open: closing it stops TeamTypeV. Running [`teamtypev share` or `teamtypev join CODE`](../README.md#share-or-join) yourself in any terminal works the same.
+
+Then open a text file. The extension finds `.teamtypev` and connects automatically. It replaces the ordinary file tab with a shared tab; edit there. Edits appear in other connected editors without saving, and Save asks the daemon to save the file. The status bar shows **TeamTypeV** while files are connected; click it to list other people's cursors. It shows **TeamTypeV: not running** when the daemon stopped; click it to start the daemon again.
+
+If the file was already open before starting the daemon, close it and reopen it. After the daemon stopped while files were connected, start it again and run **Developer: Reload Window**. Also reload the window after changing extension settings.
+
+The extension runs the `teamtypev` found in your `PATH`, or else `~/.local/bin/teamtypev`, where the installer puts it. If the extension reports that it could not run the program, set `cmd` below to the full executable path followed by `"client"`. In SSH, WSL, or container windows, install both the extension and executable in that remote environment, where the shared directory and daemon run.
 
 ## Configuration
 
