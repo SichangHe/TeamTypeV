@@ -832,16 +832,88 @@ function attachSession(client: Client, uri: string, lines: string[], base: strin
     return {state, settled: Promise.all([opened, ...edited])}
 }
 
-const MAX_DIFF_CELLS = 4_000_000
+/** The most inserted and deleted characters, and the most comparisons, that `editsBetween` goes through. */
+const MAX_DIFF_COST = 3000
+const MAX_DIFF_WORK = 20_000_000
 const MAX_EDITS = 32
+
+/**
+ * The changed stretches between two texts of characters, by the shortest edit script of Myers (the
+ * work is that of the size of the texts plus the square of the changes, not of their product), or
+ * undefined when the texts differ by more than `MAX_DIFF_COST` characters or the work goes beyond
+ * `MAX_DIFF_WORK` comparisons. Positions are indexes of `a` and `b`.
+ */
+function changedStretches(
+    a: string[],
+    b: string[],
+): {aFrom: number; aTo: number; bFrom: number; bTo: number}[] | undefined {
+    const [n, m] = [a.length, b.length]
+    const limit = Math.min(n + m, MAX_DIFF_COST)
+    const reach = new Int32Array(2 * limit + 3) // furthest x on each diagonal k = x - y, at k + limit + 1
+    const trace: Int32Array[] = []
+    let work = 0
+    let cost = -1
+    for (let d = 0; d <= limit && cost < 0; d++) {
+        trace.push(reach.slice(limit + 1 - d, limit + 2 + d)) // the diagonals -d to d before this round
+        for (let k = -d; k <= d; k += 2) {
+            const at = k + limit + 1
+            let x = k === -d || (k !== d && reach[at - 1] < reach[at + 1]) ? reach[at + 1] : reach[at - 1] + 1
+            let y = x - k
+            for (; x < n && y < m && a[x] === b[y]; x++, y++) work++
+            work += 1
+            reach[at] = x
+            if (x >= n && y >= m) {
+                cost = d
+                break
+            }
+        }
+        if (work > MAX_DIFF_WORK) return undefined
+    }
+    if (cost < 0) return undefined
+    // Back from the end: each round was a deletion (right) or an insertion (down) after a diagonal.
+    const deleted = new Uint8Array(n)
+    const inserted = new Uint8Array(m)
+    let [x, y] = [n, m]
+    for (let d = cost; d > 0; d--) {
+        const before = trace[d] // diagonal k at k + d
+        const k = x - y
+        const down = k === -d || (k !== d && before[k - 1 + d] < before[k + 1 + d])
+        const prevX = before[(down ? k + 1 : k - 1) + d]
+        const prevY = prevX - (down ? k + 1 : k - 1)
+        const [stepX, stepY] = down ? [prevX, prevY + 1] : [prevX + 1, prevY]
+        while (x > stepX && y > stepY) {
+            x--
+            y--
+        }
+        if (down) inserted[prevY] = 1
+        else deleted[prevX] = 1
+        ;[x, y] = [prevX, prevY]
+    }
+    const stretches: {aFrom: number; aTo: number; bFrom: number; bTo: number}[] = []
+    for (let i = 0, j = 0; i < n || j < m;) {
+        if (!(i < n && deleted[i]) && !(j < m && inserted[j])) {
+            i++
+            j++
+            continue
+        }
+        const stretch = {aFrom: i, aTo: i, bFrom: j, bTo: j}
+        while (i < n && deleted[i]) i++
+        while (j < m && inserted[j]) j++
+        stretch.aTo = i
+        stretch.bTo = j
+        stretches.push(stretch)
+    }
+    return stretches
+}
 
 /**
  * The edits that turn `before` into `after`, in the order to send them at one revision: one per
  * changed stretch, last stretch first so that each one's positions are those of `before`, each with
  * the text it leaves. One edit for the whole span between the first and the last change would
  * delete and insert again the text between them, which undoes what another side changed there or
- * repeats it. Falls back to that single edit when the texts differ too much for the table (the
- * limit of the daemon's own diff) or in too many stretches.
+ * repeats it. Falls back to that single edit when the texts differ by too much for `changedStretches`
+ * or in more than `MAX_EDITS` stretches; the text is then right, but the unchanged text between the
+ * first and the last change is replaced as well.
  */
 function editsBetween(before: string, after: string): {delta: Delta[]; text: string}[] {
     const a = Array.from(before)
@@ -854,38 +926,16 @@ function editsBetween(before: string, after: string): {delta: Delta[]; text: str
         endA--
         endB--
     }
-    const [n, m] = [endA - start, endB - start]
-    if (n === 0 && m === 0) return []
+    if (start === endA && start === endB) return []
     const whole = () => [{delta: handoffDelta(before, after), text: after}]
-    if (n * m > MAX_DIFF_CELLS) return whole()
-    // The longest common subsequence of the middles, and the stretches outside of it.
-    const width = m + 1
-    const table = new Uint32Array((n + 1) * width)
-    for (let i = n - 1; i >= 0; i--) {
-        for (let j = m - 1; j >= 0; j--) {
-            table[i * width + j] =
-                a[start + i] === b[start + j]
-                    ? table[(i + 1) * width + j + 1] + 1
-                    : Math.max(table[(i + 1) * width + j], table[i * width + j + 1])
-        }
-    }
-    const stretches: {aFrom: number; aTo: number; bFrom: number; bTo: number}[] = []
-    let stretch: (typeof stretches)[number] | undefined
-    for (let i = 0, j = 0; i < n || j < m;) {
-        if (i < n && j < m && a[start + i] === b[start + j]) {
-            stretch = undefined
-            i++
-            j++
-            continue
-        }
-        if (!stretch) {
-            stretch = {aFrom: start + i, aTo: start + i, bFrom: start + j, bTo: start + j}
-            stretches.push(stretch)
-        }
-        if (i < n && (j === m || table[(i + 1) * width + j] >= table[i * width + j + 1])) stretch.aTo = start + ++i
-        else stretch.bTo = start + ++j
-    }
-    if (stretches.length > MAX_EDITS) return whole()
+    const found = changedStretches(a.slice(start, endA), b.slice(start, endB))
+    if (!found || found.length > MAX_EDITS) return whole()
+    const stretches = found.map((s) => ({
+        aFrom: start + s.aFrom,
+        aTo: start + s.aTo,
+        bFrom: start + s.bFrom,
+        bTo: start + s.bTo,
+    }))
     const lineStarts = [0]
     a.forEach((char, offset) => char === "\n" && lineStarts.push(offset + 1))
     const position = (offset: number): Position => {

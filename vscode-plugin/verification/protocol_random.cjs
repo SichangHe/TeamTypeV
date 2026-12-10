@@ -133,7 +133,7 @@ async function scenario(seed) {
         "startSharedSession",
         "attachSession",
         "editsBetween",
-        "MAX_DIFF_CELLS",
+        "changedStretches", "MAX_DIFF_COST", "MAX_DIFF_WORK",
         "MAX_EDITS",
         "unlessLost",
         "sendEdit",

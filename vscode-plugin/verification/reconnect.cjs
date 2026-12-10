@@ -66,7 +66,7 @@ const flush = async () => {
 // The edits of `editsBetween` applied one after another turn `before` into `after`, each leaves the
 // text it says, and there is one per changed stretch (last first), so text between stretches is kept.
 {
-    const {fns} = loadReal(["editsBetween", "handoffDelta", "MAX_DIFF_CELLS", "MAX_EDITS"], {}, file)
+    const {fns} = loadReal(["editsBetween", "handoffDelta", "changedStretches", "MAX_DIFF_COST", "MAX_DIFF_WORK", "MAX_EDITS"], {}, file)
     const offset = (chars, p) => {
         const lines = chars.join("").split("\n")
         assert.ok(p.line < lines.length && p.character <= [...lines[p.line]].length)
@@ -100,11 +100,39 @@ const flush = async () => {
     const edits = fns.editsBetween("one\ntwo\nthree\n", "ONE\ntwo\nthrEE\n")
     assert.equal(edits.length, 2)
     assert.deepEqual(Array.from(edits, (e) => e.delta[0].range.start.line), [2, 0])
-    // Too many stretches, or too large a table: one edit for the whole span.
+    // Longer texts with a few changes: still one edit each (the work is that of the changes, not of the length).
+    for (let i = 0; i < 300; i++) {
+        const before = Array.from({length: 150 + rnd(300)}, () => "abc\n"[rnd(4)]).join("")
+        const chars = [...before]
+        for (let k = rnd(6); k > 0; k--) chars.splice(rnd(chars.length), rnd(3), ...Array.from({length: rnd(3)}, () => "xyz"[rnd(3)]))
+        const after = chars.join("")
+        let text = before
+        for (const edit of fns.editsBetween(before, after)) {
+            text = apply(text, edit.delta)
+            assert.equal(text, edit.text)
+        }
+        assert.equal(text, after)
+    }
+    {
+        const lines = Array.from({length: 30000}, (_, i) => "line number " + i + " of the file")
+        const edited = (k) => lines.map((l, i) => (i % Math.floor(lines.length / k) === 5 ? l + " changed" : l)).join("\n")
+        const before = lines.join("\n")
+        let t = Date.now()
+        const few = fns.editsBetween(before, edited(8))
+        assert.equal(few.length, 8, "a large file with a few scattered changes: one edit per change")
+        let text = before
+        for (const edit of few) text = apply(text, edit.delta)
+        assert.equal(text, edited(8))
+        // Many scattered changes: a single edit for the span, fast, with no table of the size of the texts.
+        const many = fns.editsBetween(before, edited(500))
+        assert.equal(many.length, 1)
+        assert.equal(apply(before, many[0].delta), edited(500))
+        assert.ok(Date.now() - t < 5000, "large texts are diffed in bounded time")
+    }
+    // Too many stretches, or too many changed characters: one edit for the whole span.
     const many = Array.from({length: 60}, (_, i) => "line" + i + "\n").join("")
     assert.equal(fns.editsBetween(many, many.replaceAll("line", "LINE")).length, 1)
-    const big = "ab".repeat(2500)
-    assert.equal(fns.editsBetween("x" + big + "y", "y" + big.split("").reverse().join("") + "x").length, 1)
+    assert.equal(fns.editsBetween("a".repeat(2500) + "m" + "a".repeat(2500), "b".repeat(2500) + "m" + "b".repeat(2500)).length, 1)
 }
 
 // ------------------------------------------------------------------------ simulated daemon (Rust)
@@ -492,7 +520,7 @@ function makeWorld(seed, {interleave = true} = {}) {
     const names = [
         "Client", "Revision", "hasTabs", "dropClient", "RETRY_FIRST_MS", "RETRY_LAST_MS", "PROBE_TIMEOUT_MS", "nextRetryDelayMs",
         "scheduleRetry", "retry", "retryNow", "reconnect", "reconnectTabs", "attachSession", "editsBetween",
-        "MAX_DIFF_CELLS", "MAX_EDITS", "handoffDelta", "unlessLost", "sendEdit", "syncStart", "syncLocalEdit",
+        "changedStretches", "MAX_DIFF_COST", "MAX_DIFF_WORK", "MAX_EDITS", "handoffDelta", "unlessLost", "sendEdit", "syncStart", "syncLocalEdit",
         "syncAnswered", "syncDaemonEdit", "startSharedSession", "waitForClosedSession", "closingKey",
         "closingDocuments", "closeType", "editType", "processEditFromDaemon", "processUserEdit", "processLocalEdit",
         "processUserClose", "clientsForDocument", "clientTracksDocument", "vsCodeChangeEventToTeamtypevEdits",
