@@ -21,3 +21,21 @@ Goal: the daemon event loop (`daemon.rs`) stays coherent with several editors an
 `disk_full.rs` transitions:
 - tied by pure decisions extracted from `daemon.rs`: `merge_plan` (`read_merge`), `displaced_action` (W3 merge), `removed_action` (`remove_or_merge`), plus `pending_recovery` in `../git_persist_proof/crash/model.rs`; each has a lemma linking it to the model's step.
 - not tied textually: the step order inside `try_write_file`, `finish_git`, `retry_removals` and the watcher event bookkeeping (`n`); those are checked by the randomized tests in `daemon_race_tests.rs` and `daemon_save_tests.rs`.
+
+## Simulation: faults at every point of disk access
+- every disk access of the daemon actor goes through `sandbox.rs` and passes points (`sandbox::Point`)
+    - `Change`: before a change of the disk
+    - `Mid`: between the system calls of one change (staged file written, exchange done, bytes read back, cleanup)
+    - `Look`: before a read, an existence check, a directory listing
+- `sandbox::fault` (test only) arms one fault at the n-th point under a directory
+    - `Fail`: that access returns an error
+    - `Crash`: that and every later change fails; what the dead process would have cleaned up stays on disk
+    - `Outside`: another program changes the disk right there (the world inserts one fresh character into the shared file)
+- worlds in `daemon_race_tests.rs`: `no_edit_is_lost_at_any_point_of_disk_access` (file exists) and `..._when_peers_create_the_file`
+    - oracle: every inserted character is in every peer's final text exactly once
+    - a killed daemon's restart may be killed again at any point of its recovery
+    - re-run one seed: `RACE_SEED=n cargo test seed_of_the_any_point_world`; `RACE_DEBUG=1` prints where each fault fired
+- not simulated
+    - power loss: nothing is synced to stable storage, so the guarantees are for the death of the process, not of the machine
+    - failing looks while a daemon starts (`DocumentActor::new` stops the process on them)
+    - the disk is the real file system, not a model: names of staged files are random
