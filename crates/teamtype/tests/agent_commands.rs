@@ -221,6 +221,73 @@ fn blocked_read_snapshots_only_the_bytes_printed() {
     assert!(diff.contains("+unseen\n"));
 }
 
+/// With more editor connections than the daemon may hold open files, taking the next one fails.
+/// The daemon stopped then (a panic); it must go on and take connections once some have closed.
+#[test]
+fn daemon_survives_more_editor_connections_than_it_can_hold() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let dir = tempfile::tempdir().expect("project");
+    let metadata = dir.path().join(".teamtypev");
+    std::fs::create_dir(&metadata).expect("metadata");
+    let mut child = Command::new("sh")
+        .args(["-c", "ulimit -n 160; exec \"$@\"", "teamtypev-test"])
+        .arg(env!("CARGO_BIN_EXE_teamtypev"))
+        .arg("--directory")
+        .arg(dir.path())
+        .args(["share", "--no-join-code"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("daemon");
+    let socket = metadata.join("socket");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while UnixStream::connect(&socket).is_err() {
+        assert!(Instant::now() < deadline, "the daemon never listened");
+        assert!(
+            child.try_wait().expect("daemon status").is_none(),
+            "daemon stopped before listening"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // More than the limit: the first ones are taken, the rest wait in the socket's queue.
+    let held: Vec<UnixStream> =
+        std::iter::repeat_with(|| UnixStream::connect(&socket).expect("queued connection"))
+            .take(300)
+            .collect();
+    std::thread::sleep(Duration::from_secs(1));
+    let stopped = child.try_wait().expect("daemon status");
+    if stopped.is_some() {
+        let output = child.wait_with_output().expect("daemon output");
+        panic!(
+            "daemon stopped: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    drop(held);
+
+    // A new connection is served: the daemon answers a line that is no request.
+    let mut editor = UnixStream::connect(&socket).expect("connection after the crowd left");
+    editor
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("timeout");
+    editor.write_all(b"not a request\n").expect("write");
+    let mut answer = String::new();
+    BufReader::new(&editor)
+        .read_line(&mut answer)
+        .expect("an answer");
+    assert!(answer.contains("Invalid request"), "{answer}");
+    assert!(
+        child.try_wait().expect("daemon status").is_none(),
+        "daemon stopped"
+    );
+    child.kill().expect("stop daemon");
+    let _ = child.wait();
+}
+
 #[test]
 fn crash_recovery_keeps_offline_saves_and_starts() {
     let dir = tempfile::tempdir().expect("project");
