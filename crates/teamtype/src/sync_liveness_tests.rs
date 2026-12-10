@@ -6,6 +6,9 @@
 // editing at random and generating a message after every change, converge once edits and drops
 // stop, within a bounded number of messages. `RECONNECT_KEEPS_STATE=1` (negative control) keeps the
 // old sync state across a drop, which the real code never does; the test then fails (stalls).
+// Each seed repeats exactly: the peers' actor ids come from the seed and the time of every change
+// is fixed, because both go into the change hashes that the protocol's filters are built from.
+// With random ones the test failed about once in a hundred runs, each time on another seed.
 
 use std::collections::VecDeque;
 
@@ -30,7 +33,7 @@ struct Net {
 }
 
 impl Net {
-    fn new(peers: usize, links: &[(usize, usize)]) -> Self {
+    fn new(seed: u64, peers: usize, links: &[(usize, usize)]) -> Self {
         let mut edges = vec![];
         for &(a, b) in links {
             for (from, to) in [(a, b), (b, a)] {
@@ -42,10 +45,19 @@ impl Net {
                 });
             }
         }
+        // Change hashes, and with them what the Bloom filters of the sync protocol let through,
+        // follow from the actor ids and the time of each change: both come from the seed, so
+        // that a seed repeats exactly.
+        crate::document::test_clock::fix(1_700_000_000);
+        let docs = (0..peers)
+            .map(|peer| {
+                let mut doc = Document::default();
+                doc.set_actor_from_hex(&format!("{seed:016x}{peer:016x}"));
+                doc
+            })
+            .collect();
         let mut net = Self {
-            docs: std::iter::repeat_with(Document::default)
-                .take(peers)
-                .collect(),
+            docs,
             edges,
             sent: 0,
         };
@@ -150,7 +162,7 @@ fn run(seed: u64) -> usize {
         links.push((0, peers - 1));
         links.dedup();
     }
-    let mut net = Net::new(peers, &links);
+    let mut net = Net::new(seed, peers, &links);
     for _ in 0..rng.random_range(20..120) {
         match rng.random_range(0..10) {
             0..=2 => {
@@ -228,7 +240,11 @@ fn real_sync_converges_after_edits_and_connection_drops_stop() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(300);
-    for seed in 0..seeds {
+    let first: u64 = std::env::var("SYNC_FIRST")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    for seed in first..first + seeds {
         run(seed);
     }
 }

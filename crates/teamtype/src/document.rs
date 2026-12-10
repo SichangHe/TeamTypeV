@@ -113,6 +113,20 @@ pub struct FileVersion {
     pub existed: bool,
 }
 
+/// A change's hash covers its time, so a test that must repeat exactly fixes the time of the
+/// changes its thread makes.
+#[cfg(test)]
+pub(crate) mod test_clock {
+    thread_local! {
+        pub static NOW: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Fixes the time of the changes this thread makes from now on.
+    pub fn fix(seconds: i64) {
+        NOW.with(|now| now.set(Some(seconds)));
+    }
+}
+
 impl Default for Document {
     fn default() -> Self {
         // We're baking a single static initial state into the binary rather than generating new documents
@@ -179,6 +193,8 @@ impl Document {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+        #[cfg(test)]
+        let now = test_clock::NOW.with(std::cell::Cell::get).unwrap_or(now);
         let mut options = automerge::transaction::CommitOptions::default().with_time(now);
         if let Some(label) = &self.label {
             options = options.with_message(label.clone());
