@@ -10,8 +10,11 @@
 // change is lost); without one, the saved document has no change that the file lacks (the
 // restart takes the file's text as the newer one).
 //
-// Simplifications: one file; the file is replaced only when the daemon has merged every change
-// of other programs (the real exchange returns what it displaced, and the daemon merges that).
+// Not modeled, so not covered by the theorem: the exchange that displaces unmerged bytes of
+// another program (`rebase_pending`, `displaced_unsaved`: the model replaces the file only when
+// every outside change is merged); several files written in one batch; the restart itself as a
+// step (what it merges before its first save); changes that come from the disk without a
+// record (the startup scan, a removal seen by the watcher). One file.
 use vstd::prelude::*;
 verus! {
 

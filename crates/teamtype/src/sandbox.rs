@@ -44,6 +44,7 @@ pub mod fault {
     use std::path::{Path, PathBuf};
 
     pub enum Action {
+        /// Never at a look: a failure due there happens at the next change.
         Fail,
         /// Never at a look: dying there is dying at the next change.
         Crash,
@@ -116,6 +117,10 @@ pub mod fault {
             }
             if armed.remaining > 0 {
                 armed.remaining -= 1;
+                return Ok(None);
+            }
+            if point == Point::Look && matches!(armed.action, Some(Action::Fail)) {
+                // Looks do not fail: the failure waits for the next change.
                 return Ok(None);
             }
             armed.fired = true;
@@ -439,11 +444,15 @@ pub fn remove_file(absolute_base_dir: &Path, absolute_file_path: &Path) -> Resul
 /// Removes a file and returns the bytes that were removed. The file is first renamed into
 /// `.teamtypev`, so bytes an outside process writes to that name later make a new file, and the
 /// bytes returned are exactly those that were removed (unlike read-then-unlink, which loses a
-/// write landing between the two).
+/// write landing between the two). With a `keep_prefix`, the file stays there under a name
+/// starting with it, and its path is returned: the caller removes it (`remove_displaced`) or
+/// puts it back (`restore_taken`), and a process that dies before that leaves the bytes where
+/// the next one finds them.
 pub fn remove_file_returning(
     absolute_base_dir: &Path,
     absolute_file_path: &Path,
-) -> Result<Vec<u8>> {
+    keep_prefix: Option<&str>,
+) -> Result<(Vec<u8>, Option<PathBuf>)> {
     io_point(absolute_base_dir)?;
     let path = check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
     let metadata_dir = absolute_base_dir.join(".teamtypev");
@@ -452,7 +461,7 @@ pub fn remove_file_returning(
     mid_point(absolute_base_dir)?;
     // Kept until removed below: a process that dies half-way leaves what it had taken.
     let taken = tempfile::Builder::new()
-        .prefix(".removed")
+        .prefix(keep_prefix.unwrap_or(".removed"))
         .tempfile_in(&metadata_dir)?
         .into_temp_path()
         .keep()?;
@@ -466,15 +475,18 @@ pub fn remove_file_returning(
         return Err(error);
     }
     match mid_point(absolute_base_dir).and_then(|()| read_no_follow(&taken)) {
+        Ok(bytes) if keep_prefix.is_some() => Ok((bytes, Some(taken))),
         Ok(bytes) => {
-            mid_point(absolute_base_dir)?;
-            fs::remove_file(&taken)?;
-            Ok(bytes)
+            // A leftover is clutter; the caller must still get the bytes.
+            if mid_point(absolute_base_dir).is_ok() {
+                let _ = fs::remove_file(&taken);
+            }
+            Ok((bytes, None))
         }
         Err(error) => {
             // Not a regular file we can read: put it back.
             if mid_point(absolute_base_dir).is_ok() {
-                put_back(&taken, &dir, &name);
+                let _ = put_back(&taken, &dir, &name);
             }
             Err(error)
         }
@@ -483,21 +495,40 @@ pub fn remove_file_returning(
 
 /// Moves what `remove_file_returning` took back to its name, unless a new file is there by now
 /// (where the system can tell): that one is another program's and stays.
-fn put_back(taken: &Path, dir: &OwnedFd, name: &Path) {
+fn put_back(taken: &Path, dir: &OwnedFd, name: &Path) -> rustix::io::Result<()> {
     #[cfg(any(
         target_os = "linux",
         target_os = "android",
         target_vendor = "apple",
         target_os = "redox"
     ))]
-    let _ = rustix::fs::renameat_with(CWD, taken, dir, name, rustix::fs::RenameFlags::NOREPLACE);
+    let result =
+        rustix::fs::renameat_with(CWD, taken, dir, name, rustix::fs::RenameFlags::NOREPLACE);
     #[cfg(not(any(
         target_os = "linux",
         target_os = "android",
         target_vendor = "apple",
         target_os = "redox"
     )))]
-    let _ = rustix::fs::renameat(CWD, taken, dir, name);
+    let result = rustix::fs::renameat(CWD, taken, dir, name);
+    result
+}
+
+/// Puts a file taken with `remove_file_returning` back at its name; fails if a file is there by
+/// now.
+pub fn restore_taken(
+    absolute_base_dir: &Path,
+    taken: &Path,
+    absolute_file_path: &Path,
+) -> Result<()> {
+    io_point(absolute_base_dir)?;
+    let path = check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
+    create_dir_all(
+        absolute_base_dir,
+        path.parent().context("File has no parent")?,
+    )?;
+    let (dir, name) = open_parent_beneath(absolute_base_dir, &path)?;
+    Ok(put_back(taken, &dir, &name)?)
 }
 
 pub fn create_dir(absolute_base_dir: &Path, absolute_dir_path: &Path) -> Result<()> {
@@ -1094,7 +1125,9 @@ mod toctou_tests {
                     })),
                 );
                 let taken = if removing {
-                    remove_file_returning(&base, &base.join("a")).ok()
+                    remove_file_returning(&base, &base.join("a"), None)
+                        .ok()
+                        .map(|(bytes, _)| bytes)
                 } else {
                     replace_file_keeping(&base, &base.join("a"), b"new", Some("displaced-"), None)
                         .ok()

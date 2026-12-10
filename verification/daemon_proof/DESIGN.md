@@ -28,7 +28,7 @@ Goal: the daemon event loop (`daemon.rs`) stays coherent with several editors an
     - `Mid`: between the system calls of one change (staged file written, exchange done, bytes read back, cleanup)
     - `Look`: before a read, an existence check, a directory listing
 - `sandbox::fault` (test only) arms one fault at the n-th point under a directory
-    - `Fail`: that access returns an error
+    - `Fail`: that access returns an error (looks never fail: a failure due at a look happens at the next change)
     - `Crash`: that and every later change fails; what the dead process would have cleaned up stays on disk
     - `Outside`: another program changes the disk right there (the world inserts one fresh character into the shared file)
 - worlds in `daemon_race_tests.rs`: `no_edit_is_lost_at_any_point_of_disk_access` (file exists) and `..._when_peers_create_the_file`
@@ -37,5 +37,5 @@ Goal: the daemon event loop (`daemon.rs`) stays coherent with several editors an
     - re-run one seed: `RACE_SEED=n cargo test seed_of_the_any_point_world`; `RACE_DEBUG=1` prints where each fault fired
 - not simulated
     - power loss: nothing is synced to stable storage, so the guarantees are for the death of the process, not of the machine
-    - failing looks while a daemon starts (`DocumentActor::new` stops the process on them)
+    - failing looks (a read error); one known consequence: if the daemon's read of a file fails right after an editor opened it and the document does not have the file, the file is merged from nothing as before, and text can be there twice
     - the disk is the real file system, not a model: names of staged files are random

@@ -409,11 +409,20 @@ impl DocumentActor {
                 s.check_files_left_open();
                 let pending_before = s.load_pending();
                 s.pending.borrow_mut().list.clone_from(&pending_before);
+                s.restore_removed();
                 s.drop_staged_displaced();
                 s.apply_pending_writes();
                 s.recover_displaced(&pending_before);
+                s.drop_base_markers_without_record();
             }
             s.read_current_content_from_dir(init);
+            // The base of a pending record is the file as the saved document knows it: what the
+            // scan merged from the files is saved before any record is written. Otherwise a
+            // crash right after the next record made the restart after it take the file for
+            // unchanged, and write the older saved text over what was merged here.
+            if let Err(error) = s.persist() {
+                error!("Could not save the shared document after starting: {error:#}");
+            }
         } else if is_host {
             s.read_current_content_from_dir(true);
         }
@@ -1510,6 +1519,11 @@ impl DocumentActor {
         }
         if let Some(done) = self.unmark_batch.take() {
             self.unmark_pending_many(&done);
+            // After the records: a save between the writes must not hold a record without the
+            // marker that corrects its base.
+            for file_path in &done {
+                self.crdt_doc.remove_file(&self.base_marker(file_path));
+            }
         }
     }
 
@@ -1570,10 +1584,8 @@ impl DocumentActor {
             batch.push(file_path.clone());
         } else {
             self.unmark_pending(file_path);
+            self.crdt_doc.remove_file(&self.base_marker(file_path));
         }
-        timer.done(&[]);
-        let timer = perf::timer("file.write.marker");
-        self.crdt_doc.remove_file(&self.base_marker(file_path));
         timer.done(&[]);
         Ok(())
     }
@@ -1673,6 +1685,73 @@ impl DocumentActor {
         }
         self.disk_content.insert(file_path.clone(), bytes.to_vec());
         Ok(())
+    }
+
+    /// A base marker belongs to a pending record (`record_merged_base`). One without a record
+    /// is left from a run that died between clearing the record and saving the document
+    /// without the marker; kept, it would be the base of the file's next pending write.
+    fn drop_base_markers_without_record(&mut self) {
+        let prefix = self.base_marker(&RelativePath::new("x"));
+        let Some(prefix) = prefix
+            .display()
+            .to_string()
+            .strip_suffix("78")
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        for marker in self.crdt_doc.files() {
+            let recorded = marker
+                .display()
+                .to_string()
+                .strip_prefix(&prefix)
+                .and_then(unhex)
+                .and_then(|path| RelativePath::try_new(&path).ok())
+                .map(|path| self.pending.borrow().list.contains_key(&path));
+            if recorded == Some(false) {
+                self.crdt_doc.remove_file(&marker);
+            }
+        }
+    }
+
+    /// Puts back the files that a removal had taken out of their place when the daemon died
+    /// (`sandbox::remove_file_returning`). The pending record of such a file then decides as for
+    /// any file: removed again if it holds what the document last agreed with, kept and shared
+    /// if another program had written to it.
+    fn restore_removed(&self) {
+        let base_dir = &self.app_config.base_dir;
+        let dir = base_dir.join(".teamtypev");
+        for entry in sandbox::list_dir(base_dir, &dir) {
+            let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(path) = name
+                .strip_prefix("removed-")
+                .and_then(|rest| rest.split('-').next())
+                .and_then(unhex)
+                .and_then(|path| RelativePath::try_new(&path).ok())
+            else {
+                continue;
+            };
+            let Ok(bytes) = sandbox::read_file(base_dir, &entry) else {
+                continue;
+            };
+            if bytes.is_empty() {
+                // The name reserved before the move, or an empty file: nothing to lose.
+                let _ = sandbox::remove_file(base_dir, &entry);
+                continue;
+            }
+            let absolute = self.absolute_path_for_file_path(&path);
+            if let Err(error) = sandbox::restore_taken(base_dir, &entry, &absolute) {
+                let kept = dir.join(format!("lost-{name}"));
+                let _ = sandbox::rename_file(base_dir, &entry, &kept);
+                warn!(
+                    "{path} was being removed when teamtypev last stopped and cannot be put \
+                     back ({error:#}); its content is kept at {}",
+                    kept.display()
+                );
+            }
+        }
     }
 
     /// Removes displaced files that hold the bytes the document itself had: a kill before the
@@ -1938,18 +2017,31 @@ impl DocumentActor {
         // the next write of a recreated file reads the missing file as a local deletion.
         let last_seen = self.disk_content.remove(file_path);
         let absolute = self.absolute_path_for_file_path(file_path);
-        match sandbox::remove_file_returning(&self.app_config.base_dir, &absolute) {
-            Ok(removed)
+        let prefix = self.persist.then(|| kept_prefix("removed", file_path));
+        match sandbox::remove_file_returning(
+            &self.app_config.base_dir,
+            &absolute,
+            prefix.as_deref(),
+        ) {
+            Ok((removed, taken))
                 if removed_action(last_seen.is_some(), last_seen.as_ref() == Some(&removed))
                     == RemovedAction::MergeBack =>
             {
                 // An outside write landed between the daemon's last look and the removal: the
-                // edit wins, is shared again and the file is written back.
+                // edit wins, is shared again and the file is written back. The removal is undone
+                // first: until the document is saved with the edit, the file is its only copy.
+                if let Some(taken) = taken {
+                    let _ = sandbox::restore_taken(&self.app_config.base_dir, &taken, &absolute);
+                }
                 self.merge_disk_content(file_path, removed);
                 self.write_file(file_path);
                 return;
             }
-            Ok(_) => {}
+            Ok((_, taken)) => {
+                if let Some(taken) = taken {
+                    sandbox::remove_displaced(&self.app_config.base_dir, &taken);
+                }
+            }
             Err(error) => warn!("Failed to remove file {file_path}: {error}"),
         }
         if matches!(
@@ -2700,6 +2792,12 @@ fn removed_action(has_record: bool, record_equals_removed: bool) -> RemovedActio
 
 /// File name prefix of a displaced file kept while `path` is replaced.
 fn displaced_prefix(path: &RelativePath) -> String {
+    kept_prefix("displaced", path)
+}
+
+/// File name prefix in `.teamtypev` of bytes taken out of the place of `path`, for the reason
+/// `kind`.
+fn kept_prefix(kind: &str, path: &RelativePath) -> String {
     use std::fmt::Write;
     let hex = path
         .display()
@@ -2709,7 +2807,7 @@ fn displaced_prefix(path: &RelativePath) -> String {
             let _ = write!(hex, "{byte:02x}");
             hex
         });
-    format!("displaced-{hex}-")
+    format!("{kind}-{hex}-")
 }
 
 fn unhex(hex: &str) -> Option<String> {
@@ -2977,12 +3075,73 @@ mod tests {
             let leftovers: Vec<_> = std::fs::read_dir(dir.path().join(".teamtypev"))
                 .map(|d| {
                     d.flatten()
-                        .filter(|e| e.file_name().to_string_lossy().starts_with(".removed"))
+                        .filter(|e| e.file_name().to_string_lossy().contains("removed"))
                         .count()
                 })
                 .into_iter()
                 .collect();
             assert_eq!(leftovers, vec![0]);
+        }
+
+        /// The daemon dies at any point of removing a file that a peer deleted, after another
+        /// program wrote to the file and before the daemon saw that. After the restart that
+        /// program's text is in the file and shared: it is not left in a temporary file.
+        #[test]
+        fn a_crash_while_removing_a_file_keeps_a_write_the_daemon_had_not_seen() {
+            for after in 0..60 {
+                let dir = setup_filesystem_for_testing();
+                let mut actor = restart(&dir);
+                let path = RelativePath::new("file1");
+                actor.persist().expect("saved");
+                // A peer's deletion arrives and is saved.
+                actor.mark_pending([path.clone()]);
+                actor.crdt_doc.remove_file(&path);
+                actor.persist().expect("saved");
+                std::fs::write(dir.path().join("file1"), "content1\nlate").expect("written");
+                sandbox::fault::arm_at_any_point(dir.path(), after, sandbox::fault::Action::Crash);
+                actor.remove_disk_file(&path);
+                let crashed = sandbox::fault::disarm();
+                drop(actor);
+                let restarted = restart(&dir);
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join("file1"))
+                        .ok()
+                        .as_deref(),
+                    Some("content1\nlate"),
+                    "died at point {after}"
+                );
+                restarted.assert_file_content(&path, "content1\nlate");
+                if !crashed {
+                    return;
+                }
+            }
+            panic!("the removal never finished");
+        }
+
+        /// A restart merges what another program wrote to a file while the daemon was down. If
+        /// the daemon dies again right after recording a peer's change to that file, before its
+        /// next save, the record's base is the file with that text: the saved document must hold
+        /// it too, or the next restart writes the older saved text over the file.
+        #[test]
+        fn a_second_crash_right_after_a_restart_keeps_what_the_restart_merged() {
+            let dir = setup_filesystem_for_testing();
+            let path = RelativePath::new("file1");
+            let mut actor = restart(&dir);
+            actor.persist().expect("saved");
+            drop(actor);
+            std::fs::write(dir.path().join("file1"), "content1\noffline").expect("written");
+            let mut actor = restart(&dir);
+            actor.assert_file_content(&path, "content1\noffline");
+            // A peer's change arrives and is recorded; the daemon dies before saving.
+            actor.mark_pending([path.clone()]);
+            actor.crdt_doc.update_text("peer\ncontent1\noffline", &path);
+            drop(actor);
+            let restarted = restart(&dir);
+            restarted.assert_file_content(&path, "content1\noffline");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("file1")).expect("file"),
+                "content1\noffline"
+            );
         }
 
         /// A peer may set the history id to empty bytes; reading it must not panic.

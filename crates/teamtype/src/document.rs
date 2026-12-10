@@ -139,7 +139,9 @@ impl Document {
                 bytes,
                 automerge::LoadOptions::new().on_partial_load(automerge::OnPartialLoad::Ignore),
             )?;
-            doc.load_incremental(bytes)?;
+            if let Err(error) = doc.load_incremental(bytes) {
+                tracing::warn!("Only the last full save could be loaded: {error:#}");
+            }
             doc
         };
         let mut result = Self {
