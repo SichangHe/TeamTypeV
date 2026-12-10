@@ -2429,10 +2429,11 @@ impl DocumentActorHandle {
 
     /// The TCP and socket connections will send messages through this when they receive something.
     pub async fn send_message(&self, message: DocMessage) {
-        self.doc_message_tx
-            .send(message)
-            .await
-            .expect("DocumentActor task has been killed");
+        // The document's task is gone only while the daemon stops (its panic would have ended
+        // the process): tasks that still run then have nobody left to tell, and must not panic.
+        if self.doc_message_tx.send(message).await.is_err() {
+            debug!("The document's task has stopped; dropping a message for it.");
+        }
     }
 
     #[must_use]
@@ -3088,6 +3089,28 @@ mod tests {
             actor.file_created_or_changed(&path);
             assert!(actor.current_file_content(&path).is_none());
             assert!(!actor.disk_content.contains_key(&path));
+        }
+
+        /// The daemon stops: the document's task is dropped while other tasks still run. A
+        /// message one of them sends then is dropped, where it used to panic.
+        #[test]
+        fn a_message_for_a_stopped_document_task_is_dropped() {
+            let dir = setup_filesystem_for_testing();
+            let runtime = || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime")
+            };
+            let app_config = AppConfig {
+                base_dir: dir.path().to_path_buf(),
+                ..Default::default()
+            };
+            let stopping = runtime();
+            let handle = stopping
+                .block_on(async { DocumentActorHandle::new(&app_config, true, true, false) });
+            drop(stopping);
+            runtime().block_on(handle.send_message(DocMessage::RandomEdit));
         }
 
         /// A daemon that stopped with no file open in an editor left no list of open files. The

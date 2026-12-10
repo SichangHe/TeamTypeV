@@ -18,6 +18,7 @@ use notify::{
 };
 use tokio::{
     sync::mpsc::{self, Receiver, Sender},
+    task::JoinHandle,
     time::sleep,
 };
 use tracing::debug;
@@ -52,19 +53,26 @@ pub struct Watcher {
     pending_events: HashMap<PathBuf, PendingEvent>,
 }
 
+/// Hands an event from the watcher's own thread to the task that sorts events.
+fn forward(tx: &Sender<NotifyResult<Event>>, event: NotifyResult<Event>) {
+    // A failure means the task is gone, as it is while the daemon stops: files may still change
+    // then, and there is nobody left to tell.
+    let _ = executor::block_on(tx.send(event));
+}
+
 impl Watcher {
     pub fn spawn(app_config: AppConfig) -> Receiver<WatcherEvent> {
+        Self::start(app_config).0
+    }
+
+    /// Also returns the task that runs the watcher, which ends when nobody listens any more.
+    fn start(app_config: AppConfig) -> (Receiver<WatcherEvent>, JoinHandle<()>) {
         let (event_tx, event_rx) = mpsc::channel(1);
 
         let (tx, rx) = mpsc::channel(1);
-        let mut watcher = notify::recommended_watcher(move |res: NotifyResult<Event>| {
-            executor::block_on(async {
-                tx.send(res)
-                    .await
-                    .expect("Unable to send over mpsc channel from file watcher");
-            });
-        })
-        .expect("Could not construct watcher");
+        let mut watcher =
+            notify::recommended_watcher(move |res: NotifyResult<Event>| forward(&tx, res))
+                .expect("Could not construct watcher");
 
         watcher
             .watch(&app_config.base_dir, RecursiveMode::Recursive)
@@ -79,11 +87,11 @@ impl Watcher {
             pending_events: HashMap::default(),
         };
 
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             watcher.run().await;
         });
 
-        event_rx
+        (event_rx, task)
     }
 
     async fn run(&mut self) {
@@ -94,10 +102,11 @@ impl Watcher {
                     // Remove triggered pending event.
                     self.pending_events.remove(&file_path);
 
-                    self.event_tx.send(WatcherEvent{
-                        file_path,
-                        event_type,
-                    }).await.expect("Channel closed");
+                    let event = WatcherEvent { file_path, event_type };
+                    if self.event_tx.send(event).await.is_err() {
+                        // Nobody listens any more: the daemon is stopping.
+                        return;
+                    }
                 }
                 event = self.notify_receiver.recv() => {
                     // The watcher can report errors (for example a full inotify queue). Losing
@@ -106,61 +115,71 @@ impl Watcher {
                         if event.is_none() { return; }
                         continue;
                     };
-                    match event.kind {
-                        EventKind::Create(CreateKind::File) => {
-                            assert_eq!(event.paths.len(), 1);
-                            self.maybe_created(&event.paths[0]);
-                        }
-                        EventKind::Remove(RemoveKind::File) => {
-                            assert_eq!(event.paths.len(), 1);
-                            self.maybe_removed(&event.paths[0]);
-                        }
-                        EventKind::Modify(ModifyKind::Data(_)) => {
-                            assert_eq!(event.paths.len(), 1);
-                            self.maybe_modified(&event.paths[0]);
-                        }
-                        EventKind::Modify(ModifyKind::Name(
-                            RenameMode::Both,
-                        )) => {
-                            assert_eq!(event.paths.len(), 2);
-                            self.maybe_removed(&event.paths[0]);
-                            self.maybe_created(&event.paths[1]);
-                        }
-                        // MacOS doesn't give us details on moving a file, so we need to infer what
-                        // happened.
-                        EventKind::Modify(ModifyKind::Name(
-                            RenameMode::Any,
-                        )) => {
-                            assert_eq!(event.paths.len(), 1);
-                            let file_path = event.paths[0].clone();
-                            match sandbox::exists(&self.app_config.base_dir, &file_path) {
-                                Ok(path_exists) => {
-                                    if path_exists {
-                                        self.maybe_created(&file_path);
-                                    } else {
-                                        self.maybe_removed(&file_path);
-                                    }
-                                }
-                                Err(error) => {
-                                    debug!(
-                                        "Ignoring creation/removal of '{}' because of an error: {}",
-                                        &file_path.display(),
-                                        error
-                                    );
-                                }
-                            }
-                        }
-                        EventKind::Access(_) => {
-                            // We're not interested in these, ignore them.
-                        }
-                        e => {
-                            // Don't handle other events.
-                            // But log them! I'm curious what they are!
-                            debug!("Unhandled event in {:?}: {e:?}", event.paths);
-                        }
-                    }
+                    self.handle(&event);
                 }
             };
+        }
+    }
+
+    /// Notes what an event of the operating system says about its files. An event with a number
+    /// of paths other than the usual one is taken path by path: it must not stop the watching.
+    fn handle(&mut self, event: &Event) {
+        match event.kind {
+            EventKind::Create(CreateKind::File) => {
+                for path in &event.paths {
+                    self.maybe_created(path);
+                }
+            }
+            EventKind::Remove(RemoveKind::File) => {
+                for path in &event.paths {
+                    self.maybe_removed(path);
+                }
+            }
+            EventKind::Modify(ModifyKind::Data(_)) => {
+                for path in &event.paths {
+                    self.maybe_modified(path);
+                }
+            }
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
+                if let [from, to] = &event.paths[..] {
+                    self.maybe_removed(from);
+                    self.maybe_created(to);
+                } else {
+                    for path in &event.paths {
+                        self.created_or_removed(path);
+                    }
+                }
+            }
+            // MacOS doesn't give us details on moving a file, so we need to infer what
+            // happened.
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)) => {
+                for path in &event.paths {
+                    self.created_or_removed(path);
+                }
+            }
+            EventKind::Access(_) => {
+                // We're not interested in these, ignore them.
+            }
+            e => {
+                // Don't handle other events.
+                // But log them! I'm curious what they are!
+                debug!("Unhandled event in {:?}: {e:?}", event.paths);
+            }
+        }
+    }
+
+    /// A file was moved to this path or away from it: which of the two, the disk tells.
+    fn created_or_removed(&mut self, file_path: &Path) {
+        match sandbox::exists(&self.app_config.base_dir, file_path) {
+            Ok(true) => self.maybe_created(file_path),
+            Ok(false) => self.maybe_removed(file_path),
+            Err(error) => {
+                debug!(
+                    "Ignoring creation/removal of '{}' because of an error: {}",
+                    file_path.display(),
+                    error
+                );
+            }
         }
     }
 
@@ -298,6 +317,61 @@ mod tests {
         };
 
         (dir, dir_path, app_config)
+    }
+
+    /// A file changes while the daemon stops: the task that sorts events is gone. The watcher's
+    /// thread drops the event; it used to panic with "Unable to send over mpsc channel".
+    #[test]
+    fn an_event_after_the_daemon_stopped_listening_is_dropped() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        forward(&tx, Ok(Event::new(EventKind::Any)));
+    }
+
+    /// The watcher's task ends, and not by a panic, once nobody takes its events.
+    #[tokio::test]
+    async fn the_watcher_ends_when_nobody_listens() {
+        let (_dir, dir_path, app_config) = create_temp_dir_and_app_config();
+        let (events, task) = Watcher::start(app_config);
+        drop(events);
+        sandbox::write_file(&dir_path, &dir_path.join("file"), b"hi").expect("written");
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the watcher ends")
+            .expect("without a panic");
+    }
+
+    /// An event without a path, or with more paths than usual, does not stop the watching.
+    #[test]
+    fn an_event_with_an_unusual_number_of_paths_is_taken_path_by_path() {
+        let (_dir, dir_path, app_config) = create_temp_dir_and_app_config();
+        let (event_tx, _event_rx) = mpsc::channel(1);
+        let (_tx, rx) = mpsc::channel(1);
+        let mut watcher = Watcher {
+            _inner: notify::recommended_watcher(|_: NotifyResult<Event>| {}).expect("a watcher"),
+            app_config,
+            notify_receiver: rx,
+            event_tx,
+            pending_events: HashMap::default(),
+        };
+        let kinds = [
+            EventKind::Create(CreateKind::File),
+            EventKind::Remove(RemoveKind::File),
+            EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+        ];
+        for (number, kind) in kinds.into_iter().enumerate() {
+            watcher.handle(&Event::new(kind));
+            let mut event = Event::new(kind);
+            for name in ["a", "b", "c"] {
+                let path = dir_path.join(format!("{name}{number}"));
+                sandbox::write_file(&dir_path, &path, b"hi").expect("written");
+                event = event.add_path(path);
+            }
+            watcher.handle(&event);
+        }
+        assert_eq!(watcher.pending_events.len(), 15);
     }
 
     #[tokio::test]
