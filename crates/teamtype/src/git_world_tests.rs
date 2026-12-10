@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Sichang He
-//
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // Forwarded Git commands, as the sharer's worker drives its document actor, in the random world

@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Sichang He
-//
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // Random forwarded Git jobs through the real worker, queue and document actor: jobs that wait for
