@@ -124,10 +124,12 @@ pub mod fault {
                 let trace = std::backtrace::Backtrace::force_capture().to_string();
                 let frames: Vec<&str> = trace
                     .lines()
-                    .filter(|line| line.contains("teamtypev::") && !line.contains("fault"))
-                    .take(8)
+                    .map(str::trim)
+                    .filter(|line| line.starts_with("at ./src/"))
+                    .skip(4)
+                    .take(6)
                     .collect();
-                eprintln!("FAULT at a {point:?} point:\n{}", frames.join("\n"));
+                eprintln!("FAULT at a {point:?} point: {}", frames.join(" < "));
             }
             match armed.action.take() {
                 Some(Action::Outside(outside)) => Ok(Some(outside)),

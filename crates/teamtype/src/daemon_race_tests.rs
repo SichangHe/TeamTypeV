@@ -415,6 +415,13 @@ impl World {
                 },
             ))
             .await;
+        if !self.peers[p].actor.editor_connections[&(e + 1)].0.owns(&self.path) {
+            // The daemon refused (it could not look at the file): the plugin does not share the
+            // buffer.
+            self.trace.push("the open failed".to_owned());
+            self.peers[p].actor.editor_connections.remove(&(e + 1));
+            return;
+        }
         self.peers[p].editors[e] = Some(EditorClient {
             uri,
             reader,
@@ -1778,9 +1785,12 @@ async fn no_edit_is_lost_at_any_point_of_disk_access() {
 /// Seed 28365: clearing the pending record of a finished write failed, and the record stayed on
 /// disk. A later change of the file and a kill before its write made the restart merge the file
 /// from that record's base, older than what the document had merged: a character twice.
+/// Seed 28892: the daemon died while appending a change to its saved document, and the restart
+/// loaded only the last full save: the changes appended before the torn one were gone, and the
+/// restart wrote the old text over what a user had saved to the file.
 #[tokio::test]
 async fn any_point_regression_seeds() {
-    for seed in [28_365] {
+    for seed in [28_365, 28_892] {
         if let Err(e) = run_any_point_seed(seed).await {
             panic!("{e}");
         }

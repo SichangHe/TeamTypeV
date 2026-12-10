@@ -129,10 +129,20 @@ impl Document {
     // TODO: use sth like try_load + Result to bubble up potential errors.
     /// Loads every intact change; a torn tail (a crash while appending) is dropped.
     pub fn try_load(bytes: &[u8]) -> Result<Self> {
-        let doc = AutoCommit::load_with_options(
-            bytes,
-            automerge::LoadOptions::new().on_partial_load(automerge::OnPartialLoad::Ignore),
-        )?;
+        let doc = match AutoCommit::load(bytes) {
+            Ok(doc) => doc,
+            Err(_) => {
+                // Automerge's lenient load keeps the first chunk (the last full save) and drops
+                // every change appended after it, not only the damaged one. Reading the bytes
+                // again into that document adds the changes up to the damaged one.
+                let mut doc = AutoCommit::load_with_options(
+                    bytes,
+                    automerge::LoadOptions::new().on_partial_load(automerge::OnPartialLoad::Ignore),
+                )?;
+                doc.load_incremental(bytes)?;
+                doc
+            }
+        };
         let mut result = Self {
             files: HashMap::default(),
             doc,
@@ -1818,5 +1828,29 @@ mod tests {
             Some(&Content::String("hello".into()))
         );
         assert!(Document::try_load(b"garbage").is_err());
+    }
+
+    /// The daemon appends every change to its saved document. A crash while appending must cost
+    /// the change being appended, not the ones appended before it.
+    #[test]
+    fn torn_persisted_document_keeps_the_changes_appended_before_the_torn_one() {
+        let mut d = Document::default();
+        d.set_file(Content::String("hello".into()), &RelativePath::new("a"));
+        let mut bytes = d.save();
+        d.set_file(Content::String("world".into()), &RelativePath::new("b"));
+        bytes.extend(d.save_incremental());
+        let intact = bytes.len();
+        d.set_file(Content::String("lost".into()), &RelativePath::new("c"));
+        bytes.extend(d.save_incremental());
+        for cut in intact..bytes.len() {
+            let torn = Document::try_load(&bytes[..cut]).expect("prefix loads");
+            assert_eq!(
+                torn.current_file_content(&RelativePath::new("b")),
+                Some(&Content::String("world".into())),
+                "cut at {cut} of {}",
+                bytes.len()
+            );
+            assert_eq!(torn.current_file_content(&RelativePath::new("c")), None);
+        }
     }
 }
