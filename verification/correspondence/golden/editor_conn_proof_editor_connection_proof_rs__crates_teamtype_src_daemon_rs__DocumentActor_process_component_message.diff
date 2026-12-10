@@ -51,6 +51,7 @@
 +                    &&& ap(content@, delta_op(to_editor@[0]->Edit_delta)) == t
                  }
              } else {
+-                self.record_common_base(file_path, content);
 -                self.crdt_doc
 -                    .set_file(document::Content::String(content.clone()), file_path);
 -                let _ = self.doc_changed_ping_tx.send(());

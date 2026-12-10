@@ -26,3 +26,4 @@
 ../automerge_proof/crdt_batch_full.rs
 ../automerge_proof/patch_fidelity.rs
 ../daemon_proof/persist_order.rs
+../daemon_proof/pending_copy.rs

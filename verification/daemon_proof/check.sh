@@ -15,3 +15,5 @@ echo "== panic_wired.rs (expect: 76 verified, 0 errors; negative/wired_editor_ed
 timeout 900 $V panic_wired.rs 2>&1 | grep "verification results"
 echo "== persist_order.rs (expect: 5 verified, 0 errors; its negative must error)"
 timeout 300 $V persist_order.rs 2>&1 | grep "verification results"
+echo "== pending_copy.rs (expect: 4 verified, 0 errors; its two negatives must error, each with a verified counterexample)"
+timeout 300 $V pending_copy.rs 2>&1 | grep "verification results"

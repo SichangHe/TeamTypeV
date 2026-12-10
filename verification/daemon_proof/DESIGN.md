@@ -8,6 +8,7 @@ Goal: the daemon event loop (`daemon.rs`) stays coherent with several editors an
 - `disk_proof.rs` (one existing file). The write routine as steps W0 (read+merge) .. W4 (loop check), outside writes and watcher events interleaved anywhere. Invariant: no queued event => `disk_content` == disk; idle => `disk_content` == CRDT text.
 - `disk_full.rs` (one file, full lifecycle). Adds creation/removal (`Option`s), editor ownership, failed writes, Git deferral, and ghost `lost` (an outside write displaced at W3 without being merged). Texts are opaque ints; merging is uninterpreted except `axiom_merge_clean`.
 - `tp1_id.rs`: operational-transform 0.6.1 copy; proves `axiom_merge_clean` from the crate code.
+- `pending_copy.rs` (the pending-write record of one file and its copy on disk, whose writes can fail). Theorem: whenever the daemon dies, a restart merges the file from exactly the base the saved document has merged up to, or, without a copy, the saved document has nothing the file lacks. Negatives: saving while the copy is unwritten; forgetting a failed clearing of the record (the fault that seed 28365 of the any-point world found). Each negative also verifies a reachable state that breaks the theorem.
 - `negative/`: each file is a model with one fault; each must fail.
 
 ## Which model step is tied to which real code (checked by `correspondence/corr.py`)
