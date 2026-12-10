@@ -197,14 +197,16 @@ local function find_or_create_client(config_name, root_dir)
             if code == 0 then
                 vim.schedule(function()
                     vim.api.nvim_err_writeln(
-                        "Connection to TeamTypeV daemon lost. Probably it crashed or was stopped. Please restart the daemon, then Neovim."
+                        "Connection to TeamTypeV daemon lost: `teamtypev share` or `teamtypev join` stopped. "
+                            .. "Its buffers are read-only now. Start it again, then restart Neovim."
                     )
                 end)
             else
                 print(
-                    "Could not connect to TeamTypeV daemon. Did you start it (in "
+                    "TeamTypeV is not running in "
                         .. root_dir
-                        .. ")? To stop trying, remove the .teamtypev/ directory."
+                        .. ", so this file is not shared. Run `teamtypev share` or `teamtypev join` there, "
+                        .. "then reopen the file with :e. To stop trying, remove the .teamtypev/ directory."
                 )
             end
 

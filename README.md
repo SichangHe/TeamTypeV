@@ -9,7 +9,14 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 # TeamTypeV
 (authored by agents unless marked 🧑)
 
-TeamTypeV provides collaborative editing of local files, editor integration, and Git commands forwarded to the person sharing the directory.
+TeamTypeV lets several people edit the files of one directory at the same time, each on their own computer and in their own editor: VS Code, Neovim, or Emacs. What one person types shows up for the others as they type. The files stay ordinary local files, the computers connect peer to peer, and Git commands are forwarded to the person sharing the directory.
+
+```bash
+teamtypev share                      # in the directory to share; prints a join code
+teamtypev join 5-paragraph-bedlamp   # the other person, in an empty directory
+```
+
+Then both open files from their directory in their editor. After [installing](#installation), `teamtypev guide start` walks through a first session, and `teamtypev --help` lists everything else.
 
 TeamTypeV is independently maintained and derived from [Teamtype](https://github.com/teamtype/teamtype), previously called Ethersync. The original authors built the peer-to-peer collaboration engine, editor protocol, and plugins on which this project depends. Please report TeamTypeV problems [here](https://github.com/SichangHe/TeamTypeV/issues), rather than to the upstream maintainers.
 
@@ -31,13 +38,13 @@ Add `--dir DIR` to install elsewhere, or `--release TAG` for another release, af
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Add that line to your shell's startup configuration to keep it for future terminals. Restart your editor; launch VS Code with `code .` from a terminal with this PATH.
+Add that line to your shell's startup configuration to keep it for future terminals. Restart your editor. The VS Code extension also finds the executable in `~/.local/bin` by itself; for another location, launch VS Code with `code .` from a terminal with this PATH.
 
 To build from source, clone this repository, check out `live-multi-editor`, and run `cargo build --locked --release`. The executable is `target/release/teamtypev`.
 
 ## Share or join
 
-For a first session, follow the [getting-started guide](book/src/getting-started.md), including editor setup.
+For a first session, follow the [getting-started guide](crates/teamtype/src/guide/start.md), which `teamtypev guide start` also prints.
 
 In the directory to share:
 
@@ -45,15 +52,15 @@ In the directory to share:
 teamtypev share
 ```
 
-In a separate directory, join using the code printed by the sharer:
+It prints a join code. Each code works for one person, once; a new one appears after each join. In an empty directory, the other person joins with the code:
 
 ```bash
 teamtypev join CODE
 ```
 
-Joining replaces local directory contents with the sharer's contents; use an empty directory. Keep backups of important work.
+Join from an empty directory: joining can overwrite files that are already there, and can send their text to everyone. TeamTypeV asks before joining from a directory that has files. Keep backups of important work.
 
-Leave both commands running while editing; they run the collaboration daemons used by the editor plugins.
+Leave both commands running while editing; they run the collaboration daemons used by the editor plugins. Stop them with Ctrl+C. To continue later, run `teamtypev share` again, and `teamtypev join` without a code. In VS Code, the commands **TeamTypeV: Share This Folder** and **TeamTypeV: Join a Shared Folder…** run them for you.
 
 Use the plugins shipped in this repository: [Neovim](nvim-plugin/README.md), [VS Code/Codium](vscode-plugin/README.md), and [Emacs](emacs-plugin/README.md). Upstream marketplace plugins may lack TeamTypeV's editor changes.
 
@@ -64,6 +71,14 @@ The sharer keeps the Git repository. Joiners run `teamtypev git status`, `teamty
 For ordinary `git`, run `source .teamtypev/activate` in bash or zsh, or `source .teamtypev/activate.fish` in fish, before starting your editor. Run `deactivate` to restore your PATH. Terminal commands support interactive editors, `add -p`, pagers, and colors using the sharer's programs and configuration. Tools that read `.git` directly still need a local repository. Both VCS synchronization flags are deprecated no-ops. See [Git setup and limits](book/src/git-integration-synchronized.md), including automatic activation with direnv.
 
 ## Documentation and checks
+
+`teamtypev --help` groups the commands, and `teamtypev guide` lists help pages that the program carries with it:
+
+- [start](crates/teamtype/src/guide/start.md): a first session
+- [files](crates/teamtype/src/guide/files.md): a file or image does not show up for the other person
+- [slow](crates/teamtype/src/guide/slow.md): joining or syncing feels slow
+- [history](crates/teamtype/src/guide/history.md): get an earlier version of a file back; commit under your own name
+- [git](crates/teamtype/src/guide/git.md): use Git from a joined directory
 
 Read the [user documentation](book/src/introduction.md), [editor protocol](book/src/editor-plugin-dev-guide.md), and [contributing guide](CONTRIBUTING.md).
 

@@ -8,6 +8,10 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 # Introduction
 (authored by agents unless marked 🧑)
 
+TeamTypeV lets several people edit the files of one directory at the same time, each on their own computer and in their own editor.
+
+Five chapters are the help pages that `teamtypev guide` prints. Their text is kept with the program, so when you read these files on GitHub instead of in the built book, open them there: [start](../../crates/teamtype/src/guide/start.md) (Getting started), [files](../../crates/teamtype/src/guide/files.md) (Ignored files and images), [slow](../../crates/teamtype/src/guide/slow.md) (When something feels slow), [history](../../crates/teamtype/src/guide/history.md) (Earlier versions and Git users), and [git](../../crates/teamtype/src/guide/git.md) (Working with Git).
+
 The main part of this documentation is aimed at users:
 
 - [Getting started](getting-started.md) shows you how to install TeamTypeV, and how to make your first steps in it.
