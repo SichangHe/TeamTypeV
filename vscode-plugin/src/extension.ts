@@ -142,6 +142,8 @@ class Client {
     private signalLost!: () => void
     /** A client that only finds out whether a daemon runs: its failure is neither reported nor retried. */
     probing: boolean
+    /** The probe of an attempt to reconnect that is running. */
+    probe: Client | undefined
     /** While lost with open files: the pending attempt to reconnect them, and the wait before the next one. */
     retryTimer: ReturnType<typeof setTimeout> | undefined
     retryDelayMs: number | undefined
@@ -605,6 +607,7 @@ function dropClient(client: Client) {
 
 const RETRY_FIRST_MS = 1000
 const RETRY_LAST_MS = 30000
+const PROBE_TIMEOUT_MS = 10000
 
 /** The wait before the next attempt to reconnect: short at first, doubling after each failure up to a limit. */
 function nextRetryDelayMs(previousMs: number | undefined): number {
@@ -649,8 +652,14 @@ function reconnect(lost: Client): Promise<boolean> {
  */
 async function reconnectTabs(lost: Client): Promise<boolean> {
     const fresh = new Client(lost.name, lost.cmd, lost.directory, true)
+    lost.probe = fresh
     const request = Promise.resolve().then(() => fresh.connection.sendRequest("daemonWriter", {}))
-    const up = await unlessLost(fresh, request).catch(() => false)
+    // A daemon that accepts the connection and never answers is as good as none.
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), PROBE_TIMEOUT_MS)))
+    const up = await Promise.race([unlessLost(fresh, request), timeout]).catch(() => false)
+    clearTimeout(timer)
+    lost.probe = undefined
     if (!up || deactivating || fresh.lost) {
         fresh.discard()
         return false
@@ -1147,6 +1156,7 @@ export function deactivate() {
     disposeStatus()
     clients.forEach((client) => {
         clearTimeout(client.retryTimer)
+        client.probe?.discard()
         client.connection.dispose()
         client.process.kill()
     })

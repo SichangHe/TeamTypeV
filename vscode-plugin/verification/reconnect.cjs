@@ -387,6 +387,7 @@ function makeWorld(seed, {interleave = true} = {}) {
         nOffers: 0, // times the person was told that TeamTypeV does not run
         nNotRunning: 0, // times the status bar said so
         restartChosen: false,
+        hang: false, // the daemon accepts connections and never answers
     }
     const document = {
         uri: {scheme: "teamtypev"},
@@ -489,7 +490,7 @@ function makeWorld(seed, {interleave = true} = {}) {
         },
     }
     const names = [
-        "Client", "Revision", "hasTabs", "dropClient", "RETRY_FIRST_MS", "RETRY_LAST_MS", "nextRetryDelayMs",
+        "Client", "Revision", "hasTabs", "dropClient", "RETRY_FIRST_MS", "RETRY_LAST_MS", "PROBE_TIMEOUT_MS", "nextRetryDelayMs",
         "scheduleRetry", "retry", "retryNow", "reconnect", "reconnectTabs", "attachSession", "editsBetween",
         "MAX_DIFF_CELLS", "MAX_EDITS", "handoffDelta", "unlessLost", "sendEdit", "syncStart", "syncLocalEdit",
         "syncAnswered", "syncDaemonEdit", "startSharedSession", "waitForClosedSession", "closingKey",
@@ -588,7 +589,7 @@ function makeWorld(seed, {interleave = true} = {}) {
     /** An attempt to reconnect waits for the daemon's answers, which the scenario delivers meanwhile. */
     world.run = (promise) => {
         world.inflight++
-        promise.then(
+        Promise.resolve(promise).then(
             () => world.inflight--,
             (error) => (world.inflight--, world.violations.push(`attempt threw: ${error}`)),
         )
@@ -648,7 +649,9 @@ function daemonHandle(world, connection, request) {
     const notify = (messages) => messages.forEach((m) => connection.toEditor.push({notification: true, params: {uri, ...m}}))
     const {method, params} = request
     try {
-        if (method === "daemonWriter") respond()
+        if (method === "daemonWriter") {
+            if (!world.hang) respond()
+        }
         else if (method === "open") {
             const ot = new OT(params.content)
             connection.ot.set(params.uri, ot)
@@ -710,7 +713,7 @@ function check(world, ctx) {
     assert.equal(holders[0].lost, false, ctx + " the client is connected")
     assert.equal(world.context.clients.length, 1, ctx + " no other client is kept")
     assert.equal(world.timers.size, 0, ctx + " no retry timer is left")
-    for (const ms of world.delays) assert.ok([1000, 2000, 4000, 8000, 16000, 30000].includes(ms), ctx + " delay " + ms)
+    for (const ms of world.delays) assert.ok([1000, 2000, 4000, 8000, 16000, 30000, 10000].includes(ms), ctx + " delay " + ms)
 }
 
 /** The daemon runs again; timers fire and messages flow until the tab is connected and quiet. */
@@ -811,7 +814,7 @@ async function cases() {
             assert.equal(w.timers.size, 1, "a failed attempt schedules the next one")
         }
         assert.deepEqual(w.errors, [])
-        assert.deepEqual(w.delays, [1000, 2000, 4000, 8000, 16000, 30000])
+        assert.deepEqual(w.delays.filter((ms) => ms !== 10000), [1000, 2000, 4000, 8000, 16000, 30000])
         assert.equal(w.context.clients.length, 1, "failed probes are not kept")
         w.fns.processUserClose(w.document)
         assert.equal(w.timers.size, 0, "closing the last tab stops the retries")
@@ -873,6 +876,47 @@ async function cases() {
         await w.retryNow()
         await w.deliverAll()
         check(w, "retry now")
+    }
+    // A daemon that accepts the connection and never answers: the attempt fails by itself, the
+    // process is killed, nobody is told, and the next attempt is scheduled.
+    {
+        const w = makeWorld(14)
+        const client = await openTab(w)
+        w.die()
+        w.start()
+        w.hang = true
+        await w.fireTimer() // the retry: a probe is started
+        const probe = client.probe
+        assert.ok(probe && !probe.process.dead, "a probe waits for the daemon")
+        const [[id, timeout]] = [...w.timers].filter(([, t]) => t.ms === 10000)
+        w.timers.delete(id)
+        w.run(timeout.fn())
+        await flush()
+        assert.ok(probe.process.dead, "the probe is killed")
+        assert.equal(client.probe, undefined)
+        assert.deepEqual(w.errors, [])
+        assert.equal(w.timers.size, 1, "the next attempt is scheduled")
+        assert.ok(client.lost && w.context.clients.length === 1)
+        w.hang = false
+        await settle(w, "hung probe")
+        check(w, "hung probe")
+    }
+    // Deactivating kills a probe that waits for an answer.
+    {
+        const w = makeWorld(15)
+        const client = await openTab(w)
+        w.die()
+        w.start()
+        w.hang = true
+        await w.fireTimer()
+        const probe = client.probe
+        assert.ok(probe && !probe.process.dead)
+        w.fns.deactivate()
+        assert.ok(probe.process.dead, "the probe is killed on deactivate")
+        await flush()
+        assert.equal(w.timers.size, 0, "its timeout is cleared")
+        assert.deepEqual(w.errors, [])
+        assert.equal(w.inflight, 0)
     }
 }
 
