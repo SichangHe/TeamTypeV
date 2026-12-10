@@ -9,6 +9,8 @@
 // Each seed repeats exactly: the peers' actor ids come from the seed and the time of every change
 // is fixed, because both go into the change hashes that the protocol's filters are built from.
 // With random ones the test failed about once in a hundred runs, each time on another seed.
+// Each seed runs twice: with every generated message sent, and with a message equal to the last
+// one sent on its connection left out, as `SyncActor::generate_sync_message` leaves it out.
 
 use std::collections::VecDeque;
 
@@ -23,6 +25,8 @@ struct Edge {
     to: usize,
     state: SyncState,
     queue: VecDeque<Vec<u8>>,
+    /// The last message sent on this connection, as `SyncActor` keeps it.
+    last: Option<Vec<u8>>,
 }
 
 struct Net {
@@ -30,10 +34,13 @@ struct Net {
     /// Edges come in pairs (2k, 2k + 1) = one connection.
     edges: Vec<Edge>,
     sent: usize,
+    /// Whether a message equal to the last one sent on its connection is left out, as
+    /// `SyncActor::generate_sync_message` does.
+    skips_repeats: bool,
 }
 
 impl Net {
-    fn new(seed: u64, peers: usize, links: &[(usize, usize)]) -> Self {
+    fn new(seed: u64, peers: usize, links: &[(usize, usize)], skips_repeats: bool) -> Self {
         let mut edges = vec![];
         for &(a, b) in links {
             for (from, to) in [(a, b), (b, a)] {
@@ -42,6 +49,7 @@ impl Net {
                     to,
                     state: SyncState::new(),
                     queue: VecDeque::new(),
+                    last: None,
                 });
             }
         }
@@ -60,6 +68,7 @@ impl Net {
             docs,
             edges,
             sent: 0,
+            skips_repeats,
         };
         net.generate_all();
         net
@@ -72,7 +81,11 @@ impl Net {
         let message = self.docs[from].generate_sync_message(&mut state);
         self.edges[e].state = state;
         if let Some(message) = message {
-            self.edges[e].queue.push_back(message.encode());
+            let encoded = message.encode();
+            if self.skips_repeats && crate::peer::sync::repeats(&mut self.edges[e].last, &encoded) {
+                return;
+            }
+            self.edges[e].queue.push_back(encoded);
             self.sent += 1;
         }
     }
@@ -111,6 +124,7 @@ impl Net {
     fn reconnect(&mut self, pair: usize) {
         for e in [2 * pair, 2 * pair + 1] {
             self.edges[e].queue.clear();
+            self.edges[e].last = None;
             if std::env::var("RECONNECT_KEEPS_STATE").is_err() {
                 self.edges[e].state = SyncState::new();
             }
@@ -153,7 +167,7 @@ impl Net {
     }
 }
 
-fn run(seed: u64) -> usize {
+fn run(seed: u64, skips_repeats: bool) -> usize {
     let mut rng = StdRng::seed_from_u64(seed);
     let peers = rng.random_range(2..=4usize);
     // a random tree (connected), plus sometimes an extra link
@@ -162,7 +176,7 @@ fn run(seed: u64) -> usize {
         links.push((0, peers - 1));
         links.dedup();
     }
-    let mut net = Net::new(seed, peers, &links);
+    let mut net = Net::new(seed, peers, &links, skips_repeats);
     for _ in 0..rng.random_range(20..120) {
         match rng.random_range(0..10) {
             0..=2 => {
@@ -223,7 +237,7 @@ fn run(seed: u64) -> usize {
         assert_eq!(
             net.docs[0].get_heads(),
             net.docs[p].get_heads(),
-            "seed {seed}: heads differ"
+            "seed {seed} (skips repeats: {skips_repeats}): heads differ"
         );
         assert_eq!(
             net.texts(0),
@@ -241,7 +255,8 @@ fn run(seed: u64) -> usize {
 #[test]
 fn a_peer_that_asks_two_neighbors_for_changes_each_has_in_part_gets_them() {
     for seed in [43_013, 127_318] {
-        run(seed);
+        run(seed, true);
+        run(seed, false);
     }
 }
 
@@ -256,6 +271,7 @@ fn real_sync_converges_after_edits_and_connection_drops_stop() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
     for seed in first..first + seeds {
-        run(seed);
+        run(seed, true);
+        run(seed, false);
     }
 }

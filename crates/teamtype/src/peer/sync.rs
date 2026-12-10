@@ -69,7 +69,7 @@ pub struct SyncActor {
 }
 
 /// Whether `message` equals the last one sent; records it as the last one otherwise.
-fn repeats(last: &mut Option<Vec<u8>>, message: &[u8]) -> bool {
+pub fn repeats(last: &mut Option<Vec<u8>>, message: &[u8]) -> bool {
     if last.as_deref() == Some(message) {
         return true;
     }
