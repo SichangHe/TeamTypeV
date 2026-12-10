@@ -2101,10 +2101,13 @@ async fn sweep_any_point_seeds(kind: DiskKind, first: u64, count: u64) {
 /// Seeds 29002 and 29008: an editor opened a file that the document did not have yet while the
 /// file changed on disk; the part both had was in the shared text twice. Seed 29026 guards the
 /// fix: a crash right after such an open must not make the restart delete the file.
+/// Seed 28653 (in-memory disk): the daemon died after creating the staged file of a replacement
+/// and before filling it; the restart took the empty file for a user's text and deleted the
+/// shared text.
 #[tokio::test]
 async fn any_point_regression_seeds() {
     for kind in [DiskKind::Real, DiskKind::Sim] {
-        for seed in [28_365, 28_892, 29_002, 29_008, 29_026] {
+        for seed in [28_365, 28_892, 29_002, 29_008, 29_026, 28_653] {
             if let Err(e) = run_any_point_seed(kind, seed).await {
                 panic!("{kind:?}: {e}");
             }

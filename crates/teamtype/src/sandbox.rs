@@ -329,18 +329,15 @@ pub trait Disk: Send + Sync {
         let metadata = Rel::metadata();
         self.make_dirs(&metadata)?;
         // Kept until removed below: a process that dies half-way leaves what it had staged.
-        let (staged, file) = self.create_unique(&metadata, keep_prefix.unwrap_or(".tmp"))?;
-        let sidecar = keep_prefix
-            .and(base)
-            .map(|base| (sidecar_of(&staged), base));
+        let (mut staged, file) = self.create_unique(&metadata, ".tmp")?;
         let mut holds = Staged::New;
         let result = swap_in(
             self,
             &path,
             content,
             file,
-            &staged,
-            sidecar.as_ref().map(|(sidecar, base)| (sidecar, *base)),
+            &mut staged,
+            keep_prefix.map(|prefix| (prefix, base)),
             &mut holds,
         );
         // Displaced bytes the caller asked to keep stay also when they could not be read back:
@@ -443,19 +440,38 @@ pub trait Disk: Send + Sync {
 }
 
 /// Fills the staged file and exchanges it with the file at `path`; the bytes that were there.
+///
+/// With `keep` (the prefix of the name the displaced file keeps, and the base to store next to
+/// it), the staged file gets that name once it holds all its bytes: a process that dies between
+/// creating and filling it leaves a neutral `.tmp` file, not an empty file that a restart takes
+/// for the displaced text of a user.
 fn swap_in<D: Disk + ?Sized>(
     disk: &D,
     path: &Rel,
     content: &[u8],
     mut file: Box<dyn Writer>,
-    staged: &Rel,
-    sidecar: Option<(&Rel, &[u8])>,
+    staged: &mut Rel,
+    keep: Option<(&str, Option<&[u8]>)>,
     holds: &mut Staged,
 ) -> DiskResult<Option<Vec<u8>>> {
     file.write_all(content)?;
-    if let Some((sidecar, base)) = sidecar {
-        disk.create(sidecar)?.write_all(base)?;
+    if let Some((prefix, base)) = keep {
+        let unique = staged
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .and_then(|name| name.strip_prefix(".tmp"))
+            .ok_or_else(|| DiskError::other("A staged file with an unexpected name"))?;
+        let named = staged
+            .parent()
+            .unwrap_or_else(Rel::root)
+            .join(format!("{prefix}{unique}"))?;
+        disk.rename_noreplace(staged, &named)?;
+        *staged = named;
+        if let Some(base) = base {
+            disk.create(&sidecar_of(staged))?.write_all(base)?;
+        }
     }
+    let staged = &*staged;
     if let Some(stat) = disk.stat(path)? {
         file.set_mode(stat.mode & 0o7777)?;
     }
@@ -1675,5 +1691,43 @@ mod walk_contract_tests {
         // The symlink itself is yielded; reading it must still fail the sandbox check.
         assert!(files.contains(&base.join("filelink")));
         assert!(read_file(&base, &base.join("filelink")).is_err());
+    }
+    /// A process that dies after creating the staged file of a replacement and before filling it
+    /// leaves no file that a restart could take for the displaced text of a user: a restart reads
+    /// every file named for displaced bytes as an outside edit, and an empty one deletes the
+    /// shared text.
+    #[test]
+    fn a_death_before_the_staged_file_is_filled_leaves_nothing_named_displaced() {
+        for after in 0..8 {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().to_path_buf();
+            fs::write(base.join("a"), b"old").unwrap();
+            fault::arm(&base, after, true);
+            let _ = replace_file_keeping(
+                &base,
+                &base.join("a"),
+                b"new",
+                Some("displaced-"),
+                Some(b"old"),
+            );
+            fault::disarm();
+            let on_disk = fs::read(base.join("a")).unwrap();
+            let Ok(entries) = fs::read_dir(base.join(".teamtypev")) else {
+                continue;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if name.starts_with("displaced-") && !name.ends_with("base") {
+                    // Only a file with all its bytes: the new text (killed before the swap) or
+                    // the old (displaced by it).
+                    let bytes = fs::read(&path).unwrap();
+                    assert!(
+                        bytes == b"new" || bytes == b"old",
+                        "death at change {after}: {name} holds {bytes:?}, the file {on_disk:?}"
+                    );
+                }
+            }
+        }
     }
 }
