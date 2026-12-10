@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU32, AtomicU64, Ordering},
 };
 use std::time::Duration;
 
@@ -34,14 +34,33 @@ use crate::perf;
 #[path = "git_terminal.rs"]
 mod terminal;
 
-/// Test fault injection: `execute` panics for the job with this id once Git is marked started.
-#[cfg(test)]
-static PANIC_JOB_ID: AtomicU64 = AtomicU64::new(0);
-/// Test fault injection: jobs with this bit in their id panic like `PANIC_JOB_ID`'s.
+/// Test fault injection by bits of the job id: `execute` panics once Git is marked started...
 #[cfg(test)]
 const PANIC_BIT: u64 = 1 << 62;
+/// ... or panics, or fails, after it spawned Git (see `fault_after_spawn`).
 #[cfg(test)]
-static PANICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const PANIC_AFTER_SPAWN_BIT: u64 = 1 << 61;
+#[cfg(test)]
+const FAIL_AFTER_SPAWN_BIT: u64 = 1 << 60;
+
+/// Test fault injection after Git was spawned: waits until the test's Git (an alias) wrote
+/// `.git/hold-ready`, then panics or fails like the job id asks.
+#[cfg(test)]
+async fn fault_after_spawn(id: u64, root: &Path) -> Result<()> {
+    if id & (PANIC_AFTER_SPAWN_BIT | FAIL_AFTER_SPAWN_BIT) == 0 {
+        return Ok(());
+    }
+    timeout(Duration::from_secs(10), async {
+        while !root.join(".git/hold-ready").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    if id & PANIC_AFTER_SPAWN_BIT != 0 {
+        std::panic::panic_any("injected panic after Git was spawned");
+    }
+    bail!("injected failure after Git was spawned")
+}
 
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -54,6 +73,8 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const STALL_TIMEOUT: Duration = Duration::from_millis(300);
 pub(crate) const INPUT_CHUNK: usize = 16384;
+/// How long a process group may take to end after SIGTERM, and after SIGKILL.
+const GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -280,7 +301,7 @@ pub fn start(handle: DocumentActorHandle) -> Result<()> {
     if !handle.is_host() {
         install_wrapper(handle.base_dir())?;
     }
-    let (queue, receiver) = mpsc::channel::<Job>(32);
+    let (queue, receiver) = mpsc::channel::<Job>(crate::git_queue::MAX_WAITING);
     handle
         .git
         .queue
@@ -316,6 +337,9 @@ enum Ending {
     Failed(anyhow::Error),
     /// `execute` panicked.
     Panicked,
+    /// The runtime dropped the job's task: only at shutdown, when the worker goes too; the worker
+    /// never aborts a task.
+    Cancelled,
 }
 
 /// The worker: runs the jobs of `receiver` one at a time, in the order of `git_queue`. A job
@@ -323,7 +347,7 @@ enum Ending {
 /// that job only.
 async fn work(handle: DocumentActorHandle, mut receiver: mpsc::Receiver<Job>) {
     while let Some(first) = receiver.recv().await {
-        let mut next = Some((first, Running::default()));
+        let mut next = Some((first, Running::start()));
         while let Some((job, mut running)) = next.take() {
             if !job.response.is_closed() {
                 run(&handle, &job, &mut running, &mut receiver).await;
@@ -349,20 +373,28 @@ async fn run(
         .collect::<Vec<_>>()
         .join(" ");
     let job_timer = perf::timer("git.job");
+    // The process group of the job's Git, once spawned: whatever way the task ends, the worker
+    // stops the group before it releases the deferral and starts the next job.
+    let group = Arc::new(AtomicU32::new(0));
     let mut task = tokio::spawn({
-        let (handle, job) = (handle.clone(), job.clone());
-        async move { Box::pin(execute(&handle, &job)).await }
+        let (handle, job, group) = (handle.clone(), job.clone(), group.clone());
+        async move { Box::pin(execute(&handle, &job, &group)).await }
     });
     let ending = loop {
         tokio::select! {
             ended = &mut task => break match ended {
                 Ok(Ok(())) => Ending::Finished,
                 Ok(Err(error)) => Ending::Failed(error),
-                Err(_) => Ending::Panicked,
+                Err(error) if error.is_panic() => Ending::Panicked,
+                Err(_) => Ending::Cancelled,
             },
             Some(queued) = receiver.recv(), if running.has_room() => {
                 let _ = queued.response.try_send(Response::Queued(command.clone()));
-                running.wait(queued);
+                if let Err(refused) = running.wait(queued) {
+                    let _ = refused.response.try_send(Response::Error(
+                        "Too many Git commands are waiting; try again".into(),
+                    ));
+                }
             }
         }
     };
@@ -373,7 +405,11 @@ async fn run(
         Ending::Panicked => anyhow::anyhow!(
             "The Git command crashed inside the daemon; Git may have run. Check status before retrying"
         ),
+        Ending::Cancelled => anyhow::anyhow!(
+            "The Git command was cancelled when the daemon stopped; Git may have run. Check status before retrying"
+        ),
     };
+    stop_group(group.load(Ordering::SeqCst)).await;
     let error = match handle.git_finished().await {
         Ok(()) => error,
         Err(cleanup) => error.context(format!("Could not reconcile Git files: {cleanup:#}")),
@@ -519,7 +555,7 @@ async fn serve(mut socket: UnixStream, handle: DocumentActorHandle) -> Result<()
 }
 
 // 🧑 "Maybe we just intercept all the git stuff and forward them to the server?"
-async fn execute(handle: &DocumentActorHandle, job: &Job) -> Result<()> {
+async fn execute(handle: &DocumentActorHandle, job: &Job, group_pid: &AtomicU32) -> Result<()> {
     if let Err(error) = validate_args(&job.request.args) {
         job.response
             .send(Response::Stderr(format!("{error}\n").into_bytes()))
@@ -542,8 +578,7 @@ async fn execute(handle: &DocumentActorHandle, job: &Job) -> Result<()> {
     .context("The joiner's edits did not reach the sharer; Git was not run")??;
     wait_timer.done(&[]);
     #[cfg(test)]
-    if job.request.id == PANIC_JOB_ID.load(Ordering::SeqCst) || job.request.id & PANIC_BIT != 0 {
-        PANICKED.store(true, Ordering::SeqCst);
+    if job.request.id & PANIC_BIT != 0 {
         std::panic::panic_any("injected panic after Git started");
     }
     let root = handle.base_dir().canonicalize()?;
@@ -565,7 +600,7 @@ async fn execute(handle: &DocumentActorHandle, job: &Job) -> Result<()> {
         bail!("Git working directory must be inside the shared directory");
     }
     if let Some(terminal) = &job.request.terminal {
-        let code = terminal::execute(job, git_program()?, &root, &cwd, terminal).await?;
+        let code = terminal::execute(job, git_program()?, &root, &cwd, terminal, group_pid).await?;
         handle.git_finished().await?;
         Output::new(&job.response)
             .finish(Response::Exit(code, handle.git_heads().await))
@@ -613,10 +648,14 @@ async fn execute(handle: &DocumentActorHandle, job: &Job) -> Result<()> {
         .stderr(Stdio::piped())
         .spawn()
         .context("Could not start Git on the sharer")?;
+    let pid = child.id().context("Missing Git PID")?;
+    group_pid.store(pid, Ordering::SeqCst);
     let mut group = ProcessGroup {
-        pid: child.id().context("Missing Git PID")?,
+        pid,
         terminating: false,
     };
+    #[cfg(test)]
+    fault_after_spawn(job.request.id, &root).await?;
     let mut stdin = child.stdin.take().context("Missing Git stdin")?;
     let mut input = job.input.reader().await?;
     let input_task = tokio::spawn(async move {
@@ -689,6 +728,7 @@ async fn execute(handle: &DocumentActorHandle, job: &Job) -> Result<()> {
         group.signal(nix::sys::signal::Signal::SIGKILL);
     }
     let _ = child.wait().await;
+    group_pid.store(0, Ordering::SeqCst);
     let status = result?;
     handle.git_finished().await?;
     let heads = handle.git_heads().await;
@@ -885,6 +925,40 @@ impl ProcessGroup {
             );
         });
     }
+}
+
+/// Stops what is left of the Git process group `pid` (0: none) of a job whose task ended without
+/// doing it (a panic, an early error): SIGTERM, then SIGKILL, waiting up to `GRACE` after each, and
+/// reaping the group leader, which only the dead task could wait for. Returns when no process of
+/// the group is left, or after the bound.
+async fn stop_group(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let group = nix::unistd::Pid::from_raw(pid as i32);
+    let gone = || {
+        let _ = nix::sys::wait::waitpid(group, Some(nix::sys::wait::WaitPidFlag::WNOHANG));
+        nix::sys::signal::killpg(group, None).is_err()
+    };
+    for signal in [
+        nix::sys::signal::Signal::SIGTERM,
+        nix::sys::signal::Signal::SIGKILL,
+    ] {
+        if gone() {
+            return;
+        }
+        let _ = nix::sys::signal::killpg(group, signal);
+        let ended = timeout(GRACE, async {
+            while !gone() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if ended.is_ok() {
+            return;
+        }
+    }
+    warn!("A Git process group survived SIGKILL; file writes are released anyway.");
 }
 
 impl Drop for ProcessGroup {
@@ -1480,14 +1554,16 @@ mod tests {
         let host = DocumentActorHandle::new(&config, true, true, false);
         start(host.clone())?;
         let heads = host.git_heads().await;
-        PANIC_JOB_ID.store(987_654, Ordering::SeqCst);
         let (input, _input_writer) = Input::new()?;
-        let (response, _responses) = mpsc::channel(8);
+        let (response, mut crashed) = mpsc::channel(8);
         host.git
             .enqueue(Job {
                 request: Request {
-                    id: 987_654,
-                    args: vec![b"status".to_vec()],
+                    id: 987_654 | PANIC_BIT,
+                    // Not a read-only command: it defers file writes.
+                    args: ["commit", "--allow-empty", "-m", "x"]
+                        .map(|arg| arg.as_bytes().to_vec())
+                        .to_vec(),
                     cwd: vec![],
                     heads: heads.clone(),
                     terminal: None,
@@ -1497,14 +1573,21 @@ mod tests {
                 input,
             })
             .await?;
-        // The panic happens after `git_running` was set; the supervisor must clear it.
+        // The panic happens after `git_running` was set; the worker must clear it. The job's own
+        // answer says it panicked.
         timeout(Duration::from_secs(5), async {
-            loop {
-                if PANICKED.load(Ordering::SeqCst)
-                    && host.git_started(heads.clone(), true).await.unwrap_or(false)
-                {
-                    break;
+            while let Some(message) = crashed.recv().await {
+                if let Response::Error(error) = message {
+                    assert!(error.contains("crashed"), "{error}");
+                    return;
                 }
+            }
+            panic!("the panicking job got no answer");
+        })
+        .await
+        .context("the panicking job was never answered")?;
+        timeout(Duration::from_secs(5), async {
+            while !host.git_started(heads.clone(), true).await.unwrap_or(false) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
@@ -1544,6 +1627,131 @@ mod tests {
         .await
         .context("the command after the panicking one never ran")??;
         Ok(())
+    }
+
+    /// A job's task ends (panic or error) after Git was spawned, with a Git that ignores SIGTERM:
+    /// the daemon releases the deferral, rereads the files and starts the next job only once the
+    /// Git group is gone, never while it still runs in the repository.
+    async fn group_outlives_task(id_bit: u64, terminal: bool) -> Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join(".teamtypev"))?;
+        {
+            let mut config = git2::Repository::init(root.path())?.config()?;
+            config.set_str(
+                "alias.hold",
+                "!f() { trap '' TERM; echo $$ > .git/held.pid; touch .git/hold-ready; exec sleep 8; }; f",
+            )?;
+            config.set_str(
+                "alias.mark",
+                concat!(
+                    "!f() { if kill -0 \"$(cat .git/held.pid)\" 2>/dev/null; ",
+                    "then echo alive; else echo dead; fi > .git/mark; }; f"
+                ),
+            )?;
+        }
+        std::fs::write(root.path().join("file"), "initial")?;
+        let config = crate::config::AppConfig {
+            base_dir: root.path().to_path_buf(),
+            ..Default::default()
+        };
+        let host = DocumentActorHandle::new(&config, true, true, false);
+        start(host.clone())?;
+        let heads = host.git_heads().await;
+        let mut jobs = vec![];
+        for (id, command, terminal) in [
+            (
+                3_000 | id_bit,
+                "hold",
+                terminal.then(terminal::Terminal::fixed),
+            ),
+            (3_001, "mark", None),
+        ] {
+            let (input, mut writer) = Input::new()?;
+            writer.write(b"")?;
+            let (response, responses) = mpsc::channel(64);
+            host.git
+                .enqueue(Job {
+                    request: Request {
+                        id,
+                        args: vec![command.as_bytes().to_vec()],
+                        cwd: vec![],
+                        heads: heads.clone(),
+                        terminal,
+                        identity: None,
+                    },
+                    response,
+                    input,
+                })
+                .await?;
+            jobs.push(responses);
+        }
+        let mut second = jobs.pop().context("two jobs")?;
+        let mut first = jobs.pop().context("two jobs")?;
+        timeout(Duration::from_secs(10), async {
+            while !root.path().join(".git/hold-ready").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("Git never started")?;
+        let pid = std::fs::read_to_string(root.path().join(".git/held.pid"))?
+            .trim()
+            .parse::<i32>()?;
+        let alive = || nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        // Until the job is answered the group still runs, and the deferral must hold: a command
+        // that only reads would start (return true) as soon as writes are no longer deferred.
+        let answered = timeout(Duration::from_secs(30), async {
+            loop {
+                if host.git_started(heads.clone(), false).await? {
+                    bail!(
+                        "file writes were released while the Git group still ran (alive: {})",
+                        alive()
+                    );
+                }
+                match first.try_recv() {
+                    Ok(Response::Error(error)) => return Ok(error),
+                    Ok(_) | Err(mpsc::error::TryRecvError::Empty) => {}
+                    Err(error) => bail!("{error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the job was never answered")??;
+        assert!(
+            !alive(),
+            "the job was answered while its Git still ran: {answered}"
+        );
+        timeout(Duration::from_secs(10), async {
+            while let Some(message) = second.recv().await {
+                if matches!(message, Response::Exit(0, _)) {
+                    return;
+                }
+            }
+        })
+        .await
+        .context("the next job never ran")?;
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(".git/mark"))?.trim(),
+            "dead",
+            "the next job started while the first Git still ran"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_panic_after_git_spawned_waits_for_its_process_group() -> Result<()> {
+        group_outlives_task(PANIC_AFTER_SPAWN_BIT, false).await
+    }
+
+    #[tokio::test]
+    async fn an_early_error_after_git_spawned_waits_for_its_process_group() -> Result<()> {
+        group_outlives_task(FAIL_AFTER_SPAWN_BIT, false).await
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_the_terminal_path_waits_for_its_process_group() -> Result<()> {
+        group_outlives_task(PANIC_AFTER_SPAWN_BIT, true).await
     }
 
     #[tokio::test]

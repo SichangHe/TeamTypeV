@@ -5,8 +5,9 @@
 //! The order in which forwarded Git jobs run, without any I/O: `git_forward`'s worker only
 //! carries it out. One job runs at a time; the others wait in arrival order.
 //!
-//! A `Running` value exists exactly while a job runs, so "idle with jobs waiting" cannot be
-//! represented: the end of a job hands out the next one.
+//! The worker makes a `Running` when it starts a job and `ended` consumes it, handing out the
+//! next job, so in the worker's flow "idle with jobs waiting" does not occur. (The type cannot
+//! stop a caller from holding on to a `Running` after its job ended.)
 
 use std::collections::VecDeque;
 
@@ -16,33 +17,36 @@ pub const MAX_WAITING: usize = 32;
 
 /// A job started and the jobs behind it.
 #[derive(Debug)]
+#[must_use = "dropping it loses the jobs that wait; end it with `ended`"]
 pub struct Running<J> {
     waiting: VecDeque<J>,
 }
 
-impl<J> Default for Running<J> {
-    /// The state in which a job starts with no one behind it.
-    fn default() -> Self {
+impl<J> Running<J> {
+    /// A job starts with no one waiting.
+    pub fn start() -> Self {
         Self {
             waiting: VecDeque::new(),
         }
     }
-}
 
-impl<J> Running<J> {
     /// Whether another job may wait.
     pub fn has_room(&self) -> bool {
         self.waiting.len() < MAX_WAITING
     }
 
-    /// A job arrives behind the running one. Callers receive no more jobs than there is room for
-    /// (`has_room`).
-    pub fn wait(&mut self, job: J) {
+    /// A job arrives behind the running one. At `MAX_WAITING` it is given back.
+    pub fn wait(&mut self, job: J) -> Result<(), J> {
+        if !self.has_room() {
+            return Err(job);
+        }
         self.waiting.push_back(job);
+        Ok(())
     }
 
     /// The running job ended (finished, failed, was skipped...). The next job to run, with the
     /// state in which it runs; `None` means nothing waits and the worker is idle.
+    #[must_use = "the next job must run"]
     pub fn ended(mut self) -> Option<(J, Self)> {
         let next = self.waiting.pop_front()?;
         Some((next, self))
@@ -55,45 +59,48 @@ mod tests {
 
     use super::*;
 
-    /// Random arrivals and endings against a plain list: jobs run one at a time, in arrival
-    /// order, each exactly once; the worker is never idle while a job waits; at most
-    /// `MAX_WAITING` wait; everything that arrived has run once the arrivals stop and the jobs end.
+    /// Random arrivals and endings against a plain list of the jobs that arrived and did not end
+    /// (the first one runs): jobs run one at a time, in arrival order, each exactly once; the
+    /// worker is idle exactly when that list is empty; at most `MAX_WAITING` wait, and a full
+    /// queue gives a job back; everything that arrived ran once the arrivals stop and the jobs end.
     fn run_seed(seed: u64, steps: usize) {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut state: Option<Running<u32>> = None;
-        let mut running: Option<u32> = None;
-        let mut model: VecDeque<u32> = VecDeque::new();
+        let mut pending: VecDeque<u32> = VecDeque::new();
         let mut started = vec![];
         let mut n_arrived = 0;
         for step in 0..steps + MAX_WAITING * 4 {
-            let arrive = step < steps && rng.random_bool(0.55);
-            if arrive && state.as_ref().is_none_or(Running::has_room) {
+            if step < steps && rng.random_bool(0.55) {
                 let job = n_arrived;
                 n_arrived += 1;
                 if let Some(busy) = state.as_mut() {
-                    busy.wait(job);
-                    model.push_back(job);
+                    let full = pending.len() > MAX_WAITING;
+                    assert_eq!(busy.has_room(), !full, "seed {seed}");
+                    match busy.wait(job) {
+                        Ok(()) => pending.push_back(job),
+                        Err(back) => {
+                            assert!(full && back == job, "seed {seed}: refused with room");
+                            n_arrived -= 1;
+                        }
+                    }
                 } else {
-                    state = Some(Running::default());
-                    running = Some(job);
+                    assert!(pending.is_empty(), "seed {seed}: idle with jobs pending");
+                    state = Some(Running::start());
+                    pending.push_back(job);
                     started.push(job);
                 }
             } else if let Some(busy) = state.take() {
+                assert!(pending.pop_front().is_some(), "seed {seed}");
                 if let Some((next, busy)) = busy.ended() {
-                    assert_eq!(model.pop_front(), Some(next), "seed {seed}: not in order");
+                    assert_eq!(pending.front(), Some(&next), "seed {seed}: not in order");
                     state = Some(busy);
-                    running = Some(next);
                     started.push(next);
                 } else {
-                    assert!(model.is_empty(), "seed {seed}: idle with waiting jobs");
-                    running = None;
+                    assert!(pending.is_empty(), "seed {seed}: idle with waiting jobs");
                 }
             }
-            assert_eq!(state.is_some(), running.is_some(), "seed {seed}");
-            assert!(model.len() <= MAX_WAITING, "seed {seed}");
-            if let Some(busy) = &state {
-                assert_eq!(busy.has_room(), model.len() < MAX_WAITING, "seed {seed}");
-            }
+            assert_eq!(state.is_some(), !pending.is_empty(), "seed {seed}");
+            assert!(pending.len() <= MAX_WAITING + 1, "seed {seed}");
         }
         assert!(state.is_none(), "seed {seed}: a job never ended");
         assert_eq!(

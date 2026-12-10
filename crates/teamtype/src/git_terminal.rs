@@ -33,6 +33,15 @@ pub(super) struct Terminal {
 }
 
 impl Terminal {
+    /// A small terminal, for tests.
+    #[cfg(test)]
+    pub(super) fn fixed() -> Self {
+        Self {
+            size: [24, 80],
+            term: "xterm".into(),
+        }
+    }
+
     pub fn detect() -> Result<Option<Self>> {
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             return Ok(None);
@@ -220,6 +229,7 @@ pub(super) async fn execute(
     root: &Path,
     cwd: &Path,
     terminal: &Terminal,
+    group_pid: &std::sync::atomic::AtomicU32,
 ) -> Result<i32> {
     let pair = native_pty_system().openpty(terminal.pty_size())?;
     let mut command = CommandBuilder::new(program);
@@ -242,10 +252,13 @@ pub(super) async fn execute(
     let child = child
         .downcast_mut::<std::process::Child>()
         .context("PTY did not spawn a Unix child")?;
+    group_pid.store(child.id(), std::sync::atomic::Ordering::SeqCst);
     let mut group = ProcessGroup {
         pid: child.id(),
         terminating: false,
     };
+    #[cfg(test)]
+    super::fault_after_spawn(job.request.id, root).await?;
     drop(pair.slave);
     let fd = pair
         .master
