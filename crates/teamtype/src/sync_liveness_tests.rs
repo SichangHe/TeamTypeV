@@ -234,6 +234,17 @@ fn run(seed: u64) -> usize {
     net.sent - before
 }
 
+/// A peer misses one change from each of two neighbors (the sync protocol's filters let a
+/// change's parent through as already known, once in a hundred) and asks both for both. Each has
+/// one of them. Automerge makes no message for a request it cannot fill whole, so both stayed
+/// silent for good and the peers' documents differed until a daemon restarted.
+#[test]
+fn a_peer_that_asks_two_neighbors_for_changes_each_has_in_part_gets_them() {
+    for seed in [43_013, 127_318] {
+        run(seed);
+    }
+}
+
 #[test]
 fn real_sync_converges_after_edits_and_connection_drops_stop() {
     let seeds: u64 = std::env::var("SYNC_SEEDS")

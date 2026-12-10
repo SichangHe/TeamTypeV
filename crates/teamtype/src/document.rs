@@ -637,7 +637,18 @@ impl Document {
         peer_state: &mut AutomergeSyncState,
     ) -> Option<AutomergeSyncMessage> {
         self.seal();
-        self.doc.sync().generate_sync_message(peer_state)
+        // Automerge answers a request for specific changes all or nothing: when the peer asked
+        // for one change this document lacks, no message is made at all, for as long as the
+        // peer keeps asking. A peer asks every neighbor for every change it misses, so with a
+        // missing change at each of two neighbors, neither would ever answer. Answer with the
+        // asked changes that are here; the whole request stays for later messages.
+        let asked = peer_state.their_need.clone();
+        if let Some(need) = peer_state.their_need.as_mut() {
+            need.retain(|hash| self.doc.get_change_meta_by_hash(hash).is_some());
+        }
+        let message = self.doc.sync().generate_sync_message(peer_state);
+        peer_state.their_need = asked;
+        message
     }
 
     pub fn apply_delta_to_doc(
@@ -1196,6 +1207,29 @@ mod tests {
         let loaded = Document::load(&bytes);
         assert_eq!(loaded.current_file_content(&RelativePath::new("int")), None);
         loaded.assert_file_content(&RelativePath::new("keep"), "t");
+    }
+
+    /// A peer asks every neighbor for every change it misses. Automerge alone makes no message
+    /// while a request names a change the document lacks, so two neighbors that each had a part
+    /// both stayed silent.
+    #[test]
+    fn a_request_for_changes_is_answered_with_the_ones_at_hand() {
+        let mut document = Document::default();
+        document.set_file(Content::String("text".into()), &RelativePath::new("file"));
+        let unknown = ChangeHash([7; 32]);
+        let asked: Vec<ChangeHash> = document.get_heads().into_iter().chain([unknown]).collect();
+        let mut state = AutomergeSyncState::new();
+        state.their_heads = Some(vec![]);
+        state.their_have = Some(vec![]);
+        state.their_need = Some(asked.clone());
+
+        let message = document
+            .generate_sync_message(&mut state)
+            .expect("an answer");
+
+        assert!(!message.changes.is_empty());
+        // The whole request stands: what is missing now is sent once it is here.
+        assert_eq!(state.their_need, Some(asked));
     }
 
     /// Automerge refuses a second, different change with the same actor and sequence number. A peer
