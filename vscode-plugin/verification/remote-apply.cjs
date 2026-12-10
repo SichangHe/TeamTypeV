@@ -7,7 +7,7 @@ const ts = require("typescript")
 
 const source = fs.readFileSync(process.argv[2] ?? path.join(__dirname, "../src/extension.ts"), "utf8")
 const parsed = ts.createSourceFile("extension.ts", source, ts.ScriptTarget.Latest, true)
-const names = new Set(["processEditFromDaemon", "processUserEdit", "processLocalEdit", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "syncDaemonEdit"])
+const names = new Set(["recover", "processEditFromDaemon", "processUserEdit", "processLocalEdit", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "syncDaemonEdit"])
 const functions = parsed.statements.filter(node => ts.isFunctionDeclaration(node) && names.has(node.name.text))
 const compiled = ts.transpileModule(functions.map(node => node.getText(parsed)).join("\n"), {
     compilerOptions: {target: ts.ScriptTarget.ES2022},
@@ -23,7 +23,7 @@ async function scenario(applied, events, expectedDaemonRevision, expectedSent) {
         save: async () => true,
     }
     const client = {
-        ot_states: {[uri]: {revision: {daemon: 0, editor: 0}, content: ["base"]}},
+        ot_states: {[uri]: {revision: {daemon: 0, editor: 0}, content: ["base"], text: "base"}},
         connection: {sendRequest: (_type, edit) => { sent.push(edit); return Promise.resolve() }},
     }
     const context = vm.createContext({
@@ -37,10 +37,7 @@ async function scenario(applied, events, expectedDaemonRevision, expectedSent) {
         contentAfterEdits: () => "xbase",
         clientsForDocument: () => [client],
         updateContents: () => { client.ot_states[uri].content = document.text.split("\n") },
-        vsCodeChangeEventToTeamtypevEdits: (_client, event) => [{
-            uri, revision: client.ot_states[uri].revision.daemon,
-            delta: event.contentChanges.map(change => ({replacement: change.text})),
-        }],
+        editsOfChanges: (_before, changes, after) => changes.map(change => ({delta: [{replacement: change.text}], text: after})),
         debug() {},
         editType: "edit",
         vscode: {window: {showErrorMessage(message) { throw new Error(message) }}},

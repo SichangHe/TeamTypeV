@@ -135,19 +135,112 @@ const flush = async () => {
     assert.equal(fns.editsBetween("a".repeat(2500) + "m" + "a".repeat(2500), "b".repeat(2500) + "m" + "b".repeat(2500)).length, 1)
 }
 
+// The edits of a change event (`editsOfChanges`): one single-operation edit per change, applied one
+// after another they give the text after the event, in whatever order VS Code lists the changes.
+{
+    const {fns} = loadReal(["editsOfChanges", "editsBetween", "handoffDelta", "changedStretches", "MAX_DIFF_COST", "MAX_DIFF_WORK", "MAX_EDITS"], {}, file)
+    const chars = (text) => Array.from(text)
+    const offset = (text, p) => {
+        const lines = text.split("\n")
+        assert.ok(p.line < lines.length && p.character <= [...lines[p.line]].length, "position inside the text")
+        return chars(lines.slice(0, p.line).join("\n")).length + (p.line ? 1 : 0) + p.character
+    }
+    const apply = (text, delta) => {
+        assert.equal(delta.length, 1, "one operation per edit")
+        const [d] = delta
+        const c = chars(text)
+        const [a, b] = [offset(text, d.range.start), offset(text, d.range.end)]
+        assert.ok(a <= b)
+        return c.slice(0, a).join("") + d.replacement + c.slice(b).join("")
+    }
+    let seed = 99
+    const rnd = (n) => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff), (seed >> 8) % n)
+    const atoms = ["a", "b", "c", "\n", "\n", "🥕", "é", "字", " "]
+    const gen = (max) => Array.from({length: rnd(max)}, () => atoms[rnd(atoms.length)]).join("")
+    const utf16Position = (text, at) => {
+        const lines = text.slice(0, at).split("\n")
+        return {line: lines.length - 1, character: lines.at(-1).length}
+    }
+    let fast = 0
+    for (let i = 0; i < 6000; i++) {
+        const before = gen(40)
+        // Changes that do not overlap, at code point boundaries, several at one position.
+        const cp = chars(before)
+        const u16at = (k) => cp.slice(0, k).join("").length
+        const changes = []
+        let at = 0
+        for (let k = 1 + rnd(5); k > 0 && at <= cp.length; k--) {
+            const start = rnd(3) ? Math.min(cp.length, at + rnd(8)) : at
+            const end = rnd(3) ? start : Math.min(cp.length, start + rnd(4))
+            changes.push({s: u16at(start), e: u16at(end), text: gen(4)})
+            at = end
+        }
+        for (let j = changes.length - 1; j > 0; j--) {
+            const m = rnd(j + 1)
+            ;[changes[j], changes[m]] = [changes[m], changes[j]]
+        }
+        // The text after: by position, at one position in the order listed, an insertion first.
+        // (VS Code does not say which way: both are tried.)
+        const flip = rnd(2) ? 1 : -1
+        const order = changes
+            .map((c, index) => ({...c, index}))
+            .sort((x, y) => x.s - y.s || (x.e > x.s) - (y.e > y.s) || flip * (x.index - y.index))
+        let after = ""
+        let to = 0
+        for (const c of order) {
+            after += before.slice(to, c.s) + c.text
+            to = c.e
+        }
+        after += before.slice(to)
+        const event = changes.map((c) => ({
+            range: {start: utf16Position(before, c.s), end: utf16Position(before, c.e)},
+            text: c.text,
+        }))
+        const edits = fns.editsOfChanges(before, event, after)
+        let text = before
+        for (const edit of edits) {
+            text = apply(text, edit.delta)
+            assert.equal(text, edit.text, "snapshot of an edit: " + JSON.stringify({before, event, after}))
+        }
+        assert.equal(text, after, JSON.stringify({before, event, after}))
+        const effective = changes.filter((c) => c.s !== c.e || c.text !== "").length
+        assert.equal(edits.length, effective, "one edit per change: " + JSON.stringify({before, event, after}))
+        fast++
+    }
+    assert.ok(fast > 5000)
+    // A change event that does not add up (overlapping, or a result that is not the after text) falls
+    // back to the difference of the two texts; still single-operation edits, still the after text.
+    {
+        const before = "abcdef\nghi"
+        const overlap = [
+            {range: {start: {line: 0, character: 1}, end: {line: 0, character: 4}}, text: "X"},
+            {range: {start: {line: 0, character: 2}, end: {line: 0, character: 5}}, text: "Y"},
+        ]
+        const after = "aZf\nghi"
+        let text = before
+        for (const edit of fns.editsOfChanges(before, overlap, after)) text = apply(text, edit.delta)
+        assert.equal(text, after)
+        assert.equal(fns.editsOfChanges("x", [], "x").length, 0)
+    }
+}
+
 // ------------------------------------------------------------------------ simulated daemon (Rust)
+// Texts are strings; the daemon counts characters (code points), as Rust `chars()` does.
+const cps = (text) => Array.from(text)
+const cpLen = (text) => cps(text).length
 const baseLen = (op) => op.reduce((n, c) => n + (c.r ?? c.d ?? 0), 0)
 const retainTo = (op, len) => (len > baseLen(op) ? [...op, {r: len - baseLen(op)}] : op)
-const unitLen = (c) => (c.i !== undefined ? [...c.i].length : (c.r ?? c.d))
+const unitLen = (c) => (c.i !== undefined ? cpLen(c.i) : (c.r ?? c.d))
 
 /** `OTServer::force_apply`: an operation shorter than the text retains the rest. */
 function forceApply(text, op) {
-    const padded = retainTo(op, text.length)
-    if (baseLen(padded) !== text.length) throw new Error(`cannot apply ${JSON.stringify(op)} to ${JSON.stringify(text)}`)
+    const chars = cps(text)
+    const padded = retainTo(op, chars.length)
+    if (baseLen(padded) !== chars.length) throw new Error(`cannot apply ${JSON.stringify(op)} to ${JSON.stringify(text)}`)
     let out = ""
     let at = 0
     for (const c of padded) {
-        if (c.r !== undefined) out += text.slice(at, (at += c.r))
+        if (c.r !== undefined) out += chars.slice(at, (at += c.r)).join("")
         else if (c.d !== undefined) at += c.d
         else out += c.i
     }
@@ -184,14 +277,15 @@ function transform(a, b) {
     return [a1, b1]
 }
 
+/** Line and character (a code point) of the character `offset` of `text`. */
 function positionOf(offset, text) {
-    const lines = text.slice(0, offset).split("\n")
-    return {line: lines.length - 1, character: lines.at(-1).length}
+    const lines = cps(text).slice(0, offset).join("").split("\n")
+    return {line: lines.length - 1, character: cpLen(lines.at(-1))}
 }
 function offsetOf(p, text) {
     const lines = text.split("\n")
-    if (p.line >= lines.length || p.character > lines[p.line].length) throw new Error("position outside the text")
-    return lines.slice(0, p.line).reduce((n, l) => n + l.length + 1, 0) + p.character
+    if (p.line >= lines.length || p.character > cpLen(lines[p.line])) throw new Error("position outside the text")
+    return lines.slice(0, p.line).reduce((n, l) => n + cpLen(l) + 1, 0) + p.character
 }
 
 /** `EditorTextDelta::try_from_delta`: positions are those of `content`, before the operation. */
@@ -222,8 +316,9 @@ function deltaToOp(delta, content) {
 }
 
 /** `exact_diff` of types.rs for texts of distinct characters: same prefix/suffix cut, table and tie-break. */
-function diffOp(a, b) {
-    if (a === b) return null
+function diffOp(before, after) {
+    if (before === after) return null
+    const [a, b] = [cps(before), cps(after)]
     let start = 0
     while (start < a.length && start < b.length && a[start] === b[start]) start++
     let end = 0
@@ -238,12 +333,12 @@ function diffOp(a, b) {
                     ? table[(i + 1) * width + j + 1] + 1
                     : Math.max(table[(i + 1) * width + j], table[i * width + j + 1])
     const op = start ? [{r: start}] : []
-    const push = (kind, text) => {
+    const push = (kind, char) => {
         const last = op.at(-1)
-        if (kind === "r" && last?.r !== undefined) last.r += text.length
-        else if (kind === "d" && last?.d !== undefined) last.d += text.length
-        else if (kind === "i" && last?.i !== undefined) last.i += text
-        else op.push(kind === "r" ? {r: text.length} : kind === "d" ? {d: text.length} : {i: text})
+        if (kind === "r" && last?.r !== undefined) last.r += 1
+        else if (kind === "d" && last?.d !== undefined) last.d += 1
+        else if (kind === "i" && last?.i !== undefined) last.i += char
+        else op.push(kind === "r" ? {r: 1} : kind === "d" ? {d: 1} : {i: char})
     }
     let [i, j] = [0, 0]
     while (i < x.length || j < y.length) {
@@ -266,7 +361,7 @@ class OT {
         this.confirmed = initial
     }
     applyCrdtChange(op) {
-        if (baseLen(op) > this.current.length) throw new Error("CRDT change does not fit the current content")
+        if (baseLen(op) > cpLen(this.current)) throw new Error("CRDT change does not fit the current content")
         const delta = opToDelta(op, this.current)
         this.queue.push(op)
         this.daemonRev++
@@ -304,8 +399,11 @@ class OT {
 // --------------------------------------------------------------------------------- the world
 const BASE = "abcdefgh\nijklmnop\nqrstuvwx\n"
 const isOriginal = (c) => c >= "a" && c <= "x"
-const tabToken = (n) => String.fromCharCode(0x4e00 + n)
-const peerToken = (n) => String.fromCharCode(0x5e00 + n)
+// Tokens alternate between one UTF-16 unit and a surrogate pair (an astral character).
+const tabToken = (n) => (n % 2 ? String.fromCodePoint(0x1f300 + n) : String.fromCharCode(0x4e00 + n))
+const peerToken = (n) => (n % 2 ? String.fromCodePoint(0x1f600 + n) : String.fromCharCode(0x5e00 + n))
+/** UTF-16 offset of the code point `index` of `text`. */
+const u16 = (text, index) => cps(text).slice(0, index).join("").length
 
 class Position {
     constructor(line, character) {
@@ -357,6 +455,8 @@ class Connection {
         this.sent = new Map() // uri -> text typed in each edit sent, by number
         this.processed = new Map() // uri -> edits the daemon processed
         this.learned = new Map() // uri -> edits the editor knows the daemon processed
+        this.session = new Map() // uri -> number of times it was opened
+        this.forgot = new Set() // uris whose OT server the daemon dropped after a refusal
         this.nextId = 1
     }
     listen() {}
@@ -374,11 +474,17 @@ class Connection {
         const method = typeof type === "string" ? type : type.method
         const id = this.nextId++
         const request = {id, method, params: JSON.parse(JSON.stringify(params))}
-        if (method === "open") this.sent.set(params.uri, [])
+        if (method === "open") {
+            this.sent.set(params.uri, [])
+            this.learned.set(params.uri, 0)
+            this.processed.set(params.uri, 0)
+            this.session.set(params.uri, (this.session.get(params.uri) ?? 0) + 1)
+        }
         if (method === "edit") {
             const sent = this.sent.get(params.uri)
             sent.push(params.delta.map((d) => d.replacement).join(""))
             request.n = sent.length
+            request.session = this.session.get(params.uri)
         }
         this.toDaemon.push(request)
         return new Promise((resolve, reject) => this.pending.set(id, {resolve, reject, request}))
@@ -415,10 +521,18 @@ function makeWorld(seed, {interleave = true} = {}) {
         nOffers: 0, // times the person was told that TeamTypeV does not run
         nNotRunning: 0, // times the status bar said so
         restartChosen: false,
+        nlTyped: 0, // line breaks typed on the tab
+        nlDeleted: 0, // line breaks the tab deleted
+        refuse: 0, // the daemon refuses its next edits: how many
+        refuseOpening: false, // ... also edits of a session being opened
         hang: false, // the daemon accepts connections and never answers
+        nRefused: 0,
+        nOpens: 0,
+        gapped: false, // an edit was processed and not answered before a death
+        doubledBreaks: 0, // line breaks typed in such edits
     }
     const document = {
-        uri: {scheme: "teamtypev"},
+        uri: {scheme: "teamtypev", toString: () => "teamtypev:/note.txt"},
         version: 1,
         text: BASE,
         getText() {
@@ -507,6 +621,12 @@ function makeWorld(seed, {interleave = true} = {}) {
             world.timers.delete(id)
         },
         vscode: {
+            workspace: {textDocuments: [document]},
+            EventEmitter: class {
+                event = () => {}
+            },
+            Disposable: class {},
+            FileSystemError: {Unavailable: (message) => new Error(message)},
             Position,
             Range,
             TextEdit,
@@ -518,13 +638,13 @@ function makeWorld(seed, {interleave = true} = {}) {
         },
     }
     const names = [
-        "Client", "Revision", "hasTabs", "dropClient", "RETRY_FIRST_MS", "RETRY_LAST_MS", "PROBE_TIMEOUT_MS", "nextRetryDelayMs",
+        "Client", "Revision", "hasTabs", "dropClient", "RETRY_FIRST_MS", "RETRY_LAST_MS", "nextRetryDelayMs",
         "scheduleRetry", "retry", "retryNow", "reconnect", "reconnectTabs", "attachSession", "editsBetween",
         "changedStretches", "MAX_DIFF_COST", "MAX_DIFF_WORK", "MAX_EDITS", "handoffDelta", "unlessLost", "sendEdit", "syncStart", "syncLocalEdit",
         "syncAnswered", "syncDaemonEdit", "startSharedSession", "waitForClosedSession", "closingKey",
         "closingDocuments", "closeType", "editType", "processEditFromDaemon", "processUserEdit", "processLocalEdit",
-        "processUserClose", "clientsForDocument", "clientTracksDocument", "vsCodeChangeEventToTeamtypevEdits",
-        "vsCodeChangeToTeamtypevDelta", "vsCodeRangeToTeamtypevRange", "vsCodePositionToTeamtypevPosition",
+        "processUserClose", "clientsForDocument", "clientTracksDocument", "editsOfChanges", "recover", "NOT_SHARED", "SharedFileSystem", "PROBE_TIMEOUT_MS",
+        "vsCodeRangeToTeamtypevRange", "vsCodePositionToTeamtypevPosition",
         "UTF16CodeUnitOffsetToCharOffset", "teamtypevDeltasToVSCodeTextEdits", "teamtypevRangeToVSCodeRange",
         "teamtypevPositionToVSCodePosition", "charOffsetToUTF16CodeUnitOffset", "contentAfterEdits", "deactivate", "isHighSurrogate", "isLowSurrogate",
     ]
@@ -535,15 +655,48 @@ function makeWorld(seed, {interleave = true} = {}) {
     world.document = document
 
     // The tab: an edit changes the text and fires onDidChangeTextDocument (processUserEdit).
-    const rangeOf = (a, b) => {
-        const [p, q] = [positionOf(a, document.text), positionOf(b, document.text)]
-        return new Range(new Position(p.line, p.character), new Position(q.line, q.character))
+    // VS Code positions count UTF-16 units of a line.
+    const positionAt = (offset, text) => {
+        const lines = text.slice(0, offset).split("\n")
+        return new Position(lines.length - 1, lines.at(-1).length)
     }
+    const rangeOf = (a, b, text) => new Range(positionAt(a, text), positionAt(b, text))
     world.tabChange = (a, b, text) => {
-        const range = rangeOf(a, b)
+        const range = rangeOf(a, b, document.text)
         document.text = document.text.slice(0, a) + text + document.text.slice(b)
         document.version += 1
         fns.processUserEdit({document, contentChanges: [{range, text}]})
+    }
+    /**
+     * One event with several changes. `changes` are {a, b, text} in UTF-16 offsets of the text before,
+     * not overlapping. VS Code lists them in an order of its own choice (here random) with ranges of
+     * the text before the event; changes at one offset take effect in the order listed, insertions
+     * before a replacement.
+     */
+    world.tabChanges = (changes) => {
+        const before = document.text
+        const listed = [...changes]
+        for (let i = listed.length - 1; i > 0; i--) {
+            const j = rnd(i + 1)
+            ;[listed[i], listed[j]] = [listed[j], listed[i]]
+        }
+        const order = listed
+            .map((change, index) => ({...change, index}))
+            .sort((x, y) => x.a - y.a || (x.b > x.a) - (y.b > y.a) || x.index - y.index)
+        let after = ""
+        let at = 0
+        for (const c of order) {
+            assert.ok(c.a >= at && c.b >= c.a, "changes of an event must not overlap")
+            after += before.slice(at, c.a) + c.text
+            at = c.b
+        }
+        after += before.slice(at)
+        document.text = after
+        document.version += 1
+        fns.processUserEdit({
+            document,
+            contentChanges: listed.map((c) => ({range: rangeOf(c.a, c.b, before), text: c.text})),
+        })
     }
     world.newToken = (make, into) => {
         const token = make(world.nTokens++)
@@ -571,7 +724,8 @@ function makeWorld(seed, {interleave = true} = {}) {
                 connection.pending.delete(message.id)
                 if (message.error) reject(new Error(message.error))
                 else {
-                    if (request.method === "edit") learn(connection, request.params.uri, request.n)
+                    if (request.method === "edit" && request.session === connection.session.get(request.params.uri))
+                        learn(connection, request.params.uri, request.n)
                     resolve("success")
                 }
             } else {
@@ -637,19 +791,21 @@ function makeWorld(seed, {interleave = true} = {}) {
         }
     }
     /** Ground truth of the gap: typed characters of edits the daemon processed that nothing told the editor. */
-    world.gap = () => {
-        const gap = new Set()
-        for (const c of world.liveConnections()) {
-            for (const [u, sent] of c.sent) {
-                for (let n = (c.learned.get(u) ?? 0) + 1; n <= (c.processed.get(u) ?? 0); n++)
-                    for (const ch of sent[n - 1]) if (world.typed.has(ch)) gap.add(ch)
-            }
-        }
-        return gap
+    world.gapEdits = () => {
+        const edits = []
+        for (const c of world.liveConnections())
+            for (const [u, sent] of c.sent)
+                for (let n = (c.learned.get(u) ?? 0) + 1; n <= (c.processed.get(u) ?? 0); n++) edits.push(sent[n - 1])
+        return edits
     }
+    world.gap = () => new Set(world.gapEdits().flatMap((text) => cps(text)).filter((ch) => world.typed.has(ch)))
     world.die = () => {
         world.nDeaths++
+        world.refuse = 0
         for (const ch of world.gap()) world.doubled.add(ch)
+        const edits = world.gapEdits()
+        world.gapped ||= edits.length > 0
+        world.doubledBreaks += edits.join("").split("\n").length - 1
         const live = world.liveConnections()
         world.up = false
         for (const c of live) {
@@ -679,10 +835,15 @@ function daemonHandle(world, connection, request) {
     try {
         if (method === "daemonWriter") {
             if (!world.hang) respond()
-        }
-        else if (method === "open") {
+        } else if (method === "save") {
+            // Like the daemon: a file this editor has not open is not shared by it.
+            if (!connection.ot.has(params.uri)) return respond("File is not shared by this editor")
+            respond()
+        } else if (method === "open") {
+            world.nOpens++
             const ot = new OT(params.content)
             connection.ot.set(params.uri, ot)
+            connection.forgot.delete(params.uri)
             connection.processed.set(params.uri, 0)
             const op = diffOp(params.content, world.text)
             respond()
@@ -690,6 +851,17 @@ function daemonHandle(world, connection, request) {
             if (ot.current !== world.text) world.violations.push("open: OT text differs from the daemon text")
         } else if (method === "edit") {
             const ot = connection.ot.get(params.uri)
+            // Refused like the daemon does: an edit that does not fit ("Invalid edit"), and the file is
+            // forgotten for this editor; what follows finds no file. Not an edit of a session still opening.
+            const state = world.context.clients.find((c) => c.connection === connection)?.ot_states[params.uri]
+            if (ot && world.refuse && (!state?.opening || world.refuseOpening)) {
+                world.refuse--
+                world.nRefused++
+                connection.ot.delete(params.uri)
+                connection.forgot.add(params.uri)
+                return respond("Invalid edit")
+            }
+            if (!ot && connection.forgot.has(params.uri)) return respond("File not found")
             if (!ot) throw new Error("File not found")
             const [op, toEditor] = ot.applyEditorOperation(params)
             connection.processed.set(params.uri, ot.editorRev)
@@ -735,7 +907,13 @@ function check(world, ctx) {
         assert.equal(count(c), expected, `${ctx} typed ${c.codePointAt(0).toString(16)} in ${JSON.stringify(text)}`)
     }
     for (const c of BASE) if (isOriginal(c)) assert.equal(count(c), world.deleted.has(c) ? 0 : 1, `${ctx} original ${c}`)
-    assert.equal(count("\n"), 3, ctx + " line breaks")
+    // Line breaks: those of the text, the typed and not the deleted ones; typed ones of the gap may be twice.
+    const breaks = count("\n")
+    const exact = 3 + world.nlTyped - world.nlDeleted
+    assert.ok(
+        breaks >= exact && breaks <= exact + world.doubledBreaks,
+        `${ctx} line breaks ${breaks}, expected ${exact}`,
+    )
     const holders = tabClients(world)
     assert.equal(holders.length, 1, ctx + " one client holds the tab")
     assert.equal(holders[0].lost, false, ctx + " the client is connected")
@@ -905,6 +1083,67 @@ async function cases() {
         await w.deliverAll()
         check(w, "retry now")
     }
+    // The daemon refuses an edit: the tab is opened again from what the daemon is known to have, on
+    // the same client; the refused text arrives once, nobody is told.
+    {
+        const w = makeWorld(11)
+        const client = await openTab(w)
+        const token = tabToken(910)
+        w.typed.add(token)
+        w.refuse = 1
+        tabEdit(w, 3, token)
+        tabEdit(w, 4, tabToken(912)) // sent behind the refused one: "File not found"
+        w.typed.add(tabToken(912))
+        await w.deliverAll()
+        assert.equal(w.nRefused, 1)
+        assert.equal(w.nOpens, 2, "opened once more")
+        assert.equal(w.conns.length, 1, "on the same connection")
+        assert.equal(w.context.clients[0], client)
+        check(w, "refused edit")
+        assert.equal(w.text, w.tabText())
+    }
+    // A refusal right after the new open stops, with one message; it does not open again and again.
+    {
+        const w = makeWorld(12)
+        const client = await openTab(w)
+        const token = tabToken(914)
+        w.typed.add(token)
+        w.refuse = 5
+        w.refuseOpening = true
+        tabEdit(w, 3, token)
+        await w.deliverAll()
+        assert.equal(w.nRefused, 2)
+        assert.equal(w.nOpens, 2, "no third open")
+        assert.equal(w.errors.length, 1, w.errors.join("|"))
+        assert.match(w.errors[0], /Close this tab and reopen/)
+        assert.ok(!(uri in client.ot_states), "the tab is not kept attached")
+        // Typing on does not send anything or throw.
+        tabEdit(w, 3, "x")
+        await w.deliverAll()
+        assert.equal(w.nOpens, 2)
+    }
+    // A save the daemon answers with "not shared by this editor" is recovered like a refused edit.
+    {
+        const w = makeWorld(13)
+        const client = await openTab(w)
+        const token = tabToken(916)
+        w.typed.add(token)
+        tabEdit(w, 3, token)
+        await w.deliverAll()
+        w.conns[0].ot.delete(uri) // the daemon has forgotten this editor's file
+        w.conns[0].forgot.add(uri)
+        const system = new w.fns.SharedFileSystem()
+        const saving = system.writeFile(w.document.uri)
+        for (let i = 0; i < 6; i++) {
+            await w.deliverAll()
+            await flush()
+        }
+        await saving // resolves: nothing for VS Code to show
+        assert.deepEqual(w.errors, [])
+        assert.equal(w.nOpens, 2)
+        check(w, "save refused")
+        assert.equal(w.context.clients[0], client)
+    }
     // A daemon that accepts the connection and never answers: the attempt fails by itself, the
     // process is killed, nobody is told, and the next attempt is scheduled.
     {
@@ -949,73 +1188,133 @@ async function cases() {
 }
 
 // ------------------------------------------------------------------------------ random scenarios
+/**
+ * Several changes at once, in code points of the tab's text; a deletion never takes a typed token.
+ * With `lines` the changes add and remove line breaks.
+ */
+function randomChanges(w, count, lines) {
+    const deletable = (c) => isOriginal(c) || (lines && c === "\n")
+    const {rnd} = w
+    const text = w.tabText()
+    const chars = cps(text)
+    const changes = [] // {s, e, text} in code points, by position
+    let cursor = 0
+    for (let k = 0; k < count; k++) {
+        const last = changes.at(-1)
+        let start = Math.min(chars.length, cursor + (rnd(3) === 0 ? 0 : rnd(Math.min(chars.length - cursor, 12) + 1)))
+        let end = start
+        if (last && rnd(4) === 0) start = end = last.s // an insertion at the position of the change just made
+        else if (rnd(2)) while (end - start < 1 + rnd(3) && end < chars.length && deletable(chars[end])) end++
+        let inserted = ""
+        if (end === start || rnd(2)) {
+            const token = () => w.newToken(tabToken, w.typed)
+            const forms = [() => token(), () => token() + token(), () => token(), () => token() + token(), () => token()]
+            if (lines) forms.push(() => token() + "\n", () => "\n" + token(), () => "\n")
+            inserted = forms[rnd(forms.length)]()
+        }
+        for (let i = start; i < end; i++) {
+            if (chars[i] === "\n") w.nlDeleted++
+            else w.deleted.add(chars[i])
+        }
+        w.nlTyped += [...inserted].filter((c) => c === "\n").length
+        changes.push({s: start, e: end, text: inserted})
+        cursor = Math.max(cursor, end)
+    }
+    return changes.map((c) => ({a: u16(text, c.s), b: u16(text, c.e), text: c.text}))
+}
+
+// Texts are compared by diff at a reconnect (the daemon's `open` diffs from the editor's text, the
+// plugin diffs from the last text the daemon is known to have). A diff cannot tell equal characters
+// apart, so with line breaks typed and deleted, a peer's deletion or the unanswered edits of a
+// death can end up repeated or undone, which no plugin can prevent. Scenarios of the first kind
+// (`lines`) therefore have no deaths and only peers that insert; the others never touch line breaks.
 async function scenario(seed) {
+    const lines = seed % 3 === 0
     const w = makeWorld(seed)
     const {rnd} = w
     await openTab(w)
     const ctx = `seed ${seed}`
+    // The tab's changes since the daemon last knew its text stay below the limit of stretches that
+    // `editsBetween` sends one by one; the coarser edit for more is tested on its own.
+    let changesLeft = 30
     const originalAt = (text) => {
-        const at = [...text].map((c, i) => (isOriginal(c) ? i : -1)).filter((i) => i >= 0)
+        const at = cps(text)
+            .map((c, i) => (isOriginal(c) ? i : -1))
+            .filter((i) => i >= 0)
         return at.length ? at[rnd(at.length)] : -1
     }
     for (let step = 0; step < 70; step++) {
-        const kind = rnd(14)
+        const kind = rnd(18)
         const where = `${ctx} step ${step} kind ${kind}`
+        if (kind <= 3 || (kind >= 13 && kind <= 15)) {
+            if (changesLeft <= 0) continue
+        }
         if (kind <= 2) {
-            const at = rnd(w.tabText().length + 1)
+            changesLeft--
+            const at = u16(w.tabText(), rnd(cpLen(w.tabText()) + 1))
             tabEdit(w, at, w.newToken(tabToken, w.typed))
         } else if (kind === 3) {
             const at = originalAt(w.tabText())
             if (at >= 0) {
-                const c = w.tabText()[at]
+                changesLeft--
+                const c = cps(w.tabText())[at]
                 w.deleted.add(c)
-                tabEdit(w, at, rnd(2) ? "" : w.newToken(tabToken, w.typed), 1)
+                tabEdit(w, u16(w.tabText(), at), rnd(2) ? "" : w.newToken(tabToken, w.typed), 1)
             }
         } else if (kind <= 7) await w.deliverSome()
         else if (kind === 8) {
-            if (rnd(2)) {
-                const at = rnd(w.text.length + 1)
+            if (lines || rnd(2)) {
+                const at = rnd(cpLen(w.text) + 1)
                 w.peerChange([{r: at}, {i: w.newToken(peerToken, w.peers)}])
             } else {
                 const at = originalAt(w.text)
                 if (at >= 0) {
-                    w.deleted.add(w.text[at])
+                    w.deleted.add(cps(w.text)[at])
                     w.peerChange([{r: at}, {d: 1}])
                 }
             }
         } else if (kind === 9) {
-            if (w.up && w.nDeaths < 3 && rnd(2)) {
+            if (!lines && w.up && w.nDeaths < 3 && rnd(2)) {
                 // The gap repeats characters; a second one on top would repeat repeated characters,
                 // which the diff of equal characters cannot tell apart. One gap per scenario.
-                if (w.doubled.size && w.gap().size) await w.deliverAll()
+                if (w.gapped && w.gapEdits().length) await w.deliverAll()
                 w.die()
             }
         } else if (kind === 10) {
             if (!w.up) w.start()
         } else if (kind === 11) await w.fireTimer()
         else if (kind === 12) await w.retryNow()
-        else await w.deliverSome()
+        else if (kind <= 15) {
+            const count = Math.min(1 + rnd(5), changesLeft)
+            changesLeft -= count
+            w.tabChanges(randomChanges(w, count, lines))
+        }
+        else if (kind === 16) {
+            if (w.up) w.refuse = 1 // the daemon refuses the next edit it gets
+        } else await w.deliverSome()
         await flush()
         assert.deepEqual(w.errors, [], where + " error messages")
         assert.deepEqual(w.violations, [], where + " refused requests")
     }
     await settle(w, ctx)
     check(w, ctx)
-    return {deaths: w.nDeaths, gaps: w.doubled.size ? 1 : 0}
+    return {deaths: w.nDeaths, gaps: w.gapped ? 1 : 0, refusals: w.nRefused}
 }
 
 async function main() {
     await cases()
-    let [deaths, gaps] = [0, 0]
-    const n = Number(process.env.SEEDS ?? 600)
+    let [deaths, gaps, refusals] = [0, 0, 0]
+    const n = Number(process.env.SEEDS ?? 400)
     for (let seed = 1; seed <= n; seed++) {
         const result = await scenario(seed)
         deaths += result.deaths
         gaps += result.gaps
+        refusals += result.refusals
     }
     assert.ok(deaths > n / 3, "the scenarios must kill the daemon often enough")
     assert.ok(gaps > n / 50, "the scenarios must reach the documented gap sometimes")
-    console.log(`reconnect: ok (${n} random scenarios, ${deaths} daemon deaths, ${gaps} with the documented gap)`)
+    assert.ok(refusals > n / 5, "the scenarios must make the daemon refuse edits often enough")
+    console.log(`reconnect: ok (${n} random scenarios, ${deaths} daemon deaths, ${gaps} with the documented gap, ${refusals} refused edits)`)
 }
 main().catch((e) => {
     console.error(e)

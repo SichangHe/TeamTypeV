@@ -17,7 +17,7 @@ function setup({applyEdit, convert = () => [], content = () => "new", withDocume
     const document = {version: 1, text: "base", getText() { return this.text }, save: async () => true}
     const client = {
         name: "c", directory: "/d",
-        ot_states: {[uri]: {revision: {daemon, editor}, content: ["base"]}},
+        ot_states: {[uri]: {revision: {daemon, editor}, content: ["base"], text: "base"}},
         connection: {sendRequest: (type, edit) => { sent.push(edit); return Promise.resolve() }},
     }
     const {context, fns} = loadReal(["processEditFromDaemon", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "syncDaemonEdit"], {

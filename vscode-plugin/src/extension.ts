@@ -74,7 +74,14 @@ interface Configuration {
 interface DocumentOTState {
     revision: Revision
     content: string[]
+    /** The text of the tab after the last change this state has seen. */
+    text: string
     sync: SyncState
+    /**
+     * Set while `open` and the edits after it are not answered yet: `"first"` for a tab that is being
+     * shared or reconnected, `"again"` for one opened again after the daemon refused an edit.
+     */
+    opening?: "first" | "again"
 }
 
 /**
@@ -142,12 +149,12 @@ class Client {
     private signalLost!: () => void
     /** A client that only finds out whether a daemon runs: its failure is neither reported nor retried. */
     probing: boolean
-    /** The probe of an attempt to reconnect that is running. */
-    probe: Client | undefined
     /** While lost with open files: the pending attempt to reconnect them, and the wait before the next one. */
     retryTimer: ReturnType<typeof setTimeout> | undefined
     retryDelayMs: number | undefined
     reconnecting: Promise<boolean> | undefined
+    /** The probe of an attempt to reconnect that is running. */
+    probe: Client | undefined
 
     constructor(name: string, cmd: string[], directory: string, probing = false) {
         this.name = name
@@ -283,6 +290,9 @@ function rememberNativeChange(event: vscode.TextDocumentChangeEvent) {
 }
 
 // 🧑 "their save just tells teamtype to write"
+/** The daemon's answer to a save of a file it does not have open for this client. */
+const NOT_SHARED = "File is not shared by this editor"
+
 class SharedFileSystem implements vscode.FileSystemProvider {
     readonly onDidChangeFile = new vscode.EventEmitter<vscode.FileChangeEvent[]>().event
     watch() {
@@ -299,15 +309,33 @@ class SharedFileSystem implements vscode.FileSystemProvider {
         )
     }
     async writeFile(uri: vscode.Uri): Promise<void> {
-        await mutex.runExclusive(async () => {
-            const document = vscode.workspace.textDocuments.find((doc) => doc.uri.toString() === uri.toString())
-            const client = document && clientsForDocument(document)[0]
-            if (!client || client.lost || client.process.exitCode !== null || client.process.signalCode !== null) {
-                throw vscode.FileSystemError.Unavailable("TeamTypeV daemon is disconnected")
-            }
-            const saved = await unlessLost(client, client.connection.sendRequest("save", {uri: protocolUri(document!)}))
-            if (!saved) throw vscode.FileSystemError.Unavailable("TeamTypeV daemon is disconnected")
-        })
+        const document = vscode.workspace.textDocuments.find((doc) => doc.uri.toString() === uri.toString())
+        const refusal: {client?: Client; state?: DocumentOTState} = {}
+        try {
+            await mutex.runExclusive(async () => {
+                const client = document && clientsForDocument(document)[0]
+                if (!client || client.lost || client.process.exitCode !== null || client.process.signalCode !== null) {
+                    throw vscode.FileSystemError.Unavailable("TeamTypeV daemon is disconnected")
+                }
+                const protocol = protocolUri(document!)
+                const request = client.connection.sendRequest("save", {uri: protocol})
+                const saved = await unlessLost(client, request).catch((error) => {
+                    if (String(error).includes(NOT_SHARED)) {
+                        refusal.client = client
+                        refusal.state = client.ot_states[protocol]
+                    }
+                    throw error
+                })
+                if (!saved) throw vscode.FileSystemError.Unavailable("TeamTypeV daemon is disconnected")
+            })
+        } catch (error) {
+            const {client, state} = refusal
+            if (!client || !state) throw error
+            // The daemon has forgotten the file: share it again. Only if that cannot be done is the save an error.
+            const protocol = protocolUri(document!)
+            await recover(client, protocol, state, NOT_SHARED)
+            if (client.ot_states[protocol] === undefined || client.ot_states[protocol] === state) throw error
+        }
     }
     readDirectory(): [string, vscode.FileType][] {
         return []
@@ -472,6 +500,7 @@ async function processEditFromDaemon(client: Client, edit: Edit) {
                 if (content === document.getText()) {
                     revision.daemon += 1
                     syncDaemonEdit(state.sync, content)
+                    state.text = content
                     return
                 }
                 pending = {uri, content, version: document.version, changes: [] as PendingDocumentChange[]}
@@ -495,12 +524,14 @@ async function processEditFromDaemon(client: Client, edit: Edit) {
                         const delta = handoffDelta(pending.content, text)
                         if (delta.length) sendEdit(client, state, {uri, revision: revision.daemon, delta}, text)
                         state.content = getLines(document!)
+                        state.text = text
                     } else {
                         pending.changes.forEach((change, i) => {
                             if (worked && i === remote) {
                                 revision.daemon += 1
                                 syncDaemonEdit(state.sync, change.content)
                                 state.content = change.lines
+                                state.text = change.content
                             } else {
                                 processLocalEdit(change.event, change.lines, change.content)
                             }
@@ -576,9 +607,48 @@ function sendEdit(client: Client, state: DocumentOTState, edit: Edit, text: stri
     state.revision.editor += 1
     request.then(
         () => syncAnswered(state.sync, count),
-        () => {},
+        (error) => recover(client, edit.uri, state, error),
     )
     return request
+}
+
+/**
+ * The daemon refused an edit (or a save: the file is not shared by this editor), so it has
+ * forgotten the file for this client. The tab is opened again on the same client, once, from the
+ * text the daemon is known to have, which never includes the refused edit. A refusal while that is
+ * still being answered ends the sharing of the tab, with a message, instead of looping.
+ */
+function recover(client: Client, uri: string, refused: DocumentOTState, error: unknown): Promise<void> {
+    return mutex
+        .runExclusive(() => {
+            const state = client.ot_states[uri]
+            const document = documentForUri(uri)
+            if (client.lost || deactivating || state !== refused || !document || state.opening === "first") return
+            if (state.opening === "again") {
+                delete client.ot_states[uri]
+                vscode.window.showErrorMessage(
+                    `TeamTypeV stopped sharing ${decodeURI(uri)}: the daemon refuses it again (${error}). Close this tab and reopen the file.`,
+                )
+                return
+            }
+            const lines = getLines(document)
+            const {state: again, settled} = attachSession(
+                client,
+                uri,
+                lines,
+                state.sync.acked,
+                document.getText(),
+                "again",
+            )
+            settled.catch((reason) => {
+                if (client.ot_states[uri] !== again) return
+                delete client.ot_states[uri]
+                vscode.window.showErrorMessage(
+                    `TeamTypeV could not share ${decodeURI(uri)} again: ${reason}. Close this tab and reopen the file.`,
+                )
+            })
+        })
+        .catch(() => {})
 }
 
 function findOrCreateClient(name: string, directory: string): Client {
@@ -821,15 +891,33 @@ async function startSharedSession(
  * tab's `content`; the daemon merges them with what it has. Nothing here awaits, so no keystroke
  * falls between reading `content` and tracking the tab. Throws if the connection is closed.
  */
-function attachSession(client: Client, uri: string, lines: string[], base: string, content: string) {
-    const state: DocumentOTState = {revision: new Revision(), content: lines, sync: syncStart(base)}
+function attachSession(
+    client: Client,
+    uri: string,
+    lines: string[],
+    base: string,
+    content: string,
+    opening: "first" | "again" = "first",
+) {
+    const state: DocumentOTState = {
+        revision: new Revision(),
+        content: lines,
+        text: content,
+        sync: syncStart(base),
+        opening,
+    }
     const opened = client.connection.sendRequest("open", {uri, content: base, daemonWrites: true})
     const edited = editsBetween(base, content).map(({delta, text}) =>
         sendEdit(client, state, {uri, revision: 0, delta}, text),
     )
     // Set last: a send on a closed connection throws, and no tab is then left attached to it.
     client.ot_states[uri] = state
-    return {state, settled: Promise.all([opened, ...edited])}
+    const settled = Promise.all([opened, ...edited])
+    settled.then(
+        () => (state.opening = undefined),
+        () => {},
+    )
+    return {state, settled}
 }
 
 /** The most inserted and deleted characters, and the most comparisons, that `editsBetween` goes through. */
@@ -954,6 +1042,52 @@ function editsBetween(before: string, after: string): {delta: Delta[]; text: str
         if (k > 0) tail = a.slice(stretches[k - 1].aTo, aFrom).join("") + tail
     }
     return edits
+}
+
+/**
+ * The edits for the changes of one VS Code event, which turned `before` into `after`. The daemon
+ * takes a single operation per edit, so each change is one edit. The positions of all changes are
+ * those of `before` and VS Code does not promise an order, so they are applied from the last
+ * position to the first, where each leaves the positions of the next valid, each edit with the text
+ * it leaves. Changes at one position are tried in both orders. When the changes overlap, are too
+ * many, or do not give `after`, the edits come from the difference of the texts instead.
+ */
+function editsOfChanges(
+    before: string,
+    changes: readonly {range: vscode.Range; text: string}[],
+    after: string,
+): {delta: Delta[]; text: string}[] {
+    const lineStarts = [0]
+    for (let i = 0; i < before.length; i++) if (before[i] === "\n") lineStarts.push(i + 1)
+    const offset = (p: vscode.Position) => (p.line < lineStarts.length ? lineStarts[p.line] + p.character : NaN)
+    const position = (at: number): Position => {
+        let line = lineStarts.length - 1
+        while (lineStarts[line] > at) line--
+        return {line, character: Array.from(before.slice(lineStarts[line], at)).length}
+    }
+    const parsed = changes
+        .map((change, index) => ({
+            start: offset(change.range.start),
+            end: offset(change.range.end),
+            text: change.text,
+            index,
+        }))
+        .filter((change) => change.start !== change.end || change.text !== "")
+    const valid = parsed.every((change) => change.start <= change.end && change.end <= before.length)
+    if (valid && parsed.length <= MAX_EDITS) {
+        for (const sign of [1, -1]) {
+            const order = [...parsed].sort((a, b) => b.start - a.start || b.end - a.end || sign * (b.index - a.index))
+            if (order.some((change, i) => i > 0 && change.end > order[i - 1].start)) break
+            let text = before
+            const edits = order.map((change) => {
+                text = text.slice(0, change.start) + change.text + text.slice(change.end)
+                const range = {start: position(change.start), end: position(change.end)}
+                return {delta: [{range, replacement: change.text}], text}
+            })
+            if (text === after) return edits
+        }
+    }
+    return editsBetween(before, after)
 }
 
 /** Waits for `promise`, or for the client to be lost, which it reports as `false`. */
@@ -1097,23 +1231,17 @@ function processLocalEdit(event: vscode.TextDocumentChangeEvent, lines: string[]
 
             const uri = protocolUri(document)
 
-            let state = client.ot_states[uri]
-            let revision = state.revision
+            const state = client.ot_states[uri]
+            const revision = state.revision
 
-            let edits = vsCodeChangeEventToTeamtypevEdits(client, event)
-
-            for (const theEdit of edits) {
-                // interestingly this seems to block when it can't send
-                sendEdit(client, state, theEdit, content).catch((e) => {
-                    // The answers of a lost client never come; a reconnect settles the tab.
-                    if (client.lost) return
-                    vscode.window.showErrorMessage(
-                        `Error while sending edit to TeamTypeV daemon: ${e}. This is probably a bug in the VS Code plugin.`,
-                    )
+            // interestingly this seems to block when it can't send
+            for (const {delta, text} of editsOfChanges(state.text, event.contentChanges, content)) {
+                sendEdit(client, state, {uri, revision: revision.daemon, delta}, text).catch(() => {
+                    // A refusal is answered by `recover`, and a lost client by the reconnect.
                 })
-
                 debug(`sent edit for dR ${revision.daemon} (having edR ${revision.editor})`)
             }
+            state.text = content
 
             // TODO: Make this more efficient by replacing only the changed lines.
             // The challenge with that is that we need to compute how many lines are
@@ -1143,30 +1271,6 @@ export function processSelection(event: vscode.TextEditorSelectionChangeEvent) {
         } catch (e) {
             vscode.window.showErrorMessage(`Error while sending cursor to TeamTypeV daemon: ${e}`)
         }
-    }
-}
-
-function vsCodeChangeEventToTeamtypevEdits(client: Client, event: vscode.TextDocumentChangeEvent): Edit[] {
-    let document = event.document
-    let uri = protocolUri(document)
-
-    let ot_state = client.ot_states[uri]
-    let revision = ot_state.revision
-
-    let content = ot_state.content
-    return [
-        {
-            uri,
-            revision: revision.daemon,
-            delta: event.contentChanges.map((change) => vsCodeChangeToTeamtypevDelta(content, change)),
-        },
-    ]
-}
-
-function vsCodeChangeToTeamtypevDelta(content: string[], change: vscode.TextDocumentContentChangeEvent): Delta {
-    return {
-        range: vsCodeRangeToTeamtypevRange(content, change.range),
-        replacement: change.text,
     }
 }
 
