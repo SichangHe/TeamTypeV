@@ -4,7 +4,7 @@ V=${VERUS:-verus}
 cd "$(dirname "$0")" || exit 1
 avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
 [ "$avail" -ge 60 ] || { echo "need >=60 GiB MemAvailable, have $avail"; exit 1; }
-for f in daemon_proof.rs disk_proof.rs disk_full.rs panic_proof.rs tp1_id.rs git_identity.rs trash_prune.rs; do echo "== $f (expect: 0 errors)"; timeout 900 $V $f 2>&1 | grep "verification results"; done
+for f in daemon_proof.rs disk_proof.rs disk_full.rs panic_proof.rs tp1_id.rs git_identity.rs trash_prune.rs git_queue.rs; do echo "== $f (expect: 0 errors)"; timeout 900 $V $f 2>&1 | grep "verification results"; done
 for f in negative/*.rs; do
   echo "== $f (expect: errors)"
   timeout 300 $V "$f" 2>&1 | grep "verification results"
