@@ -8,7 +8,38 @@
 //! 👮🚨🚓
 //! The functions in this module are supposed to prevent file I/O outside the base directory.
 //! All our file I/O should go through them.
+//!
+//! Two layers:
+//! - [`Disk`] has a few primitive operations, each one step of the disk (read a whole file, create,
+//!   write, append, rename, exchange, unlink, list, stat, make a directory) on a [`Rel`], a path
+//!   below the base directory. [`RealDisk`] does them with `openat` chains that follow no symlink;
+//!   the in-memory disk of the simulation tests (`sim_disk`) does them on a tree.
+//! - The multi-step algorithms (replace a file keeping what it displaced, remove a file keeping
+//!   what was removed, put it back, ...) are provided methods of [`Disk`], written once over the
+//!   primitives. A daemon on either disk runs the same algorithm text, and in tests every
+//!   primitive is a point where a fault can be injected ([`Faulted`], [`fault`]).
+//!
+//! Why composing safe primitives loses nothing the old code, which held directory handles across
+//! the steps of one operation, guaranteed:
+//! - Escaping the base directory is a property of one system call. Every primitive opens the base
+//!   directory, then each name of a [`Rel`] (only plain names: no `..`, no root) with `O_NOFOLLOW`,
+//!   and acts on the last name through the handle of the directory just opened. Whatever another
+//!   program renames or replaces, a call can only reach what is below the base directory at that
+//!   moment. A sequence of calls that each stay inside stays inside.
+//! - What a held handle added is that the later steps act in the very directory of the earlier
+//!   ones. Now a later step finds the directory by its name again. If another program moved or
+//!   replaced a directory meanwhile, the step acts in whatever is below that name now, or fails
+//!   (the staged file in `.teamtypev` is then the only copy and stays; `restore_removed` and
+//!   `recover_displaced` find it after a restart). Neither can write outside, nor read through a
+//!   symlink: reading what was moved aside is `read` with `O_NOFOLLOW`, as before.
+//! - Strictly more is confined than before: the staged and taken files in `.teamtypev` used to be
+//!   made and moved by absolute path, which follows a symlink put in place of `.teamtypev`.
+//! - A path that the daemon names as an absolute path is checked and canonicalized once per
+//!   operation ([`Disk::relative`], the check of the old code), including that a path that reaches
+//!   the shared directory through a symlink inside it is accepted; the primitives never see an
+//!   absolute path.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
@@ -19,19 +50,695 @@ use anyhow::bail;
 use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use path_clean::PathClean;
+use rand::RngExt;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags};
 
 use crate::config::AppConfig;
 
-/// A point in the daemon's disk access where tests can inject a fault.
+/// Where in a daemon's disk access tests can inject a fault: before each primitive.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Point {
     /// Before a change of the disk.
     Change,
-    /// Between the system calls of one change.
-    Mid,
     /// Before a look at the disk.
     Look,
+}
+
+/// What kind of failure a disk operation had, as far as the algorithms tell them apart.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    NotFound,
+    Exists,
+    /// A fault injected by a test.
+    Injected,
+    Other,
+}
+
+/// A failed primitive.
+#[derive(Debug)]
+pub struct DiskError {
+    pub kind: Kind,
+    message: String,
+}
+
+impl DiskError {
+    pub fn new(kind: Kind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub fn other(message: impl Into<String>) -> Self {
+        Self::new(Kind::Other, message)
+    }
+}
+
+impl std::fmt::Display for DiskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DiskError {}
+
+impl From<rustix::io::Errno> for DiskError {
+    fn from(errno: rustix::io::Errno) -> Self {
+        let kind = match errno {
+            rustix::io::Errno::NOENT => Kind::NotFound,
+            rustix::io::Errno::EXIST => Kind::Exists,
+            _ => Kind::Other,
+        };
+        Self::new(kind, errno.to_string())
+    }
+}
+
+impl From<std::io::Error> for DiskError {
+    fn from(error: std::io::Error) -> Self {
+        let kind = match error.kind() {
+            std::io::ErrorKind::NotFound => Kind::NotFound,
+            std::io::ErrorKind::AlreadyExists => Kind::Exists,
+            _ => Kind::Other,
+        };
+        Self::new(kind, error.to_string())
+    }
+}
+
+pub type DiskResult<T> = std::result::Result<T, DiskError>;
+
+/// A path below the base directory, as plain names: never `..`, `.`, a root or a prefix, so that
+/// no primitive can be asked to leave the base directory. The empty path is the base directory.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Rel(PathBuf);
+
+impl Rel {
+    pub fn new(path: &Path) -> DiskResult<Self> {
+        if path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+        {
+            Ok(Self(path.to_path_buf()))
+        } else {
+            Err(DiskError::other(format!(
+                "`{}` is not a path of plain names",
+                path.display()
+            )))
+        }
+    }
+
+    /// The base directory itself.
+    pub fn root() -> Self {
+        Self(PathBuf::new())
+    }
+
+    /// The directory of the daemon's own files.
+    pub fn metadata() -> Self {
+        Self(PathBuf::from(".teamtypev"))
+    }
+
+    pub fn join(&self, name: impl AsRef<std::ffi::OsStr>) -> DiskResult<Self> {
+        Self::new(&self.0.join(name.as_ref()))
+    }
+
+    /// `None` for the base directory itself.
+    pub fn parent(&self) -> Option<Self> {
+        self.0.parent().map(|parent| Self(parent.to_path_buf()))
+    }
+
+    pub fn file_name(&self) -> Option<&std::ffi::OsStr> {
+        self.0.file_name()
+    }
+
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    /// The same name with `suffix` appended to its last name.
+    #[must_use]
+    pub fn with_suffix(&self, suffix: &str) -> Self {
+        let mut name = self.0.as_os_str().to_owned();
+        name.push(suffix);
+        Self(PathBuf::from(name))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FileKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+/// What a look at a name tells (without following a symlink).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Stat {
+    pub kind: FileKind,
+    pub mode: u32,
+    pub len: u64,
+}
+
+/// A file made by `create`, `create_unique`: the open handle other programs cannot take away.
+pub trait Writer: Send {
+    fn write_all(&mut self, bytes: &[u8]) -> DiskResult<()>;
+    fn set_mode(&mut self, mode: u32) -> DiskResult<()>;
+}
+
+/// What the file a [`Disk::replace_file_keeping`] swapped into place holds under the staged name.
+#[derive(PartialEq, Eq)]
+enum Staged {
+    /// The new bytes: nothing was exchanged.
+    New,
+    /// The bytes the file had.
+    Displaced,
+    /// Nothing: the staged file was moved to a name that had no file.
+    Gone,
+}
+
+fn sidecar_of(staged: &Rel) -> Rel {
+    staged.with_suffix(".base")
+}
+
+/// The disk under the base directory: primitives, and the algorithms made of them. Paths the
+/// daemon names are absolute, below [`Disk::base`]; they pass [`Disk::relative`] once.
+pub trait Disk: Send + Sync {
+    /// The base directory, as the daemon names it.
+    fn base(&self) -> &Path;
+    /// The base directory without symlinks, if the disk can tell.
+    fn canonical_base(&self) -> PathBuf;
+    /// Checks that `absolute` is below the base directory (also through symlinks that stay inside
+    /// it) and tells the path below it.
+    fn relative(&self, absolute: &Path) -> Result<Rel>;
+
+    /// Looks: read a whole file.
+    fn read(&self, path: &Rel) -> DiskResult<Vec<u8>>;
+    /// Looks at a name without following a symlink. `None`: nothing there that can be looked at,
+    /// like `Path::exists`, which takes every failure for a missing file.
+    fn stat(&self, path: &Rel) -> DiskResult<Option<Stat>>;
+    /// The names in a directory, sorted.
+    fn list(&self, dir: &Rel) -> DiskResult<Vec<OsString>>;
+
+    /// Changes. Makes the directory unless a directory is there; the parent must exist.
+    fn mkdir(&self, path: &Rel) -> DiskResult<()>;
+    /// Opens a file for writing from its start, creating it or emptying it.
+    fn create(&self, path: &Rel) -> DiskResult<Box<dyn Writer>>;
+    /// Creates a new file in `dir` with a name that starts with `prefix`.
+    fn create_unique(&self, dir: &Rel, prefix: &str) -> DiskResult<(Rel, Box<dyn Writer>)>;
+    /// Writes at the end of a file that exists.
+    fn append(&self, path: &Rel, bytes: &[u8]) -> DiskResult<()>;
+    /// Moves a name onto another, replacing what is there.
+    fn rename(&self, from: &Rel, to: &Rel) -> DiskResult<()>;
+    /// Moves a name onto another that must not exist (where the system can tell).
+    fn rename_noreplace(&self, from: &Rel, to: &Rel) -> DiskResult<()>;
+    /// Swaps what two names point to; both must exist.
+    fn exchange(&self, a: &Rel, b: &Rel) -> DiskResult<()>;
+    fn unlink(&self, path: &Rel) -> DiskResult<()>;
+
+    /// The files to share, by the rules of the ignore files.
+    fn enumerate_non_ignored_files(&self, app_config: &AppConfig) -> Vec<PathBuf>;
+    /// Whether a file is not one of the files to share.
+    fn ignored(&self, app_config: &AppConfig, absolute: &Path) -> Result<bool>;
+
+    /// The absolute path of a path below the base directory.
+    fn absolute(&self, path: &Rel) -> PathBuf {
+        self.base().join(path.as_path())
+    }
+
+    fn read_file(&self, absolute: &Path) -> Result<Vec<u8>> {
+        Ok(self.read(&self.relative(absolute)?)?)
+    }
+
+    fn exists(&self, absolute: &Path) -> Result<bool> {
+        let path = self.relative(absolute)?;
+        Ok(self
+            .stat(&path)?
+            .is_some_and(|stat| stat.kind != FileKind::Symlink))
+    }
+
+    /// Makes the directory and the ones above it.
+    fn make_dirs(&self, dir: &Rel) -> DiskResult<()> {
+        let mut path = Rel::root();
+        for component in dir.as_path().components() {
+            path = path.join(component.as_os_str())?;
+            if !self
+                .stat(&path)?
+                .is_some_and(|stat| stat.kind == FileKind::Dir)
+            {
+                self.mkdir(&path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn create_dir_all(&self, absolute: &Path) -> Result<()> {
+        Ok(self.make_dirs(&self.relative(absolute)?)?)
+    }
+
+    /// Writes content to a file, creating the parent directories, if they don't exist.
+    fn write_file(&self, absolute: &Path, content: &[u8]) -> Result<()> {
+        let path = self.relative(absolute)?;
+        self.make_dirs(&path.parent().context("File has no parent")?)?;
+        // The final name is not followed even if it is a symlink: a dangling one could point
+        // outside the base directory.
+        self.create(&path)?.write_all(content)?;
+        Ok(())
+    }
+
+    /// Atomically replaces a file and returns the bytes it replaced.
+    /// Keeping the displaced file prevents a concurrent Git checkout from disappearing between
+    /// the daemon's last read and its write. Existing permissions are preserved.
+    fn replace_file(&self, absolute: &Path, content: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.replace_file_keeping(absolute, content, None, None)
+            .map(|(displaced, _)| displaced)
+    }
+
+    /// Like `replace_file`. With a `keep_prefix`, the displaced file also stays in `.teamtypev`
+    /// under a name starting with it, and its path is returned: a kill before the caller has
+    /// saved the displaced bytes elsewhere then cannot lose them. `base` (the content the caller
+    /// last read) is stored next to it as `<name>.base` before the swap. The caller removes both
+    /// afterwards (`remove_displaced`).
+    fn replace_file_keeping(
+        &self,
+        absolute: &Path,
+        content: &[u8],
+        keep_prefix: Option<&str>,
+        base: Option<&[u8]>,
+    ) -> Result<(Option<Vec<u8>>, Option<PathBuf>)> {
+        let path = self.relative(absolute)?;
+        self.make_dirs(&path.parent().context("File has no parent")?)?;
+        let metadata = Rel::metadata();
+        self.make_dirs(&metadata)?;
+        // Kept until removed below: a process that dies half-way leaves what it had staged.
+        let (staged, file) = self.create_unique(&metadata, keep_prefix.unwrap_or(".tmp"))?;
+        let sidecar = keep_prefix
+            .and(base)
+            .map(|base| (sidecar_of(&staged), base));
+        let mut holds = Staged::New;
+        let result = swap_in(
+            self,
+            &path,
+            content,
+            file,
+            &staged,
+            sidecar.as_ref().map(|(sidecar, base)| (sidecar, *base)),
+            &mut holds,
+        );
+        // Displaced bytes the caller asked to keep stay also when they could not be read back:
+        // they may be the only copy of what another program wrote.
+        let keep = keep_prefix.is_some() && holds == Staged::Displaced;
+        if !keep {
+            let _ = self.unlink(&staged);
+            let _ = self.unlink(&sidecar_of(&staged));
+        }
+        Ok((result?, keep.then(|| self.absolute(&staged))))
+    }
+
+    /// Removes a displaced file kept by `replace_file_keeping` and its stored base.
+    fn remove_displaced(&self, kept: &Path) {
+        if let Ok(kept) = self.relative(kept) {
+            let _ = self.unlink(&kept);
+            let _ = self.unlink(&sidecar_of(&kept));
+        }
+    }
+
+    /// The entries of a directory, sorted by name; none if it cannot be read.
+    fn list_dir(&self, absolute_dir: &Path) -> Vec<PathBuf> {
+        let Ok(dir) = self.relative(absolute_dir) else {
+            return vec![];
+        };
+        self.list(&dir)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|name| absolute_dir.join(name))
+            .collect()
+    }
+
+    fn append_file(&self, absolute: &Path, content: &[u8]) -> Result<()> {
+        let path = self.relative(absolute)?;
+        // A process that dies while appending can leave part of the bytes.
+        #[cfg(test)]
+        {
+            let (head, tail) = content.split_at(content.len() / 2);
+            self.append(&path, head)?;
+            self.append(&path, tail)?;
+        }
+        #[cfg(not(test))]
+        self.append(&path, content)?;
+        Ok(())
+    }
+
+    fn rename_file(&self, old: &Path, new: &Path) -> Result<()> {
+        Ok(self.rename(&self.relative(old)?, &self.relative(new)?)?)
+    }
+
+    fn remove_file(&self, absolute: &Path) -> Result<()> {
+        Ok(self.unlink(&self.relative(absolute)?)?)
+    }
+
+    /// Removes a file and returns the bytes that were removed. The file is first renamed into
+    /// `.teamtypev`, so bytes an outside process writes to that name later make a new file, and
+    /// the bytes returned are exactly those that were removed (unlike read-then-unlink, which
+    /// loses a write landing between the two). With a `keep_prefix`, the file stays there under a
+    /// name starting with it, and its path is returned: the caller removes it
+    /// (`remove_displaced`) or puts it back (`restore_taken`), and a process that dies before that
+    /// leaves the bytes where the next one finds them.
+    fn remove_file_returning(
+        &self,
+        absolute: &Path,
+        keep_prefix: Option<&str>,
+    ) -> Result<(Vec<u8>, Option<PathBuf>)> {
+        let path = self.relative(absolute)?;
+        let metadata = Rel::metadata();
+        self.make_dirs(&metadata)?;
+        // Kept until removed below: a process that dies half-way leaves what it had taken. The
+        // move replaces the reserved empty file.
+        let (taken, _reserved) =
+            self.create_unique(&metadata, keep_prefix.unwrap_or(".removed"))?;
+        if let Err(error) = self.rename(&path, &taken) {
+            let _ = self.unlink(&taken);
+            return Err(error.into());
+        }
+        match self.read(&taken) {
+            Ok(bytes) if keep_prefix.is_some() => Ok((bytes, Some(self.absolute(&taken)))),
+            Ok(bytes) => {
+                // A leftover is clutter; the caller must still get the bytes.
+                let _ = self.unlink(&taken);
+                Ok((bytes, None))
+            }
+            Err(error) => {
+                // Not a regular file we can read: put it back.
+                let _ = self.rename_noreplace(&taken, &path);
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Puts a file taken with `remove_file_returning` back at its name; fails if a file is there
+    /// by now (where the system can tell: that one is another program's and stays).
+    fn restore_taken(&self, taken: &Path, absolute: &Path) -> Result<()> {
+        let path = self.relative(absolute)?;
+        self.make_dirs(&path.parent().context("File has no parent")?)?;
+        Ok(self.rename_noreplace(&self.relative(taken)?, &path)?)
+    }
+}
+
+/// Fills the staged file and exchanges it with the file at `path`; the bytes that were there.
+fn swap_in<D: Disk + ?Sized>(
+    disk: &D,
+    path: &Rel,
+    content: &[u8],
+    mut file: Box<dyn Writer>,
+    staged: &Rel,
+    sidecar: Option<(&Rel, &[u8])>,
+    holds: &mut Staged,
+) -> DiskResult<Option<Vec<u8>>> {
+    file.write_all(content)?;
+    if let Some((sidecar, base)) = sidecar {
+        disk.create(sidecar)?.write_all(base)?;
+    }
+    if let Some(stat) = disk.stat(path)? {
+        file.set_mode(stat.mode & 0o7777)?;
+    }
+    loop {
+        match disk.exchange(path, staged) {
+            Ok(()) => {
+                *holds = Staged::Displaced;
+                return disk.read(staged).map(Some);
+            }
+            Err(error) if error.kind == Kind::NotFound => {
+                match disk.rename_noreplace(staged, path) {
+                    Ok(()) => {
+                        *holds = Staged::Gone;
+                        return Ok(None);
+                    }
+                    Err(error) if error.kind == Kind::Exists => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// The disk of the machine below `base`: `openat` chains that follow no symlink, `renameat2`.
+pub struct RealDisk {
+    base: PathBuf,
+}
+
+impl RealDisk {
+    pub fn new(base: &Path) -> Self {
+        Self {
+            base: base.to_path_buf(),
+        }
+    }
+
+    fn open_base(&self) -> DiskResult<OwnedFd> {
+        Ok(rustix::fs::openat(
+            CWD,
+            &self.base,
+            OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+    }
+
+    /// Opens a directory below the base directory one name at a time without following symlinks,
+    /// so a concurrent swap of a directory for a symlink cannot redirect the operation outside
+    /// the base directory.
+    fn open_dir(&self, dir: &Rel) -> DiskResult<OwnedFd> {
+        let mut fd = self.open_base()?;
+        for component in dir.as_path().components() {
+            fd = open_dir_nofollow(&fd, component.as_os_str())?;
+        }
+        Ok(fd)
+    }
+
+    /// The directory of a path, opened, and its last name.
+    fn open_parent(&self, path: &Rel) -> DiskResult<(OwnedFd, OsString)> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| DiskError::other("Path has no file name inside the base directory"))?
+            .to_owned();
+        let parent = path.parent().unwrap_or_else(Rel::root);
+        Ok((self.open_dir(&parent)?, name))
+    }
+
+    /// Opens a path below the base directory; no name, including the last, is a followed symlink.
+    fn open_file(&self, path: &Rel, flags: OFlags, mode: u32) -> DiskResult<File> {
+        let (dir, name) = self.open_parent(path)?;
+        let fd = rustix::fs::openat(
+            &dir,
+            &name,
+            flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(mode),
+        )?;
+        Ok(File::from(fd))
+    }
+}
+
+fn open_dir_nofollow(dir: &OwnedFd, name: &std::ffi::OsStr) -> DiskResult<OwnedFd> {
+    Ok(rustix::fs::openat(
+        dir,
+        name,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+}
+
+struct RealWriter(File);
+
+impl Writer for RealWriter {
+    fn write_all(&mut self, bytes: &[u8]) -> DiskResult<()> {
+        Ok(Write::write_all(&mut self.0, bytes)?)
+    }
+
+    fn set_mode(&mut self, mode: u32) -> DiskResult<()> {
+        Ok(self.0.set_permissions(fs::Permissions::from_mode(mode))?)
+    }
+}
+
+impl Disk for RealDisk {
+    fn base(&self) -> &Path {
+        &self.base
+    }
+
+    fn canonical_base(&self) -> PathBuf {
+        fs::canonicalize(&self.base).unwrap_or_else(|_| self.base.clone())
+    }
+
+    fn relative(&self, absolute: &Path) -> Result<Rel> {
+        let (canonical_base, canonical) = canonical_inside(&self.base, absolute)?;
+        Ok(Rel::new(canonical.strip_prefix(&canonical_base)?)?)
+    }
+
+    fn read(&self, path: &Rel) -> DiskResult<Vec<u8>> {
+        let mut file = self.open_file(path, OFlags::RDONLY, 0)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn stat(&self, path: &Rel) -> DiskResult<Option<Stat>> {
+        let Ok((dir, name)) = self.open_parent(path) else {
+            return Ok(None);
+        };
+        let Ok(stat) = rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW) else {
+            return Ok(None);
+        };
+        let kind = match rustix::fs::FileType::from_raw_mode(stat.st_mode) {
+            rustix::fs::FileType::RegularFile => FileKind::File,
+            rustix::fs::FileType::Directory => FileKind::Dir,
+            rustix::fs::FileType::Symlink => FileKind::Symlink,
+            _ => FileKind::Other,
+        };
+        // `st_mode` is `u16` on macOS and `u32` elsewhere.
+        #[cfg(target_vendor = "apple")]
+        let mode = u32::from(stat.st_mode);
+        #[cfg(not(target_vendor = "apple"))]
+        let mode = stat.st_mode;
+        Ok(Some(Stat {
+            kind,
+            mode,
+            len: stat.st_size.try_into().unwrap_or(0),
+        }))
+    }
+
+    fn list(&self, dir: &Rel) -> DiskResult<Vec<OsString>> {
+        use std::os::unix::ffi::OsStrExt;
+        let fd = self.open_dir(dir)?;
+        let mut names = vec![];
+        for entry in rustix::fs::Dir::read_from(&fd)? {
+            let entry = entry?;
+            let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
+            if name != "." && name != ".." {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn mkdir(&self, path: &Rel) -> DiskResult<()> {
+        let (dir, name) = self.open_parent(path)?;
+        match rustix::fs::mkdirat(&dir, &name, Mode::from_raw_mode(0o777)) {
+            Ok(()) => Ok(()),
+            // Fine if what is there is a directory.
+            Err(rustix::io::Errno::EXIST) => open_dir_nofollow(&dir, &name).map(drop),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn create(&self, path: &Rel) -> DiskResult<Box<dyn Writer>> {
+        let file = self.open_file(path, OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC, 0o666)?;
+        Ok(Box::new(RealWriter(file)))
+    }
+
+    fn create_unique(&self, dir: &Rel, prefix: &str) -> DiskResult<(Rel, Box<dyn Writer>)> {
+        let fd = self.open_dir(dir)?;
+        for _ in 0..100 {
+            let name = format!("{prefix}{:06x}", rand::rng().random::<u32>() & 0x00FF_FFFF);
+            match rustix::fs::openat(
+                &fd,
+                &name,
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            ) {
+                Ok(file) => {
+                    return Ok((dir.join(&name)?, Box::new(RealWriter(File::from(file)))));
+                }
+                Err(rustix::io::Errno::EXIST) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(DiskError::new(
+            Kind::Exists,
+            "no unused name in the directory",
+        ))
+    }
+
+    fn append(&self, path: &Rel, bytes: &[u8]) -> DiskResult<()> {
+        let mut file = self.open_file(path, OFlags::WRONLY | OFlags::APPEND, 0)?;
+        Ok(file.write_all(bytes)?)
+    }
+
+    fn rename(&self, from: &Rel, to: &Rel) -> DiskResult<()> {
+        let (from_dir, from_name) = self.open_parent(from)?;
+        let (to_dir, to_name) = self.open_parent(to)?;
+        Ok(rustix::fs::renameat(
+            &from_dir, &from_name, &to_dir, &to_name,
+        )?)
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "redox"
+    ))]
+    fn rename_noreplace(&self, from: &Rel, to: &Rel) -> DiskResult<()> {
+        let (from_dir, from_name) = self.open_parent(from)?;
+        let (to_dir, to_name) = self.open_parent(to)?;
+        Ok(rustix::fs::renameat_with(
+            &from_dir,
+            &from_name,
+            &to_dir,
+            &to_name,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )?)
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "redox"
+    )))]
+    fn rename_noreplace(&self, from: &Rel, to: &Rel) -> DiskResult<()> {
+        self.rename(from, to)
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "redox"
+    ))]
+    fn exchange(&self, a: &Rel, b: &Rel) -> DiskResult<()> {
+        let (a_dir, a_name) = self.open_parent(a)?;
+        let (b_dir, b_name) = self.open_parent(b)?;
+        Ok(rustix::fs::renameat_with(
+            &a_dir,
+            &a_name,
+            &b_dir,
+            &b_name,
+            rustix::fs::RenameFlags::EXCHANGE,
+        )?)
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "redox"
+    )))]
+    fn exchange(&self, a: &Rel, b: &Rel) -> DiskResult<()> {
+        let _ = (a, b);
+        Err(DiskError::other(
+            "Atomic file exchange is unsupported on this platform",
+        ))
+    }
+
+    fn unlink(&self, path: &Rel) -> DiskResult<()> {
+        let (dir, name) = self.open_parent(path)?;
+        Ok(rustix::fs::unlinkat(&dir, &name, AtFlags::empty())?)
+    }
+
+    fn enumerate_non_ignored_files(&self, app_config: &AppConfig) -> Vec<PathBuf> {
+        enumerate_non_ignored_files(app_config)
+    }
+
+    fn ignored(&self, app_config: &AppConfig, absolute: &Path) -> Result<bool> {
+        ignored(app_config, absolute)
+    }
 }
 
 /// Test fault injection. At a chosen point (see `Point`) of the disk access under a directory,
@@ -39,13 +746,15 @@ pub enum Point {
 /// too), or lets another program change the disk right then.
 #[cfg(test)]
 pub mod fault {
-    use super::Point;
+    use super::{DiskError, DiskResult, Kind, Point};
     use std::cell::RefCell;
     use std::path::{Path, PathBuf};
 
     pub enum Action {
         /// Never at a look: a failure due there happens at the next change.
         Fail,
+        /// Only at a look: a failure due at a change happens at the next look.
+        FailLook,
         /// Never at a look: dying there is dying at the next change.
         Crash,
         /// What another program does to the disk at that point.
@@ -99,7 +808,7 @@ pub mod fault {
         ARMED.with(|armed| armed.borrow().as_ref().is_some_and(|armed| armed.fired))
     }
 
-    pub fn check(base_dir: &Path, point: Point) -> anyhow::Result<()> {
+    pub fn check(base_dir: &Path, point: Point) -> DiskResult<()> {
         let outside = ARMED.with(|armed| {
             let mut armed = armed.borrow_mut();
             let Some(armed) = armed.as_mut().filter(|armed| armed.dir == base_dir) else {
@@ -108,19 +817,27 @@ pub mod fault {
             let crash = matches!(armed.action, Some(Action::Crash));
             if armed.fired {
                 if crash && point != Point::Look {
-                    anyhow::bail!("injected crash: the process is gone");
+                    return Err(DiskError::new(
+                        Kind::Injected,
+                        "injected crash: the process is gone",
+                    ));
                 }
                 return Ok(None);
             }
-            if (point != Point::Change && !armed.every_point) || (point == Point::Look && crash) {
+            if point == Point::Look && (!armed.every_point || crash) {
                 return Ok(None);
             }
             if armed.remaining > 0 {
                 armed.remaining -= 1;
                 return Ok(None);
             }
-            if point == Point::Look && matches!(armed.action, Some(Action::Fail)) {
+            let waits = match armed.action {
                 // Looks do not fail: the failure waits for the next change.
+                Some(Action::Fail) => point == Point::Look,
+                Some(Action::FailLook) => point == Point::Change,
+                _ => false,
+            };
+            if waits {
                 return Ok(None);
             }
             armed.fired = true;
@@ -129,8 +846,7 @@ pub mod fault {
                 let frames: Vec<&str> = trace
                     .lines()
                     .map(str::trim)
-                    .filter(|line| line.starts_with("at ./src/"))
-                    .skip(4)
+                    .filter(|line| line.starts_with("at ./src/") && !line.contains("sandbox.rs"))
                     .take(6)
                     .collect();
                 eprintln!("FAULT at a {point:?} point: {}", frames.join(" < "));
@@ -139,7 +855,7 @@ pub mod fault {
                 Some(Action::Outside(outside)) => Ok(Some(outside)),
                 action => {
                     armed.action = action;
-                    anyhow::bail!("injected I/O fault")
+                    Err(DiskError::new(Kind::Injected, "injected I/O fault"))
                 }
             }
         })?;
@@ -151,34 +867,134 @@ pub mod fault {
     }
 }
 
-/// Every access of the disk passes points like this one, so that tests can fail it there.
-#[cfg_attr(not(test), expect(clippy::unnecessary_wraps))]
-fn at(absolute_base_dir: &Path, point: Point) -> Result<()> {
+/// A disk that passes a point of [`fault`] before every primitive. Every primitive is a point by
+/// construction: nothing else in the algorithms has to place one.
+#[cfg(test)]
+pub struct Faulted<D>(pub D);
+
+#[cfg(test)]
+impl<D: Disk> Faulted<D> {
+    fn at(&self, point: Point) -> DiskResult<()> {
+        fault::check(self.0.base(), point)
+    }
+}
+
+#[cfg(test)]
+struct FaultedWriter {
+    inner: Box<dyn Writer>,
+    base: PathBuf,
+}
+
+#[cfg(test)]
+impl Writer for FaultedWriter {
+    fn write_all(&mut self, bytes: &[u8]) -> DiskResult<()> {
+        fault::check(&self.base, Point::Change)?;
+        self.inner.write_all(bytes)
+    }
+
+    fn set_mode(&mut self, mode: u32) -> DiskResult<()> {
+        fault::check(&self.base, Point::Change)?;
+        self.inner.set_mode(mode)
+    }
+}
+
+#[cfg(test)]
+impl<D: Disk> Disk for Faulted<D> {
+    fn base(&self) -> &Path {
+        self.0.base()
+    }
+
+    fn canonical_base(&self) -> PathBuf {
+        self.0.canonical_base()
+    }
+
+    fn relative(&self, absolute: &Path) -> Result<Rel> {
+        self.0.relative(absolute)
+    }
+
+    fn read(&self, path: &Rel) -> DiskResult<Vec<u8>> {
+        self.at(Point::Look)?;
+        self.0.read(path)
+    }
+
+    fn stat(&self, path: &Rel) -> DiskResult<Option<Stat>> {
+        self.at(Point::Look)?;
+        self.0.stat(path)
+    }
+
+    fn list(&self, dir: &Rel) -> DiskResult<Vec<OsString>> {
+        self.at(Point::Look)?;
+        self.0.list(dir)
+    }
+
+    fn mkdir(&self, path: &Rel) -> DiskResult<()> {
+        self.at(Point::Change)?;
+        self.0.mkdir(path)
+    }
+
+    fn create(&self, path: &Rel) -> DiskResult<Box<dyn Writer>> {
+        self.at(Point::Change)?;
+        Ok(Box::new(FaultedWriter {
+            inner: self.0.create(path)?,
+            base: self.0.base().to_path_buf(),
+        }))
+    }
+
+    fn create_unique(&self, dir: &Rel, prefix: &str) -> DiskResult<(Rel, Box<dyn Writer>)> {
+        self.at(Point::Change)?;
+        let (path, inner) = self.0.create_unique(dir, prefix)?;
+        let base = self.0.base().to_path_buf();
+        Ok((path, Box::new(FaultedWriter { inner, base })))
+    }
+
+    fn append(&self, path: &Rel, bytes: &[u8]) -> DiskResult<()> {
+        self.at(Point::Change)?;
+        self.0.append(path, bytes)
+    }
+
+    fn rename(&self, from: &Rel, to: &Rel) -> DiskResult<()> {
+        self.at(Point::Change)?;
+        self.0.rename(from, to)
+    }
+
+    fn rename_noreplace(&self, from: &Rel, to: &Rel) -> DiskResult<()> {
+        self.at(Point::Change)?;
+        self.0.rename_noreplace(from, to)
+    }
+
+    fn exchange(&self, a: &Rel, b: &Rel) -> DiskResult<()> {
+        self.at(Point::Change)?;
+        self.0.exchange(a, b)
+    }
+
+    fn unlink(&self, path: &Rel) -> DiskResult<()> {
+        self.at(Point::Change)?;
+        self.0.unlink(path)
+    }
+
+    fn enumerate_non_ignored_files(&self, app_config: &AppConfig) -> Vec<PathBuf> {
+        self.0.enumerate_non_ignored_files(app_config)
+    }
+
+    fn ignored(&self, app_config: &AppConfig, absolute: &Path) -> Result<bool> {
+        self.0.ignored(app_config, absolute)
+    }
+}
+
+/// The disk of the machine below `base_dir`. In tests it passes the points of [`fault`].
+pub fn real(base_dir: &Path) -> Box<dyn Disk> {
     #[cfg(test)]
-    fault::check(absolute_base_dir, point)?;
+    {
+        Box::new(Faulted(RealDisk::new(base_dir)))
+    }
     #[cfg(not(test))]
-    let _ = (absolute_base_dir, point);
-    Ok(())
-}
-
-fn io_point(absolute_base_dir: &Path) -> Result<()> {
-    at(absolute_base_dir, Point::Change)
-}
-
-fn mid_point(absolute_base_dir: &Path) -> Result<()> {
-    at(absolute_base_dir, Point::Mid)
-}
-
-fn look_point(absolute_base_dir: &Path) -> Result<()> {
-    at(absolute_base_dir, Point::Look)
+    {
+        Box::new(RealDisk::new(base_dir))
+    }
 }
 
 pub fn read_file(absolute_base_dir: &Path, absolute_file_path: &Path) -> Result<Vec<u8>> {
-    look_point(absolute_base_dir)?;
-    let mut file = open_beneath(absolute_base_dir, absolute_file_path, OFlags::RDONLY)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    real(absolute_base_dir).read_file(absolute_file_path)
 }
 
 /// Writes content to a file, creating the parent directories, if they don't exist.
@@ -187,57 +1003,19 @@ pub fn write_file(
     absolute_file_path: &Path,
     content: &[u8],
 ) -> Result<()> {
-    io_point(absolute_base_dir)?;
-    let canonical_file_path =
-        check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
-
-    // Create the parent directory(s), if necessary.
-    let parent_dir = canonical_file_path
-        .parent()
-        .expect("Failed to get parent directory");
-    create_dir_all(absolute_base_dir, parent_dir)?;
-
-    // `absolute_and_canonicalized` treats a dangling symlink as a missing file, so the final
-    // component must not be followed: it could point outside the base directory.
-    let mut file = open_beneath(
-        absolute_base_dir,
-        &canonical_file_path,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
-    )?;
-    mid_point(absolute_base_dir)?;
-    file.write_all(content)?;
-    Ok(())
+    real(absolute_base_dir).write_file(absolute_file_path, content)
 }
 
-/// Atomically replaces a file and returns the bytes it replaced.
-/// Keeping the displaced file prevents a concurrent Git checkout from disappearing between
-/// the daemon's last read and its write. Existing permissions are preserved.
+#[cfg(test)]
 pub fn replace_file(
     absolute_base_dir: &Path,
     absolute_file_path: &Path,
     content: &[u8],
 ) -> Result<Option<Vec<u8>>> {
-    io_point(absolute_base_dir)?;
-    replace_file_keeping(absolute_base_dir, absolute_file_path, content, None, None)
-        .map(|(displaced, _)| displaced)
+    real(absolute_base_dir).replace_file(absolute_file_path, content)
 }
 
-/// What the staged name of `replace_file_keeping` holds.
-#[derive(PartialEq, Eq)]
-enum Staged {
-    /// The new bytes: nothing was exchanged.
-    New,
-    /// The bytes the file had.
-    Displaced,
-    /// Nothing: the staged file was moved to a name that had no file.
-    Gone,
-}
-
-/// Like `replace_file`. With a `keep_prefix`, the displaced file also stays in `.teamtypev` under
-/// a name starting with it, and its path is returned: a kill before the caller has saved the
-/// displaced bytes elsewhere then cannot lose them. `base` (the content the caller last read) is
-/// stored next to it as `<name>.base` before the swap. The caller removes both afterwards
-/// (`remove_displaced`).
+#[cfg(test)]
 pub fn replace_file_keeping(
     absolute_base_dir: &Path,
     absolute_file_path: &Path,
@@ -245,158 +1023,7 @@ pub fn replace_file_keeping(
     keep_prefix: Option<&str>,
     base: Option<&[u8]>,
 ) -> Result<(Option<Vec<u8>>, Option<PathBuf>)> {
-    io_point(absolute_base_dir)?;
-    let path = check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
-    let parent = path.parent().context("File has no parent")?;
-    create_dir_all(absolute_base_dir, parent)?;
-    let metadata_dir = absolute_base_dir.join(".teamtypev");
-    create_dir_all(absolute_base_dir, &metadata_dir)?;
-    mid_point(absolute_base_dir)?;
-    // Kept until removed below: a process that dies half-way leaves what it had staged.
-    let (file, staged) = tempfile::Builder::new()
-        .prefix(keep_prefix.unwrap_or(".tmp"))
-        .tempfile_in(&metadata_dir)?
-        .keep()?;
-    let sidecar = keep_prefix
-        .and(base)
-        .map(|base| (sidecar_of(&staged), base));
-    let mut holds = Staged::New;
-    let result = exchange(
-        absolute_base_dir,
-        &path,
-        content,
-        file,
-        &staged,
-        sidecar
-            .as_ref()
-            .map(|(sidecar, base)| (sidecar.as_path(), *base)),
-        &mut holds,
-    );
-    // Displaced bytes the caller asked to keep stay also when they could not be read back: they
-    // may be the only copy of what another program wrote.
-    let keep = keep_prefix.is_some() && holds == Staged::Displaced;
-    if !keep && mid_point(absolute_base_dir).is_ok() {
-        let _ = fs::remove_file(&staged);
-        let _ = fs::remove_file(sidecar_of(&staged));
-    }
-    result.map(|displaced| (displaced, keep.then_some(staged)))
-}
-
-fn sidecar_of(staged: &Path) -> PathBuf {
-    let mut name = staged.as_os_str().to_owned();
-    name.push(".base");
-    PathBuf::from(name)
-}
-
-/// Fills the staged file and exchanges it with the file at `path`; the bytes that were there.
-fn exchange(
-    absolute_base_dir: &Path,
-    path: &Path,
-    content: &[u8],
-    mut file: File,
-    staged: &Path,
-    sidecar: Option<(&Path, &[u8])>,
-    holds: &mut Staged,
-) -> Result<Option<Vec<u8>>> {
-    file.write_all(content)?;
-    if let Some((sidecar, base)) = sidecar {
-        mid_point(absolute_base_dir)?;
-        fs::write(sidecar, base)?;
-    }
-    let (dir, name) = open_parent_beneath(absolute_base_dir, path)?;
-    if let Ok(stat) = rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
-        // `st_mode` is `u16` on macOS and `u32` elsewhere.
-        #[cfg(target_vendor = "apple")]
-        let mode = u32::from(stat.st_mode);
-        #[cfg(not(target_vendor = "apple"))]
-        let mode = stat.st_mode;
-        file.set_permissions(fs::Permissions::from_mode(mode & 0o7777))?;
-    }
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_vendor = "apple",
-        target_os = "redox"
-    ))]
-    loop {
-        mid_point(absolute_base_dir)?;
-        match rustix::fs::renameat_with(CWD, staged, &dir, &name, rustix::fs::RenameFlags::EXCHANGE)
-        {
-            Ok(()) => {
-                *holds = Staged::Displaced;
-                mid_point(absolute_base_dir)?;
-                return read_no_follow(staged).map(Some);
-            }
-            Err(rustix::io::Errno::NOENT) => {
-                mid_point(absolute_base_dir)?;
-                match rustix::fs::renameat_with(
-                    CWD,
-                    staged,
-                    &dir,
-                    &name,
-                    rustix::fs::RenameFlags::NOREPLACE,
-                ) {
-                    Ok(()) => {
-                        *holds = Staged::Gone;
-                        return Ok(None);
-                    }
-                    Err(rustix::io::Errno::EXIST) => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_vendor = "apple",
-        target_os = "redox"
-    )))]
-    {
-        let _ = (dir, name, staged, holds);
-        Err(anyhow::anyhow!(
-            "Atomic file exchange is unsupported on this platform"
-        ))
-    }
-}
-
-/// Reads a file the daemon moved into `.teamtypev`. What was moved may be a symbolic link that
-/// another program put in the file's place; following it would read outside the base directory.
-fn read_no_follow(path: &Path) -> Result<Vec<u8>> {
-    let fd = rustix::fs::openat(
-        CWD,
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let mut bytes = Vec::new();
-    File::from(fd).read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-/// Removes a displaced file kept by `replace_file_keeping` and its stored base.
-pub fn remove_displaced(absolute_base_dir: &Path, kept: &Path) {
-    if mid_point(absolute_base_dir).is_ok() {
-        let _ = fs::remove_file(kept);
-    }
-    if mid_point(absolute_base_dir).is_ok() {
-        let _ = fs::remove_file(sidecar_of(kept));
-    }
-}
-
-/// The entries of a directory, sorted by name; none if it cannot be read.
-pub fn list_dir(absolute_base_dir: &Path, absolute_dir_path: &Path) -> Vec<PathBuf> {
-    if look_point(absolute_base_dir).is_err() {
-        return vec![];
-    }
-    let mut entries: Vec<PathBuf> = fs::read_dir(absolute_dir_path)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .collect();
-    entries.sort();
-    entries
+    real(absolute_base_dir).replace_file_keeping(absolute_file_path, content, keep_prefix, base)
 }
 
 pub fn append_file(
@@ -404,22 +1031,7 @@ pub fn append_file(
     absolute_file_path: &Path,
     content: &[u8],
 ) -> Result<()> {
-    io_point(absolute_base_dir)?;
-    let mut file = open_beneath(
-        absolute_base_dir,
-        absolute_file_path,
-        OFlags::WRONLY | OFlags::APPEND,
-    )?;
-    // A process that dies while appending can leave part of the bytes.
-    #[cfg(test)]
-    let content = {
-        let (head, tail) = content.split_at(content.len() / 2);
-        file.write_all(head)?;
-        mid_point(absolute_base_dir)?;
-        tail
-    };
-    file.write_all(content)?;
-    Ok(())
+    real(absolute_base_dir).append_file(absolute_file_path, content)
 }
 
 pub fn rename_file(
@@ -427,112 +1039,23 @@ pub fn rename_file(
     absolute_file_path_old: &Path,
     absolute_file_path_new: &Path,
 ) -> Result<()> {
-    io_point(absolute_base_dir)?;
-    let (old_dir, old_name) = open_parent_beneath(absolute_base_dir, absolute_file_path_old)?;
-    let (new_dir, new_name) = open_parent_beneath(absolute_base_dir, absolute_file_path_new)?;
-    rustix::fs::renameat(&old_dir, &old_name, &new_dir, &new_name)?;
-    Ok(())
+    real(absolute_base_dir).rename_file(absolute_file_path_old, absolute_file_path_new)
 }
 
 pub fn remove_file(absolute_base_dir: &Path, absolute_file_path: &Path) -> Result<()> {
-    io_point(absolute_base_dir)?;
-    let (dir, name) = open_parent_beneath(absolute_base_dir, absolute_file_path)?;
-    rustix::fs::unlinkat(&dir, &name, AtFlags::empty())?;
-    Ok(())
+    real(absolute_base_dir).remove_file(absolute_file_path)
 }
 
-/// Removes a file and returns the bytes that were removed. The file is first renamed into
-/// `.teamtypev`, so bytes an outside process writes to that name later make a new file, and the
-/// bytes returned are exactly those that were removed (unlike read-then-unlink, which loses a
-/// write landing between the two). With a `keep_prefix`, the file stays there under a name
-/// starting with it, and its path is returned: the caller removes it (`remove_displaced`) or
-/// puts it back (`restore_taken`), and a process that dies before that leaves the bytes where
-/// the next one finds them.
+#[cfg(test)]
 pub fn remove_file_returning(
     absolute_base_dir: &Path,
     absolute_file_path: &Path,
     keep_prefix: Option<&str>,
 ) -> Result<(Vec<u8>, Option<PathBuf>)> {
-    io_point(absolute_base_dir)?;
-    let path = check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
-    let metadata_dir = absolute_base_dir.join(".teamtypev");
-    create_dir_all(absolute_base_dir, &metadata_dir)?;
-    let (dir, name) = open_parent_beneath(absolute_base_dir, &path)?;
-    mid_point(absolute_base_dir)?;
-    // Kept until removed below: a process that dies half-way leaves what it had taken.
-    let taken = tempfile::Builder::new()
-        .prefix(keep_prefix.unwrap_or(".removed"))
-        .tempfile_in(&metadata_dir)?
-        .into_temp_path()
-        .keep()?;
-    // Replaces the reserved empty temporary file.
-    let moved = mid_point(absolute_base_dir)
-        .and_then(|()| Ok(rustix::fs::renameat(&dir, &name, CWD, &taken)?));
-    if let Err(error) = moved {
-        if mid_point(absolute_base_dir).is_ok() {
-            let _ = fs::remove_file(&taken);
-        }
-        return Err(error);
-    }
-    match mid_point(absolute_base_dir).and_then(|()| read_no_follow(&taken)) {
-        Ok(bytes) if keep_prefix.is_some() => Ok((bytes, Some(taken))),
-        Ok(bytes) => {
-            // A leftover is clutter; the caller must still get the bytes.
-            if mid_point(absolute_base_dir).is_ok() {
-                let _ = fs::remove_file(&taken);
-            }
-            Ok((bytes, None))
-        }
-        Err(error) => {
-            // Not a regular file we can read: put it back.
-            if mid_point(absolute_base_dir).is_ok() {
-                let _ = put_back(&taken, &dir, &name);
-            }
-            Err(error)
-        }
-    }
-}
-
-/// Moves what `remove_file_returning` took back to its name, unless a new file is there by now
-/// (where the system can tell): that one is another program's and stays.
-fn put_back(taken: &Path, dir: &OwnedFd, name: &Path) -> rustix::io::Result<()> {
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_vendor = "apple",
-        target_os = "redox"
-    ))]
-    let result =
-        rustix::fs::renameat_with(CWD, taken, dir, name, rustix::fs::RenameFlags::NOREPLACE);
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_vendor = "apple",
-        target_os = "redox"
-    )))]
-    let result = rustix::fs::renameat(CWD, taken, dir, name);
-    result
-}
-
-/// Puts a file taken with `remove_file_returning` back at its name; fails if a file is there by
-/// now.
-pub fn restore_taken(
-    absolute_base_dir: &Path,
-    taken: &Path,
-    absolute_file_path: &Path,
-) -> Result<()> {
-    io_point(absolute_base_dir)?;
-    let path = check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
-    create_dir_all(
-        absolute_base_dir,
-        path.parent().context("File has no parent")?,
-    )?;
-    let (dir, name) = open_parent_beneath(absolute_base_dir, &path)?;
-    Ok(put_back(taken, &dir, &name)?)
+    real(absolute_base_dir).remove_file_returning(absolute_file_path, keep_prefix)
 }
 
 pub fn create_dir(absolute_base_dir: &Path, absolute_dir_path: &Path) -> Result<()> {
-    io_point(absolute_base_dir)?;
     let canonical_dir_path =
         check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_dir_path)?;
     let has_dir = canonical_dir_path.exists() && canonical_dir_path.is_dir();
@@ -544,24 +1067,8 @@ pub fn create_dir(absolute_base_dir: &Path, absolute_dir_path: &Path) -> Result<
     Ok(())
 }
 
-pub fn create_dir_all(absolute_base_dir: &Path, absolute_dir_path: &Path) -> Result<()> {
-    io_point(absolute_base_dir)?;
-    let (mut dir, relative) = open_base_and_relative(absolute_base_dir, absolute_dir_path)?;
-    for component in relative.components() {
-        match rustix::fs::mkdirat(&dir, component.as_os_str(), Mode::from_raw_mode(0o777)) {
-            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-            Err(error) => return Err(error.into()),
-        }
-        dir = open_dir_nofollow(&dir, component.as_os_str())?;
-    }
-    Ok(())
-}
-
 pub fn exists(absolute_base_dir: &Path, absolute_file_path: &Path) -> Result<bool> {
-    look_point(absolute_base_dir)?;
-    let canonical_file_path =
-        check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
-    Ok(canonical_file_path.exists())
+    real(absolute_base_dir).exists(absolute_file_path)
 }
 
 pub fn enumerate_non_ignored_files(app_config: &AppConfig) -> Vec<PathBuf> {
@@ -628,78 +1135,28 @@ pub fn ignored(app_config: &AppConfig, absolute_file_path: &Path) -> Result<bool
         .contains(&canonical_file_path))
 }
 
-/// Opens the canonical base directory and returns the checked path relative to it.
-fn open_base_and_relative(base_dir: &Path, path: &Path) -> Result<(OwnedFd, PathBuf)> {
-    let canonical_path = check_inside_base_dir_and_canonicalize(base_dir, path)?;
-    let canonical_base_dir = absolute_and_canonicalized(base_dir)?;
-    let relative = canonical_path
-        .strip_prefix(&canonical_base_dir)?
-        .to_path_buf();
-    let dir = rustix::fs::openat(
-        CWD,
-        &canonical_base_dir,
-        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    Ok((dir, relative))
-}
-
-fn open_dir_nofollow(dir: &OwnedFd, name: &std::ffi::OsStr) -> Result<OwnedFd> {
-    Ok(rustix::fs::openat(
-        dir,
-        name,
-        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?)
-}
-
-/// Opens the parent directory of a checked path one component at a time without following
-/// symlinks, so a concurrent swap of a directory for a symlink between the check and the
-/// syscall cannot redirect the operation outside the base directory. Returns the final name.
-fn open_parent_beneath(base_dir: &Path, path: &Path) -> Result<(OwnedFd, PathBuf)> {
-    let (mut dir, relative) = open_base_and_relative(base_dir, path)?;
-    let name = relative
-        .file_name()
-        .context("Path has no file name inside the base directory")?
-        .into();
-    if let Some(parent) = relative.parent() {
-        for component in parent.components() {
-            dir = open_dir_nofollow(&dir, component.as_os_str())?;
-        }
-    }
-    Ok((dir, name))
-}
-
 /// Whether a sandbox call failed because the file, or a directory on the way to it, is missing.
 ///
-/// The sandbox opens files with system calls whose error is an [`rustix::io::Errno`], which does
-/// not downcast to [`std::io::Error`]: ask here instead of comparing error kinds at the caller.
+/// The sandbox opens files with system calls whose error is a [`DiskError`] or a
+/// [`rustix::io::Errno`], which do not downcast to [`std::io::Error`]: ask here instead of
+/// comparing error kinds at the caller.
 #[must_use]
 pub fn is_not_found(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
-            .downcast_ref::<rustix::io::Errno>()
-            .is_some_and(|errno| *errno == rustix::io::Errno::NOENT)
+            .downcast_ref::<DiskError>()
+            .is_some_and(|disk| disk.kind == Kind::NotFound)
+            || cause
+                .downcast_ref::<rustix::io::Errno>()
+                .is_some_and(|errno| *errno == rustix::io::Errno::NOENT)
             || cause
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
     })
 }
 
-/// Opens a checked path beneath the base directory; no component, including the last, is a
-/// followed symlink.
-fn open_beneath(base_dir: &Path, path: &Path, flags: OFlags) -> Result<File> {
-    let (dir, name) = open_parent_beneath(base_dir, path)?;
-    let fd = rustix::fs::openat(
-        &dir,
-        &name,
-        flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o666),
-    )?;
-    Ok(File::from(fd))
-}
-
-fn check_inside_base_dir_and_canonicalize(base_dir: &Path, path: &Path) -> Result<PathBuf> {
+/// The canonical base directory and the canonical path, if the path is inside the base directory.
+fn canonical_inside(base_dir: &Path, path: &Path) -> Result<(PathBuf, PathBuf)> {
     let canonical_base_dir = absolute_and_canonicalized(base_dir)?;
     let canonical_path = absolute_and_canonicalized(path)?;
 
@@ -711,7 +1168,11 @@ fn check_inside_base_dir_and_canonicalize(base_dir: &Path, path: &Path) -> Resul
         );
     }
 
-    Ok(canonical_path)
+    Ok((canonical_base_dir, canonical_path))
+}
+
+fn check_inside_base_dir_and_canonicalize(base_dir: &Path, path: &Path) -> Result<PathBuf> {
+    canonical_inside(base_dir, path).map(|(_, canonical_path)| canonical_path)
 }
 
 pub(crate) fn absolute_and_canonicalized(path: &Path) -> Result<PathBuf> {

@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{path::RelativePath, sandbox};
+use crate::{path::RelativePath, sandbox::Disk};
 
 pub const MAX_ENTRIES: usize = 20;
 pub const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
@@ -78,7 +78,7 @@ fn entry_name(now_ms: u128, sequence: u64, path: &RelativePath) -> String {
 
 /// Keeps `text` of `path` in the trash folder, then prunes. Failures are logged, never raised:
 /// the edit that triggers this must go on.
-pub fn keep(base_dir: &Path, path: &RelativePath, text: &str, sequence: u64) {
+pub fn keep(disk: &dyn Disk, path: &RelativePath, text: &str, sequence: u64) {
     if text.len() > MAX_ENTRY_BYTES {
         tracing::warn!(
             "{path} is too large for the trash ({} bytes); the history has it.",
@@ -89,8 +89,8 @@ pub fn keep(base_dir: &Path, path: &RelativePath, text: &str, sequence: u64) {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let file = folder(base_dir).join(entry_name(now_ms, sequence, path));
-    if let Err(error) = sandbox::write_file(base_dir, &file, text.as_bytes()) {
+    let file = folder(disk.base()).join(entry_name(now_ms, sequence, path));
+    if let Err(error) = disk.write_file(&file, text.as_bytes()) {
         tracing::warn!("Could not keep the text of {path} in the trash: {error:#}");
         return;
     }
@@ -98,16 +98,19 @@ pub fn keep(base_dir: &Path, path: &RelativePath, text: &str, sequence: u64) {
         "An edit removed most of {path}; its text is in {}.",
         file.display()
     );
-    prune(base_dir);
+    prune(disk);
 }
 
 /// Deletes the oldest entries beyond the bounds.
-pub fn prune(base_dir: &Path) {
-    let mut entries: Vec<(String, u64)> = std::fs::read_dir(folder(base_dir))
+pub fn prune(disk: &dyn Disk) {
+    let mut entries: Vec<(String, u64)> = disk
+        .list_dir(&folder(disk.base()))
         .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter_map(|e| Some((e.file_name().into_string().ok()?, e.metadata().ok()?.len())))
+        .filter_map(|entry| {
+            let name = entry.file_name()?.to_str()?.to_owned();
+            let stat = disk.stat(&disk.relative(&entry).ok()?).ok()??;
+            Some((name, stat.len))
+        })
         .collect();
     entries.sort();
     let sizes: Vec<u64> = entries.iter().map(|(_, size)| *size).collect();
@@ -115,7 +118,7 @@ pub fn prune(base_dir: &Path) {
         return;
     }
     for (name, _) in &entries[..to_prune(&sizes)] {
-        let _ = sandbox::remove_file(base_dir, &folder(base_dir).join(name));
+        let _ = disk.remove_file(&folder(disk.base()).join(name));
     }
 }
 

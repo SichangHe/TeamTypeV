@@ -2,6 +2,7 @@
 +++ proof
 -pub fn message_from_editor(
 -    &mut self,
+-    disk: &dyn sandbox::Disk,
 -    allow_file_creation: bool,
 -    message: &EditorProtocolMessageFromEditor,
 -) -> Result<(ComponentMessage, Vec<EditorProtocolMessageToEditor>), EditorProtocolMessageError>
@@ -108,7 +109,8 @@
 -                RelativePath::try_from_absolute(&self.app_config.base_dir, &absolute_path)
 -                    .map_err(anyhow_err_to_protocol_err)?;
 -            debug!("Got an 'open' message for {relative_path}");
--            if !sandbox::exists(&self.app_config.base_dir, &absolute_path)
+-            if !disk
+-                .exists(&absolute_path)
 -                .map_err(anyhow_err_to_protocol_err)?
 -            {
 +                return Err(err_legacy_open());
@@ -129,10 +131,11 @@
 -                        data: None,
 -                    });
 -                }
--                sandbox::write_file(&self.app_config.base_dir, &absolute_path, b"")
+-                disk.write_file(&absolute_path, b"")
 -                    .map_err(anyhow_err_to_protocol_err)?;
 -            }
--            if sandbox::ignored(&self.app_config, &absolute_path)
+-            if disk
+-                .ignored(&self.app_config, &absolute_path)
 -                .map_err(anyhow_err_to_protocol_err)?
 -            {
 -                return Err(EditorProtocolMessageError {
@@ -141,7 +144,8 @@
 -                    data: Some("This file should not be shared with other peers".into()),
 -                });
 -            }
--            let bytes = sandbox::read_file(&self.app_config.base_dir, &absolute_path)
+-            let bytes = disk
+-                .read_file(&absolute_path)
 -                .map_err(anyhow_err_to_protocol_err)?;
 -            if std::str::from_utf8(&bytes).is_err() {
 -                return Err(EditorProtocolMessageError {

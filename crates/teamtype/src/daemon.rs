@@ -95,15 +95,12 @@ fn is_ownerless_base_marker(path: &RelativePath) -> bool {
 }
 
 /// A name for this directory's daemon that survives restarts, kept in `.teamtypev/marker-id`.
-fn load_marker_owner(base_dir: &Path) -> String {
-    let file = base_dir.join(".teamtypev/marker-id");
+fn load_marker_owner(disk: &dyn sandbox::Disk) -> String {
+    let file = disk.base().join(".teamtypev/marker-id");
     // A copied `.teamtypev` carries the id of the original: two daemons with one id would make
     // different changes under one actor and sequence number. The id is tied to its directory.
-    let here = std::fs::canonicalize(base_dir)
-        .unwrap_or_else(|_| base_dir.to_path_buf())
-        .display()
-        .to_string();
-    if let Ok(bytes) = sandbox::read_file(base_dir, &file)
+    let here = disk.canonical_base().display().to_string();
+    if let Ok(bytes) = disk.read_file(&file)
         && let Ok(text) = String::from_utf8(bytes)
         && let Some((id, dir)) = text.split_once('\n')
         && dir == here
@@ -115,7 +112,7 @@ fn load_marker_owner(base_dir: &Path) -> String {
     let id: String = repeat_with(|| format!("{:02x}", rand::rng().random::<u8>()))
         .take(8)
         .collect();
-    if let Err(error) = sandbox::write_file(base_dir, &file, format!("{id}\n{here}").as_bytes()) {
+    if let Err(error) = disk.write_file(&file, format!("{id}\n{here}").as_bytes()) {
         warn!("Could not save the marker id: {error:#}");
     }
     id
@@ -260,6 +257,9 @@ pub struct DocumentActor {
     /// The Document is the main I/O managed resource of this actor.
     crdt_doc: Document,
     app_config: AppConfig,
+    /// Every access of the shared directory's files goes through this: the real disk, or the
+    /// in-memory one of the simulation tests.
+    disk: Box<dyn sandbox::Disk>,
     save_fully: bool,
     persist: bool,
     pending: std::cell::RefCell<PendingWrites>,
@@ -304,10 +304,35 @@ impl DocumentActor {
         is_host: bool,
         persist: bool,
     ) -> Self {
+        let disk = sandbox::real(&app_config.base_dir);
+        Self::with_disk(
+            disk,
+            doc_message_rx,
+            doc_changed_ping_tx,
+            ephemeral_message_tx,
+            app_config,
+            init,
+            is_host,
+            persist,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn with_disk(
+        disk: Box<dyn sandbox::Disk>,
+        doc_message_rx: mpsc::Receiver<DocMessage>,
+        doc_changed_ping_tx: DocChangedSender,
+        ephemeral_message_tx: EphemeralMessageSender,
+        app_config: AppConfig,
+        init: bool,
+        is_host: bool,
+        persist: bool,
+    ) -> Self {
         // If there is a persisted version in base_dir/.teamtypev/doc, load it.
         // TODO: Pull out ".teamtypev" string into a constant.
         let persistence_file = app_config.base_dir.join(".teamtypev/doc");
-        let persistence_file_exists = sandbox::exists(&app_config.base_dir, &persistence_file)
+        let persistence_file_exists = disk
+            .exists(&persistence_file)
             .expect("Could not check for the existence of the persistence file");
 
         let load_crdt_doc = persistence_file_exists && !init && persist;
@@ -316,7 +341,8 @@ impl DocumentActor {
                 "Loading persisted CRDT document from '{}'.",
                 persistence_file.display()
             );
-            let bytes = sandbox::read_file(&app_config.base_dir, &persistence_file)
+            let bytes = disk
+                .read_file(&persistence_file)
                 .unwrap_or_else(|_| panic!("Could not read file '{}'", persistence_file.display()));
             let load_timer = perf::timer("doc.load");
             let loaded = Document::try_load(&bytes);
@@ -327,8 +353,7 @@ impl DocumentActor {
             loaded.unwrap_or_else(|error| {
                 // Never crash-loop on a damaged save: keep it for inspection and start empty.
                 error!("Persisted document is unreadable ({error:#}); setting it aside.");
-                let _ = sandbox::rename_file(
-                    &app_config.base_dir,
+                let _ = disk.rename_file(
                     &persistence_file,
                     &app_config.base_dir.join(".teamtypev/doc.corrupt"),
                 );
@@ -346,7 +371,7 @@ impl DocumentActor {
             // The same actor across restarts: the daemon knows which text objects it made, and
             // never makes two different changes under one actor and sequence number (it saves a
             // change before sending it).
-            crdt_doc.set_actor_from_hex(&load_marker_owner(&app_config.base_dir));
+            crdt_doc.set_actor_from_hex(&load_marker_owner(&*disk));
         }
 
         let mut s = Self {
@@ -356,6 +381,7 @@ impl DocumentActor {
             editor_connections: HashMap::default(),
             ephemeral_states: HashMap::default(),
             app_config,
+            disk,
             crdt_doc,
             save_fully: true,
             persist,
@@ -753,7 +779,8 @@ impl DocumentActor {
             let bytes = self.crdt_doc.save();
             // Atomic: a crash while rewriting must not leave a truncated document.
             (
-                sandbox::replace_file(&self.app_config.base_dir, &persistence_file, &bytes)
+                self.disk
+                    .replace_file(&persistence_file, &bytes)
                     .map(|_| ()),
                 bytes.len() as u64,
                 1,
@@ -765,7 +792,7 @@ impl DocumentActor {
                 if bytes.is_empty() {
                     Ok(())
                 } else {
-                    sandbox::append_file(&self.app_config.base_dir, &persistence_file, &bytes)
+                    self.disk.append_file(&persistence_file, &bytes)
                 },
                 bytes.len() as u64,
                 0,
@@ -781,7 +808,7 @@ impl DocumentActor {
                 return Ok(());
             }
             for kept in std::mem::take(&mut self.displaced_unsaved) {
-                sandbox::remove_displaced(&self.app_config.base_dir, &kept);
+                self.disk.remove_displaced(&kept);
                 if let Some(token) = kept.file_name().and_then(|name| name.to_str()) {
                     self.crdt_doc.remove_file(&merged_marker(token));
                 }
@@ -839,7 +866,7 @@ impl DocumentActor {
     fn base_marker(&self, path: &RelativePath) -> RelativePath {
         let owner = self
             .marker_owner
-            .get_or_init(|| load_marker_owner(&self.app_config.base_dir));
+            .get_or_init(|| load_marker_owner(&*self.disk));
         base_marker(owner, path)
     }
 
@@ -876,7 +903,8 @@ impl DocumentActor {
 
     /// The records as the last run left them on disk.
     fn load_pending(&self) -> HashMap<RelativePath, Option<Vec<u8>>> {
-        sandbox::read_file(&self.app_config.base_dir, &self.pending_list())
+        self.disk
+            .read_file(&self.pending_list())
             .ok()
             .and_then(|bytes| postcard::from_bytes::<Vec<(String, Option<Vec<u8>>)>>(&bytes).ok())
             .unwrap_or_default()
@@ -895,9 +923,7 @@ impl DocumentActor {
             .collect();
         let result = postcard::to_allocvec(&entries)
             .map_err(anyhow::Error::from)
-            .and_then(|bytes| {
-                sandbox::replace_file(&self.app_config.base_dir, &self.pending_list(), &bytes)
-            });
+            .and_then(|bytes| self.disk.replace_file(&self.pending_list(), &bytes));
         if let Err(error) = &result {
             error!("Could not record pending file writes: {error:#}");
         }
@@ -925,7 +951,7 @@ impl DocumentActor {
                 continue;
             }
             let absolute = self.absolute_path_for_file_path(&path);
-            let on_disk = sandbox::read_file(&self.app_config.base_dir, &absolute).ok();
+            let on_disk = self.disk.read_file(&absolute).ok();
             let in_document = self.crdt_doc.file_exists(&path);
             let matches_document = in_document
                 && on_disk.as_ref().is_some_and(|bytes| {
@@ -991,12 +1017,9 @@ impl DocumentActor {
             .map(|file_path| format!("{}\n", file_path.display()))
             .collect();
         let lines = lines.concat();
-        sandbox::write_file(
-            &self.app_config.base_dir,
-            &self.open_files_list(),
-            lines.as_bytes(),
-        )
-        .unwrap_or_else(|err| error!("Failed to save the list of open files: {err}"));
+        self.disk
+            .write_file(&self.open_files_list(), lines.as_bytes())
+            .unwrap_or_else(|err| error!("Failed to save the list of open files: {err}"));
     }
 
     /// Drops closed files from the recovery list.
@@ -1021,7 +1044,7 @@ impl DocumentActor {
     /// history. Never restore them from history: the disk version is kept, and the scan that
     /// follows shares it like any other edit made while teamtypev was down.
     fn check_files_left_open(&self) {
-        let bytes = match sandbox::read_file(&self.app_config.base_dir, &self.open_files_list()) {
+        let bytes = match self.disk.read_file(&self.open_files_list()) {
             Ok(bytes) => bytes,
             Err(err) if sandbox::is_not_found(&err) => return,
             Err(err) => {
@@ -1041,10 +1064,9 @@ impl DocumentActor {
                 document::Content::String(text) => text.as_bytes(),
                 document::Content::Bytes(bytes) => bytes.as_slice(),
             };
-            let saved = sandbox::read_file(
-                &self.app_config.base_dir,
-                &self.absolute_path_for_file_path(&path),
-            );
+            let saved = self
+                .disk
+                .read_file(&self.absolute_path_for_file_path(&path));
             if !saved.is_ok_and(|saved| saved == shared) {
                 warn!(
                     "{line} was open in an editor when teamtypev last stopped and differs from \
@@ -1146,7 +1168,7 @@ impl DocumentActor {
             .get_mut(&editor_id)
             .expect("Could not get editor connection")
             .0
-            .message_from_editor(!self.git_running, message)?;
+            .message_from_editor(&*self.disk, !self.git_running, message)?;
 
         // Then, forward them to the "core", and get back component messages that should be
         // returned to the editor (because, for example, it opened a file with a not up-to-date
@@ -1259,7 +1281,7 @@ impl DocumentActor {
                 }
                 WatcherEventType::Removed => {
                     let absolute = self.absolute_path_for_file_path(&relative_file_path);
-                    if sandbox::exists(&self.app_config.base_dir, &absolute).unwrap_or(false) {
+                    if self.disk.exists(&absolute).unwrap_or(false) {
                         self.file_created_or_changed(&relative_file_path);
                     } else {
                         self.file_removed(&relative_file_path);
@@ -1300,7 +1322,7 @@ impl DocumentActor {
             return;
         }
         let file_path = self.absolute_path_for_file_path(relative_file_path);
-        let new_content = match sandbox::read_file(&self.app_config.base_dir, &file_path) {
+        let new_content = match self.disk.read_file(&file_path) {
             Ok(content) => content,
             Err(e) => {
                 if sandbox::is_not_found(&e) {
@@ -1587,10 +1609,12 @@ impl DocumentActor {
             return Ok(());
         }
         let abs_path = AbsolutePath::from_parts(&self.app_config.base_dir, file_path)?;
-        if sandbox::exists(&self.app_config.base_dir, &abs_path)
+        if self
+            .disk
+            .exists(&abs_path)
             .context("Failed to check for file existence before writing")?
         {
-            if let Ok(current_bytes) = sandbox::read_file(&self.app_config.base_dir, &abs_path) {
+            if let Ok(current_bytes) = self.disk.read_file(&abs_path) {
                 if bytes == current_bytes {
                     debug!("File content is already the desired one, not writing.");
                     // Record what is on disk. A stale record would make the next watcher event
@@ -1620,14 +1644,15 @@ impl DocumentActor {
         // The displaced file stays in `.teamtypev` until the document holds its bytes on disk,
         // so a kill right after the swap cannot lose an outside write made since our last read.
         let prefix = self.persist.then(|| displaced_prefix(file_path));
-        let (displaced, kept) = sandbox::replace_file_keeping(
-            &self.app_config.base_dir,
-            &abs_path,
-            bytes,
-            prefix.as_deref(),
-            self.disk_content.get(file_path).map(Vec::as_slice),
-        )
-        .with_context(|| format!("Failed to write to file {abs_path}"))?;
+        let (displaced, kept) = self
+            .disk
+            .replace_file_keeping(
+                &abs_path,
+                bytes,
+                prefix.as_deref(),
+                self.disk_content.get(file_path).map(Vec::as_slice),
+            )
+            .with_context(|| format!("Failed to write to file {abs_path}"))?;
         if let Some(displaced) = displaced {
             let record = self.disk_content.get(file_path);
             let outside = record != Some(&displaced);
@@ -1673,7 +1698,7 @@ impl DocumentActor {
             }
         }
         if let Some(kept) = kept {
-            sandbox::remove_displaced(&self.app_config.base_dir, &kept);
+            self.disk.remove_displaced(&kept);
         }
         self.disk_content.insert(file_path.clone(), bytes.to_vec());
         Ok(())
@@ -1711,9 +1736,8 @@ impl DocumentActor {
     /// any file: removed again if it holds what the document last agreed with, kept and shared
     /// if another program had written to it.
     fn restore_removed(&self) {
-        let base_dir = &self.app_config.base_dir;
-        let dir = base_dir.join(".teamtypev");
-        for entry in sandbox::list_dir(base_dir, &dir) {
+        let dir = self.app_config.base_dir.join(".teamtypev");
+        for entry in self.disk.list_dir(&dir) {
             let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
@@ -1725,18 +1749,18 @@ impl DocumentActor {
             else {
                 continue;
             };
-            let Ok(bytes) = sandbox::read_file(base_dir, &entry) else {
+            let Ok(bytes) = self.disk.read_file(&entry) else {
                 continue;
             };
             if bytes.is_empty() {
                 // The name reserved before the move, or an empty file: nothing to lose.
-                let _ = sandbox::remove_file(base_dir, &entry);
+                let _ = self.disk.remove_file(&entry);
                 continue;
             }
             let absolute = self.absolute_path_for_file_path(&path);
-            if let Err(error) = sandbox::restore_taken(base_dir, &entry, &absolute) {
+            if let Err(error) = self.disk.restore_taken(&entry, &absolute) {
                 let kept = dir.join(format!("lost-{name}"));
-                let _ = sandbox::rename_file(base_dir, &entry, &kept);
+                let _ = self.disk.rename_file(&entry, &kept);
                 warn!(
                     "{path} was being removed when teamtypev last stopped and cannot be put \
                      back ({error:#}); its content is kept at {}",
@@ -1750,7 +1774,7 @@ impl DocumentActor {
     /// swap left the staged new bytes behind. Must run before anything changes the document.
     fn drop_staged_displaced(&self) {
         let dir = self.app_config.base_dir.join(".teamtypev");
-        for entry in sandbox::list_dir(&self.app_config.base_dir, &dir) {
+        for entry in self.disk.list_dir(&dir) {
             let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
@@ -1774,8 +1798,8 @@ impl DocumentActor {
                     document::Content::String(text) => text.as_bytes().to_vec(),
                     document::Content::Bytes(bytes) => bytes.clone(),
                 });
-            if sandbox::read_file(&self.app_config.base_dir, &entry).ok() == shared {
-                sandbox::remove_displaced(&self.app_config.base_dir, &entry);
+            if self.disk.read_file(&entry).ok() == shared {
+                self.disk.remove_displaced(&entry);
             }
         }
     }
@@ -1785,7 +1809,7 @@ impl DocumentActor {
     /// base is the common ancestor. Without a base the bytes are kept apart, never dropped.
     fn recover_displaced(&mut self, pending_before: &HashMap<RelativePath, Option<Vec<u8>>>) {
         let dir = self.app_config.base_dir.join(".teamtypev");
-        for entry in sandbox::list_dir(&self.app_config.base_dir, &dir) {
+        for entry in self.disk.list_dir(&dir) {
             let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
@@ -1804,14 +1828,13 @@ impl DocumentActor {
             let Ok(path) = RelativePath::try_new(&path) else {
                 continue;
             };
-            let Ok(bytes) = sandbox::read_file(&self.app_config.base_dir, &entry) else {
+            let Ok(bytes) = self.disk.read_file(&entry) else {
                 continue;
             };
-            let on_disk = sandbox::read_file(
-                &self.app_config.base_dir,
-                &self.absolute_path_for_file_path(&path),
-            )
-            .ok();
+            let on_disk = self
+                .disk
+                .read_file(&self.absolute_path_for_file_path(&path))
+                .ok();
             let shared = self
                 .current_file_content(&path)
                 .map(|content| match content {
@@ -1820,13 +1843,13 @@ impl DocumentActor {
                 });
             // The saved document records that this file was merged: only the cleanup is left.
             if self.crdt_doc.file_exists(&merged_marker(name)) {
-                sandbox::remove_displaced(&self.app_config.base_dir, &entry);
+                self.disk.remove_displaced(&entry);
                 self.crdt_doc.remove_file(&merged_marker(name));
                 continue;
             }
             // Equal to what we were writing (killed before the swap).
             if shared.as_ref() == Some(&bytes) || on_disk.as_ref() == Some(&bytes) {
-                sandbox::remove_displaced(&self.app_config.base_dir, &entry);
+                self.disk.remove_displaced(&entry);
                 continue;
             }
             // The base is what the daemon had last read from the file; the pending record's base
@@ -1834,9 +1857,7 @@ impl DocumentActor {
             let stored_base = {
                 let mut base = entry.clone().into_os_string();
                 base.push(".base");
-                sandbox::read_file(&self.app_config.base_dir, Path::new(&base))
-                    .ok()
-                    .map(Some)
+                self.disk.read_file(Path::new(&base)).ok().map(Some)
             };
             if let (Some(base), true, Some(on_disk)) = (
                 stored_base.as_ref().or_else(|| pending_before.get(&path)),
@@ -1864,7 +1885,7 @@ impl DocumentActor {
             } else {
                 {
                     let kept = dir.join(format!("lost-{name}"));
-                    let _ = sandbox::rename_file(&self.app_config.base_dir, &entry, &kept);
+                    let _ = self.disk.rename_file(&entry, &kept);
                     warn!(
                         "{path} was replaced while another program changed it; the other \
                          version is kept at {}",
@@ -1882,7 +1903,7 @@ impl DocumentActor {
         debug!("Reading current contents from disk (init: {init}).");
         let scan_timer = perf::timer("scan.dir");
         let enumerate_timer = perf::timer("scan.enumerate");
-        let mut paths = sandbox::enumerate_non_ignored_files(&self.app_config);
+        let mut paths = self.disk.enumerate_non_ignored_files(&self.app_config);
         enumerate_timer.done(&[("files", paths.len() as u64)]);
         paths.extend(
             self.crdt_doc
@@ -1895,7 +1916,7 @@ impl DocumentActor {
         paths.dedup();
         let scanned = paths.len() as u64;
         for file_path in paths {
-            match sandbox::read_file(&self.app_config.base_dir, &file_path) {
+            match self.disk.read_file(&file_path) {
                 Ok(bytes) => {
                     let Ok(relative_file_path) =
                         RelativePath::try_from_path(&self.app_config.base_dir, &file_path)
@@ -1944,7 +1965,7 @@ impl DocumentActor {
             if git_forward::excluded(&relative_file_path) {
                 continue;
             }
-            if !sandbox::exists(&self.app_config.base_dir, &absolute_file_path).unwrap_or(true) {
+            if !self.disk.exists(&absolute_file_path).unwrap_or(true) {
                 warn!(
                     "File {relative_file_path} exists in the CRDT, but not on disk. Deleting from CRDT."
                 );
@@ -2000,7 +2021,7 @@ impl DocumentActor {
     /// The disk bytes, if they differ from what the daemon last saw there.
     fn unhandled_outside_write(&self, file_path: &RelativePath) -> Option<Vec<u8>> {
         let absolute = self.absolute_path_for_file_path(file_path);
-        let bytes = sandbox::read_file(&self.app_config.base_dir, &absolute).ok()?;
+        let bytes = self.disk.read_file(&absolute).ok()?;
         (self.disk_content.get(file_path) != Some(&bytes)).then_some(bytes)
     }
 
@@ -2010,11 +2031,10 @@ impl DocumentActor {
         let last_seen = self.disk_content.remove(file_path);
         let absolute = self.absolute_path_for_file_path(file_path);
         let prefix = self.persist.then(|| kept_prefix("removed", file_path));
-        match sandbox::remove_file_returning(
-            &self.app_config.base_dir,
-            &absolute,
-            prefix.as_deref(),
-        ) {
+        match self
+            .disk
+            .remove_file_returning(&absolute, prefix.as_deref())
+        {
             Ok((removed, taken))
                 if removed_action(last_seen.is_some(), last_seen.as_ref() == Some(&removed))
                     == RemovedAction::MergeBack =>
@@ -2022,9 +2042,9 @@ impl DocumentActor {
                 // An outside write landed between the daemon's last look and the removal: the
                 // edit wins, is shared again and the file is written back. The removal is undone
                 // first: until the document is saved with the edit, the file is its only copy.
-                let restored = taken.as_ref().is_some_and(|taken| {
-                    sandbox::restore_taken(&self.app_config.base_dir, taken, &absolute).is_ok()
-                });
+                let restored = taken
+                    .as_ref()
+                    .is_some_and(|taken| self.disk.restore_taken(taken, &absolute).is_ok());
                 self.merge_disk_content(file_path, removed);
                 if !restored {
                     // The daemon took the file away itself. With a record of it, the write would
@@ -2036,21 +2056,18 @@ impl DocumentActor {
                 // put back is then no longer the only one.
                 let written = self.disk_content.contains_key(file_path);
                 if let Some(taken) = taken.filter(|_| !restored && written) {
-                    sandbox::remove_displaced(&self.app_config.base_dir, &taken);
+                    self.disk.remove_displaced(&taken);
                 }
                 return;
             }
             Ok((_, taken)) => {
                 if let Some(taken) = taken {
-                    sandbox::remove_displaced(&self.app_config.base_dir, &taken);
+                    self.disk.remove_displaced(&taken);
                 }
             }
             Err(error) => warn!("Failed to remove file {file_path}: {error}"),
         }
-        if matches!(
-            sandbox::exists(&self.app_config.base_dir, &absolute),
-            Ok(true)
-        ) {
+        if matches!(self.disk.exists(&absolute), Ok(true)) {
             // Retried on the next rescan; until then the leftover file is not an outside file, so
             // keep what was last seen: only a different content is an outside write.
             if let Some(last_seen) = last_seen {
@@ -2095,12 +2112,7 @@ impl DocumentActor {
         }
         let text = text.clone();
         self.trash_count += 1;
-        trash::keep(
-            &self.app_config.base_dir,
-            file_path,
-            &text,
-            self.trash_count,
-        );
+        trash::keep(&*self.disk, file_path, &text, self.trash_count);
     }
 
     fn remove_file(&mut self, file_path: &RelativePath) {
@@ -2125,7 +2137,7 @@ impl DocumentActor {
             return;
         }
         let absolute = self.absolute_path_for_file_path(file_path);
-        let Ok(bytes) = sandbox::read_file(&self.app_config.base_dir, &absolute) else {
+        let Ok(bytes) = self.disk.read_file(&absolute) else {
             return;
         };
         let Ok(on_disk) = std::str::from_utf8(&bytes) else {
@@ -3568,6 +3580,7 @@ mod tests {
                     .expect("editor")
                     .0
                     .message_from_editor(
+                        &*actor.disk,
                         true,
                         &EditorProtocolMessageFromEditor::Edit {
                             uri: uri.clone(),

@@ -125,6 +125,7 @@ impl EditorConnection {
     /// editor has missed.
     pub fn message_from_editor(
         &mut self,
+        disk: &dyn sandbox::Disk,
         allow_file_creation: bool,
         message: &EditorProtocolMessageFromEditor,
     ) -> Result<(ComponentMessage, Vec<EditorProtocolMessageToEditor>), EditorProtocolMessageError>
@@ -161,7 +162,8 @@ impl EditorConnection {
                         .map_err(anyhow_err_to_protocol_err)?;
 
                 debug!("Got an 'open' message for {relative_path}");
-                if !sandbox::exists(&self.app_config.base_dir, &absolute_path)
+                if !disk
+                    .exists(&absolute_path)
                     .map_err(anyhow_err_to_protocol_err)?
                 {
                     if !allow_file_creation {
@@ -174,12 +176,13 @@ impl EditorConnection {
                     }
                     // Creating nonexisting files allows us to traverse this file for whether it's
                     // ignored, which is needed to even be allowed to open it.
-                    sandbox::write_file(&self.app_config.base_dir, &absolute_path, b"")
+                    disk.write_file(&absolute_path, b"")
                         .map_err(anyhow_err_to_protocol_err)?;
                 }
 
                 // We only want to process these messages for files that are not ignored.
-                if sandbox::ignored(&self.app_config, &absolute_path)
+                if disk
+                    .ignored(&self.app_config, &absolute_path)
                     .map_err(anyhow_err_to_protocol_err)?
                 {
                     return Err(EditorProtocolMessageError {
@@ -189,7 +192,8 @@ impl EditorConnection {
                     });
                 }
 
-                let bytes = sandbox::read_file(&self.app_config.base_dir, &absolute_path)
+                let bytes = disk
+                    .read_file(&absolute_path)
                     .map_err(anyhow_err_to_protocol_err)?;
                 if std::str::from_utf8(&bytes).is_err() {
                     return Err(EditorProtocolMessageError {
@@ -336,6 +340,11 @@ mod tests {
     use super::*;
     use crate::types::factories::*;
 
+    /// The real disk below the connection's directory.
+    fn real(connection: &EditorConnection) -> Box<dyn sandbox::Disk> {
+        sandbox::real(&connection.app_config.base_dir)
+    }
+
     #[test]
     fn legacy_and_binary_editor_opens_are_rejected() {
         let dir = tempdir().expect("directory");
@@ -350,6 +359,7 @@ mod tests {
             assert!(
                 connection
                     .message_from_editor(
+                        &*real(&connection),
                         true,
                         &EditorProtocolMessageFromEditor::Open {
                             uri: format!("file://{}", file.display()),
@@ -367,6 +377,7 @@ mod tests {
         assert!(
             connection
                 .message_from_editor(
+                    &*real(&connection),
                     true,
                     &EditorProtocolMessageFromEditor::Open {
                         uri: format!("file://{}", file.display()),
@@ -399,12 +410,17 @@ mod tests {
         // Editing a file that is not open is an error and does not open it.
         assert!(
             connection
-                .message_from_editor(true, &edit(0, ed_delta_single((0, 0), (0, 0), "x")))
+                .message_from_editor(
+                    &*real(&connection),
+                    true,
+                    &edit(0, ed_delta_single((0, 0), (0, 0), "x"))
+                )
                 .is_err()
         );
         assert!(!connection.owns(&RelativePath::new("file")));
         connection
             .message_from_editor(
+                &*real(&connection),
                 true,
                 &EditorProtocolMessageFromEditor::Open {
                     uri: uri.clone(),
@@ -420,12 +436,17 @@ mod tests {
             edit(usize::MAX, ed_delta_single((0, 0), (0, 0), "x")),
             edit(0, ed_delta_single((0, 99), (0, 99), "x")),
         ] {
-            assert!(connection.message_from_editor(true, &bad).is_err());
+            assert!(
+                connection
+                    .message_from_editor(&*real(&connection), true, &bad)
+                    .is_err()
+            );
             // The daemon cannot know what the editor did with a rejected edit, so it stops
             // tracking the file for this editor until the editor opens it again.
             assert!(!connection.owns(&RelativePath::new("file")));
             connection
                 .message_from_editor(
+                    &*real(&connection),
                     true,
                     &EditorProtocolMessageFromEditor::Open {
                         uri: uri.clone(),
@@ -459,7 +480,9 @@ mod tests {
             saves_file: false,
             daemon_writes: true,
         };
-        connection.message_from_editor(true, &open).expect("open");
+        connection
+            .message_from_editor(&*real(&connection), true, &open)
+            .expect("open");
         // An edit with two operations is rejected (not supported), yet the editor applied it.
         let mut two_ops = ed_delta_single((0, 0), (0, 0), "X");
         two_ops.0.extend(ed_delta_single((0, 5), (0, 5), "Y").0);
@@ -468,7 +491,11 @@ mod tests {
             revision: 0,
             delta: two_ops,
         };
-        assert!(connection.message_from_editor(true, &bad).is_err());
+        assert!(
+            connection
+                .message_from_editor(&*real(&connection), true, &bad)
+                .is_err()
+        );
         // Another peer's change arrives. It must not be forwarded to a buffer the daemon cannot
         // track: the editor holds "XhelloY", the daemon "hello".
         let from_peer = ComponentMessage::Edit {
@@ -478,7 +505,9 @@ mod tests {
         let forwarded = connection.message_from_inside(&from_peer);
         assert_eq!(forwarded.len(), 0, "{forwarded:?}");
         // After the editor opens the file again, the daemon resynchronizes it.
-        connection.message_from_editor(true, &open).expect("reopen");
+        connection
+            .message_from_editor(&*real(&connection), true, &open)
+            .expect("reopen");
         assert!(connection.owns(&RelativePath::new("file")));
     }
 
@@ -494,6 +523,7 @@ mod tests {
         let mut editor_connection = EditorConnection::new("1".to_string(), app_config);
 
         let result = editor_connection.message_from_editor(
+            &*real(&editor_connection),
             true,
             &EditorProtocolMessageFromEditor::Open {
                 uri: "file:///foobar/file".to_string(),
@@ -521,6 +551,7 @@ mod tests {
 
         // Editor opens the file.
         let result = editor_connection.message_from_editor(
+            &*real(&editor_connection),
             true,
             &EditorProtocolMessageFromEditor::Open {
                 uri: format!("file://{}", file.display()),
@@ -557,6 +588,7 @@ mod tests {
 
         // Editor sends an edit.
         let result = editor_connection.message_from_editor(
+            &*real(&editor_connection),
             true,
             &EditorProtocolMessageFromEditor::Edit {
                 uri: format!("file://{}", file.display()),
