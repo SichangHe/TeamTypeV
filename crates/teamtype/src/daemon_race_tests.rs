@@ -45,6 +45,12 @@ fn apply_editor_delta(text: &str, delta: &EditorTextDelta) -> String {
     out
 }
 
+/// The char index of the start of the line holding char index `at`.
+fn line_start(text: &str, at: usize) -> usize {
+    let before: Vec<char> = text.chars().take(at).collect();
+    before.iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1)
+}
+
 /// Whether every range of `delta` lies in `text`.
 fn fits_buffer(text: &str, delta: &EditorTextDelta) -> bool {
     delta.0.iter().all(|op| op.range.as_relative(text).is_ok())
@@ -143,6 +149,10 @@ struct World {
     /// from the difference between two texts, which can repeat a character when that text was
     /// replaced by a peer's meanwhile.
     creations_only: bool,
+    /// With tokens, each is a line of its own (as Git merges lines), never inside a line.
+    line_tokens: bool,
+    /// How often each daemon was killed and restarted.
+    restarts: Vec<u32>,
     peers: Vec<Peer>,
     states: Vec<Vec<SyncState>>,
     wire: Vec<Vec<VecDeque<AutomergeSyncMessage>>>,
@@ -236,6 +246,8 @@ impl World {
             io_faults: false,
             any_point_faults: false,
             creations_only: false,
+            line_tokens: false,
+            restarts: vec![0; peers],
             rng: StdRng::seed_from_u64(seed),
             path,
             name: name.to_string(),
@@ -460,12 +472,19 @@ impl World {
             return;
         };
         let at = self.rng.random_range(0..=len);
+        let at = match &self.peers[p].editors[e] {
+            Some(ed) if self.line_tokens => line_start(&ed.buffer, at),
+            _ => at,
+        };
         let del = self.rng.random_range(0..=(len - at).min(3));
         let del = if self.tokens.is_some() { 0 } else { del };
         let n = self.rng.random_range(0..4);
-        let ins = self.random_chars(n);
+        let mut ins = self.random_chars(n);
         if let Some(tokens) = &mut self.tokens {
             tokens.from_editors.extend(ins.chars());
+        }
+        if self.line_tokens {
+            ins.push('\n');
         }
         let ed = self.peers[p].editors[e].as_mut().expect("checked above");
         let mut delta = TextDelta::default();
@@ -543,6 +562,11 @@ impl World {
         let new = if self.tokens.is_some() {
             // Like a user's editor saving: the token lands anywhere in the file.
             let at = self.rng.random_range(0..=old.chars().count());
+            let (at, text) = if self.line_tokens {
+                (line_start(&old, at), format!("{text}\n"))
+            } else {
+                (at, text)
+            };
             let (before, after): (String, String) = (
                 old.chars().take(at).collect(),
                 old.chars().skip(at).collect(),
@@ -657,6 +681,7 @@ impl World {
     /// saving its document.
     async fn kill_restart(&mut self, p: usize, mid_write: bool) {
         self.trace.push(format!("kill {p} mid_write {mid_write}"));
+        self.restarts[p] += 1;
         if mid_write {
             KILL_BEFORE_SWAP.with(|kill| kill.set(true));
             for q in (0..self.peers.len()).filter(|q| *q != p) {
@@ -2125,3 +2150,5 @@ async fn joiner_with_an_unreadable_saved_document_joins_again_without_merging() 
     assert_eq!(copies[0].1, b"edited while the document was broken\n");
     assert_eq!(files.len(), 2);
 }
+
+include!("git_world_tests.rs");

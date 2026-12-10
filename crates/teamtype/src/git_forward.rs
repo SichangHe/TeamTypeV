@@ -37,6 +37,9 @@ mod terminal;
 /// Test fault injection: `execute` panics for the job with this id once Git is marked started.
 #[cfg(test)]
 static PANIC_JOB_ID: AtomicU64 = AtomicU64::new(0);
+/// Test fault injection: jobs with this bit in their id panic like `PANIC_JOB_ID`'s.
+#[cfg(test)]
+const PANIC_BIT: u64 = 1 << 62;
 #[cfg(test)]
 static PANICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -539,7 +542,7 @@ async fn execute(handle: &DocumentActorHandle, job: &Job) -> Result<()> {
     .context("The joiner's edits did not reach the sharer; Git was not run")??;
     wait_timer.done(&[]);
     #[cfg(test)]
-    if job.request.id == PANIC_JOB_ID.load(Ordering::SeqCst) {
+    if job.request.id == PANIC_JOB_ID.load(Ordering::SeqCst) || job.request.id & PANIC_BIT != 0 {
         PANICKED.store(true, Ordering::SeqCst);
         std::panic::panic_any("injected panic after Git started");
     }
@@ -1033,7 +1036,7 @@ const READ_ONLY: [&[u8]; 14] = [
 /// hours) does not defer file writes, rescans or other people's commands. The allowlist is by the
 /// subcommand; options that write a file or run a configured program on the command line are
 /// excluded.
-fn only_reads(args: &[Vec<u8>]) -> bool {
+pub(crate) fn only_reads(args: &[Vec<u8>]) -> bool {
     let mut words = args.iter();
     let subcommand = loop {
         match words.next() {
@@ -1117,6 +1120,7 @@ mod tests {
     use super::*;
     use crate::peer::sync::{Connection, PeerMessage, SyncActor};
     include!("git_save_tests.rs");
+    include!("git_job_world_tests.rs");
 
     struct SlowConnection {
         writer: tokio::net::unix::OwnedWriteHalf,
