@@ -11,6 +11,9 @@ use std::time::Duration;
 
 use iroh::PublicKey;
 
+/// A connection that ends sooner than this after it started was probably refused (the peer's own
+/// dial is in flight): redialing right away would repeat that many times a second.
+const SHORT_LIVED: Duration = Duration::from_secs(5);
 pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const MAX_REFRESH_DELAY: Duration = Duration::from_mins(5);
 /// Failed dials after which an incoming connection from the same peer is accepted.
@@ -69,6 +72,7 @@ impl RelayRecovery {
 
 struct Live {
     conn: ConnId,
+    since: Duration,
     /// The attempt chain that restarts when the connection ends.
     redial: Option<Generation>,
 }
@@ -247,7 +251,15 @@ impl Links {
                 generation,
                 initial,
                 conn,
-            } => self.dial_done(peer, previous_attempts, generation, initial, conn, &mut out),
+            } => self.dial_done(
+                now,
+                peer,
+                previous_attempts,
+                generation,
+                initial,
+                conn,
+                &mut out,
+            ),
             Event::Incoming { peer, conn } => self.incoming(now, peer, conn, &mut out),
             Event::SyncEnded { peer, conn } => {
                 // A replaced connection's task also ends, and is ignored.
@@ -255,7 +267,16 @@ impl Links {
                     && let Some(live) = self.live.remove(&peer)
                     && let Some(generation) = live.redial
                 {
-                    self.connect(peer, 1, Some(generation), false, &mut out);
+                    if now.saturating_sub(live.since) < SHORT_LIVED {
+                        out.push(Effect::Retry {
+                            peer,
+                            previous_attempts: 1,
+                            generation,
+                            after: RETRY_DELAY,
+                        });
+                    } else {
+                        self.connect(peer, 1, Some(generation), false, &mut out);
+                    }
                 }
             }
             Event::Tick {
@@ -316,6 +337,7 @@ impl Links {
 
     fn dial_done(
         &mut self,
+        now: Duration,
         peer: PublicKey,
         previous_attempts: usize,
         generation: Generation,
@@ -348,7 +370,14 @@ impl Links {
                     out.push(Effect::Close { conn });
                 } else {
                     let redial = Some(generation);
-                    self.live.insert(peer, Live { conn, redial });
+                    self.live.insert(
+                        peer,
+                        Live {
+                            conn,
+                            since: now,
+                            redial,
+                        },
+                    );
                     out.push(Effect::StartSync {
                         peer,
                         conn,
@@ -395,7 +424,14 @@ impl Links {
             self.start_generation(peer, out);
             None
         };
-        self.live.insert(peer, Live { conn, redial });
+        self.live.insert(
+            peer,
+            Live {
+                conn,
+                since: now,
+                redial,
+            },
+        );
         out.push(Effect::StartSync {
             peer,
             conn,
@@ -531,6 +567,47 @@ mod tests {
                 }]
             ),
             "{effects:?}"
+        );
+    }
+
+    /// A connection that the peer refused ends within a moment: dialing again at once would
+    /// repeat that many times a second for as long as the peer's own dial is in flight.
+    #[test]
+    fn a_connection_that_ends_at_once_is_redialed_after_a_delay() {
+        let (me, peer) = (key(1), key(2));
+        let mut links = Links::new(me, Duration::ZERO);
+        let start = Duration::from_secs(10);
+        links.step(
+            start,
+            Event::Connect {
+                peer,
+                previous_attempts: 0,
+                generation: None,
+                initial: false,
+            },
+        );
+        let generation = links.generation(peer).expect("a generation");
+        let done = Event::DialDone {
+            peer,
+            previous_attempts: 0,
+            generation,
+            initial: false,
+            conn: Some(ConnId(1)),
+        };
+        links.step(start, done);
+        let ended = Event::SyncEnded {
+            peer,
+            conn: ConnId(1),
+        };
+        let effects = links.step(start + Duration::from_millis(200), ended);
+        assert_eq!(
+            effects,
+            [Effect::Retry {
+                peer,
+                previous_attempts: 1,
+                generation,
+                after: RETRY_DELAY
+            }]
         );
     }
 }

@@ -337,8 +337,6 @@ struct Origin {
     secret_address: Option<SecretAddress>,
     response_tx: Option<oneshot::Sender<Result<()>>>,
     err: Option<anyhow::Error>,
-    /// The event reports a lost connection.
-    lost: bool,
     /// New connections that no effect has claimed yet.
     conns: HashMap<ConnId, IrohEndpointConnection>,
 }
@@ -475,8 +473,10 @@ impl EndpointActor {
             EndpointMessage::SyncEnded { peer, conn } => {
                 let mut origin = Origin::default();
                 if let Some(task) = self.tasks.remove(&conn) {
+                    if task.address.is_some() {
+                        note_loss(peer);
+                    }
                     origin.secret_address = task.address;
-                    origin.lost = true;
                 }
                 self.apply(Event::SyncEnded { peer, conn }, origin).await;
             }
@@ -507,9 +507,6 @@ impl EndpointActor {
                     .or_insert_with(|| secret_address.clone());
                 if reset_dns && let Ok(resolver) = self.endpoint.dns_resolver() {
                     resolver.reset();
-                }
-                if origin.lost {
-                    note_loss(peer);
                 }
                 let endpoint_addr = secret_address.reconnect_addr(previous_attempts);
                 let connect_timeout = if initial {

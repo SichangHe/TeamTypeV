@@ -31,6 +31,8 @@ const INITIAL_CONNECT_ATTEMPTS: usize = 5;
 const INITIAL_CONNECT_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Virtual time after the last fault in which everything must settle.
 const SETTLE: Duration = Duration::from_mins(15);
+/// Dials of one daemon to one peer within one second.
+const MAX_DIALS_PER_SECOND: usize = 3;
 const STABLE_FOR: Duration = Duration::from_secs(30);
 
 fn ms(n: u64) -> Duration {
@@ -109,6 +111,8 @@ struct Node {
     /// The home relay is connected from this time on (when the network and relay are up).
     relay_ready_at: Duration,
     handshakes: usize,
+    /// When this daemon dialed each peer.
+    dials: HashMap<PublicKey, Vec<Duration>>,
     initial_failures: HashMap<PublicKey, usize>,
     /// What the last tick saw, for the endpoint-refresh oracles.
     network_was_up: bool,
@@ -166,6 +170,7 @@ impl World {
                 relay_up: true,
                 relay_ready_at: Duration::ZERO,
                 handshakes: 0,
+                dials: HashMap::new(),
                 initial_failures: HashMap::new(),
                 network_was_up: true,
                 restored_at: None,
@@ -305,6 +310,15 @@ impl World {
             } => {
                 if self.nodes[node].links.generation(peer) != Some(generation) {
                     self.fail(format!("dial of a stale generation {generation:?}"));
+                }
+                let times = self.nodes[node].dials.entry(peer).or_default();
+                times.push(self.now);
+                let burst = times.iter().filter(|at| self.now - **at < secs(1)).count();
+                if burst > MAX_DIALS_PER_SECOND {
+                    self.fail(format!(
+                        "n{node} dialed {} {burst} times within a second",
+                        self.name(peer)
+                    ));
                 }
                 let timeout = if initial {
                     CONNECT_TIMEOUT
