@@ -813,7 +813,7 @@ async fn a_file_that_git_deletes_and_restores_loses_only_what_was_typed_meanwhil
     }
 }
 
-/// Seeds that once failed: (seed, peers, steps, persist, io_faults, deletions).
+/// Seeds that once failed: (`seed`, `peers`, `steps`, `persist`, `io_faults`, `deletions`).
 #[tokio::test]
 async fn git_world_regression_seeds() {
     // The editor opened a file that was created while Git ran, whose text then changed outside:
