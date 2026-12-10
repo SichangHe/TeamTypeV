@@ -1023,13 +1023,7 @@ impl DocumentActor {
     fn check_files_left_open(&self) {
         let bytes = match sandbox::read_file(&self.app_config.base_dir, &self.open_files_list()) {
             Ok(bytes) => bytes,
-            Err(err)
-                if err
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                return;
-            }
+            Err(err) if sandbox::is_not_found(&err) => return,
             Err(err) => {
                 warn!("Cannot read the list of files open before the last stop: {err}");
                 self.save_files_open_in_editors();
@@ -1309,9 +1303,7 @@ impl DocumentActor {
         let new_content = match sandbox::read_file(&self.app_config.base_dir, &file_path) {
             Ok(content) => content,
             Err(e) => {
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                {
+                if sandbox::is_not_found(&e) {
                     self.file_removed(relative_file_path);
                     return;
                 }
@@ -2030,11 +2022,22 @@ impl DocumentActor {
                 // An outside write landed between the daemon's last look and the removal: the
                 // edit wins, is shared again and the file is written back. The removal is undone
                 // first: until the document is saved with the edit, the file is its only copy.
-                if let Some(taken) = taken {
-                    let _ = sandbox::restore_taken(&self.app_config.base_dir, &taken, &absolute);
-                }
+                let restored = taken.as_ref().is_some_and(|taken| {
+                    sandbox::restore_taken(&self.app_config.base_dir, taken, &absolute).is_ok()
+                });
                 self.merge_disk_content(file_path, removed);
+                if !restored {
+                    // The daemon took the file away itself. With a record of it, the write would
+                    // read the missing file as a deletion by the user and drop the edit.
+                    self.disk_content.remove(file_path);
+                }
                 self.write_file(file_path);
+                // A record of the disk says the write went through: the copy that could not be
+                // put back is then no longer the only one.
+                let written = self.disk_content.contains_key(file_path);
+                if let Some(taken) = taken.filter(|_| !restored && written) {
+                    sandbox::remove_displaced(&self.app_config.base_dir, &taken);
+                }
                 return;
             }
             Ok((_, taken)) => {
@@ -3050,6 +3053,57 @@ mod tests {
             assert_eq!(
                 std::fs::read_to_string(dir.path().join("file1")).unwrap(),
                 "shared\ncontent1\noutside"
+            );
+        }
+
+        /// The same without a kept copy of the removed file (a daemon that does not persist): the
+        /// daemon took the file away itself, so its absence is not a deletion by the user.
+        #[test]
+        fn removal_without_a_kept_copy_keeps_a_write_that_landed_after_the_last_look() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let path = RelativePath::new("file1");
+            actor.read_current_content_from_dir(true);
+            actor.crdt_doc.remove_file(&path);
+            std::fs::write(dir.path().join("file1"), "content1\nlate").expect("written");
+            actor.remove_disk_file(&path);
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("file1"))
+                    .ok()
+                    .as_deref(),
+                Some("content1\nlate")
+            );
+            actor.assert_file_content(&path, "content1\nlate");
+        }
+
+        /// A file is deleted right after it changed, and the daemon looks only then: the missing
+        /// file is the user's deletion, not a file that cannot be read.
+        #[test]
+        fn a_change_event_for_a_file_that_is_gone_is_its_removal() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let path = RelativePath::new("file1");
+            actor.read_current_content_from_dir(true);
+            std::fs::remove_file(dir.path().join("file1")).expect("removed");
+            actor.file_created_or_changed(&path);
+            assert!(actor.current_file_content(&path).is_none());
+            assert!(!actor.disk_content.contains_key(&path));
+        }
+
+        /// A daemon that stopped with no file open in an editor left no list of open files. The
+        /// next start finds none, which is no failure: it warns of nothing and writes no list.
+        #[test]
+        fn a_start_without_a_list_of_open_files_is_no_failure() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = restart(&dir);
+            actor.persist().expect("saved");
+            let list = actor.open_files_list();
+            drop(actor);
+            assert!(!list.exists());
+            drop(restart(&dir));
+            assert!(
+                !list.exists(),
+                "the start took the missing list for a failure"
             );
         }
 

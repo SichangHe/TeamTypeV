@@ -670,6 +670,22 @@ fn open_parent_beneath(base_dir: &Path, path: &Path) -> Result<(OwnedFd, PathBuf
     Ok((dir, name))
 }
 
+/// Whether a sandbox call failed because the file, or a directory on the way to it, is missing.
+///
+/// The sandbox opens files with system calls whose error is an [`rustix::io::Errno`], which does
+/// not downcast to [`std::io::Error`]: ask here instead of comparing error kinds at the caller.
+#[must_use]
+pub fn is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<rustix::io::Errno>()
+            .is_some_and(|errno| *errno == rustix::io::Errno::NOENT)
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 /// Opens a checked path beneath the base directory; no component, including the last, is a
 /// followed symlink.
 fn open_beneath(base_dir: &Path, path: &Path, flags: OFlags) -> Result<File> {
@@ -737,6 +753,21 @@ pub(crate) fn absolute_and_canonicalized(path: &Path) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// A missing file, and a file in a missing directory, are told apart from other failures,
+    /// whatever the type of the error the system call gave.
+    #[test]
+    fn a_missing_file_is_recognized() -> Result<()> {
+        let dir = tempdir()?;
+        fs::create_dir(dir.path().join("sub"))?;
+        for missing in ["file", "sub/file", "nowhere/file"] {
+            let error = read_file(dir.path(), &dir.path().join(missing)).expect_err("missing");
+            assert!(is_not_found(&error), "{missing}: {error:#}");
+        }
+        let error = read_file(dir.path(), &dir.path().join("sub")).expect_err("a directory");
+        assert!(!is_not_found(&error), "{error:#}");
+        Ok(())
+    }
+
     /// Produces an ordinary replacement failure without permissions or mount setup.
     #[test]
     fn replacement_failure_preserves_original_bytes() -> Result<()> {
