@@ -12,6 +12,8 @@
 //   before it that stayed has answered;
 // - once everything is released the queue empties and the next command runs: no ending (success,
 //   failure, panic, disconnect) stalls it or leaves file writes deferred;
+// - the daemon writes nothing to the file while a job runs (a gated job compares the file with a
+//   copy it took at its start);
 // - a line Git wrote and a line typed meanwhile are both in the shared text and in the file,
 //   once, and the file and the shared text agree.
 
@@ -66,11 +68,30 @@ impl JobWorld {
         let root = tempfile::tempdir()?;
         std::fs::create_dir(root.path().join(".teamtypev"))?;
         {
-            let mut config = git2::Repository::init(root.path())?.config()?;
-            config.set_str("alias.gate", "!f() { printf \"start$1 \"; read r; }; f")?;
+            // Not isolated from the machine: the daemon's `execute` clears `GIT_*` but runs Git with
+            // the process's HOME, so the user's and the system's Git configuration, global ignore
+            // and attributes are still read (the repository's own configuration, with the aliases
+            // and the identity below, takes precedence). Only the template directory is not copied
+            // into the new repository.
+            let mut options = git2::RepositoryInitOptions::new();
+            options.external_template(false);
+            let mut config = git2::Repository::init_opts(root.path(), &options)?.config()?;
+            // A gated job keeps a copy of the file once it started and compares the file with it
+            // when released: the daemon writes nothing while the job runs.
+            config.set_str(
+                "alias.gate",
+                concat!(
+                    "!f() { cp text .git/snap-$1; printf \"start$1 \"; read r; ",
+                    "if cmp -s text .git/snap-$1; then echo same; else echo changed; fi > .git/chk-$1; }; f"
+                ),
+            )?;
             config.set_str(
                 "alias.gate-write",
-                "!f() { printf '%s\\n' \"$2\" >> text; printf \"start$1 \"; read r; printf '%s\\n' \"$2-after\" >> text; }; f",
+                concat!(
+                    "!f() { printf '%s\\n' \"$2\" >> text; cp text .git/snap-$1; printf \"start$1 \"; read r; ",
+                    "if cmp -s text .git/snap-$1; then echo same; else echo changed; fi > .git/chk-$1; ",
+                    "printf '%s\\n' \"$2-after\" >> text; }; f"
+                ),
             )?;
             config.set_str("user.name", "world")?;
             config.set_str("user.email", "world@example.org")?;
@@ -417,6 +438,19 @@ impl JobWorld {
             }
         }
         for job in &self.jobs {
+            // A job that ran to its end saw the file as it was when it started.
+            if matches!(job.kind, JobKind::Gate | JobKind::GateWrite)
+                && matches!(job.answer, Some(Response::Exit(0, _)))
+            {
+                let checked = std::fs::read_to_string(
+                    self.root.path().join(format!(".git/chk-{}", job.seq)),
+                )?;
+                if checked.trim() != "same" {
+                    self.violation.get_or_insert_with(|| {
+                        format!("the daemon wrote the file while job {} ran", job.seq)
+                    });
+                }
+            }
             let wrote = job.kind == JobKind::GateWrite;
             // A job the client left may or may not have written; one that exited wrote both.
             let first = (count(&job.token), wrote && job.started);

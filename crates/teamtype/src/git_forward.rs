@@ -1559,7 +1559,7 @@ mod tests {
         host.git
             .enqueue(Job {
                 request: Request {
-                    id: 987_654 | PANIC_BIT,
+                    id: 0x000f_1206 | PANIC_BIT,
                     // Not a read-only command: it defers file writes.
                     args: ["commit", "--allow-empty", "-m", "x"]
                         .map(|arg| arg.as_bytes().to_vec())
@@ -1636,16 +1636,20 @@ mod tests {
         let root = tempfile::tempdir()?;
         std::fs::create_dir(root.path().join(".teamtypev"))?;
         {
-            let mut config = git2::Repository::init(root.path())?.config()?;
+            let mut options = git2::RepositoryInitOptions::new();
+            options.external_template(false);
+            let mut config = git2::Repository::init_opts(root.path(), &options)?.config()?;
             config.set_str(
                 "alias.hold",
-                "!f() { trap '' TERM; echo $$ > .git/held.pid; touch .git/hold-ready; exec sleep 8; }; f",
+                "!f() { trap '' TERM HUP; echo $$ > .git/held.pid; touch .git/hold-ready; exec sleep 8; }; f",
             )?;
             config.set_str(
                 "alias.mark",
+                // A killed process whose parent is gone stays a zombie until init reaps it: that
+                // is dead (`kill -0` would still succeed).
                 concat!(
-                    "!f() { if kill -0 \"$(cat .git/held.pid)\" 2>/dev/null; ",
-                    "then echo alive; else echo dead; fi > .git/mark; }; f"
+                    "!f() { s=$(ps -o stat= -p \"$(cat .git/held.pid)\" 2>/dev/null); ",
+                    "case \"$s\" in ''|Z*) echo dead;; *) echo alive;; esac > .git/mark; }; f"
                 ),
             )?;
         }
@@ -1660,7 +1664,7 @@ mod tests {
         let mut jobs = vec![];
         for (id, command, terminal) in [
             (
-                3_000 | id_bit,
+                0x0bb8 | id_bit,
                 "hold",
                 terminal.then(terminal::Terminal::fixed),
             ),
@@ -1697,7 +1701,14 @@ mod tests {
         let pid = std::fs::read_to_string(root.path().join(".git/held.pid"))?
             .trim()
             .parse::<i32>()?;
-        let alive = || nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        let alive = || {
+            let stat = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                .unwrap_or_default();
+            !stat.is_empty() && !stat.starts_with('Z')
+        };
         // Until the job is answered the group still runs, and the deferral must hold: a command
         // that only reads would start (return true) as soon as writes are no longer deferred.
         let answered = timeout(Duration::from_secs(30), async {
