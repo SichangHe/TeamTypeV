@@ -1069,6 +1069,48 @@ mod toctou_tests {
         adversary.join().unwrap();
         assert!(!escaped, "escaped: read a file outside the base directory");
     }
+
+    /// Another program swaps a shared file for a symbolic link to a file outside the base
+    /// directory, at any point of the daemon's replacing or removing that file. The daemon
+    /// returns the bytes it took out of the way to be merged into the shared document: they must
+    /// never be those of the file outside.
+    #[test]
+    fn taken_bytes_are_not_read_through_a_symlink_swapped_in() {
+        for removing in [false, true] {
+            for after in 0..40 {
+                let dir = tempfile::tempdir().unwrap();
+                let base = dir.path().join("project");
+                let secret = dir.path().join("secret");
+                fs::create_dir(&base).unwrap();
+                fs::write(base.join("a"), b"inside").unwrap();
+                fs::write(&secret, b"SECRET").unwrap();
+                let (file, target) = (base.join("a"), secret.clone());
+                fault::arm_at_any_point(
+                    &base,
+                    after,
+                    fault::Action::Outside(Box::new(move || {
+                        // The file may be out of the way at this point.
+                        let _ = fs::remove_file(&file);
+                        std::os::unix::fs::symlink(&target, &file).unwrap();
+                    })),
+                );
+                let taken = if removing {
+                    remove_file_returning(&base, &base.join("a")).ok()
+                } else {
+                    replace_file_keeping(&base, &base.join("a"), b"new", Some("displaced-"), None)
+                        .ok()
+                        .and_then(|(displaced, _)| displaced)
+                };
+                fault::disarm();
+                assert_ne!(
+                    taken.as_deref(),
+                    Some(b"SECRET".as_slice()),
+                    "removing {removing}, swapped at point {after}"
+                );
+                assert_eq!(fs::read(&secret).unwrap(), b"SECRET");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

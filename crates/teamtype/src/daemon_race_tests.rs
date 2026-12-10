@@ -1775,10 +1775,15 @@ async fn deferred_git_removal_keeps_an_outside_write() {
 /// applied twice.
 #[tokio::test]
 async fn no_edit_is_lost_at_any_point_of_disk_access() {
+    let mut failures = vec![];
     for seed in 0..seed_count(60) {
         if let Err(e) = run_any_point_seed(28_000 + seed).await {
-            panic!("{e}");
+            failures.push(e);
         }
+    }
+    if let Some(first) = failures.first() {
+        let heads: Vec<&str> = failures.iter().filter_map(|e| e.lines().next()).collect();
+        panic!("{} seeds failed:\n{}\n\n{first}", failures.len(), heads.join("\n"));
     }
 }
 
