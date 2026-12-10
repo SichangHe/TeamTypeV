@@ -817,6 +817,37 @@ async function cases() {
         assert.equal(w.timers.size, 0, "closing the last tab stops the retries")
         assert.equal(w.context.clients.length, 0)
     }
+    // The new client is lost while its attempt waits for the mutex: the tab stays with the lost
+    // client, which retries; nothing is stranded on the dead one.
+    {
+        const w = makeWorld(9)
+        await openTab(w)
+        w.die()
+        w.start()
+        const release = await w.context.mutex.acquire()
+        await w.retryNow()
+        await w.deliverAll() // the new client's daemonWriter is answered
+        w.die()
+        release()
+        await flush()
+        assert.equal(tabClients(w).length, 1)
+        assert.ok(tabClients(w)[0].lost)
+        await settle(w, "lost while waiting")
+        check(w, "lost while waiting")
+    }
+    // The daemon dies before it answers `open` of the first session: the opening settles anyway.
+    {
+        const w = makeWorld(10)
+        const client = new w.fns.Client("teamtypev", ["teamtypev", "client"], directory)
+        w.context.clients = [client]
+        const started = w.fns.startSharedSession(client, uri, w.document.getText().split("\n"), BASE, BASE, async () => {})
+        await flush()
+        w.die()
+        const settled = await Promise.race([started.then(() => "settled"), flush().then(() => "hung")])
+        assert.equal(settled, "settled", "the opening must not hang for a lost client")
+        await settle(w, "lost during open")
+        check(w, "lost during open")
+    }
     // Deactivating stops the retries; a timer that fires anyway does nothing.
     {
         const w = makeWorld(7)

@@ -651,7 +651,7 @@ async function reconnectTabs(lost: Client): Promise<boolean> {
     const fresh = new Client(lost.name, lost.cmd, lost.directory, true)
     const request = Promise.resolve().then(() => fresh.connection.sendRequest("daemonWriter", {}))
     const up = await unlessLost(fresh, request).catch(() => false)
-    if (!up || deactivating) {
+    if (!up || deactivating || fresh.lost) {
         fresh.discard()
         return false
     }
@@ -662,11 +662,16 @@ async function reconnectTabs(lost: Client): Promise<boolean> {
     // A handler of an edit from the lost client may still run; wait for it, and run to the end
     // without awaiting so that no keystroke falls between reading a tab and tracking it.
     await mutex.runExclusive(() => {
+        // The new client may have been lost while waiting; the tabs then stay with the lost one.
+        if (fresh.lost) return
         for (const [uri, old] of Object.entries(lost.ot_states)) {
-            delete lost.ot_states[uri]
             const document = documentForUri(uri)
-            if (!document) continue
+            if (!document) {
+                delete lost.ot_states[uri]
+                continue
+            }
             const {state, settled} = attachSession(fresh, uri, getLines(document), old.sync.acked, document.getText())
+            delete lost.ot_states[uri]
             sessions.push(
                 settled.then(
                     () => void document.save(),
@@ -680,7 +685,7 @@ async function reconnectTabs(lost: Client): Promise<boolean> {
             )
         }
     })
-    dropClient(lost)
+    if (!hasTabs(lost)) dropClient(lost)
     await unlessLost(fresh, Promise.all(sessions))
     return !fresh.lost
 }
@@ -794,7 +799,8 @@ async function startSharedSession(
     await waitForClosedSession(client, uri)
     const {state, settled} = attachSession(client, uri, lines, initialContent, transferredContent)
     await show()
-    await settled.catch((error) => {
+    // A lost client never answers: the tab stays attached, and a reconnect takes it over.
+    await unlessLost(client, settled).catch((error) => {
         // A failed open of an earlier session must not end a session reopened since.
         if (client.ot_states[uri] === state) delete client.ot_states[uri]
         throw error
@@ -804,15 +810,16 @@ async function startSharedSession(
 /**
  * Attaches the tab to `client` and sends `open` with `base` and then the edit from `base` to the
  * tab's `content`; the daemon merges them with what it has. Nothing here awaits, so no keystroke
- * falls between reading `content` and tracking the tab.
+ * falls between reading `content` and tracking the tab. Throws if the connection is closed.
  */
 function attachSession(client: Client, uri: string, lines: string[], base: string, content: string) {
     const state: DocumentOTState = {revision: new Revision(), content: lines, sync: syncStart(base)}
-    client.ot_states[uri] = state
     const opened = client.connection.sendRequest("open", {uri, content: base, daemonWrites: true})
     const edited = editsBetween(base, content).map(({delta, text}) =>
         sendEdit(client, state, {uri, revision: 0, delta}, text),
     )
+    // Set last: a send on a closed connection throws, and no tab is then left attached to it.
+    client.ot_states[uri] = state
     return {state, settled: Promise.all([opened, ...edited])}
 }
 
