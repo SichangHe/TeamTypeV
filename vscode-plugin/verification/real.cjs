@@ -15,6 +15,7 @@ function loadReal(names, globals = {}, file = path.join(__dirname, "../src/exten
         let name
         if (ts.isFunctionDeclaration(node) && node.name) name = node.name.text
         else if (ts.isVariableStatement(node)) name = node.declarationList.declarations[0].name.getText(parsed)
+        else if (ts.isClassDeclaration(node) && node.name) name = node.name.text
         if (name && wanted.has(name)) {
             found.add(name)
             pieces.push(node.getText(parsed).replace(/^export\s+/, ""))

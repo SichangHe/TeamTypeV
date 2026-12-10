@@ -74,6 +74,58 @@ interface Configuration {
 interface DocumentOTState {
     revision: Revision
     content: string[]
+    sync: SyncState
+}
+
+/**
+ * What a shared tab knows about the daemon's text, kept to rejoin after the daemon was down.
+ * `acked` is the latest text that the tab is sure the daemon had too. A rejoin sends it as the
+ * common base: the daemon's `open` answers with the diff from the base to its own text, and the
+ * tab's edits since then go as one more edit, so both sides merge. A base that is too old repeats
+ * text both sides have; one with edits the daemon never got makes the daemon delete them.
+ */
+interface SyncState {
+    /** The text of the tab that the daemon is known to have seen. */
+    acked: string
+    /** How many edits were sent in this session. */
+    sent: number
+    /** The text of the tab right after each sent edit that no answer or accepted daemon edit covers yet. */
+    unanswered: {count: number; text: string}[]
+}
+
+/** The tab starts with `base`, which it asks the daemon to treat as the text both have. */
+function syncStart(base: string): SyncState {
+    return {acked: base, sent: 0, unanswered: []}
+}
+
+/** The tab sent an edit that leaves it with `text`. Returns the number of the edit. */
+function syncLocalEdit(sync: SyncState, text: string): number {
+    sync.sent += 1
+    sync.unanswered.push({count: sync.sent, text})
+    return sync.sent
+}
+
+/**
+ * The daemon answered edit number `count`, so it had processed that edit and every edit before it
+ * (answers come in order) and its text was then the text right after that edit, plus what it did
+ * not yet tell the tab. An answer that arrives after a daemon edit was accepted finds no snapshot:
+ * that edit left nothing to learn.
+ * Unavoidable gap: if the daemon dies after applying an edit and before answering, the tab cannot
+ * know; a rejoin then inserts that edit's text a second time, as the daemon has it already.
+ */
+function syncAnswered(sync: SyncState, count: number) {
+    const known = sync.unanswered.find((edit) => edit.count === count)
+    if (known) sync.acked = known.text
+    sync.unanswered = sync.unanswered.filter((edit) => edit.count > count)
+}
+
+/**
+ * The tab accepted an edit of the daemon, which it makes only when its revision equals the number
+ * of edits sent so far: the daemon had processed all of them. `text` is the tab right after it.
+ */
+function syncDaemonEdit(sync: SyncState, text: string) {
+    sync.acked = text
+    sync.unanswered = []
 }
 
 class Client {
@@ -82,18 +134,32 @@ class Client {
     process: cp.ChildProcess
     connection: rpc.MessageConnection
     directory: string
+    cmd: string[]
     /** The process ended or never started, so nothing reaches the daemon through this client. */
     lost = false
+    /** Settles when the client is lost; requests of a lost client never settle on their own. */
+    lostSignal: Promise<void>
+    private signalLost!: () => void
+    /** A client that only finds out whether a daemon runs: its failure is neither reported nor retried. */
+    probing: boolean
+    /** While lost with open files: the pending attempt to reconnect them, and the wait before the next one. */
+    retryTimer: ReturnType<typeof setTimeout> | undefined
+    retryDelayMs: number | undefined
+    reconnecting: Promise<boolean> | undefined
 
-    constructor(name: string, cmd: string[], directory: string) {
+    constructor(name: string, cmd: string[], directory: string, probing = false) {
         this.name = name
         this.directory = directory
+        this.cmd = cmd
+        this.probing = probing
+        this.lostSignal = new Promise((resolve) => (this.signalLost = resolve))
 
         cmd = resolveLocalCommand(cmd)
         this.process = cp.spawn(cmd[0], cmd.slice(1), {cwd: directory})
 
         this.process.on("error", (err) => {
             this.forget()
+            if (this.probing) return
             vscode.window.showErrorMessage(
                 `TeamTypeV could not run its program "${cmd[0]}": ${err.message}. Install TeamTypeV, or put the program's full path in the setting "teamtypev.configs", then reopen the file.`,
             )
@@ -104,8 +170,11 @@ class Client {
                 return
             }
             this.forget()
+            if (this.probing) return
             showStatus(false, directory)
-            offerRestart(directory)
+            offerRestart(directory).then((started) => {
+                if (started) retryNow(directory)
+            })
         })
 
         if (!this.process.stdout || !this.process.stdin) {
@@ -126,14 +195,30 @@ class Client {
 
     /**
      * Marks the client lost. One without open files holds nothing, so it is also dropped: a file
-     * opened after TeamTypeV has started then gets a new connection without reloading the window.
+     * opened after TeamTypeV has started then gets a new connection. One with open files stays,
+     * and tries to reconnect them.
      */
     private forget() {
         this.lost = true
-        if (Object.keys(this.ot_states).length === 0) {
+        this.signalLost()
+        if (!hasTabs(this)) {
             clients = clients.filter((client) => client !== this)
+        } else if (!this.probing) {
+            scheduleRetry(this)
         }
     }
+
+    /** Ends a client that is not wanted: a probe that found no daemon. */
+    discard() {
+        this.lost = true
+        this.signalLost()
+        this.connection.dispose()
+        this.process.kill()
+    }
+}
+
+function hasTabs(client: Client): boolean {
+    return Object.keys(client.ot_states).length > 0
 }
 
 let configurations: {[key: string]: Configuration} = {}
@@ -215,10 +300,11 @@ class SharedFileSystem implements vscode.FileSystemProvider {
         await mutex.runExclusive(async () => {
             const document = vscode.workspace.textDocuments.find((doc) => doc.uri.toString() === uri.toString())
             const client = document && clientsForDocument(document)[0]
-            if (!client || client.process.exitCode !== null || client.process.signalCode !== null) {
+            if (!client || client.lost || client.process.exitCode !== null || client.process.signalCode !== null) {
                 throw vscode.FileSystemError.Unavailable("TeamTypeV daemon is disconnected")
             }
-            await client.connection.sendRequest("save", {uri: protocolUri(document!)})
+            const saved = await unlessLost(client, client.connection.sendRequest("save", {uri: protocolUri(document!)}))
+            if (!saved) throw vscode.FileSystemError.Unavailable("TeamTypeV daemon is disconnected")
         })
     }
     readDirectory(): [string, vscode.FileType][] {
@@ -383,6 +469,7 @@ async function processEditFromDaemon(client: Client, edit: Edit) {
                 const content = contentAfterEdits(document, textEdits)
                 if (content === document.getText()) {
                     revision.daemon += 1
+                    syncDaemonEdit(state.sync, content)
                     return
                 }
                 pending = {uri, content, version: document.version, changes: [] as PendingDocumentChange[]}
@@ -401,19 +488,19 @@ async function processEditFromDaemon(client: Client, edit: Edit) {
                         // came first, or VS Code merged events). The buffer is the remote edit plus
                         // local changes, so acknowledge it and send the difference as one local edit.
                         revision.daemon += 1
-                        const delta = handoffDelta(pending.content, document!.getText())
-                        if (delta.length) {
-                            client.connection.sendRequest(editType, {uri, revision: revision.daemon, delta})
-                            revision.editor += 1
-                        }
+                        syncDaemonEdit(state.sync, pending.content)
+                        const text = document!.getText()
+                        const delta = handoffDelta(pending.content, text)
+                        if (delta.length) sendEdit(client, state, {uri, revision: revision.daemon, delta}, text)
                         state.content = getLines(document!)
                     } else {
                         pending.changes.forEach((change, i) => {
                             if (worked && i === remote) {
                                 revision.daemon += 1
+                                syncDaemonEdit(state.sync, change.content)
                                 state.content = change.lines
                             } else {
-                                processLocalEdit(change.event, change.lines)
+                                processLocalEdit(change.event, change.lines, change.content)
                             }
                         })
                     }
@@ -426,9 +513,8 @@ async function processEditFromDaemon(client: Client, edit: Edit) {
             } else {
                 debug("rejected an applyEdit, sending empty delta")
 
-                let theEdit: Edit = {uri, revision: revision.daemon, delta: []}
-                client.connection.sendRequest(editType, theEdit)
-                revision.editor += 1
+                const theEdit: Edit = {uri, revision: revision.daemon, delta: []}
+                sendEdit(client, state, theEdit, documentForUri(uri)?.getText() ?? state.sync.acked)
             }
         })
     } catch (e) {
@@ -478,6 +564,21 @@ async function applyEdit(client: Client, document: vscode.TextDocument, edit: Ed
     return worked
 }
 
+/**
+ * Sends an edit of the tab, which has the text `text` right after it, and learns from the answer
+ * what the daemon has. The returned request does not settle if the client is lost.
+ */
+function sendEdit(client: Client, state: DocumentOTState, edit: Edit, text: string): Promise<string> {
+    const request = client.connection.sendRequest(editType, edit)
+    const count = syncLocalEdit(state.sync, text)
+    state.revision.editor += 1
+    request.then(
+        () => syncAnswered(state.sync, count),
+        () => {},
+    )
+    return request
+}
+
 function findOrCreateClient(name: string, directory: string): Client {
     // A lost client whose last tab closed holds nothing any more.
     clients = clients.filter((client) => !client.lost || Object.keys(client.ot_states).length > 0)
@@ -493,6 +594,95 @@ function findOrCreateClient(name: string, directory: string): Client {
     let client = new Client(name, configuration.cmd, directory)
     clients.push(client)
     return client
+}
+
+/** A lost client whose last tab closed holds nothing any more. */
+function dropClient(client: Client) {
+    clearTimeout(client.retryTimer)
+    client.retryTimer = undefined
+    clients = clients.filter((other) => other !== client)
+}
+
+const RETRY_FIRST_MS = 1000
+const RETRY_LAST_MS = 30000
+
+/** The wait before the next attempt to reconnect: short at first, doubling after each failure up to a limit. */
+function nextRetryDelayMs(previousMs: number | undefined): number {
+    return previousMs === undefined ? RETRY_FIRST_MS : Math.min(previousMs * 2, RETRY_LAST_MS)
+}
+
+/** The plugin cannot tell that the daemon runs again, so a lost client with tabs asks now and then. */
+function scheduleRetry(client: Client) {
+    if (deactivating || client.retryTimer !== undefined) return
+    client.retryDelayMs = nextRetryDelayMs(client.retryDelayMs)
+    client.retryTimer = setTimeout(() => retry(client), client.retryDelayMs)
+}
+
+async function retry(client: Client) {
+    clearTimeout(client.retryTimer)
+    client.retryTimer = undefined
+    const wanted = () => !deactivating && clients.includes(client) && hasTabs(client)
+    if (wanted() && !(await reconnect(client).catch(() => false)) && wanted()) scheduleRetry(client)
+}
+
+/** Reconnects the tabs of the lost clients of `directory` now, e.g. as the person has started TeamTypeV there. */
+async function retryNow(directory: string) {
+    const lost = clients.filter((client) => client.lost && client.directory === directory)
+    await Promise.all(
+        lost.map((client) => {
+            client.retryDelayMs = undefined
+            return retry(client)
+        }),
+    )
+}
+
+function reconnect(lost: Client): Promise<boolean> {
+    lost.reconnecting ??= reconnectTabs(lost).finally(() => (lost.reconnecting = undefined))
+    return lost.reconnecting
+}
+
+/**
+ * Starts a new client for the directory of a lost one. If a daemon answers, every tab of the lost
+ * client is opened again on it with the text the daemon last had as base (`attachSession`), the
+ * lost client is dropped, and `true` is returned unless the new client is lost in turn. Otherwise
+ * nothing changes: no message, the tabs stay with the lost client, and `false` is returned.
+ */
+async function reconnectTabs(lost: Client): Promise<boolean> {
+    const fresh = new Client(lost.name, lost.cmd, lost.directory, true)
+    const request = Promise.resolve().then(() => fresh.connection.sendRequest("daemonWriter", {}))
+    const up = await unlessLost(fresh, request).catch(() => false)
+    if (!up || deactivating) {
+        fresh.discard()
+        return false
+    }
+    fresh.probing = false
+    clients.push(fresh)
+    showStatus(true, lost.directory)
+    const sessions: Promise<void>[] = []
+    // A handler of an edit from the lost client may still run; wait for it, and run to the end
+    // without awaiting so that no keystroke falls between reading a tab and tracking it.
+    await mutex.runExclusive(() => {
+        for (const [uri, old] of Object.entries(lost.ot_states)) {
+            delete lost.ot_states[uri]
+            const document = documentForUri(uri)
+            if (!document) continue
+            const {state, settled} = attachSession(fresh, uri, getLines(document), old.sync.acked, document.getText())
+            sessions.push(
+                settled.then(
+                    () => void document.save(),
+                    (error) => {
+                        if (fresh.ot_states[uri] === state) delete fresh.ot_states[uri]
+                        vscode.window.showErrorMessage(
+                            `TeamTypeV could not reconnect ${decodeURI(uri)}: ${error}. Close this tab and reopen the file.`,
+                        )
+                    },
+                ),
+            )
+        }
+    })
+    dropClient(lost)
+    await unlessLost(fresh, Promise.all(sessions))
+    return !fresh.lost
 }
 
 async function activateConfigForTextDocument(name: string, document: vscode.TextDocument, directory: string) {
@@ -533,9 +723,13 @@ export async function openSharedDocument(name: string, document: vscode.TextDocu
     }
     let client = findOrCreateClient(name, directory)
     if (client.lost) {
-        // Tabs of the ended connection are still open; only a reload detaches them.
+        // Tabs of the ended connection are still open: reconnect them first, if TeamTypeV runs again.
+        await retryNow(directory)
+        client = findOrCreateClient(name, directory)
+    }
+    if (client.lost) {
         vscode.window.showErrorMessage(
-            `TeamTypeV stopped while files of '${directory}' were connected, so this file is not shared. Start TeamTypeV again, then run "Developer: Reload Window".`,
+            `TeamTypeV stopped while files of '${directory}' were connected, so this file is not shared. Start TeamTypeV again: the open shared tabs there reconnect by themselves, then reopen this file.`,
         )
         return
     }
@@ -598,18 +792,107 @@ async function startSharedSession(
     show: () => Thenable<unknown>,
 ) {
     await waitForClosedSession(client, uri)
-    const state: DocumentOTState = {revision: new Revision(), content: lines}
-    client.ot_states[uri] = state
-    const opened = client.connection.sendRequest("open", {uri, content: initialContent, daemonWrites: true})
-    const delta = handoffDelta(initialContent, transferredContent)
-    const edited = delta.length ? client.connection.sendRequest(editType, {uri, revision: 0, delta}) : Promise.resolve()
-    if (delta.length) state.revision.editor += 1
+    const {state, settled} = attachSession(client, uri, lines, initialContent, transferredContent)
     await show()
-    await Promise.all([opened, edited]).catch((error) => {
+    await settled.catch((error) => {
         // A failed open of an earlier session must not end a session reopened since.
         if (client.ot_states[uri] === state) delete client.ot_states[uri]
         throw error
     })
+}
+
+/**
+ * Attaches the tab to `client` and sends `open` with `base` and then the edit from `base` to the
+ * tab's `content`; the daemon merges them with what it has. Nothing here awaits, so no keystroke
+ * falls between reading `content` and tracking the tab.
+ */
+function attachSession(client: Client, uri: string, lines: string[], base: string, content: string) {
+    const state: DocumentOTState = {revision: new Revision(), content: lines, sync: syncStart(base)}
+    client.ot_states[uri] = state
+    const opened = client.connection.sendRequest("open", {uri, content: base, daemonWrites: true})
+    const edited = editsBetween(base, content).map(({delta, text}) =>
+        sendEdit(client, state, {uri, revision: 0, delta}, text),
+    )
+    return {state, settled: Promise.all([opened, ...edited])}
+}
+
+const MAX_DIFF_CELLS = 4_000_000
+const MAX_EDITS = 32
+
+/**
+ * The edits that turn `before` into `after`, in the order to send them at one revision: one per
+ * changed stretch, last stretch first so that each one's positions are those of `before`, each with
+ * the text it leaves. One edit for the whole span between the first and the last change would
+ * delete and insert again the text between them, which undoes what another side changed there or
+ * repeats it. Falls back to that single edit when the texts differ too much for the table (the
+ * limit of the daemon's own diff) or in too many stretches.
+ */
+function editsBetween(before: string, after: string): {delta: Delta[]; text: string}[] {
+    const a = Array.from(before)
+    const b = Array.from(after)
+    let start = 0
+    while (start < a.length && start < b.length && a[start] === b[start]) start++
+    let endA = a.length
+    let endB = b.length
+    while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+        endA--
+        endB--
+    }
+    const [n, m] = [endA - start, endB - start]
+    if (n === 0 && m === 0) return []
+    const whole = () => [{delta: handoffDelta(before, after), text: after}]
+    if (n * m > MAX_DIFF_CELLS) return whole()
+    // The longest common subsequence of the middles, and the stretches outside of it.
+    const width = m + 1
+    const table = new Uint32Array((n + 1) * width)
+    for (let i = n - 1; i >= 0; i--) {
+        for (let j = m - 1; j >= 0; j--) {
+            table[i * width + j] =
+                a[start + i] === b[start + j]
+                    ? table[(i + 1) * width + j + 1] + 1
+                    : Math.max(table[(i + 1) * width + j], table[i * width + j + 1])
+        }
+    }
+    const stretches: {aFrom: number; aTo: number; bFrom: number; bTo: number}[] = []
+    let stretch: (typeof stretches)[number] | undefined
+    for (let i = 0, j = 0; i < n || j < m;) {
+        if (i < n && j < m && a[start + i] === b[start + j]) {
+            stretch = undefined
+            i++
+            j++
+            continue
+        }
+        if (!stretch) {
+            stretch = {aFrom: start + i, aTo: start + i, bFrom: start + j, bTo: start + j}
+            stretches.push(stretch)
+        }
+        if (i < n && (j === m || table[(i + 1) * width + j] >= table[i * width + j + 1])) stretch.aTo = start + ++i
+        else stretch.bTo = start + ++j
+    }
+    if (stretches.length > MAX_EDITS) return whole()
+    const lineStarts = [0]
+    a.forEach((char, offset) => char === "\n" && lineStarts.push(offset + 1))
+    const position = (offset: number): Position => {
+        let line = lineStarts.length - 1
+        while (lineStarts[line] > offset) line--
+        return {line, character: offset - lineStarts[line]}
+    }
+    const edits = []
+    let tail = a.slice(stretches[stretches.length - 1].aTo).join("")
+    for (let k = stretches.length - 1; k >= 0; k--) {
+        const {aFrom, aTo, bFrom, bTo} = stretches[k]
+        const replacement = b.slice(bFrom, bTo).join("")
+        tail = replacement + tail
+        const delta = [{range: {start: position(aFrom), end: position(aTo)}, replacement}]
+        edits.push({delta, text: a.slice(0, aFrom).join("") + tail})
+        if (k > 0) tail = a.slice(stretches[k - 1].aTo, aFrom).join("") + tail
+    }
+    return edits
+}
+
+/** Waits for `promise`, or for the client to be lost, which it reports as `false`. */
+async function unlessLost(client: Client, promise: Promise<unknown>): Promise<boolean> {
+    return Promise.race([promise.then(() => true), client.lostSignal.then(() => false)])
 }
 
 function hasLoneCarriageReturn(text: string): boolean {
@@ -697,10 +980,14 @@ function closingKey(client: Client, uri: string): string {
 function processUserClose(document: vscode.TextDocument) {
     for (let client of clientsForDocument(document)) {
         const uri = protocolUri(document)
-        const closing = Promise.resolve(client.connection.sendRequest(closeType, {uri})).catch(() => {})
-        closingDocuments.set(closingKey(client, uri), closing)
+        // A lost client has no daemon to tell, and no answer to wait for.
+        if (!client.lost) {
+            const closing = unlessLost(client, client.connection.sendRequest(closeType, {uri})).catch(() => {})
+            closingDocuments.set(closingKey(client, uri), closing)
+        }
 
         delete client.ot_states[uri]
+        if (client.lost && !hasTabs(client)) dropClient(client)
     }
 }
 
@@ -731,28 +1018,33 @@ function processUserEdit(event: vscode.TextDocumentChangeEvent) {
         pendingRemote.changes.push({event, lines, content: event.document.getText(), version: event.document.version})
         return
     }
-    processLocalEdit(event, lines)
+    processLocalEdit(event, lines, event.document.getText())
 }
 
-function processLocalEdit(event: vscode.TextDocumentChangeEvent, lines: string[]) {
+/** `content` is the text of the document right after the change. */
+function processLocalEdit(event: vscode.TextDocumentChangeEvent, lines: string[], content: string) {
     for (let client of clientsForDocument(event.document)) {
+        // The edit stays in the tab; the reconnect to a running daemon sends it with the rest.
+        if (client.lost) continue
         try {
             let document = event.document
 
             const uri = protocolUri(document)
 
-            let revision = client.ot_states[uri].revision
+            let state = client.ot_states[uri]
+            let revision = state.revision
 
             let edits = vsCodeChangeEventToTeamtypevEdits(client, event)
 
             for (const theEdit of edits) {
                 // interestingly this seems to block when it can't send
-                client.connection.sendRequest(editType, theEdit).catch((e) => {
+                sendEdit(client, state, theEdit, content).catch((e) => {
+                    // The answers of a lost client never come; a reconnect settles the tab.
+                    if (client.lost) return
                     vscode.window.showErrorMessage(
                         `Error while sending edit to TeamTypeV daemon: ${e}. This is probably a bug in the VS Code plugin.`,
                     )
                 })
-                revision.editor += 1
 
                 debug(`sent edit for dR ${revision.daemon} (having edR ${revision.editor})`)
             }
@@ -773,6 +1065,7 @@ function processLocalEdit(event: vscode.TextDocumentChangeEvent, lines: string[]
 
 export function processSelection(event: vscode.TextEditorSelectionChangeEvent) {
     for (let client of clientsForDocument(event.textEditor.document)) {
+        if (client.lost) continue
         // 🧑 "handle the error the way the plugin handled such positions before, without crashing"
         try {
             let uri = protocolUri(event.textEditor.document)
@@ -831,7 +1124,10 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.commands.registerCommand("teamtypev.showCursors", showCursorNotification),
         vscode.commands.registerCommand("teamtypev.share", share),
         vscode.commands.registerCommand("teamtypev.join", join),
-        vscode.commands.registerCommand("teamtypev.restart", restart),
+        vscode.commands.registerCommand("teamtypev.restart", (directory: string) => {
+            restart(directory)
+            retryNow(directory)
+        }),
     )
 
     openCurrentTextDocuments()
@@ -843,6 +1139,7 @@ export function deactivate() {
     deactivating = true
     disposeStatus()
     clients.forEach((client) => {
+        clearTimeout(client.retryTimer)
         client.connection.dispose()
         client.process.kill()
     })

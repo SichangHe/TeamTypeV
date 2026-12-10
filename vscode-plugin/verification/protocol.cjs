@@ -20,7 +20,7 @@ function setup({applyEdit, convert = () => [], content = () => "new", withDocume
         ot_states: {[uri]: {revision: {daemon, editor}, content: ["base"]}},
         connection: {sendRequest: (type, edit) => { sent.push(edit); return Promise.resolve() }},
     }
-    const {context, fns} = loadReal(["processEditFromDaemon"], {
+    const {context, fns} = loadReal(["processEditFromDaemon", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "syncDaemonEdit"], {
         mutex: new Mutex(), pendingRemote: null, editType: "edit", debug() {},
         documentForUri: () => (withDocument ? document : undefined),
         teamtypevDeltasToVSCodeTextEdits: convert, contentAfterEdits: content,
@@ -28,6 +28,7 @@ function setup({applyEdit, convert = () => [], content = () => "new", withDocume
         processLocalEdit() {}, 
         vscode: {window: {showErrorMessage(m) { errors.push(String(m)) }}},
     }, file)
+    client.ot_states[uri].sync = fns.syncStart("base")
     return {client, sent, errors, run: edit => fns.processEditFromDaemon(client, edit)}
 }
 const rev = c => [c.ot_states[uri].revision.daemon, c.ot_states[uri].revision.editor]
@@ -121,18 +122,19 @@ async function main() {
         let answerClose
         const closeAnswer = new Promise(r => { answerClose = r })
         const client = {
-            name: "c", directory: "/d", ot_states: {[uri]: {revision: {daemon: 0, editor: 0}, content: []}},
+            name: "c", directory: "/d", lostSignal: new Promise(() => {}), ot_states: {[uri]: {revision: {daemon: 0, editor: 0}, content: []}},
             connection: {sendRequest: (type, p) => (type === "close" ? closeAnswer : Promise.resolve(sent.push(p)))},
         }
         const mutex = new Mutex()
         const document = {uri: {scheme: "teamtypev"}, version: 1, getText: () => "base", save: async () => true}
-        const {fns} = loadReal(["processEditFromDaemon", "processUserClose", "waitForClosedSession", "closingKey", "closingDocuments"], {
+        const {fns} = loadReal(["processEditFromDaemon", "processUserClose", "waitForClosedSession", "closingKey", "closingDocuments", "unlessLost", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "syncDaemonEdit"], {
             mutex, pendingRemote: null, editType: "edit", closeType: "close", debug() {},
             documentForUri: () => document, protocolUri: () => uri, clientsForDocument: () => [client],
             teamtypevDeltasToVSCodeTextEdits: () => [], contentAfterEdits: () => "OLD-SESSION-EDIT",
             applyEdit: async () => { client.applied = (client.applied ?? 0) + 1; return false },
             processLocalEdit() {}, vscode: {window: {showErrorMessage() {}}},
         }, file)
+        client.ot_states[uri].sync = fns.syncStart("base")
         const release = await mutex.acquire() // the mutex is busy, so the old message queues
         const old = fns.processEditFromDaemon(client, {uri, revision: 0, delta: [{}]})
         fns.processUserClose(document)

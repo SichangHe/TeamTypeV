@@ -86,6 +86,7 @@ async function scenario(seed) {
     const client = {
         name: "c",
         directory: "/d",
+        lostSignal: new Promise(() => {}),
         ot_states: {},
         connection: {
             sendRequest(type, p) {
@@ -130,6 +131,16 @@ async function scenario(seed) {
         "waitForClosedSession",
         "closingKey",
         "startSharedSession",
+        "attachSession",
+        "editsBetween",
+        "MAX_DIFF_CELLS",
+        "MAX_EDITS",
+        "unlessLost",
+        "sendEdit",
+        "syncStart",
+        "syncLocalEdit",
+        "syncAnswered",
+        "syncDaemonEdit",
         "handoffDelta",
         "processUserEdit",
         "processLocalEdit",
