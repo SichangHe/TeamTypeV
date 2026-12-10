@@ -1,0 +1,469 @@
+// SPDX-FileCopyrightText: 2026 Sichang He
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The connection bookkeeping of one daemon as a pure state machine: [`Links::step`] takes an
+//! [`Event`] and returns [`Effect`]s. It touches no network, clock or task; `EndpointActor`
+//! performs the effects, and `links_sim_tests` drives many machines through random interleavings.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use iroh::PublicKey;
+
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const MAX_REFRESH_DELAY: Duration = Duration::from_mins(5);
+/// Failed dials after which an incoming connection from the same peer is accepted.
+const FAILURES_BEFORE_ACCEPTING: usize = 3;
+const FLAPPING_WINDOW: Duration = Duration::from_mins(1);
+const FLAPPING_CONNECTIONS: usize = 10;
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Number of a connection attempt chain: a reconnect loop only continues while its generation is
+/// the peer's current one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) struct Generation(pub(super) u64);
+
+/// Names one Iroh connection. The shell keeps the real connection behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) struct ConnId(pub(super) u64);
+
+/// Limits endpoint churn while allowing relay setup to finish.
+pub(super) struct RelayRecovery {
+    since: Duration,
+    delay: Duration,
+    restored: bool,
+}
+
+impl RelayRecovery {
+    pub(super) fn new(now: Duration) -> Self {
+        Self {
+            since: now,
+            delay: CONNECT_TIMEOUT,
+            restored: false,
+        }
+    }
+
+    pub(super) fn due(&mut self, now: Duration, live: bool, pending: bool) -> bool {
+        if live {
+            *self = Self::new(now);
+        }
+        let age = now.saturating_sub(self.since);
+        !live
+            && !pending
+            && age >= CONNECT_TIMEOUT
+            && (self.restored || (self.delay <= MAX_REFRESH_DELAY && age >= self.delay))
+    }
+
+    pub(super) fn network_restored(&mut self) {
+        self.delay = CONNECT_TIMEOUT;
+        self.restored = true;
+    }
+
+    pub(super) fn attempted(&mut self, now: Duration) {
+        self.since = now;
+        self.delay *= 2;
+        self.restored = false;
+    }
+}
+
+/// A peer this daemon was told to connect to.
+#[derive(Default)]
+struct DialInfo {
+    /// Consecutive failed attempts.
+    failures: usize,
+    /// An attempt has started and its result has not been handled yet.
+    in_flight: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Role {
+    Dialer,
+    Acceptor,
+}
+
+#[derive(Debug)]
+pub(super) enum Event {
+    /// Connect to `peer`: the caller's request (`generation: None`, `initial` if it waits for the
+    /// outcome) or the next attempt of a reconnect loop.
+    Connect {
+        peer: PublicKey,
+        previous_attempts: usize,
+        generation: Option<Generation>,
+        initial: bool,
+    },
+    /// A dial finished; `conn` is the new connection if it worked.
+    DialDone {
+        peer: PublicKey,
+        previous_attempts: usize,
+        generation: Generation,
+        initial: bool,
+        conn: Option<ConnId>,
+    },
+    /// The endpoint accepted a connection from `peer`.
+    Incoming { peer: PublicKey, conn: ConnId },
+    /// The sync task of `conn` has finished.
+    TaskFinished { peer: PublicKey, conn: ConnId },
+    /// Periodic check of the endpoint's health.
+    Tick {
+        network_up: bool,
+        relay_connected: bool,
+        tunnels_live: bool,
+        handshakes_pending: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Effect {
+    /// Dial `peer`; report with [`Event::DialDone`] within a deadline.
+    Dial {
+        peer: PublicKey,
+        previous_attempts: usize,
+        generation: Generation,
+        initial: bool,
+        reset_dns: bool,
+    },
+    /// Send [`Event::Connect`] for the next attempt of the loop of `generation` after `after`.
+    Retry {
+        peer: PublicKey,
+        previous_attempts: usize,
+        generation: Generation,
+        after: Duration,
+    },
+    /// Run the sync protocol over `conn`; when it ends and `redial` is set, send
+    /// [`Event::Connect`] of that generation.
+    StartSync {
+        peer: PublicKey,
+        conn: ConnId,
+        role: Role,
+        redial: Option<Generation>,
+    },
+    AbortSync {
+        conn: ConnId,
+    },
+    Close {
+        conn: ConnId,
+    },
+    /// Answer the caller of an `initial` connect: success, or the dial's error.
+    Answer {
+        ok: bool,
+    },
+    ResetDns,
+    RefreshEndpoint,
+    WarnFlapping {
+        peer: PublicKey,
+    },
+}
+
+// 🧑 "cleanly separate IO from logic, have a large core made of pure functions and connect them
+// with small surrounding IO/mutation code, then exploit the pure core for reproducibility e.g.
+// simulation tests."
+pub(super) struct Links {
+    my_id: PublicKey,
+    /// Peers this daemon was told to connect to. It keeps reconnecting to them whenever it has no
+    /// live connection to them, whoever started the connection that just ended.
+    dialed: HashMap<PublicKey, DialInfo>,
+    generations: HashMap<PublicKey, Generation>,
+    next_generation: u64,
+    /// The connection whose sync task runs, per peer.
+    live: HashMap<PublicKey, ConnId>,
+    /// Dials whose result has not been handled.
+    dialing: HashMap<PublicKey, Generation>,
+    /// Recent connection times per peer, to notice two peers that share a key.
+    recent: HashMap<PublicKey, Vec<Duration>>,
+    recovery: RelayRecovery,
+    network_was_up: bool,
+}
+
+impl Links {
+    pub(super) fn new(my_id: PublicKey, now: Duration) -> Self {
+        Self {
+            my_id,
+            dialed: HashMap::new(),
+            generations: HashMap::new(),
+            next_generation: 0,
+            live: HashMap::new(),
+            dialing: HashMap::new(),
+            recent: HashMap::new(),
+            recovery: RelayRecovery::new(now),
+            network_was_up: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_live(&self, peer: PublicKey) -> bool {
+        self.live.contains_key(&peer)
+    }
+
+    #[cfg(test)]
+    pub(super) fn generation(&self, peer: PublicKey) -> Option<Generation> {
+        self.generations.get(&peer).copied()
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_generation(&mut self, peer: PublicKey, generation: u64) {
+        self.generations.insert(peer, Generation(generation));
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_dial(&mut self, peer: PublicKey, failures: usize, in_flight: bool) {
+        self.dialed.insert(
+            peer,
+            DialInfo {
+                failures,
+                in_flight,
+            },
+        );
+    }
+
+    pub(super) fn step(&mut self, now: Duration, event: Event) -> Vec<Effect> {
+        let mut out = vec![];
+        match event {
+            Event::Connect {
+                peer,
+                previous_attempts,
+                generation,
+                initial,
+            } => self.connect(peer, previous_attempts, generation, initial, &mut out),
+            Event::DialDone {
+                peer,
+                previous_attempts,
+                generation,
+                initial,
+                conn,
+            } => self.dial_done(peer, previous_attempts, generation, initial, conn, &mut out),
+            Event::Incoming { peer, conn } => self.incoming(now, peer, conn, &mut out),
+            Event::TaskFinished { peer, conn } => {
+                if self.live.get(&peer) == Some(&conn) {
+                    self.live.remove(&peer);
+                }
+            }
+            Event::Tick {
+                network_up,
+                relay_connected,
+                tunnels_live,
+                handshakes_pending,
+            } => {
+                if network_up && !self.network_was_up {
+                    self.recovery.network_restored();
+                    out.push(Effect::ResetDns);
+                }
+                self.network_was_up = network_up;
+                let live = !self.live.is_empty() || tunnels_live || relay_connected;
+                let pending =
+                    handshakes_pending || (!self.recovery.restored && !self.dialing.is_empty());
+                if self.recovery.due(now, live, pending)
+                    && network_up
+                    && !self.generations.is_empty()
+                {
+                    self.recovery.attempted(now);
+                    out.push(Effect::RefreshEndpoint);
+                }
+            }
+        }
+        out
+    }
+
+    fn connect(
+        &mut self,
+        peer: PublicKey,
+        previous_attempts: usize,
+        generation: Option<Generation>,
+        initial: bool,
+        out: &mut Vec<Effect>,
+    ) {
+        if let Some(generation) = generation
+            && self.generations.get(&peer) != Some(&generation)
+        {
+            return; // A newer attempt chain superseded this reconnect.
+        }
+        if generation.is_some() && self.live.contains_key(&peer) {
+            // Some connection to this peer works (for example theirs, which we accepted): this
+            // reconnect loop is done; the next lost connection starts a new one.
+            return;
+        }
+        self.dialed.entry(peer).or_default().in_flight = true;
+        let generation = self.start_generation(peer, out);
+        self.dialing.insert(peer, generation);
+        out.push(Effect::Dial {
+            peer,
+            previous_attempts,
+            generation,
+            initial,
+            reset_dns: previous_attempts > 0 && previous_attempts.is_multiple_of(3),
+        });
+    }
+
+    fn dial_done(
+        &mut self,
+        peer: PublicKey,
+        previous_attempts: usize,
+        generation: Generation,
+        initial: bool,
+        conn: Option<ConnId>,
+        out: &mut Vec<Effect>,
+    ) {
+        if self.generations.get(&peer) != Some(&generation) {
+            if initial {
+                out.push(Effect::Answer { ok: true });
+            }
+            out.extend(conn.map(|conn| Effect::Close { conn }));
+            return;
+        }
+        self.dialing.remove(&peer);
+        if let Some(dial) = self.dialed.get_mut(&peer) {
+            dial.in_flight = false;
+            dial.failures = if conn.is_some() {
+                0
+            } else {
+                previous_attempts + 1
+            };
+        }
+        match conn {
+            Some(conn) => {
+                if initial {
+                    out.push(Effect::Answer { ok: true });
+                }
+                if self.live.contains_key(&peer) {
+                    out.push(Effect::Close { conn });
+                } else {
+                    self.live.insert(peer, conn);
+                    out.push(Effect::StartSync {
+                        peer,
+                        conn,
+                        role: Role::Dialer,
+                        redial: Some(generation),
+                    });
+                }
+            }
+            None if initial => out.push(Effect::Answer { ok: false }),
+            None => out.push(Effect::Retry {
+                peer,
+                previous_attempts: previous_attempts + 1,
+                generation,
+                after: if previous_attempts == 0 {
+                    Duration::ZERO
+                } else {
+                    RETRY_DELAY
+                },
+            }),
+        }
+    }
+
+    fn incoming(&mut self, now: Duration, peer: PublicKey, conn: ConnId, out: &mut Vec<Effect>) {
+        if self.refuses_duplicate(peer) {
+            out.push(Effect::Close { conn });
+            return;
+        }
+        let times = self.recent.entry(peer).or_default();
+        times.retain(|at| now.saturating_sub(*at) < FLAPPING_WINDOW);
+        times.push(now);
+        if times.len() == FLAPPING_CONNECTIONS {
+            out.push(Effect::WarnFlapping { peer });
+        }
+        // If we were told to connect to this peer, our reconnect loop keeps running (it ends on
+        // its own while a connection is live), and the sync task restarts it when it ends.
+        let redial = if self.dialed.contains_key(&peer) {
+            out.extend(
+                self.live
+                    .remove(&peer)
+                    .map(|conn| Effect::AbortSync { conn }),
+            );
+            self.generations.get(&peer).copied()
+        } else {
+            self.start_generation(peer, out);
+            None
+        };
+        self.live.insert(peer, conn);
+        out.push(Effect::StartSync {
+            peer,
+            conn,
+            role: Role::Acceptor,
+            redial,
+        });
+    }
+
+    /// The daemon with the smaller id, told to connect to the peer, keeps the connection it
+    /// dials and refuses the peer's incoming one; otherwise each would accept the other's and
+    /// cancel its own, leaving none. It accepts theirs once its own dial has failed repeatedly
+    /// (the peer is unreachable from here) and no attempt is in flight.
+    pub(super) fn refuses_duplicate(&self, peer: PublicKey) -> bool {
+        self.my_id.as_bytes() < peer.as_bytes()
+            && self
+                .dialed
+                .get(&peer)
+                .is_some_and(|dial| dial.failures < FAILURES_BEFORE_ACCEPTING || dial.in_flight)
+    }
+
+    /// Starts a new attempt chain for `peer`, replacing its live connection.
+    fn start_generation(&mut self, peer: PublicKey, out: &mut Vec<Effect>) -> Generation {
+        self.next_generation += 1;
+        out.extend(
+            self.live
+                .remove(&peer)
+                .map(|conn| Effect::AbortSync { conn }),
+        );
+        let generation = Generation(self.next_generation);
+        self.generations.insert(peer, generation);
+        generation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RECONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn relay_setup_and_offline_backoff() {
+        let mut now = Duration::ZERO;
+        let mut recovery = RelayRecovery::new(now);
+        now += Duration::from_secs(5);
+        assert!(!recovery.due(now, false, false));
+        now += Duration::from_secs(10);
+        assert!(recovery.due(now, false, false));
+        recovery.attempted(now);
+        assert_eq!(recovery.delay, Duration::from_secs(30));
+        let mut replacements = 1;
+        for _ in 0..900 {
+            now += RECONNECT_TIMEOUT;
+            if recovery.due(now, false, false) {
+                recovery.attempted(now);
+                replacements += 1;
+            }
+        }
+        assert_eq!(replacements, 5, "offline replacements: {replacements}");
+        now += Duration::from_hours(1);
+        assert!(!recovery.due(now, false, false));
+        assert!(!recovery.due(now, true, false));
+        assert_eq!(recovery.delay, CONNECT_TIMEOUT);
+    }
+
+    #[test]
+    fn direct_tunnels_and_handshakes_prevent_replacement() {
+        let mut recovery = RelayRecovery::new(Duration::ZERO);
+        assert!(!recovery.due(MAX_REFRESH_DELAY, false, true));
+        assert!(recovery.due(MAX_REFRESH_DELAY, false, false));
+        assert!(!recovery.due(MAX_REFRESH_DELAY, true, false));
+    }
+
+    #[test]
+    fn restoration_resets_backoff_but_keeps_minimum_age() {
+        let mut now = Duration::ZERO;
+        let mut recovery = RelayRecovery::new(now);
+        recovery.network_restored();
+        assert!(!recovery.due(now, false, false));
+        now += CONNECT_TIMEOUT;
+        recovery.restored = false;
+        recovery.delay = MAX_REFRESH_DELAY * 2;
+        assert!(!recovery.due(now, false, false));
+        recovery.network_restored();
+        assert_eq!(recovery.delay, CONNECT_TIMEOUT);
+        assert!(!recovery.due(now, false, true));
+        assert!(recovery.due(now, false, false));
+        recovery.attempted(now);
+        assert!(!recovery.restored);
+        assert!(!recovery.due(now, false, false));
+    }
+}

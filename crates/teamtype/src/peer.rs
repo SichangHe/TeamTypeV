@@ -30,14 +30,16 @@ use postcard::{from_bytes, to_allocvec};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 use url::Url;
 
+use self::links::{CONNECT_TIMEOUT, ConnId, Effect, Event, Generation, Links, Role};
 use self::sync::{Connection, PeerMessage, SyncActor};
 use crate::config::AppConfig;
 use crate::daemon::DocumentActorHandle;
 use crate::perf;
 
+mod links;
 pub(crate) mod sync;
 mod tunnel;
 
@@ -57,49 +59,8 @@ fn forwarding_protocol_rejects_legacy_alpn() {
 
 const PEER_TIMEOUT: Duration = Duration::from_secs(6);
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const RETRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const ENDPOINT_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_REFRESH_DELAY: Duration = Duration::from_mins(5);
-
-/// Limits endpoint churn while allowing relay setup to finish.
-struct RelayRecovery {
-    since: tokio::time::Instant,
-    delay: Duration,
-    restored: bool,
-}
-
-impl RelayRecovery {
-    fn new() -> Self {
-        Self {
-            since: tokio::time::Instant::now(),
-            delay: CONNECT_TIMEOUT,
-            restored: false,
-        }
-    }
-
-    fn due(&mut self, live: bool, pending: bool) -> bool {
-        if live {
-            *self = Self::new();
-        }
-        !live
-            && !pending
-            && self.since.elapsed() >= CONNECT_TIMEOUT
-            && (self.restored
-                || (self.delay <= MAX_REFRESH_DELAY && self.since.elapsed() >= self.delay))
-    }
-
-    fn network_restored(&mut self) {
-        self.delay = CONNECT_TIMEOUT;
-        self.restored = true;
-    }
-
-    fn attempted(&mut self) {
-        self.since = tokio::time::Instant::now();
-        self.delay *= 2;
-        self.restored = false;
-    }
-}
 
 #[derive(Clone)]
 struct SecretAddress {
@@ -349,13 +310,13 @@ enum EndpointMessage {
         // How many times have we already attempted to connect?
         previous_attempts: usize,
         // Reconnects from an older connection must not replace a newer one.
-        generation: Option<u64>,
+        generation: Option<Generation>,
     },
     Connected {
         secret_address: SecretAddress,
         response_tx: Option<oneshot::Sender<Result<()>>>,
         previous_attempts: usize,
-        generation: u64,
+        generation: Generation,
         result: Result<IrohEndpointConnection>,
     },
     /// Test hook: whether a sync task for `peer_id` is running.
@@ -366,16 +327,30 @@ enum EndpointMessage {
     },
 }
 
-struct DialInfo {
-    address: SecretAddress,
-    /// Consecutive failed attempts.
-    failures: usize,
-    /// An attempt has started and its result has not been handled yet.
-    in_flight: bool,
+/// What the effects of one event may use: the message's own data.
+#[derive(Default)]
+struct Origin {
+    secret_address: Option<SecretAddress>,
+    response_tx: Option<oneshot::Sender<Result<()>>>,
+    err: Option<anyhow::Error>,
+    /// New connections that no effect has claimed yet.
+    conns: HashMap<ConnId, IrohEndpointConnection>,
+}
+
+impl Origin {
+    fn warn_if_protocol_mismatch(&self) {
+        if let Some(err) = &self.err
+            && format!("{err:#}").contains("known protocol")
+        {
+            warn!(
+                "The peer runs a teamtypev version that cannot sync with yours; install the same build on both sides."
+            );
+        }
+    }
 }
 
 // Owns the Iroh endpoint, accepts incoming connections, and can be instructed to connect to
-// another daemon.
+// another daemon. All decisions about connections are made by `links`; this performs them.
 struct EndpointActor {
     endpoint: Endpoint,
     app_config: AppConfig,
@@ -383,16 +358,14 @@ struct EndpointActor {
     message_tx: mpsc::Sender<EndpointMessage>,
     document_handle: DocumentActorHandle,
     my_passphrase: SecretKey,
-    peer_tasks: HashMap<PublicKey, JoinHandle<()>>,
-    peer_generations: HashMap<PublicKey, u64>,
-    /// Peers this daemon was told to connect to. It keeps reconnecting to them whenever it has no
-    /// live connection to them, whoever started the connection that just ended.
-    dialed: HashMap<PublicKey, DialInfo>,
-    connecting: HashMap<PublicKey, JoinHandle<()>>,
-    next_generation: u64,
+    links: Links,
+    /// The sync task of each connection, with its peer.
+    tasks: HashMap<ConnId, (PublicKey, JoinHandle<()>)>,
+    /// The address each peer we were told to connect to was first given.
+    dial_addresses: HashMap<PublicKey, SecretAddress>,
+    next_conn: u64,
     forward_port: Option<u16>,
-    /// Recent connection times per peer, to notice two peers that share a key.
-    recent_connections: HashMap<PublicKey, Vec<std::time::Instant>>,
+    started: tokio::time::Instant,
 }
 
 impl EndpointActor {
@@ -405,23 +378,50 @@ impl EndpointActor {
         app_config: AppConfig,
     ) -> Self {
         Self {
+            links: Links::new(endpoint.id(), Duration::ZERO),
             endpoint,
             app_config,
             message_rx,
             message_tx,
             document_handle,
             my_passphrase,
-            peer_tasks: HashMap::new(),
-            peer_generations: HashMap::new(),
-            dialed: HashMap::new(),
-            connecting: HashMap::new(),
-            next_generation: 0,
+            tasks: HashMap::new(),
+            dial_addresses: HashMap::new(),
+            next_conn: 0,
             forward_port: None,
-            recent_connections: HashMap::new(),
+            started: tokio::time::Instant::now(),
         }
     }
 
-    async fn handle_message(&mut self, message: EndpointMessage) -> Result<()> {
+    fn new_conn_id(&mut self) -> ConnId {
+        self.next_conn += 1;
+        ConnId(self.next_conn)
+    }
+
+    /// Tells `links` which sync tasks have finished.
+    fn poll_finished_tasks(&mut self) {
+        let finished: Vec<_> = self
+            .tasks
+            .iter()
+            .filter(|(_, (_, task))| task.is_finished())
+            .map(|(conn, (peer, _))| (*conn, *peer))
+            .collect();
+        for (conn, peer) in finished {
+            self.tasks.remove(&conn);
+            self.links
+                .step(self.started.elapsed(), Event::TaskFinished { peer, conn });
+        }
+    }
+
+    /// Gives `event` to `links` and performs the effects.
+    async fn apply(&mut self, event: Event, mut origin: Origin) {
+        self.poll_finished_tasks();
+        for effect in self.links.step(self.started.elapsed(), event) {
+            self.perform(effect, &mut origin).await;
+        }
+    }
+
+    async fn handle_message(&mut self, message: EndpointMessage) {
         match message {
             EndpointMessage::Connect {
                 secret_address,
@@ -429,266 +429,297 @@ impl EndpointActor {
                 previous_attempts,
                 generation,
             } => {
-                let peer_id = secret_address.endpoint_addr.id;
-                if let Some(generation) = generation
-                    && self.peer_generations.get(&peer_id) != Some(&generation)
-                {
-                    debug!("Ignoring stale reconnect attempt for peer {peer_id}.");
-                    return Ok(());
-                }
-                if generation.is_some() && self.has_live_task(peer_id) {
-                    // Some connection to this peer works (for example theirs, which we accepted):
-                    // this reconnect loop is done; the next lost connection starts a new one.
-                    debug!("Peer {peer_id} is connected; reconnect loop ends.");
-                    return Ok(());
-                }
-                self.dialed
-                    .entry(peer_id)
-                    .or_insert_with(|| DialInfo {
-                        address: secret_address.clone(),
-                        failures: 0,
-                        in_flight: false,
-                    })
-                    .in_flight = true;
-                let generation = self.start_peer_generation(peer_id);
-                if previous_attempts > 0 && previous_attempts.is_multiple_of(3) {
-                    self.endpoint.dns_resolver()?.reset();
-                }
-                let endpoint_addr = secret_address.reconnect_addr(previous_attempts);
-                let connect_timeout = if response_tx.is_some() {
-                    CONNECT_TIMEOUT
-                } else {
-                    RETRY_CONNECT_TIMEOUT
+                let event = Event::Connect {
+                    peer: secret_address.endpoint_addr.id,
+                    previous_attempts,
+                    generation,
+                    initial: response_tx.is_some(),
                 };
-                let endpoint = self.endpoint.clone();
-                let message_tx = self.message_tx.clone();
-                self.connecting.insert(
-                    peer_id,
-                    tokio::spawn(async move {
-                        let timer = perf::timer("peer.dial");
-                        let result =
-                            timeout(connect_timeout, endpoint.connect(endpoint_addr, ALPN))
-                                .await
-                                .map_err(anyhow::Error::from)
-                                .and_then(|result| result.map_err(anyhow::Error::from));
-                        timer.done(&[
-                            ("attempt", previous_attempts as u64 + 1),
-                            ("ok", u64::from(result.is_ok())),
-                        ]);
-                        let _ = message_tx
-                            .send(EndpointMessage::Connected {
-                                secret_address,
-                                response_tx,
-                                previous_attempts,
-                                generation,
-                                result,
-                            })
-                            .await;
-                    }),
-                );
+                let origin = Origin {
+                    secret_address: Some(secret_address),
+                    response_tx,
+                    ..Origin::default()
+                };
+                self.apply(event, origin).await;
             }
             EndpointMessage::Connected {
-                mut secret_address,
+                secret_address,
                 response_tx,
                 previous_attempts,
                 generation,
                 result,
             } => {
-                let peer_id = secret_address.endpoint_addr.id;
-                if self.peer_generations.get(&peer_id) != Some(&generation) {
-                    debug!("Dropping superseded connection to peer {peer_id}.");
-                    if let Some(response_tx) = response_tx {
-                        let _ = response_tx.send(Ok(()));
-                    }
-                    return Ok(());
-                }
-                self.connecting.remove(&peer_id);
-                if let Some(dial) = self.dialed.get_mut(&peer_id) {
-                    dial.in_flight = false;
-                    dial.failures = if result.is_ok() {
-                        0
-                    } else {
-                        previous_attempts + 1
-                    };
-                }
-                if result.is_ok() && self.has_live_task(peer_id) {
-                    debug!("Dropping a connection to peer {peer_id}: another one is already live.");
-                    if let Some(response_tx) = response_tx {
-                        let _ = response_tx.send(Ok(()));
-                    }
-                    return Ok(());
-                }
+                let peer = secret_address.endpoint_addr.id;
+                let id = self.new_conn_id();
+                let mut origin = Origin {
+                    secret_address: Some(secret_address),
+                    response_tx,
+                    ..Origin::default()
+                };
                 let conn = match result {
-                    Ok(conn) => conn,
+                    Ok(conn) => {
+                        origin.conns.insert(id, conn);
+                        Some(id)
+                    }
                     Err(err) => {
-                        if format!("{err:#}").contains("known protocol") {
-                            warn!(
-                                "The peer runs a teamtypev version that cannot sync with yours; install the same build on both sides."
-                            );
-                        }
-                        if let Some(response_tx) = response_tx {
-                            // The caller may have given up already.
-                            let _ = response_tx.send(Err(err));
-                        } else {
-                            tokio::spawn(Self::reconnect(
-                                self.message_tx.clone(),
-                                secret_address,
-                                previous_attempts,
-                                generation,
-                            ));
-                        }
-                        // Not really Ok, but Ok enough.
-                        return Ok(());
+                        origin.err = Some(err);
+                        None
                     }
                 };
-                if self.peer_generations.get(&peer_id) != Some(&generation) {
-                    debug!("Dropping superseded connection to peer {peer_id}.");
-                    return Ok(());
-                }
-
-                info!(
-                    "Connected to peer {}. Open files from this directory in your editor. TeamTypeV keeps syncing while it runs; press Ctrl+C to stop.",
-                    conn.remote_id().fmt_short()
-                );
-
-                if let Some(remote) = self.endpoint.remote_info(peer_id).await {
-                    let addrs: Vec<_> = remote
-                        .into_addrs()
-                        .map(TransportAddrInfo::into_addr)
-                        .collect();
-                    let direct = addrs.iter().filter(|addr| addr.is_ip()).count() as u64;
-                    perf::event(
-                        "peer.addresses",
-                        &[("direct", direct), ("relay", addrs.len() as u64 - direct)],
-                    );
-                    secret_address.endpoint_addr = EndpointAddr::from_parts(peer_id, addrs);
-                }
-
-                if let Some(response_tx) = response_tx {
-                    let _ = response_tx.send(Ok(()));
-                }
-
-                let peer_id = conn.remote_id();
-                let document_handle = self.document_handle.clone();
-                let message_tx = self.message_tx.clone();
-                let passphrase = secret_address.passphrase.clone();
-                let task = tokio::spawn(async move {
-                    if let Err(err) = Self::handle_peer(
-                        document_handle,
-                        conn,
-                        PeerAuth::YourPassphrase(passphrase),
-                    )
-                    .await
-                    {
-                        debug!("Error while handling a peer: {:?}", err);
-                    }
-                    if let Err(error) =
-                        Self::reconnect(message_tx, secret_address, 0, generation).await
-                    {
-                        debug!("Failed to initiate reconnection: {error:#}");
-                    }
-                });
-                self.peer_tasks.insert(peer_id, task);
+                let event = Event::DialDone {
+                    peer,
+                    previous_attempts,
+                    generation,
+                    initial: origin.response_tx.is_some(),
+                    conn,
+                };
+                self.apply(event, origin).await;
             }
             #[cfg(test)]
             EndpointMessage::Live {
                 peer_id,
                 response_tx,
             } => {
-                let live = self
-                    .peer_tasks
-                    .get(&peer_id)
-                    .is_some_and(|task| !task.is_finished());
-                let _ = response_tx.send(live);
+                self.poll_finished_tasks();
+                let _ = response_tx.send(self.links.is_live(peer_id));
             }
         }
-        Ok(())
     }
 
-    fn has_live_task(&self, peer_id: PublicKey) -> bool {
-        self.peer_tasks
-            .get(&peer_id)
-            .is_some_and(|task| !task.is_finished())
-    }
-
-    /// The daemon with the smaller id, told to connect to the peer, keeps the connection it
-    /// dials and refuses the peer's incoming one; otherwise each would accept the other's and
-    /// cancel its own, leaving none. It accepts theirs once its own dial has failed repeatedly
-    /// (the peer is unreachable from here) and no attempt is in flight.
-    fn refuses_duplicate(&self, peer_id: PublicKey) -> bool {
-        const FAILURES_BEFORE_ACCEPTING: usize = 3;
-        self.endpoint.id().as_bytes() < peer_id.as_bytes()
-            && self
-                .dialed
-                .get(&peer_id)
-                .is_some_and(|dial| dial.failures < FAILURES_BEFORE_ACCEPTING || dial.in_flight)
-    }
-
-    /// Two processes with the same `.teamtypev/key`, for example in a copied `.teamtypev`
-    /// directory, keep replacing each other's connection.
-    fn warn_if_flapping(&mut self, peer_id: PublicKey) {
-        let now = std::time::Instant::now();
-        let times = self.recent_connections.entry(peer_id).or_default();
-        times.retain(|at| now.duration_since(*at) < Duration::from_mins(1));
-        times.push(now);
-        if times.len() == 10 {
-            warn!(
-                "Peer {peer_id} connected 10 times in a minute. Two teamtypev processes probably use the same .teamtypev/key, for example in a copied .teamtypev directory, and keep replacing each other; delete .teamtypev/key in all but one."
-            );
+    async fn perform(&mut self, effect: Effect, origin: &mut Origin) {
+        match effect {
+            Effect::Dial {
+                peer,
+                previous_attempts,
+                generation,
+                initial,
+                reset_dns,
+            } => {
+                let Some(secret_address) = origin.secret_address.clone() else {
+                    return;
+                };
+                self.dial_addresses
+                    .entry(peer)
+                    .or_insert_with(|| secret_address.clone());
+                if reset_dns && let Ok(resolver) = self.endpoint.dns_resolver() {
+                    resolver.reset();
+                }
+                let endpoint_addr = secret_address.reconnect_addr(previous_attempts);
+                let connect_timeout = if initial {
+                    CONNECT_TIMEOUT
+                } else {
+                    RETRY_CONNECT_TIMEOUT
+                };
+                let endpoint = self.endpoint.clone();
+                let message_tx = self.message_tx.clone();
+                let response_tx = origin.response_tx.take();
+                tokio::spawn(async move {
+                    let timer = perf::timer("peer.dial");
+                    let result = timeout(connect_timeout, endpoint.connect(endpoint_addr, ALPN))
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|result| result.map_err(anyhow::Error::from));
+                    timer.done(&[
+                        ("attempt", previous_attempts as u64 + 1),
+                        ("ok", u64::from(result.is_ok())),
+                    ]);
+                    let _ = message_tx
+                        .send(EndpointMessage::Connected {
+                            secret_address,
+                            response_tx,
+                            previous_attempts,
+                            generation,
+                            result,
+                        })
+                        .await;
+                });
+            }
+            Effect::Retry {
+                peer,
+                previous_attempts,
+                generation,
+                after,
+            } => {
+                origin.warn_if_protocol_mismatch();
+                let Some(secret_address) = origin.secret_address.clone() else {
+                    return;
+                };
+                let message_tx = self.message_tx.clone();
+                tokio::spawn(async move {
+                    sleep(after).await;
+                    debug!("Making another attempt to connect to peer {peer}...");
+                    let _ = Self::send_connect(
+                        message_tx,
+                        secret_address,
+                        previous_attempts,
+                        generation,
+                    )
+                    .await;
+                });
+            }
+            Effect::StartSync {
+                peer,
+                conn,
+                role,
+                redial,
+            } => {
+                let Some(iroh_conn) = origin.conns.remove(&conn) else {
+                    return;
+                };
+                let (auth, address) = match role {
+                    Role::Dialer => {
+                        info!(
+                            "Connected to peer: {}. TeamTypeV keeps syncing while it runs; press Ctrl+C to stop.",
+                            iroh_conn.remote_id()
+                        );
+                        let mut address = origin.secret_address.clone();
+                        if let (Some(address), Some(remote)) =
+                            (address.as_mut(), self.endpoint.remote_info(peer).await)
+                        {
+                            let addrs: Vec<_> = remote
+                                .into_addrs()
+                                .map(TransportAddrInfo::into_addr)
+                                .collect();
+                            let direct = addrs.iter().filter(|addr| addr.is_ip()).count() as u64;
+                            perf::event(
+                                "peer.addresses",
+                                &[("direct", direct), ("relay", addrs.len() as u64 - direct)],
+                            );
+                            address.endpoint_addr = EndpointAddr::from_parts(peer, addrs);
+                        }
+                        let passphrase = address.as_ref().map(|a| a.passphrase.clone());
+                        (passphrase.map(PeerAuth::YourPassphrase), address)
+                    }
+                    Role::Acceptor => {
+                        info!("Peer connected: {peer}");
+                        (
+                            Some(PeerAuth::MyPassphrase(self.my_passphrase.clone())),
+                            self.dial_addresses.get(&peer).cloned(),
+                        )
+                    }
+                };
+                let Some(auth) = auth else {
+                    return;
+                };
+                let document_handle = self.document_handle.clone();
+                let message_tx = self.message_tx.clone();
+                let task = tokio::spawn(async move {
+                    if let Err(err) = Self::handle_peer(document_handle, iroh_conn, auth).await {
+                        match role {
+                            Role::Dialer => debug!("Error while handling a peer: {err:?}"),
+                            Role::Acceptor => warn!("Incoming connection failed: {err}"),
+                        }
+                    }
+                    if role == Role::Acceptor {
+                        info!("Peer disconnected: {peer}");
+                    }
+                    if let (Some(generation), Some(address)) = (redial, address)
+                        && let Err(error) = Self::reconnect(message_tx, address, generation).await
+                    {
+                        debug!("Failed to initiate reconnection: {error:#}");
+                    }
+                });
+                self.tasks.insert(conn, (peer, task));
+            }
+            Effect::AbortSync { conn } => {
+                if let Some((peer, task)) = self.tasks.remove(&conn) {
+                    task.abort();
+                    debug!("Replaced an existing connection to peer {peer}.");
+                }
+            }
+            Effect::Close { conn } => {
+                if let Some(conn) = origin.conns.remove(&conn) {
+                    debug!(
+                        "Refusing or dropping a duplicate connection from {}.",
+                        conn.remote_id()
+                    );
+                    conn.close(0u32.into(), b"duplicate connection");
+                }
+            }
+            Effect::Answer { ok } => {
+                if !ok {
+                    origin.warn_if_protocol_mismatch();
+                }
+                if let Some(response_tx) = origin.response_tx.take() {
+                    // The caller may have given up already.
+                    let _ = response_tx.send(if ok {
+                        Ok(())
+                    } else {
+                        Err(origin
+                            .err
+                            .take()
+                            .unwrap_or_else(|| anyhow::anyhow!("Connecting failed")))
+                    });
+                }
+            }
+            Effect::ResetDns => {
+                debug!("Network returned; refreshing disconnected relay state.");
+                if let Ok(resolver) = self.endpoint.dns_resolver() {
+                    resolver.reset();
+                }
+            }
+            Effect::RefreshEndpoint => {
+                match ConnectionManager::bind_endpoint(
+                    &self.app_config,
+                    self.endpoint.secret_key().clone(),
+                )
+                .await
+                {
+                    Ok(endpoint) => {
+                        debug!("Refreshing the disconnected relay endpoint.");
+                        let previous_endpoint = std::mem::replace(&mut self.endpoint, endpoint);
+                        let _ = timeout(ENDPOINT_CLOSE_TIMEOUT, previous_endpoint.close()).await;
+                    }
+                    Err(err) => warn!("Could not refresh the disconnected endpoint: {err:#}"),
+                }
+            }
+            Effect::WarnFlapping { peer } => warn!(
+                "Peer {peer} connected 10 times in a minute. Two teamtypev processes probably use the same .teamtypev/key, for example in a copied .teamtypev directory, and keep replacing each other; delete .teamtypev/key in all but one."
+            ),
         }
     }
 
-    fn start_peer_generation(&mut self, peer_id: PublicKey) -> u64 {
-        self.next_generation += 1;
-        if let Some(previous_task) = self.peer_tasks.remove(&peer_id) {
-            previous_task.abort();
-            debug!("Replaced an existing connection to peer {peer_id}.");
-        }
-        self.peer_generations.insert(peer_id, self.next_generation);
-        self.next_generation
-    }
-
-    async fn reconnect(
+    async fn send_connect(
         message_tx: mpsc::Sender<EndpointMessage>,
         secret_address: SecretAddress,
         previous_attempts: usize,
-        generation: u64,
+        generation: Generation,
     ) -> Result<()> {
-        static LOSSES: std::sync::Mutex<Vec<std::time::Instant>> =
-            std::sync::Mutex::new(Vec::new());
-        // Only log at "info" level if this is the first reconnection attempt.
-        if previous_attempts == 0 {
-            info!(
-                "Connection to peer {} lost, will keep trying to reconnect...",
-                secret_address.endpoint_addr.id.fmt_short()
-            );
-            if let Ok(mut losses) = LOSSES.lock() {
-                let now = std::time::Instant::now();
-                losses.retain(|at| now.duration_since(*at) < Duration::from_mins(1));
-                losses.push(now);
-                if losses.len() == 10 {
-                    warn!(
-                        "The connection dropped 10 times in a minute. Another teamtypev process probably uses this directory's .teamtypev/key, for example in a copied .teamtypev directory, and keeps replacing this connection; delete .teamtypev/key in the copy."
-                    );
-                }
-            }
-        } else {
-            sleep(Duration::from_secs(1)).await;
-            debug!(
-                "Making another attempt to connect to peer {}...",
-                secret_address.endpoint_addr.id
-            );
-        }
         // We don't need to be notified, so we don't need to use the response channel.
         message_tx
             .send(EndpointMessage::Connect {
                 secret_address,
                 response_tx: None,
-                previous_attempts: previous_attempts + 1,
+                previous_attempts,
                 generation: Some(generation),
             })
             .await?;
         Ok(())
+    }
+
+    /// The connection of `generation` was lost: ask for a new attempt right away.
+    async fn reconnect(
+        message_tx: mpsc::Sender<EndpointMessage>,
+        secret_address: SecretAddress,
+        generation: Generation,
+    ) -> Result<()> {
+        static LOSSES: std::sync::Mutex<Vec<std::time::Instant>> =
+            std::sync::Mutex::new(Vec::new());
+        info!(
+            "Connection to peer {} lost, will keep trying to reconnect...",
+            secret_address.endpoint_addr.id
+        );
+        if let Ok(mut losses) = LOSSES.lock() {
+            let now = std::time::Instant::now();
+            losses.retain(|at| now.duration_since(*at) < Duration::from_mins(1));
+            losses.push(now);
+            if losses.len() == 10 {
+                warn!(
+                    "The connection dropped 10 times in a minute. Another teamtypev process probably uses this directory's .teamtypev/key, for example in a copied .teamtypev directory, and keeps replacing this connection; delete .teamtypev/key in the copy."
+                );
+            }
+        }
+        Self::send_connect(message_tx, secret_address, 1, generation).await
     }
 
     // 🧑 "Also not syncing after a while"
@@ -702,12 +733,10 @@ impl EndpointActor {
                 None
             }
         };
-        let mut network_was_up = true;
         let mut relay_check = tokio::time::interval(RECONNECT_TIMEOUT);
         relay_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut incoming_connections = FuturesUnordered::new();
         let mut tunnel_tasks = Vec::new();
-        let mut recovery = RelayRecovery::new();
         loop {
             tokio::select! {
                 biased;
@@ -716,37 +745,19 @@ impl EndpointActor {
                         let state = monitor.interface_state().get();
                         state.have_v4 || state.have_v6
                     });
-                    if network_up && !network_was_up {
-                        debug!("Network returned; refreshing disconnected relay state.");
-                        recovery.network_restored();
-                        if let Ok(resolver) = self.endpoint.dns_resolver() {
-                            resolver.reset();
-                        }
-                    }
-                    network_was_up = network_up;
                     tunnel_tasks.retain(|task: &JoinHandle<()>| !task.is_finished());
-                    let live = self.peer_tasks.values().any(|task| !task.is_finished())
-                        || !tunnel_tasks.is_empty()
-                        || self.endpoint.home_relay_status().get().iter().any(RelayStatus::is_connected);
-                    self.connecting.retain(|_, task| !task.is_finished());
-                    let pending = !incoming_connections.is_empty()
-                        || (!recovery.restored && !self.connecting.is_empty());
-                    if recovery.due(live, pending) && network_up
-                        && !self.peer_generations.is_empty()
-                    {
-                        recovery.attempted();
-                        match ConnectionManager::bind_endpoint(
-                            &self.app_config,
-                            self.endpoint.secret_key().clone(),
-                        ).await {
-                            Ok(endpoint) => {
-                                debug!("Refreshing the disconnected relay endpoint.");
-                                let previous_endpoint = std::mem::replace(&mut self.endpoint, endpoint);
-                                let _ = timeout(ENDPOINT_CLOSE_TIMEOUT, previous_endpoint.close()).await;
-                            }
-                            Err(err) => warn!("Could not refresh the disconnected endpoint: {err:#}"),
-                        }
-                    }
+                    let tick = Event::Tick {
+                        network_up,
+                        relay_connected: self
+                            .endpoint
+                            .home_relay_status()
+                            .get()
+                            .iter()
+                            .any(RelayStatus::is_connected),
+                        tunnels_live: !tunnel_tasks.is_empty(),
+                        handshakes_pending: !incoming_connections.is_empty(),
+                    };
+                    self.apply(tick, Origin::default()).await;
                 }
                 maybe_incoming = self.endpoint.accept() => {
                     match maybe_incoming {
@@ -768,7 +779,7 @@ impl EndpointActor {
                                     tunnel_tasks.push(tokio::spawn(tunnel::serve(conn, self.my_passphrase.clone(), port)));
                                 }
                             } else {
-                                self.handle_incoming_connection(conn);
+                                self.handle_incoming_connection(conn).await;
                             }
                         }
                         Ok(Err(err)) => debug!("Error while accepting peer connection: {err}"),
@@ -777,11 +788,7 @@ impl EndpointActor {
                 }
                 maybe_message = self.message_rx.recv() => {
                     match maybe_message {
-                        Some(message) => {
-                            if let Err(error) = self.handle_message(message).await {
-                                error!("Failed to handle endpoint message: {error:#}");
-                            }
-                        }
+                        Some(message) => self.handle_message(message).await,
                         None => {
                             // Our message channel was closed? Let's shut down.
                             break
@@ -792,46 +799,12 @@ impl EndpointActor {
         }
     }
 
-    fn handle_incoming_connection(&mut self, conn: IrohEndpointConnection) {
-        let endpoint_id = conn.remote_id();
-        if self.refuses_duplicate(endpoint_id) {
-            debug!("Refusing a duplicate connection from {endpoint_id}.");
-            conn.close(0u32.into(), b"duplicate connection");
-            return;
-        }
-        info!("Someone connected: peer {}.", endpoint_id.fmt_short());
-        self.warn_if_flapping(endpoint_id);
-        // If we were told to connect to this peer, our reconnect loop keeps running (it ends on
-        // its own while a connection is live), and this task restarts it when the connection ends.
-        let redial = if let Some(dial) = self.dialed.get(&endpoint_id) {
-            if let Some(previous_task) = self.peer_tasks.remove(&endpoint_id) {
-                previous_task.abort();
-            }
-            self.peer_generations
-                .get(&endpoint_id)
-                .map(|generation| (dial.address.clone(), *generation))
-        } else {
-            self.start_peer_generation(endpoint_id);
-            None
-        };
-        let message_tx = self.message_tx.clone();
-
-        let my_passphrase = self.my_passphrase.clone();
-        let document_handle = self.document_handle.clone();
-        let task = tokio::spawn(async move {
-            if let Err(err) =
-                Self::handle_peer(document_handle, conn, PeerAuth::MyPassphrase(my_passphrase))
-                    .await
-            {
-                warn!("Incoming connection failed: {err}");
-            }
-
-            info!("Peer {} disconnected.", endpoint_id.fmt_short());
-            if let Some((address, generation)) = redial {
-                let _ = Self::reconnect(message_tx, address, 0, generation).await;
-            }
-        });
-        self.peer_tasks.insert(endpoint_id, task);
+    async fn handle_incoming_connection(&mut self, conn: IrohEndpointConnection) {
+        let peer = conn.remote_id();
+        let id = self.new_conn_id();
+        let mut origin = Origin::default();
+        origin.conns.insert(id, conn);
+        self.apply(Event::Incoming { peer, conn: id }, origin).await;
     }
 
     async fn handle_peer(
@@ -1047,7 +1020,7 @@ mod recovery_tests {
         let mut actor =
             EndpointActor::new(endpoint.clone(), rx, tx, doc, passphrase.clone(), config);
         actor.forward_port = Some(port);
-        actor.peer_generations.insert(client.id(), 1);
+        actor.links.seed_generation(client.id(), 1);
         let task = tokio::spawn(async move { actor.run().await });
         let conn = timeout(CONNECT_TIMEOUT, client.connect(address, tunnel::ALPN)).await??;
         let (mut send, mut recv) = conn.open_bi().await?;
@@ -1074,57 +1047,6 @@ mod recovery_tests {
         let _ = timeout(ENDPOINT_CLOSE_TIMEOUT, endpoint.close()).await;
         let _ = timeout(ENDPOINT_CLOSE_TIMEOUT, client.close()).await;
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn relay_setup_and_offline_backoff() {
-        let mut recovery = RelayRecovery::new();
-        recovery.since -= Duration::from_secs(5);
-        assert!(!recovery.due(false, false));
-        recovery.since -= Duration::from_secs(10);
-        assert!(recovery.due(false, false));
-        recovery.attempted();
-        assert_eq!(recovery.delay, Duration::from_secs(30));
-        let mut replacements = 1;
-        for _ in 0..900 {
-            recovery.since -= RECONNECT_TIMEOUT;
-            if recovery.due(false, false) {
-                recovery.attempted();
-                replacements += 1;
-            }
-        }
-        assert_eq!(replacements, 5, "offline replacements: {replacements}");
-        recovery.since -= Duration::from_hours(1);
-        assert!(!recovery.due(false, false));
-        assert!(!recovery.due(true, false));
-        assert_eq!(recovery.delay, CONNECT_TIMEOUT);
-    }
-
-    #[tokio::test]
-    async fn direct_tunnels_and_handshakes_prevent_replacement() {
-        let mut recovery = RelayRecovery::new();
-        recovery.since -= MAX_REFRESH_DELAY;
-        assert!(!recovery.due(false, true));
-        assert!(recovery.due(false, false));
-        assert!(!recovery.due(true, false));
-    }
-
-    #[tokio::test]
-    async fn restoration_resets_backoff_but_keeps_minimum_age() {
-        let mut recovery = RelayRecovery::new();
-        recovery.network_restored();
-        assert!(!recovery.due(false, false));
-        recovery.since -= CONNECT_TIMEOUT;
-        recovery.restored = false;
-        recovery.delay = MAX_REFRESH_DELAY * 2;
-        assert!(!recovery.due(false, false));
-        recovery.network_restored();
-        assert_eq!(recovery.delay, CONNECT_TIMEOUT);
-        assert!(!recovery.due(false, true));
-        assert!(recovery.due(false, false));
-        recovery.attempted();
-        assert!(!recovery.restored);
-        assert!(!recovery.due(false, false));
     }
 
     #[tokio::test]
@@ -1176,7 +1098,7 @@ mod tests {
             passphrase.clone(),
             config,
         );
-        actor.peer_generations.insert(peer_id, 1);
+        actor.links.seed_generation(peer_id, 1);
         let (response_tx, response_rx) = oneshot::channel();
         actor
             .handle_message(EndpointMessage::Connected {
@@ -1186,10 +1108,10 @@ mod tests {
                 },
                 response_tx: Some(response_tx),
                 previous_attempts: 0,
-                generation: 1,
+                generation: Generation(1),
                 result: Err(anyhow::anyhow!("Initial connection failed")),
             })
-            .await?;
+            .await;
         assert!(response_rx.await?.is_err());
         assert!(
             timeout(Duration::from_millis(100), actor.message_rx.recv())
@@ -1313,9 +1235,10 @@ mod tests {
             // Connects run in a task that reports back through the actor's own channel.
             let (connected, incoming) = tokio::join!(
                 async {
-                    actor.handle_message(initial).await?;
+                    actor.handle_message(initial).await;
                     let finished = actor.message_rx.recv().await.context("No connect result")?;
-                    actor.handle_message(finished).await
+                    actor.handle_message(finished).await;
+                    Ok::<_, anyhow::Error>(())
                 },
                 async {
                     server
@@ -1333,7 +1256,10 @@ mod tests {
             let mut received_passphrase = [0; 32];
             receive.read_exact(&mut received_passphrase).await?;
             assert_eq!(received_passphrase, passphrase.to_bytes());
-            let generation = actor.peer_generations[&server.id()];
+            let generation = actor
+                .links
+                .generation(server.id())
+                .context("no generation")?;
 
             let reconnect = actor
                 .message_rx
@@ -1345,13 +1271,14 @@ mod tests {
             } if *previous == generation));
             let (connected, replacement) = tokio::join!(
                 async {
-                    actor.handle_message(reconnect).await?;
+                    actor.handle_message(reconnect).await;
                     let finished = actor
                         .message_rx
                         .recv()
                         .await
                         .context("No reconnect result")?;
-                    actor.handle_message(finished).await
+                    actor.handle_message(finished).await;
+                    Ok::<_, anyhow::Error>(())
                 },
                 async {
                     server
@@ -1364,11 +1291,11 @@ mod tests {
             );
             connected?;
             let replacement = replacement?;
-            assert!(actor.peer_generations[&server.id()] > generation);
+            assert!(actor.links.generation(server.id()) > Some(generation));
             let (_send, mut receive) = replacement.accept_bi().await?;
             receive.read_exact(&mut received_passphrase).await?;
             assert_eq!(received_passphrase, passphrase.to_bytes());
-            for task in actor.peer_tasks.values() {
+            for (_, task) in actor.tasks.values() {
                 task.abort();
             }
             Ok::<_, anyhow::Error>(())
@@ -1643,33 +1570,25 @@ mod tests {
             }
         }
         let (smaller, larger) = (smaller.expect("smaller"), larger.expect("larger"));
-        assert!(!actor.refuses_duplicate(larger), "not dialed: accept");
-        let info = |id: PublicKey, failures: usize, in_flight: bool| DialInfo {
-            address: SecretAddress {
-                endpoint_addr: id.into(),
-                passphrase: SecretKey::generate(),
-            },
-            failures,
-            in_flight,
-        };
-        actor.dialed.insert(larger, info(larger, 0, false));
-        actor.dialed.insert(smaller, info(smaller, 0, false));
+        assert!(!actor.links.refuses_duplicate(larger), "not dialed: accept");
+        actor.links.seed_dial(larger, 0, false);
+        actor.links.seed_dial(smaller, 0, false);
         assert!(
-            actor.refuses_duplicate(larger),
+            actor.links.refuses_duplicate(larger),
             "we are smaller and our dial works"
         );
         assert!(
-            !actor.refuses_duplicate(smaller),
+            !actor.links.refuses_duplicate(smaller),
             "they are smaller: accept theirs"
         );
-        actor.dialed.insert(larger, info(larger, 3, true));
+        actor.links.seed_dial(larger, 3, true);
         assert!(
-            actor.refuses_duplicate(larger),
+            actor.links.refuses_duplicate(larger),
             "an attempt is in flight: refuse"
         );
-        actor.dialed.insert(larger, info(larger, 3, false));
+        actor.links.seed_dial(larger, 3, false);
         assert!(
-            !actor.refuses_duplicate(larger),
+            !actor.links.refuses_duplicate(larger),
             "our dial keeps failing: accept"
         );
         Ok(())
