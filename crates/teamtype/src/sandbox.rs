@@ -24,7 +24,6 @@ use rustix::fs::{AtFlags, CWD, Mode, OFlags};
 use crate::config::AppConfig;
 
 /// A point in the daemon's disk access where tests can inject a fault.
-#[cfg_attr(not(test), expect(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Point {
     /// Before a change of the disk.

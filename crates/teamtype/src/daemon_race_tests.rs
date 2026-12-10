@@ -1249,7 +1249,8 @@ async fn run_token_seed_with(
 }
 
 async fn run_any_point_seed(seed: u64) -> Result<(), String> {
-    run_token_world(seed, 3, 100, true, seed < 29_000, true, true, true).await
+    let initial_file = !seed.to_string().starts_with("29");
+    run_token_world(seed, 3, 100, true, initial_file, true, true, true).await
 }
 
 #[expect(clippy::fn_params_excessive_bools)]
@@ -1784,12 +1785,13 @@ async fn no_edit_is_lost_at_any_point_of_disk_access_when_peers_create_the_file(
     sweep_any_point_seeds(29_000, 40).await;
 }
 
-/// Runs seeds from `first` on and reports all that fail. Seeds from 29000 on start without the
-/// file.
+/// Runs seeds from `first` on (after a thousand, from `first` times a thousand on) and reports
+/// all that fail. Seeds whose number starts with 29 start without the file.
 async fn sweep_any_point_seeds(first: u64, default_count: u64) {
     let mut failures = vec![];
-    for seed in 0..seed_count(default_count) {
-        if let Err(e) = run_any_point_seed(first + seed).await {
+    for n in 0..seed_count(default_count) {
+        let seed = if n < 1000 { first + n } else { first * 1000 + n };
+        if let Err(e) = run_any_point_seed(seed).await {
             failures.push(e);
         }
     }

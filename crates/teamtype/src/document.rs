@@ -129,19 +129,18 @@ impl Document {
     // TODO: use sth like try_load + Result to bubble up potential errors.
     /// Loads every intact change; a torn tail (a crash while appending) is dropped.
     pub fn try_load(bytes: &[u8]) -> Result<Self> {
-        let doc = match AutoCommit::load(bytes) {
-            Ok(doc) => doc,
-            Err(_) => {
-                // Automerge's lenient load keeps the first chunk (the last full save) and drops
-                // every change appended after it, not only the damaged one. Reading the bytes
-                // again into that document adds the changes up to the damaged one.
-                let mut doc = AutoCommit::load_with_options(
-                    bytes,
-                    automerge::LoadOptions::new().on_partial_load(automerge::OnPartialLoad::Ignore),
-                )?;
-                doc.load_incremental(bytes)?;
-                doc
-            }
+        let doc = if let Ok(doc) = AutoCommit::load(bytes) {
+            doc
+        } else {
+            // Automerge's lenient load keeps the first chunk (the last full save) and drops
+            // every change appended after it, not only the damaged one. Reading the bytes
+            // again into that document adds the changes up to the damaged one.
+            let mut doc = AutoCommit::load_with_options(
+                bytes,
+                automerge::LoadOptions::new().on_partial_load(automerge::OnPartialLoad::Ignore),
+            )?;
+            doc.load_incremental(bytes)?;
+            doc
         };
         let mut result = Self {
             files: HashMap::default(),
