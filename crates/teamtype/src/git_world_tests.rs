@@ -23,8 +23,11 @@
 /// The upstream branches: `origin` has a commit with a new token on one of them from time to time.
 const GIT_BRANCHES: [&str; 3] = ["main", "side", "other"];
 
-/// Runs real Git in `dir`; whether it succeeded and what it printed.
-fn run_git(dir: &Path, args: &[&str]) -> (bool, String) {
+/// Runs real Git in `dir`; whether it succeeded and what it printed. `home` is an empty directory
+/// that serves as `HOME` and `XDG_CONFIG_HOME`: `GIT_CONFIG_GLOBAL` does not cover the global
+/// ignore and attributes files, and the template directory is cut off by `--template=` on `init`
+/// and `clone`, so nothing of the developer's machine reaches the world.
+fn run_git(home: &Path, dir: &Path, args: &[&str]) -> (bool, String) {
     let mut command = std::process::Command::new("git");
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
@@ -34,6 +37,8 @@ fn run_git(dir: &Path, args: &[&str]) -> (bool, String) {
     let output = command
         .args(args)
         .current_dir(dir)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -55,8 +60,8 @@ fn run_git(dir: &Path, args: &[&str]) -> (bool, String) {
     (output.status.success(), text)
 }
 
-fn git_ok(dir: &Path, args: &[&str]) {
-    let (ok, text) = run_git(dir, args);
+fn git_ok(home: &Path, dir: &Path, args: &[&str]) {
+    let (ok, text) = run_git(home, dir, args);
     assert!(ok, "git {args:?} in the world's setup failed: {text}");
 }
 
@@ -113,6 +118,19 @@ struct GitWorld {
     io_faults: bool,
     /// Git may delete the file (`rm`, reverting the commit that added it).
     deletions: bool,
+    /// What the commands did, per kind: guards against a world whose commands all fail.
+    stats: GitStats,
+}
+
+/// Per kind of command (`merge`, `stash pop`, ...): how often it ran, succeeded and changed the file.
+type GitStats = std::collections::BTreeMap<String, [u32; 3]>;
+
+/// The kind of a command: its name and, for the commands with several, the sub-command.
+fn command_kind(args: &[String]) -> String {
+    match args.get(1).map(String::as_str) {
+        Some(sub @ ("pop" | "apply" | "--abort")) => format!("{} {sub}", args[0]),
+        _ => args[0].clone(),
+    }
 }
 
 impl GitWorld {
@@ -123,29 +141,34 @@ impl GitWorld {
         world.line_tokens = true;
         world.tokens = Some(Tokens::default());
         let host = world.peers[0].dir.path().to_path_buf();
-        git_ok(&host, &["init", "-q"]);
-        git_ok(&host, &["checkout", "-q", "-b", "main"]);
+        let upstream = tempdir().expect("tempdir");
+        let home = upstream.path().join("home");
+        std::fs::create_dir(&home).expect("create home");
+        git_ok(&home, &host, &["init", "-q", "--template="]);
+        git_ok(&home, &host, &["checkout", "-q", "-b", "main"]);
         let exclude = host.join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().expect("has a parent")).expect("create info");
         std::fs::write(&exclude, ".teamtypev\n").expect("write exclude");
-        git_ok(&host, &["add", "a"]);
-        git_ok(&host, &["commit", "-q", "-m", "base"]);
+        git_ok(&home, &host, &["add", "a"]);
+        git_ok(&home, &host, &["commit", "-q", "-m", "base"]);
         // No command can then go back to a history without the file (`reset --hard HEAD~1`,
         // `revert HEAD`): Git never deletes it.
-        git_ok(&host, &["commit", "-q", "--allow-empty", "-m", "base 2"]);
-        let upstream = tempdir().expect("tempdir");
+        git_ok(&home, &host, &["commit", "-q", "--allow-empty", "-m", "base 2"]);
         let clone = upstream.path().join("up");
         git_ok(
+            &home,
             upstream.path(),
-            &["clone", "-q", host.to_str().expect("utf-8 path"), "up"],
+            &["clone", "-q", "--template=", host.to_str().expect("utf-8 path"), "up"],
         );
         for branch in &GIT_BRANCHES[1..] {
-            git_ok(&clone, &["branch", branch]);
+            git_ok(&home, &clone, &["branch", branch]);
         }
         git_ok(
+            &home,
             &host,
             &["remote", "add", "origin", clone.to_str().expect("utf-8 path")],
         );
-        git_ok(&host, &["fetch", "-q", "origin"]);
+        git_ok(&home, &host, &["fetch", "-q", "origin"]);
         let n = world.peers.len();
         for p in 0..n {
             world.open_editor(p, 0).await;
@@ -158,6 +181,7 @@ impl GitWorld {
             barriers: vec![],
             removed: HashSet::new(),
             exempt: HashSet::new(),
+            stats: GitStats::new(),
             seen_restarts: vec![0; n],
             verbose: true,
             io_faults,
@@ -193,11 +217,17 @@ impl GitWorld {
         self.world.trace.push(line);
     }
 
+    /// An empty directory: `HOME` of every Git command of the world.
+    fn home(&self) -> PathBuf {
+        self.upstream.path().join("home")
+    }
+
     /// A commit on a random upstream branch that adds a token on a line of its own.
     fn upstream_commit(&mut self) {
         let clone = self.upstream.path().join("up");
+        let home = self.home();
         let branch = GIT_BRANCHES[self.world.rng.random_range(0..GIT_BRANCHES.len())];
-        git_ok(&clone, &["checkout", "-q", branch]);
+        git_ok(&home, &clone, &["checkout", "-q", branch]);
         let old = std::fs::read_to_string(clone.join("a")).unwrap_or_default();
         let mut lines: Vec<&str> = old.lines().collect();
         let at = self.world.rng.random_range(0..=lines.len());
@@ -217,8 +247,8 @@ impl GitWorld {
             1 => drop(std::fs::remove_file(clone.join("b"))),
             _ => {}
         }
-        git_ok(&clone, &["add", "-A"]);
-        git_ok(&clone, &["commit", "-q", "-m", "u"]);
+        git_ok(&home, &clone, &["add", "-A"]);
+        git_ok(&home, &clone, &["commit", "-q", "-m", "u"]);
         self.note(format!("upstream commit on {branch}: {token:?} at line {at}"));
     }
 
@@ -276,12 +306,25 @@ impl GitWorld {
         let commit = vec!["commit", "-q", "-a", "-m", "c"];
         let stash = vec!["stash", "-q"];
         let pop = vec!["stash", "pop", "-q"];
-        let sequences: [Vec<Vec<&str>>; 5] = [
+        let behind = format!("{remote}~1");
+        let sequences: [Vec<Vec<&str>>; 9] = [
             vec![fetch.clone(), vec!["merge", "-q", "--no-edit", &remote]],
             vec![fetch.clone(), vec!["reset", "-q", "--hard", &remote]],
             vec![stash.clone(), fetch.clone(), vec!["merge", "-q", "--no-edit", &remote], pop.clone()],
             vec![commit.clone(), fetch.clone(), vec!["rebase", "-q", &remote]],
-            vec![commit, vec!["checkout", "-q", branch], vec!["merge", "-q", "--no-edit", "main"], pop],
+            vec![commit.clone(), vec!["checkout", "-q", branch], vec!["merge", "-q", "--no-edit", "main"], pop.clone()],
+            // One commit behind upstream, then that commit alone.
+            vec![
+                vec!["cherry-pick", "--abort"],
+                stash.clone(),
+                fetch,
+                vec!["reset", "-q", "--hard", &behind],
+                // (An upstream branch without a new commit ends in an empty one.)
+                vec!["cherry-pick", "--allow-empty", "--keep-redundant-commits", &remote],
+            ],
+            vec![stash.clone(), pop],
+            vec![stash, vec!["stash", "apply", "-q"]],
+            vec![commit, vec!["revert", "--no-edit", "HEAD"]],
         ];
         if rng.random_range(0..3) == 0 {
             return sequences[rng.random_range(0..sequences.len())]
@@ -448,15 +491,16 @@ impl GitWorld {
         };
         let before = self.host_disk();
         let host = self.world.peers[0].dir.path().to_path_buf();
+        let home = self.home();
         let b_before = std::fs::read(host.join("b")).ok();
         // Reverting the commit that added the file would delete it.
         if !self.deletions
-            && args[0] == "revert" && run_git(&host, &["rev-list", "--count", "HEAD"]).1.trim() == "1" {
+            && args[0] == "revert" && run_git(&home, &host, &["rev-list", "--count", "HEAD"]).1.trim() == "1" {
             self.note("git revert skipped: it would delete the file".into());
             return;
         }
         let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
-        let (ok, text) = run_git(&host, &args_ref);
+        let (ok, text) = run_git(&home, &host, &args_ref);
         let after = self.host_disk();
         self.note(format!(
             "git {args:?} -> {} ; file {:?} -> {:?}",
@@ -464,6 +508,10 @@ impl GitWorld {
             before.as_deref().map(String::from_utf8_lossy),
             after.as_deref().map(String::from_utf8_lossy),
         ));
+        let counts = self.stats.entry(command_kind(&args)).or_default();
+        counts[0] += 1;
+        counts[1] += u32::from(ok);
+        counts[2] += u32::from(ok && before != after);
         if self.verbose && !ok {
             self.note(format!("  git said: {}", text.trim()));
         }
@@ -635,7 +683,12 @@ impl GitWorld {
         // The sharer's file changes in a window only by Git and the world's outside writes.
         let outside = self.world.trace[trace_before..]
             .iter()
-            .any(|line| line.starts_with("disk ") || line.starts_with("replace "));
+            .any(|line| {
+                line.starts_with("disk ")
+                    || line.starts_with("replace ")
+                    // The io-faults world's write that lands inside a disk access of the daemon.
+                    || line.starts_with("outside write")
+            });
         let deferring = self.jobs.front().is_some_and(|job| job.defer);
         let disk = self.host_disk();
         if let Some(window) = &mut self.window {
@@ -742,9 +795,11 @@ async fn run_git_world(
     persist: bool,
     io_faults: bool,
     deletions: bool,
-) -> Result<(), String> {
+) -> Result<GitStats, String> {
     let mut w = GitWorld::new(seed, peers, persist, io_faults).await;
     w.deletions = deletions;
+    // Odd seeds with disk faults also fail, crash or write outside at any disk access.
+    w.world.any_point_faults = io_faults && seed % 2 == 1;
     for _ in 0..steps {
         w.step().await;
         if let Some(duplicate) = w.world.duplicated_token() {
@@ -758,7 +813,7 @@ async fn run_git_world(
     if std::env::var_os("GIT_WORLD_TRACE").is_some() {
         eprintln!("trace:\n{}", w.world.trace.join("\n"));
     }
-    result.map_err(|error| {
+    result.map(|()| w.stats.clone()).map_err(|error| {
         let peers: Vec<String> = (0..w.world.peers.len())
             .map(|p| {
                 let actor = &mut w.world.peers[p].actor;
@@ -797,6 +852,38 @@ async fn git_commands_lose_and_repeat_no_edit_when_disk_changes_fail_or_crash() 
         if let Err(e) = run_git_world(62_000 + seed, 3, 200, true, true, false).await {
             panic!("{e}");
         }
+    }
+}
+
+/// The worlds would pass vacuously if the commands failed or changed nothing. Over a fixed set of
+/// seeds (the world is deterministic per seed), the common kinds of command must succeed at least
+/// once, and those that rewrite the file must change it. Not asserted because they are rare in the
+/// world: `cherry-pick`, `revert`, `stash apply` and the `--abort` commands (they need a
+/// conflict or an interrupted command to be more than a no-op).
+#[tokio::test]
+async fn the_git_world_commands_succeed_and_change_the_file() {
+    let mut total = GitStats::new();
+    for seed in 0..10 {
+        let stats = run_git_world(64_000 + seed, 1, 150, false, false, false)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        for (kind, counts) in stats {
+            let sum = total.entry(kind).or_default();
+            for (sum, count) in sum.iter_mut().zip(counts) {
+                *sum += count;
+            }
+        }
+    }
+    eprintln!("git commands [ran, ok, changed the file]: {total:?}");
+    let count = |kind: &str, what: usize| total.get(kind).map_or(0, |counts| counts[what]);
+    for kind in [
+        "checkout", "clean", "commit", "diff", "fetch", "log", "merge", "pull", "rebase", "reset",
+        "restore", "stash", "stash pop", "status",
+    ] {
+        assert!(count(kind, 1) > 0, "no `git {kind}` succeeded: {total:?}");
+    }
+    for kind in ["checkout", "merge", "pull", "reset", "restore", "stash", "stash pop"] {
+        assert!(count(kind, 2) > 0, "no `git {kind}` changed the file: {total:?}");
     }
 }
 
