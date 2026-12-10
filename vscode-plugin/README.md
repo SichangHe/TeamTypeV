@@ -45,7 +45,7 @@ Answer the questions TeamTypeV asks in the terminal panel, and keep the panel op
 
 Then open a text file. The extension finds `.teamtypev` and connects automatically. It replaces the ordinary file tab with a shared tab; edit there. Edits appear in other connected editors without saving, and Save asks the daemon to save the file. The status bar shows **TeamTypeV** while files are connected; click it to list other people's cursors. It shows **TeamTypeV: not running** when the daemon stopped; click it to start the daemon again.
 
-If the file was already open before starting the daemon, close it and reopen it. After the daemon stopped while files were connected, start it again and run **Developer: Reload Window**. Also reload the window after changing extension settings.
+If the file was already open before starting the daemon, close it and reopen it. If the daemon stops while files are connected, the status bar says so; start the daemon again and the shared tabs reconnect by themselves, a few seconds later (30 at most), without reloading the window, and the status bar item returns. What you typed in a tab meanwhile is kept and shared, and the changes others made meanwhile arrive. (If the daemon dies right after applying an edit of yours and before answering it, that edit's text can appear twice.) Reload the window after changing extension settings.
 
 The extension runs the `teamtypev` found in your `PATH`, or else `~/.local/bin/teamtypev`, where the installer puts it. If the extension reports that it could not run the program, set `cmd` below to the full executable path followed by `"client"`. In SSH, WSL, or container windows, install both the extension and executable in that remote environment, where the shared directory and daemon run.
 
