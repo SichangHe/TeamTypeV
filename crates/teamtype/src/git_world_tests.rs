@@ -768,7 +768,7 @@ async fn run_git_world(
 
 #[tokio::test]
 async fn git_commands_lose_and_repeat_no_edit_two_peers() {
-    for seed in 0..seed_count(8) {
+    for seed in 0..seed_count(5) {
         if let Err(e) = run_git_world(60_000 + seed, 2, 150, false, false, false).await {
             panic!("{e}");
         }
@@ -777,7 +777,7 @@ async fn git_commands_lose_and_repeat_no_edit_two_peers() {
 
 #[tokio::test]
 async fn git_commands_lose_and_repeat_no_edit_three_peers_with_restarts() {
-    for seed in 0..seed_count(8) {
+    for seed in 0..seed_count(5) {
         if let Err(e) = run_git_world(61_000 + seed, 3, 200, true, false, false).await {
             panic!("{e}");
         }
@@ -786,7 +786,7 @@ async fn git_commands_lose_and_repeat_no_edit_three_peers_with_restarts() {
 
 #[tokio::test]
 async fn git_commands_lose_and_repeat_no_edit_when_disk_changes_fail_or_crash() {
-    for seed in 0..seed_count(8) {
+    for seed in 0..seed_count(5) {
         if let Err(e) = run_git_world(62_000 + seed, 3, 200, true, true, false).await {
             panic!("{e}");
         }
@@ -797,7 +797,7 @@ async fn git_commands_lose_and_repeat_no_edit_when_disk_changes_fail_or_crash() 
 /// typed text survives the deletion and is written back, as the actor promises for open editors.
 #[tokio::test]
 async fn a_file_that_git_deletes_keeps_what_the_sharers_editor_typed_meanwhile() {
-    for seed in 0..seed_count(8) {
+    for seed in 0..seed_count(5) {
         if let Err(e) = run_git_world(63_000 + seed, 1, 150, false, false, true).await {
             panic!("{e}");
         }

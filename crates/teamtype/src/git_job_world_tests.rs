@@ -72,7 +72,7 @@ impl JobWorld {
             config.set_str("alias.gate", "!f() { printf \"start$1 \"; read r; }; f")?;
             config.set_str(
                 "alias.gate-write",
-                "!f() { printf '%s\\n' \"$2\" >> text; printf \"start$1 \"; read r; }; f",
+                "!f() { printf '%s\\n' \"$2\" >> text; printf \"start$1 \"; read r; printf '%s\\n' \"$2-after\" >> text; }; f",
             )?;
             config.set_str("user.name", "world")?;
             config.set_str("user.email", "world@example.org")?;
@@ -419,15 +419,22 @@ impl JobWorld {
             }
         }
         for job in &self.jobs {
-            let n = count(&job.token);
             let wrote = job.kind == JobKind::GateWrite;
-            // A job the client left before Git ran its alias may not have written.
-            let required = wrote && job.started;
-            if (!wrote && n != 0) || n > 1 || (required && n != 1) {
-                self.violation.get_or_insert_with(|| format!(
-                    "line of job {} ({:?}, started {}) is {n} times in {shared:?}",
-                    job.seq, job.kind, job.started
-                ));
+            // A job the client left may or may not have written; one that exited wrote both.
+            let first = (count(&job.token), wrote && job.started);
+            let after = (
+                count(&format!("{}-after", job.token)),
+                wrote && matches!(job.answer, Some(Response::Exit(0, _))),
+            );
+            for (n, required) in [first, after] {
+                if (!wrote && n != 0) || n > 1 || (required && n != 1) {
+                    self.violation.get_or_insert_with(|| {
+                        format!(
+                            "a line of job {} ({:?}, started {}) is {n} times in {shared:?}",
+                            job.seq, job.kind, job.started
+                        )
+                    });
+                }
             }
         }
         Ok(())

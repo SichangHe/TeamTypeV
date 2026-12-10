@@ -58,6 +58,9 @@ User setup, direnv activation, and terminal behavior are documented in
     - process exit drains terminal output through EOF; disconnect terminates the process group before the queue advances
   - joiners must be trusted; forwarding is not a sandbox
   - the shared root must own the repository; discovery cannot reach a parent repository
+- `git_queue` holds the order of jobs as a pure state machine; `git_forward::work` only carries it out
+  - one job runs at a time; later ones wait in arrival order, at most 32, and a job whose client left is skipped
+  - each job runs in its own task: an error, a panic or a disconnect ends that job only, reconciles files with `GitFinished`, and the next job runs
 - commands have no execution deadline
   - waiting clients see the active command they are queued behind
   - an output send blocked for three minutes cancels the process group
@@ -86,6 +89,12 @@ User setup, direnv activation, and terminal behavior are documented in
 - `verification/live/git_forward.sh` exercises real daemons and replaces `git_lock.sh`
   - `git_forward_regressions.sh` covers open, delayed and large stdin, silent execution, ignored tracked edits, and stalled output
     - `CASE=portable` shadows `setsid` with a failing executable
+  - `git_world_tests` is a seeded simulation of real Git (checkout, stash, reset, commit, merge, rebase, pull) on the sharer's directory among editors, peers, outside writes, delayed watcher events, disconnecting requesters, daemon restarts and failing disk changes
+    - oracles: Git sees the shared text when it starts; the actor writes nothing while Git defers; the file equals the shared text when a job ends; no edit is lost or repeated unless Git itself removed it
+    - `RACE_SEEDS` sets the seed count; `GIT_WORLD_SEED` (with `GIT_WORLD_PEERS`, `_STEPS`, `_PERSIST`, `_IO_FAULTS`, `_DELETIONS`, `GIT_WORLD_TRACE`) reruns one seed
+    - a file Git deletes loses what other peers typed meanwhile, like any deletion; only the sharer's own editor keeps its typing (`a_file_that_git_deletes_keeps_what_the_sharers_editor_typed_meanwhile`)
+  - `git_job_world_tests` runs random jobs (gated, writing, failing, refused, panicking, disconnecting) through the real worker, queue and document actor with an editor typing: one answer per job, start order, no stall, no deferral left
+  - `verification/daemon_proof/git_queue.rs` proves the queue invariant in Verus
   - `slow_stdin_upload_keeps_document_sync_responsive` runs real actors, Git, and Unix streams with a throttled connection
   - `git_save_tests` pauses a real Git child with an open writer during editor typing and saving, checks cancellation, and exercises checkout refusal and explicit restoration
   - `python3 verification/live/git_terminal.py` checks activation in bash, zsh, and fish, a commit editor, `add -p`, a pager, terminal resize, interrupts, and restored terminal modes through real daemons and pseudo-terminals
