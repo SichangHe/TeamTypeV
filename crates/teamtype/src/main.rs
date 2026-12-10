@@ -87,8 +87,23 @@ async fn main() -> Result<()> {
 
     let temporary_directory = get_temporary_directory(&cli)?;
     let directory = get_directory(temporary_directory.as_ref(), &cli)?;
-    setup_teamtypev_directory(&directory, temporary_directory.as_ref())
-        .context("Failed to find .teamtypev/ directory")?;
+    match &cli.command {
+        Commands::Share { .. } => {
+            setup_teamtypev_directory(&directory, temporary_directory.as_ref(), Some("Share"))?;
+        }
+        Commands::Join { .. } => {
+            // Asked before anything is created or looked up: a join code works once, so it must
+            // not be used up by a join that the user then declines.
+            let question = (!confirm_overwrite(&directory)?).then_some("Join from");
+            setup_teamtypev_directory(&directory, temporary_directory.as_ref(), question)?;
+        }
+        // Only `share` and `join` make a directory a shared one.
+        _ if !has_teamtypev_directory(&directory) => bail!(
+            "'{}' is not a shared directory: neither `teamtypev share` nor `teamtypev join` has run in it. Go to the shared directory, or name it with --directory.",
+            directory.display()
+        ),
+        _ => {}
+    }
 
     // TODO: If the result of this joined future handles were to go out of scope and hence be
     // dropped, *some* but not all parts of the daemon would shut down. Notably the local socket
@@ -147,8 +162,6 @@ async fn main() -> Result<()> {
             let timer = teamtypev::perf::timer("join.resolve_peer");
             let join_config = parse_join_config(cli.command, directory.clone()).await?;
             timer.done(&[]);
-            // Waiting for the user to answer is not part of the join's time.
-            confirm_overwrite(&join_config.base_dir)?;
             let marker = join_marker(&join_config.base_dir);
             let timer = teamtypev::perf::timer("join.daemon_start");
             let daemon = run_daemon(join_config, false).await?;
@@ -159,7 +172,14 @@ async fn main() -> Result<()> {
         }
         Commands::Share { init, .. } => {
             let share_config = parse_share_config(cli.command, directory.clone());
-            run_daemon(share_config, init).await
+            let daemon = run_daemon(share_config, init).await;
+            if daemon.is_ok() {
+                info!(
+                    "Sharing '{}'. Keep this running, and open files from this directory in your editor. Press Ctrl+C to stop.",
+                    directory.display()
+                );
+            }
+            daemon
         }
     }?;
 
@@ -184,7 +204,7 @@ async fn run_daemon(app_config: AppConfig, init_doc: bool) -> Result<Daemon> {
     // so the calling context can determine when to terminate.
     Daemon::new(app_config, init_doc, persist)
         .await
-        .context("Failed to launch the daemon")
+        .context("Could not start TeamTypeV here")
 }
 
 async fn parse_join_config(command: Commands, directory: PathBuf) -> Result<AppConfig> {
@@ -223,10 +243,7 @@ async fn parse_join_config(command: Commands, directory: PathBuf) -> Result<AppC
             git_identities: teamtypev::git_identity::Policy::default(),
         };
         let mut app_config = AppConfig::from_config_file_and_cli(app_config_cli);
-        app_config = app_config
-            .resolve_peer()
-            .await
-            .context("Failed to resolve peer")?;
+        app_config = app_config.resolve_peer().await.context("Could not join")?;
         Ok(app_config)
     } else {
         unreachable!("Only Join commands beget Join configs.")
@@ -401,18 +418,19 @@ fn get_directory(temporary_directory: Option<&TempDir>, cli: &Cli) -> Result<Pat
             None => &get_current_directory()?,
         },
     };
-    let directory = directory.canonicalize().with_context(|| {
-        format!(
-            "Could not compute the absolute, canonical form of the path of directory {}",
-            directory.display(),
-        )
-    })?;
+    let directory = directory
+        .canonicalize()
+        .with_context(|| format!("Could not open the directory '{}'", directory.display()))?;
     Ok(directory)
 }
 
+/// Makes `directory` a shared one by creating `.teamtypev` in it. Asks first with `action`, what
+/// the command does to the directory (`Share` or `Join from`); `None` when the user already
+/// agreed to use this directory.
 fn setup_teamtypev_directory(
     directory: &Path,
     temporary_directory: Option<&TempDir>,
+    action: Option<&str>,
 ) -> Result<()> {
     if !has_teamtypev_directory(directory) {
         let teamtypev_dir = directory.join(config::CONFIG_DIR);
@@ -423,21 +441,18 @@ fn setup_teamtypev_directory(
                 &directory.display()
             );
             sandbox::create_dir(directory, &teamtypev_dir)?;
-        } else {
-            warn!(
-                "'{}' hasn't been used as a TeamTypeV directory before.",
-                &directory.display()
-            );
-
-            if prompt_bool(&format!(
-                "Do you want to enable live collaboration here? (This will create an {}/ directory.)",
+        } else if action.map_or(Ok(true), |action| {
+            prompt_bool(&format!(
+                "{action} '{}'? TeamTypeV has not been used here before; this creates a {}/ directory in it.",
+                directory.display(),
                 config::CONFIG_DIR
-            ))? {
-                sandbox::create_dir(directory, &teamtypev_dir)?;
-                info!("Created! Resuming launch.");
-            } else {
-                bail!("Aborting launch. TeamTypeV needs a .teamtypev/ directory to function");
-            }
+            ))
+        })? {
+            sandbox::create_dir(directory, &teamtypev_dir)?;
+        } else {
+            bail!(
+                "Not started, because the answer was not y. Nothing was changed. Run the command in the directory you mean, or name it with --directory."
+            );
         }
     }
     Ok(())
@@ -446,26 +461,29 @@ fn setup_teamtypev_directory(
 // 🧑 "We should just upright refuse to connect if the user does not want the directory being
 // overwritten ... So maybe we explicitly say that we will overwrite everything."
 /// Joining replaces the directory's files with the sharer's versions. Asks before doing so to a
-/// directory that has files and was not joined before.
-fn confirm_overwrite(directory: &Path) -> Result<()> {
+/// directory that has files and was not joined before; returns whether it asked.
+fn confirm_overwrite(directory: &Path) -> Result<bool> {
     let marker = join_marker(directory);
     let has_files = std::fs::read_dir(directory)?
         .flatten()
         .any(|entry| entry.file_name() != config::CONFIG_DIR);
     if has_files && !marker.exists() {
+        // What is stated holds whether a file both sides have is replaced or merged.
         warn!(
-            "Joining overwrites the working files in '{}' with the sharer's versions.",
+            "'{}' is not empty. Joining can overwrite the files in it, and can send their text to everyone in the session.",
             directory.display()
         );
-        if !prompt_bool("Overwrite them?")? {
-            bail!("Aborting join. Join from an empty directory to keep your files");
+        if !prompt_bool("Join from this directory anyway?")? {
+            bail!(
+                "Not joined: nothing was changed, and the join code was not used. Join from an empty directory to keep these files as they are."
+            );
         }
-    } else {
-        info!(
-            "Joining keeps the working files here identical to the sharer's, overwriting local changes."
-        );
+        return Ok(true);
     }
-    Ok(())
+    info!(
+        "Joining keeps the working files here identical to the sharer's, overwriting local changes."
+    );
+    Ok(false)
 }
 
 fn join_marker(directory: &Path) -> PathBuf {
@@ -486,7 +504,7 @@ fn prompt_bool(question: &str) -> Result<bool> {
             _ => Ok(false),
         }
     } else {
-        bail!("Failed to read answer");
+        bail!("No answer could be read. Run the command in a terminal and answer y or n");
     }
 }
 
@@ -550,6 +568,49 @@ mod tests {
     use super::*;
     use std::process::{Command, Stdio};
 
+    /// The main help is written by hand to group the commands, so it must not miss a command or a
+    /// help page; and without line wrapping, every summary must fit a terminal line.
+    #[test]
+    fn main_help_names_every_command_and_guide_page_and_summaries_fit_a_line() {
+        /// Adds the summaries of `command`, its arguments and subcommands that are missing or
+        /// longer than a line to `bad`.
+        fn check_summaries(command: &clap::Command, bad: &mut Vec<String>) {
+            let name = command.get_name();
+            let fits = |text: &str, n_chars| !text.is_empty() && text.len() <= n_chars;
+            let about = command.get_about().unwrap_or_default().to_string();
+            if !fits(&about, 80) {
+                bad.push(format!("{name}: {about}"));
+            }
+            for arg in command.get_arguments().filter(|arg| !arg.is_hide_set()) {
+                let help = arg.get_help().unwrap_or_default().to_string();
+                if !fits(&help, 90) {
+                    bad.push(format!("{name} {}: {help}", arg.get_id()));
+                }
+            }
+            for subcommand in command.get_subcommands() {
+                check_summaries(subcommand, bad);
+            }
+        }
+        let mut command = Cli::command().version("test");
+        command.build();
+        let help = command.render_help().to_string();
+        for subcommand in command.get_subcommands() {
+            let name = subcommand.get_name();
+            assert!(
+                help.lines()
+                    .any(|line| line.starts_with(&format!("  {name} "))),
+                "{name} is missing from:\n{help}"
+            );
+        }
+        for topic in teamtypev::guide::TOPICS {
+            let page = format!("teamtypev guide {}", topic.names[0]);
+            assert!(help.contains(&page), "{page} is missing from:\n{help}");
+        }
+        let mut bad = vec![];
+        check_summaries(&command, &mut bad);
+        assert!(bad.is_empty(), "missing or too long:\n{}", bad.join("\n"));
+    }
+
     #[test]
     fn independent_state_leaves_upstream_directories_untouched() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -560,7 +621,7 @@ mod tests {
                 b"upstream identity",
             )?;
         }
-        setup_teamtypev_directory(directory.path(), Some(&directory))?;
+        setup_teamtypev_directory(directory.path(), Some(&directory), Some("Share"))?;
         assert!(directory.path().join(".teamtypev").is_dir());
         for name in [".teamtype", ".ethersync"] {
             assert_eq!(
@@ -612,7 +673,8 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(
-            String::from_utf8_lossy(&output.stdout).contains("Overwrite them? (y/N):"),
+            String::from_utf8_lossy(&output.stdout)
+                .contains("Join from this directory anyway? (y/N):"),
             prompts
         );
         Ok(())
@@ -666,9 +728,9 @@ mod tests {
         let local = dir.path().join("local.txt");
         std::fs::write(&local, "keep me")?;
         for answer in ["n\n", "\n", "maybe\n", " yes\n"] {
-            check_overwrite(dir.path(), answer, "Aborting join", true)?;
+            check_overwrite(dir.path(), answer, "Not joined", true)?;
         }
-        check_overwrite(dir.path(), "", "Failed to read answer", true)?;
+        check_overwrite(dir.path(), "", "No answer could be read", true)?;
         for answer in ["y\n", "yes\n", "Y\n", "YES\n"] {
             check_overwrite(dir.path(), answer, "ok", true)?;
         }
@@ -681,7 +743,7 @@ mod tests {
     fn overwrite_confirmation_protects_git_only_directories() -> Result<()> {
         let dir = tempfile::tempdir()?;
         std::fs::create_dir(dir.path().join(".git"))?;
-        check_overwrite(dir.path(), "n\n", "Aborting join", true)?;
+        check_overwrite(dir.path(), "n\n", "Not joined", true)?;
         check_overwrite(dir.path(), "yes\n", "ok", true)?;
         Ok(())
     }

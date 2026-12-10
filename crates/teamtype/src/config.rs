@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::bail;
 use anyhow::{Context, Result};
-use docstr::docstr;
 use git2::{Config as GitConfig, ConfigLevel, Error as GitError, Repository};
 use ini::{Ini, Properties};
 use tracing::info;
@@ -141,21 +140,25 @@ impl AppConfig {
                 let secret_address =
                     get_secret_address_from_wormhole(join_code, self.magic_wormhole_relay.clone())
                         .await
-                        .context(
-                            "Failed to retrieve secret address, was this join code already used?",
-                        )?;
+                        .with_context(|| {
+                            format!(
+                                "Joining with the code '{join_code}' failed. A code works once, and only while the sharer's `teamtypev share` runs: check it for typos, or ask the sharer for the code shown now. If the cause below names the network, check your connection"
+                            )
+                        })?;
                 info!(
-                    "Derived peer from join code. Storing in config (overwriting previous config)."
+                    "The join code worked. From now on, `teamtypev join` without a code reconnects to this sharer from this directory; .teamtypev/config now holds only the sharer's address."
                 );
                 store_peer_in_config(&self.base_dir, &self.config_file(), &secret_address)?;
                 Peer::SecretAddress(secret_address)
             }
             Some(Peer::SecretAddress(secret_address)) => {
-                info!("Using peer from config file.");
+                info!("Reconnecting to the sharer this directory joined last.");
                 Peer::SecretAddress(secret_address)
             }
             None => {
-                bail!("Missing join code, and no peer=<secret address> in .teamtypev/config");
+                bail!(
+                    "No join code given, and this directory has not joined anyone before. Ask the sharer for the code that `teamtypev share` prints, then run `teamtypev join CODE`. (A sharer's secret address works too: put `peer=ADDRESS` in .teamtypev/config.)"
+                );
             }
         };
         result.peer = Some(peer);
@@ -169,8 +172,6 @@ impl AppConfig {
 }
 
 pub fn store_peer_in_config(directory: &Path, config_file: &Path, peer: &str) -> Result<()> {
-    info!("Storing peer's address in .teamtypev/config.");
-
     let content = format!("peer={peer}\n");
     sandbox::write_file(directory, config_file, content.as_bytes())
         .context("Failed to write to config file")
@@ -223,7 +224,7 @@ fn get_username(
 }
 
 fn get_username_from_cli(username: String) -> String {
-    info!("Using the username '{username}' to display next to the cursors other people see.");
+    info!("Others see the name '{username}' next to your cursor.");
     username
 }
 
@@ -232,7 +233,9 @@ fn get_username_from_config_file(general_section: &Properties) -> Option<String>
         .get("username")
         .map(ToString::to_string)
         .map(|username| {
-            info!("Using the username '{username}' from `.teamtypev/config` as username, to display next to the cursors other people see.");
+            info!(
+                "Others see the name '{username}' next to your cursor (from `.teamtypev/config`)."
+            );
             username
         })
 }
@@ -241,13 +244,7 @@ fn get_username_from_git(base_dir: &Path) -> Option<String> {
     let username = get_git_username(base_dir);
     if let Some(ref username) = username {
         info!(
-            "{}",
-            &docstr!(format!
-                /// Using the Git username '{username}' as username, to display next to the cursors other people see.
-                /// TeamTypeV uses the Git username as username by default.
-                /// You can set the configuration value `username` in your `.teamtypev/config` to override this username.
-                /// You can also use the flag `--username` when using the `share`/`join` subcommands.
-            )
+            "Others see the name '{username}' next to your cursor (your Git username; choose another with `--username NAME`)."
         );
     }
     username
@@ -256,12 +253,7 @@ fn get_username_from_git(base_dir: &Path) -> Option<String> {
 fn get_username_from_fallback_value() -> String {
     let username = USERNAME_FALLBACK.to_string();
     info!(
-        "{}",
-        &docstr!(format!
-            /// Using the fallback value for username '{username}' as username, to display next to the cursors other people see.
-            /// You can set the configuration value `username` in your `.teamtypev/config` to override this username.
-            /// You can also use the flag `--username` when using the `share`/`join` subcommands.
-        )
+        "Others see the name '{username}' next to your cursor (choose your own with `--username NAME`)."
     );
     username
 }

@@ -29,6 +29,12 @@ use crate::{
 /// which file, and how much: see `Document::save_displaced_text`.
 pub const DISPLACED_PREFIX: &str = ".teamtype/displaced/";
 
+/// Whether `path` is an entry that TeamTypeV keeps for itself in the document, such as
+/// `.teamtype/history`, and not a user's file; users are not told about these.
+fn is_internal(path: &RelativePath) -> bool {
+    path.starts_with(".teamtype")
+}
+
 /// The characters of `new` that are not part of a longest common subsequence with `old`, in
 /// order: what was typed into `old` since, wherever it went.
 fn inserted_since(old: &str, new: &str) -> String {
@@ -719,7 +725,9 @@ impl Document {
             return;
         }
 
-        info!("Removing {file_path} from the TeamTypeV history.");
+        if !is_internal(file_path) {
+            info!("Removing {file_path} from the TeamTypeV history.");
+        }
 
         // Remove from Automerge document.
         let file_map = self
@@ -736,7 +744,9 @@ impl Document {
     pub fn set_file(&mut self, content: Content, file_path: &RelativePath) {
         match content {
             Content::String(ref text) => {
-                info!("Initializing {file_path} in the TeamTypeV history.");
+                if !is_internal(file_path) {
+                    info!("Initializing {file_path} in the TeamTypeV history.");
+                }
                 self.files
                     .insert(file_path.clone(), Content::String(text.clone()));
 
@@ -767,7 +777,7 @@ impl Document {
                     .expect("Failed to get files Map object");
 
                 // If the file was not in the document before, log this.
-                if !self.file_exists(file_path) {
+                if !self.file_exists(file_path) && !is_internal(file_path) {
                     info!("Initializing binary {file_path} in the TeamTypeV history.");
                 }
 
@@ -881,6 +891,26 @@ impl Document {
 mod tests {
     use super::*;
     use crate::types::factories::*;
+
+    #[test]
+    fn entries_the_daemon_keeps_for_itself_are_internal_and_user_files_are_not() {
+        for internal in [
+            ".teamtype/history",
+            ".teamtype/base/f597d0b0a3f7cd36/6c6f63616c2e747874",
+            ".teamtype/merged/1",
+            &format!("{DISPLACED_PREFIX}00"),
+        ] {
+            assert!(is_internal(&RelativePath::new(internal)), "{internal}");
+        }
+        for file in [
+            "notes.md",
+            ".teamtypeignore",
+            ".teamtypev-notes",
+            "a/.teamtype",
+        ] {
+            assert!(!is_internal(&RelativePath::new(file)), "{file}");
+        }
+    }
 
     impl Document {
         fn assert_file_content(&self, file_path: &RelativePath, content: &str) {

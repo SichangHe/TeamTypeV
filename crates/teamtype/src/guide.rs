@@ -14,6 +14,11 @@ pub struct Topic {
 
 pub static TOPICS: &[Topic] = &[
     Topic {
+        names: &["start", "first", "install"],
+        summary: "A first session: install, share, join, edit",
+        text: include_str!("guide/start.md"),
+    },
+    Topic {
         names: &["files", "images", "ignore"],
         summary: "A file or image does not show up for the other person",
         text: include_str!("guide/files.md"),
@@ -27,6 +32,11 @@ pub static TOPICS: &[Topic] = &[
         names: &["history", "restore", "git-users"],
         summary: "Get an earlier version back; commit under your own name",
         text: include_str!("guide/history.md"),
+    },
+    Topic {
+        names: &["git", "commit"],
+        summary: "Use Git from a joined directory",
+        text: include_str!("guide/git.md"),
     },
 ];
 
@@ -78,13 +88,25 @@ pub fn index() -> String {
             topic.names[1..].join(", ")
         );
     }
-    out += "\nThe full manual is the book in the repository: https://github.com/SichangHe/TeamTypeV/tree/main/book/src\n";
+    out += "\nThe commands and their options: `teamtypev --help`, `teamtypev help <command>`.\nThe full manual is the book in the repository: https://github.com/SichangHe/TeamTypeV/tree/main/book/src\n";
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_start_page_walks_through_a_first_session_and_points_to_the_other_pages() {
+        let text = page(Some("start")).unwrap();
+        for step in ["teamtypev share", "teamtypev join 5-", "Ctrl+C"] {
+            assert!(text.contains(step), "{step}");
+        }
+        for topic in TOPICS.iter().filter(|topic| topic.names[0] != "start") {
+            let pointer = format!("teamtypev guide {}", topic.names[0]);
+            assert!(text.contains(&pointer), "{pointer}");
+        }
+    }
 
     #[test]
     fn every_topic_is_found_by_each_of_its_names() {

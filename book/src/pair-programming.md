@@ -45,8 +45,8 @@ To join a session, run a command like this:
 teamtypev join 3-exhausted-bananas
 ```
 
-This should show you a message like "Connected to peer: ...".
-The hosting daemon should show a message like "Peer connected: ...".
+This should show you a message like "Connected to peer ...".
+The hosting daemon should show a message like "Someone connected: peer ...".
 
 ### 4. Collaborate!
 

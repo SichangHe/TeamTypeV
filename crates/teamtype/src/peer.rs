@@ -547,8 +547,8 @@ impl EndpointActor {
                 }
 
                 info!(
-                    "Connected to peer: {}. TeamTypeV keeps syncing while it runs; press Ctrl+C to stop.",
-                    conn.remote_id()
+                    "Connected to peer {}. Open files from this directory in your editor. TeamTypeV keeps syncing while it runs; press Ctrl+C to stop.",
+                    conn.remote_id().fmt_short()
                 );
 
                 if let Some(remote) = self.endpoint.remote_info(peer_id).await {
@@ -660,7 +660,7 @@ impl EndpointActor {
         if previous_attempts == 0 {
             info!(
                 "Connection to peer {} lost, will keep trying to reconnect...",
-                secret_address.endpoint_addr.id
+                secret_address.endpoint_addr.id.fmt_short()
             );
             if let Ok(mut losses) = LOSSES.lock() {
                 let now = std::time::Instant::now();
@@ -799,7 +799,7 @@ impl EndpointActor {
             conn.close(0u32.into(), b"duplicate connection");
             return;
         }
-        info!("Peer connected: {}", &endpoint_id);
+        info!("Someone connected: peer {}.", endpoint_id.fmt_short());
         self.warn_if_flapping(endpoint_id);
         // If we were told to connect to this peer, our reconnect loop keeps running (it ends on
         // its own while a connection is live), and this task restarts it when the connection ends.
@@ -826,7 +826,7 @@ impl EndpointActor {
                 warn!("Incoming connection failed: {err}");
             }
 
-            info!("Peer disconnected: {endpoint_id}",);
+            info!("Peer {} disconnected.", endpoint_id.fmt_short());
             if let Some((address, generation)) = redial {
                 let _ = Self::reconnect(message_tx, address, 0, generation).await;
             }

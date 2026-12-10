@@ -122,11 +122,11 @@ pub fn spawn_socket_listener(
         // there's no other daemon running and we can delete the socket.
         if StdUnixStream::connect(strip_current_dir(socket_path)).is_ok() {
             bail!(
-                "Detected an existing daemon running for this directory. Rejecting to start another one."
+                "TeamTypeV already runs for this directory, in another `teamtypev share` or `teamtypev join`. Use that one, or stop it with Ctrl+C before starting again."
             );
         }
         warn!(
-            "An existing socket was found for this directory, but since the daemon seems to be defunct it is being removed."
+            "The TeamTypeV that ran here before did not stop cleanly; removing the socket it left behind."
         );
         sandbox::remove_file(Path::new("/"), socket_path).expect("Could not remove socket");
     }

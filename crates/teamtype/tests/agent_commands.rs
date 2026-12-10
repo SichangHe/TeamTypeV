@@ -815,6 +815,107 @@ fn guide_is_pointed_to_from_the_help_and_explains_hidden_images() {
     );
 }
 
+/// Runs `teamtypev` in `directory` as it is, answering its questions with `answers`.
+fn teamtypev_in(directory: &Path, args: &[&str], answers: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_teamtypev"))
+        .args(args)
+        .current_dir(directory)
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run teamtypev");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(answers.as_bytes())
+        .expect("answer");
+    child.wait_with_output().expect("teamtypev exit")
+}
+
+/// Only `share` and `join` make a directory a shared one. Every other command run in the wrong
+/// place says so, instead of asking whether to start collaborating there.
+#[test]
+fn commands_that_need_a_shared_directory_neither_ask_nor_create_one() {
+    let dir = tempfile::tempdir().expect("directory");
+    for args in [
+        &["history", "list", "note.txt"][..],
+        &["agent-read", "--file", "note.txt"],
+        &["agent-diff"],
+        &["client"],
+    ] {
+        let output = teamtypev_in(dir.path(), args, "y\n");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            stderr.contains("is not a shared directory"),
+            "{args:?}: {stderr}"
+        );
+        assert!(stderr.contains("teamtypev share"), "{args:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{args:?} asked: {output:?}");
+        assert!(!dir.path().join(".teamtypev").exists(), "{args:?}");
+    }
+}
+
+/// A join code works once. Declining to join from a directory that has files must therefore
+/// happen before the code is looked up and before anything is created, with one question; and a
+/// join without a code says where codes come from.
+#[test]
+fn join_asks_before_using_the_code_and_explains_a_missing_code() {
+    let dir = tempfile::tempdir().expect("directory");
+    std::fs::write(dir.path().join("mine.txt"), "keep me").expect("local file");
+    for answers in ["n\n", "\n"] {
+        let declined = teamtypev_in(dir.path(), &["join", "1-not-looked-up"], answers);
+        let stdout = String::from_utf8_lossy(&declined.stdout);
+        let stderr = String::from_utf8_lossy(&declined.stderr);
+        assert!(!declined.status.success());
+        assert!(stdout.contains("is not empty"), "{stdout}");
+        assert_eq!(stdout.matches("(y/N):").count(), 1, "{stdout}");
+        assert!(
+            stdout.contains("Join from this directory anyway? (y/N):"),
+            "{stdout}"
+        );
+        assert!(stderr.contains("Not joined"), "{stderr}");
+        assert!(
+            !stderr.contains("1-not-looked-up"),
+            "the code was looked up: {stderr}"
+        );
+        assert!(
+            !stdout.contains('\u{1b}'),
+            "colors in redirected output: {stdout:?}"
+        );
+        assert!(!dir.path().join(".teamtypev").exists());
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("mine.txt")).expect("local file"),
+        "keep me"
+    );
+
+    let empty = tempfile::tempdir().expect("directory");
+    std::fs::create_dir(empty.path().join(".teamtypev")).expect("metadata");
+    let missing = teamtypev_in(empty.path(), &["join"], "");
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(!missing.status.success());
+    assert!(stderr.contains("No join code given"), "{stderr}");
+    assert!(stderr.contains("teamtypev join CODE"), "{stderr}");
+}
+
+/// Declining the first-run question of `share` changes nothing and says how to go on.
+#[test]
+fn share_asks_before_making_a_directory_shared() {
+    let dir = tempfile::tempdir().expect("directory");
+    let declined = teamtypev_in(dir.path(), &["share"], "\n");
+    let stdout = String::from_utf8_lossy(&declined.stdout);
+    let stderr = String::from_utf8_lossy(&declined.stderr);
+    assert!(!declined.status.success());
+    assert!(stdout.starts_with("Share '"), "{stdout}");
+    assert!(stdout.contains(".teamtypev/ directory"), "{stdout}");
+    assert!(stderr.contains("Nothing was changed"), "{stderr}");
+    assert!(!dir.path().join(".teamtypev").exists());
+}
+
 /// An emptied file comes back with `history restore`, and every version says who made it and when.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn history_lists_shows_and_restores_an_emptied_file() {

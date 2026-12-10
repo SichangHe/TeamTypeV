@@ -26,7 +26,8 @@ pub fn initialize() -> Result<()> {
     if simplified_logging {
         let subscriber = FmtSubscriber::builder()
             .with_env_filter(EnvFilter::new("teamtypev=info,fuzzer=info"))
-            .with_ansi(true) // Let the rest of the builder understand we are colorized.
+            // Colors only for a terminal: redirected output and editors' logs stay plain text.
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
             .event_format(ColoredLine)
             .finish();
         subscriber::set_global_default(subscriber).expect("Setting default log subscriber failed");

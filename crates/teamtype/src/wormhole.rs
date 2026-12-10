@@ -37,7 +37,7 @@ pub async fn put_secret_address_into_wormhole(address: &str, magic_wormhole_rela
             info!(
                 "{}",
                 &docstr!(format!
-                        /// One other person can use this to connect to you:
+                        /// To join, one other person runs this in an empty directory (the code works once):
                         ///
                         ///    teamtypev join {code}
                         ///
@@ -47,7 +47,9 @@ pub async fn put_secret_address_into_wormhole(address: &str, magic_wormhole_rela
             if let Ok(mut wormhole) = Wormhole::connect(mailbox_connection).await {
                 let _ = wormhole.send(payload.clone()).await;
             } else {
-                warn!("Failed to share secret address. Did your peer mistype the join code?");
+                warn!(
+                    "Someone tried the join code, but it did not work; did they mistype it? Here is a new one."
+                );
             }
 
             // Print a new join code in the next iteration of the for loop, to allow more people
