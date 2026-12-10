@@ -323,6 +323,19 @@ impl Links {
             // reconnect loop is done; the next lost connection starts a new one.
             return;
         }
+        if generation.is_none() && self.live.contains_key(&peer) {
+            // They connected first: keep that connection, and redial when it ends.
+            self.dialed.entry(peer).or_default();
+            if let (Some(live), Some(generation)) =
+                (self.live.get_mut(&peer), self.generations.get(&peer))
+            {
+                live.redial = Some(*generation);
+            }
+            if initial {
+                out.push(Effect::Answer { ok: true });
+            }
+            return;
+        }
         self.dialed.entry(peer).or_default().in_flight = true;
         let generation = self.start_generation(peer, out);
         self.dialing.insert(peer, generation);
@@ -608,6 +621,45 @@ mod tests {
                 generation,
                 after: RETRY_DELAY
             }]
+        );
+    }
+
+    /// A daemon told to connect to a peer that already connected to it keeps that connection
+    /// (it used to drop it and dial again), and redials when it ends.
+    #[test]
+    fn connecting_to_a_peer_that_connected_first_keeps_their_connection() {
+        let (me, peer) = (key(1), key(2));
+        let mut links = Links::new(me, Duration::ZERO);
+        links.step(
+            Duration::ZERO,
+            Event::Incoming {
+                peer,
+                conn: ConnId(1),
+            },
+        );
+        let connect = Event::Connect {
+            peer,
+            previous_attempts: 0,
+            generation: None,
+            initial: true,
+        };
+        let effects = links.step(Duration::from_secs(1), connect);
+        assert_eq!(effects, [Effect::Answer { ok: true }]);
+        assert_eq!(links.live_conn(peer), Some(ConnId(1)));
+        let ended = Event::SyncEnded {
+            peer,
+            conn: ConnId(1),
+        };
+        let effects = links.step(Duration::from_secs(60), ended);
+        assert!(
+            matches!(
+                effects[..],
+                [Effect::Dial {
+                    previous_attempts: 1,
+                    ..
+                }]
+            ),
+            "{effects:?}"
         );
     }
 }

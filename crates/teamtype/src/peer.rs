@@ -356,7 +356,7 @@ impl Origin {
 struct SyncTask {
     peer: PublicKey,
     abort: AbortHandle,
-    /// Where to dial again when it ends.
+    /// Where to dial again when it ends, if different from `dial_addresses`.
     address: Option<SecretAddress>,
 }
 
@@ -424,8 +424,14 @@ impl EndpointActor {
                 previous_attempts,
                 generation,
             } => {
+                let peer = secret_address.endpoint_addr.id;
+                if generation.is_none() {
+                    self.dial_addresses
+                        .entry(peer)
+                        .or_insert_with(|| secret_address.clone());
+                }
                 let event = Event::Connect {
-                    peer: secret_address.endpoint_addr.id,
+                    peer,
                     previous_attempts,
                     generation,
                     initial: response_tx.is_some(),
@@ -473,10 +479,12 @@ impl EndpointActor {
             EndpointMessage::SyncEnded { peer, conn } => {
                 let mut origin = Origin::default();
                 if let Some(task) = self.tasks.remove(&conn) {
-                    if task.address.is_some() {
+                    origin.secret_address = task
+                        .address
+                        .or_else(|| self.dial_addresses.get(&peer).cloned());
+                    if origin.secret_address.is_some() {
                         note_loss(peer);
                     }
-                    origin.secret_address = task.address;
                 }
                 self.apply(Event::SyncEnded { peer, conn }, origin).await;
             }
@@ -493,18 +501,15 @@ impl EndpointActor {
     async fn perform(&mut self, effect: Effect, origin: &mut Origin) {
         match effect {
             Effect::Dial {
-                peer,
                 previous_attempts,
                 generation,
                 initial,
                 reset_dns,
+                ..
             } => {
                 let Some(secret_address) = origin.secret_address.clone() else {
                     return;
                 };
-                self.dial_addresses
-                    .entry(peer)
-                    .or_insert_with(|| secret_address.clone());
                 if reset_dns && let Ok(resolver) = self.endpoint.dns_resolver() {
                     resolver.reset();
                 }
@@ -562,10 +567,7 @@ impl EndpointActor {
                 });
             }
             Effect::StartSync {
-                peer,
-                conn,
-                role,
-                redial,
+                peer, conn, role, ..
             } => {
                 let Some(iroh_conn) = origin.conns.remove(&conn) else {
                     return;
@@ -598,7 +600,7 @@ impl EndpointActor {
                         info!("Peer connected: {peer}");
                         (
                             Some(PeerAuth::MyPassphrase(self.my_passphrase.clone())),
-                            self.dial_addresses.get(&peer).cloned(),
+                            None,
                         )
                     }
                 };
@@ -626,7 +628,6 @@ impl EndpointActor {
                         .send(EndpointMessage::SyncEnded { peer, conn })
                         .await;
                 });
-                let address = address.filter(|_| redial.is_some());
                 self.tasks.insert(
                     conn,
                     SyncTask {

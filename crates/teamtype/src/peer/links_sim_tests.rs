@@ -83,6 +83,10 @@ enum Msg {
         a: usize,
         b: usize,
     },
+    Unblock {
+        from: usize,
+        to: usize,
+    },
 }
 
 struct SimConn {
@@ -132,6 +136,12 @@ pub(super) struct World {
     next_conn: u64,
     next_key: u64,
     partitions: HashSet<(usize, usize)>,
+    /// Dials from the first to the second fail.
+    blocked: HashSet<(usize, usize)>,
+    /// No delay is much longer than the others.
+    calm: bool,
+    /// How many times a daemon dialed.
+    dials: usize,
     trace: Vec<String>,
     names: HashMap<String, String>,
     verbose: bool,
@@ -151,6 +161,9 @@ impl World {
             next_conn: 0,
             next_key: 0,
             partitions: HashSet::new(),
+            blocked: HashSet::new(),
+            calm: false,
+            dials: 0,
             trace: vec![],
             names: HashMap::new(),
             verbose,
@@ -222,7 +235,11 @@ impl World {
 
     /// Mostly short delays, sometimes long ones, so that messages overtake each other.
     fn jitter(&mut self, max_ms: u64) -> Duration {
-        let scale = if self.rng.random_bool(0.1) { 20 } else { 1 };
+        let scale = if !self.calm && self.rng.random_bool(0.1) {
+            20
+        } else {
+            1
+        };
         ms(self.rng.random_range(0..=max_ms * scale))
     }
 
@@ -239,6 +256,7 @@ impl World {
         self.nodes.iter().position(|node| node.key == key)
     }
 
+    /// Whether a dial from `a` to `b` works now.
     fn reachable(&self, a: usize, b: usize) -> bool {
         let usable = |n: &Node| {
             n.up && !n.exited && n.network_up && n.relay_up && self.now >= n.relay_ready_at
@@ -246,6 +264,7 @@ impl World {
         usable(&self.nodes[a])
             && usable(&self.nodes[b])
             && !self.partitions.contains(&(a.min(b), a.max(b)))
+            && !self.blocked.contains(&(a, b))
     }
 
     fn deliver_later(&mut self, node: usize, delay: Duration, event: Event) {
@@ -321,6 +340,7 @@ impl World {
                 if self.nodes[node].links.generation(peer) != Some(generation) {
                     self.fail(format!("dial of a stale generation {generation:?}"));
                 }
+                self.dials += 1;
                 let times = self.nodes[node].dials.entry(peer).or_default();
                 times.push(self.now);
                 let burst = times.iter().filter(|at| self.now - **at < secs(1)).count();
@@ -554,7 +574,7 @@ impl World {
     fn inject_fault(&mut self) {
         let n = self.nodes.len();
         let node = self.rng.random_range(0..n);
-        match self.rng.random_range(0..16) {
+        match self.rng.random_range(0..18) {
             0..=2 => {
                 let to = self.rng.random_range(0..n);
                 self.tell(node, to);
@@ -609,6 +629,23 @@ impl World {
                     self.nodes[node].relay_up = false;
                     self.stall_conns_of(node);
                     self.at(down, Msg::RelayUp { node });
+                }
+            }
+            16..=17 => {
+                // Dials from `node` to `other` fail while those from `other` work, as behind a NAT.
+                let other = self.rng.random_range(0..n);
+                if other != node && self.blocked.insert((node, other)) {
+                    self.log(format!("fault: n{node} cannot dial n{other}"));
+                    if self.rng.random_bool(0.6) {
+                        let heal = secs(self.rng.random_range(1..150));
+                        self.at(
+                            heal,
+                            Msg::Unblock {
+                                from: node,
+                                to: other,
+                            },
+                        );
+                    }
                 }
             }
             _ => {
@@ -724,6 +761,10 @@ impl World {
                 let n = &mut self.nodes[node];
                 n.relay_up = true;
                 n.relay_ready_at = self.now + delay.min(SELF_HEAL);
+            }
+            Msg::Unblock { from, to } => {
+                self.log(format!("n{from} can dial n{to} again"));
+                self.blocked.remove(&(from, to));
             }
             Msg::Heal { a, b } => {
                 self.log(format!("n{a} and n{b} are connected again"));
@@ -858,10 +899,11 @@ impl World {
         for a in 0..self.nodes.len() {
             for b in a + 1..self.nodes.len() {
                 let told = |from: usize, to: usize| {
-                    self.nodes[from]
-                        .told
-                        .iter()
-                        .any(|(slot, key)| *slot == to && *key == self.nodes[to].key)
+                    !self.blocked.contains(&(from, to))
+                        && self.nodes[from]
+                            .told
+                            .iter()
+                            .any(|(slot, key)| *slot == to && *key == self.nodes[to].key)
                 };
                 let (na, nb) = (&self.nodes[a], &self.nodes[b]);
                 let alive = na.up && !na.exited && nb.up && !nb.exited;
@@ -1016,6 +1058,43 @@ fn run_seed(seed: u64, n: usize, fault_steps: usize, verbose: bool) -> Result<()
     }
 }
 
+/// Without faults, every told pair connects with one dial per told direction: the tie-break
+/// settles simultaneous mutual dials at once.
+fn run_quiet_seed(seed: u64, n: usize, verbose: bool) -> Result<(), String> {
+    let mut world = World::new(seed, n, verbose);
+    world.calm = true;
+    let mut told = 0;
+    for from in 0..n {
+        for to in 0..n {
+            if from != to && world.rng.random_bool(0.7) {
+                world.tell(from, to);
+                told += 1;
+            }
+        }
+    }
+    let end = world.now + secs(60);
+    world.run_until(end);
+    if world.violation.is_none() {
+        world.check_settled();
+    }
+    if world.violation.is_none() && world.dials > told {
+        world.fail(format!(
+            "{} dials for {told} told directions, without any fault",
+            world.dials
+        ));
+    }
+    match world.violation.take() {
+        None => Ok(()),
+        Some(what) => {
+            let tail = world.trace.len().saturating_sub(150);
+            Err(format!(
+                "quiet seed {seed}, {n} daemons: {what}\n{}",
+                world.trace[tail..].join("\n")
+            ))
+        }
+    }
+}
+
 fn seed_count(default: u64) -> u64 {
     std::env::var("LINKS_SEEDS")
         .ok()
@@ -1049,6 +1128,17 @@ fn random_faults_leave_three_daemons_joined() {
 #[test]
 fn random_faults_leave_four_daemons_joined() {
     run_seeds(4, 100, 45);
+}
+
+#[test]
+fn simultaneous_mutual_dials_connect_at_once() {
+    for n in 2..=4 {
+        for seed in 0..seed_count(300) {
+            if let Err(what) = run_quiet_seed(seed, n, false) {
+                panic!("{what}");
+            }
+        }
+    }
 }
 
 #[test]
