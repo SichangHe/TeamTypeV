@@ -1939,3 +1939,189 @@ async fn emptied_files_stay_in_the_history_and_the_trash_stays_bounded() {
     }
     assert!(kept_in_trash > 20, "the world should empty big files; only {kept_in_trash}");
 }
+
+/// The files of peer `p`'s directory by name, after checking that its daemon shares exactly them.
+fn shared_directory(w: &World, p: usize, context: &str) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let on_disk: std::collections::BTreeMap<String, Vec<u8>> = std::fs::read_dir(w.peers[p].dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name() != ".teamtypev")
+        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path()).unwrap()))
+        .collect();
+    let actor = &w.peers[p].actor;
+    let shared: std::collections::BTreeMap<String, Vec<u8>> = actor
+        .crdt_doc
+        .files()
+        .into_iter()
+        .filter(|path| !path.display().to_string().starts_with(".teamtype"))
+        .map(|path| {
+            let bytes = match actor.current_file_content(&path) {
+                Some(Content::String(text)) => text.clone().into_bytes(),
+                Some(Content::Bytes(bytes)) => bytes.clone(),
+                None => panic!("{context}: peer {p} lists {path} without content"),
+            };
+            (path.display().to_string(), bytes)
+        })
+        .collect();
+    assert_eq!(on_disk, shared, "{context}: peer {p}'s directory differs from what its daemon shares");
+    on_disk
+}
+
+/// Someone joins from a directory that already has files, while the joiner's watcher fires,
+/// its directory is rescanned and its daemon is stopped and started again at any moment of the
+/// join. The sharer's version of every file wins, without the joiner's text ever being merged
+/// into it or put in its place for anyone; each of the joiner's files that differs is kept next
+/// to it as one conflict copy; the joiner's other files are shared.
+#[tokio::test]
+async fn joining_from_a_directory_with_files_keeps_the_shared_files_and_a_copy_of_each_that_differs() {
+    const SHARED: &str = "one\ntwo\nthree\n";
+    const OWN: &str = "the joiner's own text\n";
+    for seed in 0..seed_count(60) {
+        for persist in [false, true] {
+            let context = format!("seed {seed} persist {persist}");
+            let mut w = World::with(31_000 + seed, 1, "a", true, persist).await;
+            let sharer = w.peers[0].dir.path().to_path_buf();
+            std::fs::write(sharer.join("same"), "equal on both sides\n").unwrap();
+            std::fs::write(sharer.join("theirs"), "only the sharer has this\n").unwrap();
+            std::fs::write(sharer.join("data"), [0xFF, 0, 1]).unwrap();
+            w.peers[0].actor.handle_message(DocMessage::RescanFiles).await;
+
+            let dir = tempdir().unwrap();
+            if persist {
+                std::fs::create_dir(dir.path().join(".teamtypev")).unwrap();
+            }
+            let differs = seed % 4 != 0;
+            std::fs::write(dir.path().join("a"), if differs { OWN } else { SHARED }).unwrap();
+            std::fs::write(dir.path().join("same"), "equal on both sides\n").unwrap();
+            std::fs::write(dir.path().join("mine"), "only the joiner has this\n").unwrap();
+            std::fs::write(dir.path().join("data"), [0xFE, 7]).unwrap();
+            let mut actor = peer_actor_with(&dir, false, true, persist);
+            if !persist {
+                actor.crdt_doc.set_actor_from_hex(&format!("{:08x}00000001", seed.wrapping_mul(0x9E37_79B9) & 0xFFFF_FFFF));
+            }
+            w.peers.push(Peer { dir, actor, editors: [None, None], watcher: VecDeque::new(), git: false });
+            w.states = vec![vec![SyncState::new(); 2]; 2];
+            w.wire = vec![vec![VecDeque::new(); 2]; 2];
+
+            let mut theirs = "only the sharer has this\n".to_string();
+            let mut made_during_the_join = false;
+            for _ in 0..w.rng.random_range(0..18) {
+                match w.rng.random_range(0..9) {
+                    // Both go on working during the join.
+                    7 => {
+                        theirs.push_str("and more\n");
+                        std::fs::write(sharer.join("theirs"), &theirs).unwrap();
+                        w.peers[0].actor.handle_message(DocMessage::RescanFiles).await;
+                    }
+                    8 => {
+                        made_during_the_join = true;
+                        std::fs::write(w.peers[1].dir.path().join("new"), "made during the join\n").unwrap();
+                        w.peers[1].actor.file_created_or_changed(&RelativePath::new("new"));
+                    }
+                    0 => w.gen_sync(0, 1).await,
+                    1 => w.gen_sync(1, 0).await,
+                    2 => w.deliver(0, 1).await,
+                    3 => w.deliver(1, 0).await,
+                    4 => w.peers[1].actor.handle_message(DocMessage::RescanFiles).await,
+                    5 => {
+                        let name = ["a", "same", "mine", "data"][w.rng.random_range(0..4)];
+                        w.peers[1].actor.file_created_or_changed(&RelativePath::new(name));
+                    }
+                    _ if persist => {
+                        // Stopped, with or without the document saved since the last change.
+                        if w.rng.random_bool(0.5) {
+                            w.peers[1].actor.persist().unwrap();
+                        }
+                        w.states = vec![vec![SyncState::new(); 2]; 2];
+                        w.wire = vec![vec![VecDeque::new(); 2]; 2];
+                        w.peers[1].actor = peer_actor_with(&w.peers[1].dir, false, false, true);
+                    }
+                    _ => {}
+                }
+            }
+            for _ in 0..2 {
+                w.sync_all().await;
+                for peer in &mut w.peers {
+                    peer.actor.handle_message(DocMessage::RescanFiles).await;
+                }
+            }
+            w.sync_all().await;
+            w.check().unwrap_or_else(|error| panic!("{context}: {error}"));
+
+            let files = shared_directory(&w, 0, &context);
+            assert_eq!(files, shared_directory(&w, 1, &context), "{context}: the directories differ");
+            assert_eq!(files["a"], SHARED.as_bytes(), "{context}");
+            assert_eq!(files["same"], b"equal on both sides\n", "{context}");
+            assert_eq!(files["theirs"], theirs.as_bytes(), "{context}");
+            assert_eq!(
+                files.get("new").map(Vec::as_slice),
+                made_during_the_join.then_some(b"made during the join\n".as_slice()),
+                "{context}"
+            );
+            assert_eq!(files["mine"], b"only the joiner has this\n", "{context}");
+            assert_eq!(files["data"], [0xFF, 0, 1], "{context}");
+            let copies: Vec<(&String, &Vec<u8>)> =
+                files.iter().filter(|(name, _)| name.contains(".conflict-")).collect();
+            let mut expected: Vec<(&str, &[u8])> = vec![];
+            if differs {
+                expected.push(("a.conflict-", OWN.as_bytes()));
+            }
+            expected.push(("data.conflict-", &[0xFE, 7]));
+            assert_eq!(copies.len(), expected.len(), "{context}: conflict copies {copies:?}");
+            for ((name, bytes), (prefix, own)) in copies.iter().zip(&expected) {
+                assert!(name.starts_with(prefix), "{context}: {name}");
+                assert_eq!(bytes.as_slice(), *own, "{context}: {name}");
+            }
+            assert_eq!(
+                files.len(),
+                5 + expected.len() + usize::from(made_during_the_join),
+                "{context}: {:?}",
+                files.keys()
+            );
+            // Not even for a moment did the joiner's text become the shared file or part of it.
+            for p in 0..2 {
+                let path = w.path.clone();
+                for version in w.peers[p].actor.crdt_doc.file_versions(&path) {
+                    let text = version.text.unwrap_or_default();
+                    assert!(!text.contains("joiner"), "{context}: peer {p}'s history of the file has {text:?}");
+                }
+            }
+            // The join is over, also for a daemon started later.
+            assert!(!w.peers[1].actor.joining, "{context}: the join did not complete");
+            if persist {
+                assert!(!w.peers[1].dir.path().join(".teamtypev/joining").exists(), "{context}");
+                w.peers[1].actor = peer_actor_with(&w.peers[1].dir, false, false, true);
+                assert!(!w.peers[1].actor.joining, "{context}: a restart began the join again");
+            }
+        }
+    }
+}
+
+/// A joiner whose saved document became unreadable takes the sharer's files like in a first
+/// join: its files are not shared before it has the sharer's, and one that differs is kept as a
+/// copy instead of competing with the sharer's file.
+#[tokio::test]
+async fn joiner_with_an_unreadable_saved_document_joins_again_without_merging() {
+    let mut w = World::with(32_000, 2, "a", true, true).await;
+    let dir = w.peers[1].dir.path().to_path_buf();
+    std::fs::write(dir.join(".teamtypev/doc"), b"not a document").unwrap();
+    std::fs::write(dir.join("a"), "edited while the document was broken\n").unwrap();
+    w.states = vec![vec![SyncState::new(); 2]; 2];
+    w.wire = vec![vec![VecDeque::new(); 2]; 2];
+    w.peers[1].actor = peer_actor_with(&w.peers[1].dir, false, false, true);
+    assert!(w.peers[1].actor.joining);
+    for _ in 0..2 {
+        for peer in &mut w.peers {
+            peer.actor.handle_message(DocMessage::RescanFiles).await;
+        }
+        w.sync_all().await;
+    }
+    w.check().unwrap();
+    let files = shared_directory(&w, 0, "sharer");
+    assert_eq!(files, shared_directory(&w, 1, "joiner"));
+    assert_eq!(files["a"], b"one\ntwo\nthree\n");
+    let copies: Vec<_> = files.iter().filter(|(name, _)| name.starts_with("a.conflict-")).collect();
+    assert_eq!(copies.len(), 1, "{:?}", files.keys());
+    assert_eq!(copies[0].1, b"edited while the document was broken\n");
+    assert_eq!(files.len(), 2);
+}

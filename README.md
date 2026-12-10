@@ -58,7 +58,7 @@ It prints a join code. Each code works for one person, once; a new one appears a
 teamtypev join CODE
 ```
 
-Join from an empty directory: joining can overwrite files that are already there, and can send their text to everyone. TeamTypeV asks before joining from a directory that has files. Keep backups of important work.
+Join from an empty directory if you can. In a directory that has files, TeamTypeV asks first. Then the sharer's files win: a file of yours that differs from the sharer's file of the same name is kept next to it as `NAME.conflict-…`, and your other files are sent to everyone. Keep backups of important work.
 
 Leave both commands running while editing; they run the collaboration daemons used by the editor plugins. Stop them with Ctrl+C. To continue later, run `teamtypev share` again, and `teamtypev join` without a code. In VS Code, the commands **TeamTypeV: Share This Folder** and **TeamTypeV: Join a Shared Folder…** run them for you.
 

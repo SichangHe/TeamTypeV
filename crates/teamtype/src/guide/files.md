@@ -33,6 +33,8 @@ How to confirm: the sharer prints `Initializing binary 'plot.png' in the TeamTyp
 
 If two people create a file with the same name at the same time, TeamTypeV shows one version, and nobody's text is lost: the text of the other version is saved in a new file next to it, called `<name>.conflict-<id>-<number>`. Each person's own text is saved by that person's TeamTypeV. Look at the conflict file, copy what you want into the real one, and delete it. The same happens when a file you created while TeamTypeV was running turns out to exist already because a peer made it first: your text is merged into the shared one instead of replacing it.
 
+Joining from a directory that already has files makes conflict files too. The sharer's files win: a file of yours that differs from the sharer's file of the same name is kept next to it under such a name, and `teamtypev join` prints which files it kept. Your other files are shared with everyone.
+
 ## Viewing images
 
 Images arrive as ordinary files in the other person's shared directory. Open them with any image viewer or an editor that can display images; TeamTypeV does not show them inside the text editor.

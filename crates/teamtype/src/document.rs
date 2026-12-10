@@ -422,6 +422,19 @@ impl Document {
         std::mem::take(&mut self.conflict_copies)
     }
 
+    /// The name of a copy that keeps a text of `path` next to it:
+    /// `<name>.conflict-<actor>-<counter>`.
+    pub fn conflict_copy(&self, path: &RelativePath, counter: u64) -> RelativePath {
+        let hex: String = self
+            .doc
+            .get_actor()
+            .to_hex_string()
+            .chars()
+            .take(8)
+            .collect();
+        RelativePath::new(&format!("{}.conflict-{hex}-{counter}", path.display()))
+    }
+
     /// Peers that create the same new file concurrently each make a text object under one key.
     /// The document shows one, and the text of the others would be gone for everyone. When the
     /// object this document's actor made is the one that stopped being shown, its text is saved
@@ -477,8 +490,7 @@ impl Document {
             if text.trim().is_empty() || text == shown {
                 continue;
             }
-            let hex: String = own.to_hex_string().chars().take(8).collect();
-            let copy = RelativePath::new(&format!("{}.conflict-{hex}-{counter}", path.display()));
+            let copy = self.conflict_copy(path, *counter);
             if self.file_exists(&copy) {
                 continue;
             }

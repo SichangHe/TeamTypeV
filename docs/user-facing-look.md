@@ -33,7 +33,18 @@ first run
 - `join` asks about a non-empty directory before it creates `.teamtypev` or looks up the join code
   - why: a code works once; declining must not use it up, and must change nothing
   - a yes there also answers the `.teamtypev` question, so a join asks at most once
-  - wording holds whether same-named files get replaced or merged
+- joining from a directory that has files: the sharer's file wins, no text merge
+  - a local file that differs is renamed to `<name>.conflict-<id>-<n>` before the shared one is written, and `join` prints it
+    - naming as for concurrently created files; the copy and the other local files are shared once the join has everything
+  - until the joiner has all the sharer had (peer's heads present, sharer's history id present), no local file is made a shared file
+    - why: a file both made would be a concurrent creation, and which one shows would be arbitrary
+    - `.teamtypev/joining` exists meanwhile, so a daemon stopped mid-join continues the same way
+    - a saved document wo a sharer's history id (none, or unreadable) counts as not joined
+  - the shared file is created like in an empty directory, so it does not take over the local file's permission bits; the copy keeps them
+  - a copy that cannot be made (rename fails): the two texts are merged as for a file created outside, with a warning
+  - not covered: a file opened in an editor before the first sync is shared at once
+  - not covered: joining through a peer that is itself mid-join
+  - tests: simulation `joining_from_a_directory_with_files_keeps_the_shared_files_and_a_copy_of_each_that_differs`, `joiner_with_an_unreadable_saved_document_joins_again_without_merging`
 - `share` prints: name others see, files, "Sharing '<dir>'. Keep this running ...", join code
 - `join` prints: name, "The join code worked ...", "Connected to peer <short id>. Open files ..."
 - entries under `.teamtype/` in the document are internal; never announced as files

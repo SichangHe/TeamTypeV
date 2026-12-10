@@ -144,8 +144,9 @@ A file or image missing for the other person? It is probably ignored (for exampl
     /// Join a directory that someone shares.
     ///
     /// Run it in an empty directory, with the join code that the sharer's `teamtypev share`
-    /// printed. The sharer's files appear here. Joining can overwrite files that are already
-    /// here, and can send their text to everyone; it asks first.
+    /// printed. The sharer's files appear here. In a directory that has files, it asks first:
+    /// a file here that differs from the sharer's file of the same name is replaced by it and
+    /// kept as NAME.conflict-..., and the other files here are sent to everyone.
     ///
     /// Keep this running while you work together, and open files from this directory in your
     /// editor. Stop with Ctrl+C. Run `teamtypev join` without a code later to reconnect.

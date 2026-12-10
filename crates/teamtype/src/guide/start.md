@@ -31,7 +31,7 @@ The sharer's files appear in the directory. Leave the command running.
 
 A code works for one person, once. The sharer's terminal prints a new code after each join; send that one to the next person.
 
-Use an empty directory: joining can overwrite files that are already in it, and can send their text to everyone. TeamTypeV asks before joining from a directory that has files.
+Use an empty directory if you can. In a directory that has files, TeamTypeV asks first. Then the sharer's files win: a file of yours that differs from the sharer's file of the same name is kept next to it as `NAME.conflict-…`, and your other files are sent to everyone.
 
 In VS Code, steps 2 and 3 work without a separate terminal: open the folder, press F1, and run `TeamTypeV: Share This Folder` or `TeamTypeV: Join a Shared Folder…`. They run the same commands in a panel inside VS Code, where you answer the same questions.
 

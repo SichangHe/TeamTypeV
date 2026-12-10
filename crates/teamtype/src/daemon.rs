@@ -66,6 +66,9 @@ const MERGED_DIR: &str = ".teamtype/merged/";
 /// daemon keeps its own under its `marker_owner`: the entries are part of the shared document, and
 /// another daemon's marker, which describes its own files, would be a wrong base here.
 const BASE_DIR: &str = ".teamtype/base/";
+/// Exists while a first join has not yet received everything its sharer has, so that a daemon
+/// stopped in between goes on as one. See `DocumentActor::joining`.
+const JOINING_MARKER: &str = ".teamtypev/joining";
 
 fn is_internal_entry(path: &RelativePath) -> bool {
     let name = path.display().to_string();
@@ -266,6 +269,10 @@ pub struct DocumentActor {
     /// The startup scan is done. From then on, a file on disk that the daemon has no record of
     /// is new (created outside while the daemon runs), not older than the document.
     started: bool,
+    /// A first join that has not yet received everything its sharer has. Until then no file of
+    /// the directory is made a shared file: the sharer may have a file of the same name, which
+    /// wins. See `set_aside_differing_files`.
+    joining: bool,
     /// Names this daemon's entries in `.teamtype/base/`, read from `.teamtypev/marker-id` on first
     /// use.
     marker_owner: std::cell::OnceCell<String>,
@@ -360,6 +367,7 @@ impl DocumentActor {
             save_fully: true,
             persist,
             started: false,
+            joining: false,
             // A fresh start takes the files as they are: records of an earlier run are void.
             pending: std::cell::RefCell::new(PendingWrites {
                 list: HashMap::new(),
@@ -404,6 +412,7 @@ impl DocumentActor {
                 .set_file(document::Content::Bytes(id), &RelativePath::new(HISTORY_ID));
         }
 
+        s.joining = !is_host && s.starts_or_continues_first_join();
         if persistence_file_exists && persist {
             if !init {
                 s.check_files_left_open();
@@ -549,6 +558,9 @@ impl DocumentActor {
                     PatchEffect::NoEffect => None,
                 }));
                 timer.done(&[("effects", patch_effects.len() as u64)]);
+                if self.joining {
+                    self.set_aside_differing_files();
+                }
                 let timer = perf::timer("sync.effects");
 
                 let mut file_deltas = vec![];
@@ -660,6 +672,9 @@ impl DocumentActor {
                 }
                 timer.done(&[("editors", self.editor_connections.len() as u64)]);
 
+                if self.joining {
+                    self.finish_joining_if_caught_up(&peer_state);
+                }
                 if response_tx.send(peer_state).is_err() {
                     warn!("Failed to send peer state in response to ReceiveSyncMessage.");
                 }
@@ -1289,6 +1304,106 @@ impl DocumentActor {
         let _ = self.doc_changed_ping_tx.send(());
     }
 
+    /// Whether this daemon, which is not the sharer, starts a join of a directory that has not
+    /// joined before, or goes on with one that was stopped before it got the sharer's files. A
+    /// document without a sharer's history (none saved, or the saved one unreadable) has not
+    /// joined.
+    fn starts_or_continues_first_join(&self) -> bool {
+        let base_dir = &self.app_config.base_dir;
+        let marker = base_dir.join(JOINING_MARKER);
+        let has_history = self
+            .current_file_content(&RelativePath::new(HISTORY_ID))
+            .is_some();
+        if has_history && !sandbox::exists(base_dir, &marker).unwrap_or(false) {
+            return false;
+        }
+        if self.persist
+            && let Err(error) = sandbox::write_file(base_dir, &marker, b"")
+        {
+            warn!("Could not note that this directory is joining: {error:#}");
+        }
+        true
+    }
+
+    /// Before a join writes the sharer's files: a file here whose content differs from the
+    /// shared file of the same name moves next to it, under the name of a conflict copy. The
+    /// shared file then takes its place like in an empty directory, so neither text is merged
+    /// into the other or written over it, and the copy is shared like any file of the directory
+    /// once the join is complete. A file that cannot be moved is merged instead, as a file
+    /// created outside while the daemon runs is, and the daemon says so.
+    fn set_aside_differing_files(&self) {
+        let base_dir = self.app_config.base_dir.clone();
+        for path in self.crdt_doc.files() {
+            if self.disk_content.contains_key(&path)
+                || git_forward::excluded(&path)
+                || !self.owns(&path)
+            {
+                continue;
+            }
+            let Ok(absolute) = AbsolutePath::from_parts(&base_dir, &path) else {
+                continue;
+            };
+            let Ok(local) = sandbox::read_file(&base_dir, &absolute) else {
+                continue;
+            };
+            let shared = match self.current_file_content(&path) {
+                Some(document::Content::String(text)) => text.as_bytes(),
+                Some(document::Content::Bytes(bytes)) => bytes.as_slice(),
+                None => continue,
+            };
+            // An empty file holds nothing to keep.
+            if local.is_empty() || local == shared {
+                continue;
+            }
+            let free = (1..=1000u64).find_map(|counter| {
+                let copy = self.crdt_doc.conflict_copy(&path, counter);
+                let absolute_copy = AbsolutePath::from_parts(&base_dir, &copy).ok()?;
+                let taken = self.crdt_doc.file_exists(&copy)
+                    || sandbox::exists(&base_dir, &absolute_copy).unwrap_or(true);
+                (!taken).then_some((copy, absolute_copy))
+            });
+            let Some((copy, absolute_copy)) = free else {
+                warn!(
+                    "Your {path} differs from the shared one and no name is free for a copy of it, so the two are merged."
+                );
+                continue;
+            };
+            match sandbox::rename_file(&base_dir, &absolute, &absolute_copy) {
+                Ok(()) => info!(
+                    "Your {path} differs from the shared one, which takes its place. Yours is kept as {copy}."
+                ),
+                Err(error) => warn!(
+                    "Your {path} differs from the shared one and could not be kept as {copy}, so the two are merged: {error:#}"
+                ),
+            }
+        }
+    }
+
+    /// Ends the first join once this document holds a sharer's history and everything the peer
+    /// had when it last wrote: from then on the files of the directory are shared.
+    fn finish_joining_if_caught_up(&mut self, peer_state: &SyncState) {
+        let caught_up = self
+            .current_file_content(&RelativePath::new(HISTORY_ID))
+            .is_some()
+            && peer_state
+                .their_heads
+                .as_ref()
+                .is_some_and(|heads| self.crdt_doc.has_changes(heads));
+        if !caught_up {
+            return;
+        }
+        self.joining = false;
+        // The marker goes only once the saved document holds the sharer's files. If it stays, a
+        // restart waits for the sharer again before it shares the files here.
+        if self.persist && self.persist().is_ok() {
+            let base_dir = &self.app_config.base_dir;
+            if let Err(error) = sandbox::remove_file(base_dir, &base_dir.join(JOINING_MARKER)) {
+                debug!("Could not remove the note that this directory is joining: {error:#}");
+            }
+        }
+        self.read_current_content_from_dir(false);
+    }
+
     // We react to file creations and changes in the same way because macOS sometimes
     // registers a creation when the file is only changed. We check whether or not the CRDT
     // contains the file already in the `update_text` method anyway.
@@ -1296,6 +1411,7 @@ impl DocumentActor {
         if self.git_running
             || (self.deferred_removals.contains(relative_file_path)
                 && !self.crdt_doc.file_exists(relative_file_path))
+            || (self.joining && !self.crdt_doc.file_exists(relative_file_path))
         {
             return;
         }

@@ -19,7 +19,7 @@ One person will start the session, and others can connect to it.
 ### 1. Starting conditions
 
 If both people already have a copy of the project, make sure you're on the same state – for example, by making sure that you're on the same commit with a clean working tree.
-If the joining peer has a different state, those changes will be overwritten.
+If the joining peer has a different state, the first peer's files win, and each differing file of the joining peer is kept next to it as a `.conflict-…` copy.
 
 An alternative is that the joining peer starts from scratch, with an empty directory.
 

@@ -468,9 +468,8 @@ fn confirm_overwrite(directory: &Path) -> Result<bool> {
         .flatten()
         .any(|entry| entry.file_name() != config::CONFIG_DIR);
     if has_files && !marker.exists() {
-        // What is stated holds whether a file both sides have is replaced or merged.
         warn!(
-            "'{}' is not empty. Joining can overwrite the files in it, and can send their text to everyone in the session.",
+            "'{}' is not empty. Joining replaces each file here that differs from the sharer's file of the same name (yours is kept next to it as NAME.conflict-...), and sends the other files here to everyone in the session.",
             directory.display()
         );
         if !prompt_bool("Join from this directory anyway?")? {
