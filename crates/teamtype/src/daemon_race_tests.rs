@@ -1249,7 +1249,7 @@ async fn run_token_seed_with(
 }
 
 async fn run_any_point_seed(seed: u64) -> Result<(), String> {
-    run_token_world(seed, 3, 100, true, true, true, true, true).await
+    run_token_world(seed, 3, 100, true, seed < 29_000, true, true, true).await
 }
 
 #[expect(clippy::fn_params_excessive_bools)]
@@ -1775,9 +1775,21 @@ async fn deferred_git_removal_keeps_an_outside_write() {
 /// applied twice.
 #[tokio::test]
 async fn no_edit_is_lost_at_any_point_of_disk_access() {
+    sweep_any_point_seeds(28_000, 60).await;
+}
+
+/// The same, with peers that create the file concurrently.
+#[tokio::test]
+async fn no_edit_is_lost_at_any_point_of_disk_access_when_peers_create_the_file() {
+    sweep_any_point_seeds(29_000, 40).await;
+}
+
+/// Runs seeds from `first` on and reports all that fail. Seeds from 29000 on start without the
+/// file.
+async fn sweep_any_point_seeds(first: u64, default_count: u64) {
     let mut failures = vec![];
-    for seed in 0..seed_count(60) {
-        if let Err(e) = run_any_point_seed(28_000 + seed).await {
+    for seed in 0..seed_count(default_count) {
+        if let Err(e) = run_any_point_seed(first + seed).await {
             failures.push(e);
         }
     }
@@ -1793,13 +1805,42 @@ async fn no_edit_is_lost_at_any_point_of_disk_access() {
 /// Seed 28892: the daemon died while appending a change to its saved document, and the restart
 /// loaded only the last full save: the changes appended before the torn one were gone, and the
 /// restart wrote the old text over what a user had saved to the file.
+/// Seeds 29002 and 29008: an editor opened a file that the document did not have yet while the
+/// file changed on disk; the part both had was in the shared text twice. Seed 29026 guards the
+/// fix: a crash right after such an open must not make the restart delete the file.
 #[tokio::test]
 async fn any_point_regression_seeds() {
-    for seed in [28_365, 28_892] {
+    for seed in [28_365, 28_892, 29_002, 29_008, 29_026] {
         if let Err(e) = run_any_point_seed(seed).await {
             panic!("{e}");
         }
     }
+}
+
+/// Another program creates a file and writes it again; an editor that read the first version
+/// opens it before the daemon has seen the file. The shared text is the file's text, once: the
+/// part the editor and the file both have is not there twice.
+#[tokio::test]
+async fn opening_a_file_new_to_the_document_keeps_its_text_once() {
+    let mut w = World::with(1, 1, "a", false, false).await;
+    let file = w.peers[0].dir.path().join("a");
+    std::fs::write(&file, "hello\n").unwrap();
+    let rewritten = file.clone();
+    // Lands after the editor has read the file, at the daemon's first look at the disk.
+    sandbox::fault::arm_at_any_point(
+        w.peers[0].dir.path(),
+        0,
+        sandbox::fault::Action::Outside(Box::new(move || {
+            std::fs::write(&rewritten, "hello\nworld\n").unwrap();
+        })),
+    );
+    w.open_editor(0, 0).await;
+    assert!(sandbox::fault::disarm());
+    assert_eq!(
+        w.peers[0].actor.current_file_content(&w.path),
+        Some(&Content::String("hello\nworld\n".into()))
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello\nworld\n");
 }
 
 /// Re-runs one seed of that world: `RACE_SEED=28005 cargo test seed_of_the_any_point_world`.

@@ -2020,6 +2020,38 @@ impl DocumentActor {
         }
     }
 
+    /// An editor opens a file that the document does not have and the daemon has not seen on
+    /// disk. The editor's text and the file come from one another (the editor read the file;
+    /// another program may have written it since; the buffer may hold unsaved text), so what
+    /// both have is recorded as the base for merging the file in. Merged from nothing, as for a
+    /// file that a peer and another program created separately, that part would be there twice.
+    fn record_common_base(&mut self, file_path: &RelativePath, editor_text: &str) {
+        if self.disk_content.contains_key(file_path) {
+            return;
+        }
+        let absolute = self.absolute_path_for_file_path(file_path);
+        let Ok(bytes) = sandbox::read_file(&self.app_config.base_dir, &absolute) else {
+            return;
+        };
+        let Ok(on_disk) = std::str::from_utf8(&bytes) else {
+            return;
+        };
+        let common: String = crate::types::checked_diff(editor_text, on_disk)
+            .into_iter()
+            .filter_map(|chunk| match chunk {
+                dissimilar::Chunk::Equal(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        // Recorded as a file the document did not have: until the document is saved with it, a
+        // restart must take the file for another program's, not for one that peers deleted.
+        self.mark_pending([file_path.clone()]);
+        // Saved with the document, the base also holds after a restart.
+        self.record_merged_base(file_path, common.as_bytes());
+        self.disk_content
+            .insert(file_path.clone(), common.into_bytes());
+    }
+
     /// Called when a component message is sent "into the core".
     /// Returns the component messages to send back to the editor that sent the component message.
     /// `from_editor` must be `None` if the component message originates from the "CRDT component".
@@ -2056,6 +2088,7 @@ impl DocumentActor {
                     }
                 } else {
                     // The file doesn't exist yet - create it in the Automerge document.
+                    self.record_common_base(file_path, content);
                     self.crdt_doc
                         .set_file(document::Content::String(content.clone()), file_path);
                     let _ = self.doc_changed_ping_tx.send(());
