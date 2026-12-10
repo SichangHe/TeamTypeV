@@ -144,15 +144,20 @@ pub open spec fn step(s: Fl, a: Act) -> Fl {
             else if s.git { Fl { own: false, pend: true, ..s } }
             else { Fl { own: false, pc: Pc::W0, wat: false, wr: true, ..s } },
         Act::GitStart => Fl { git: true, ..s },
-        // deferred removals, then rescan, then deferred writes
+        // deferred removals, then the rescan (it reads the file whatever the record), then the
+        // deferred write, which starts like any other write
         Act::GitFinish => {
             let s1 = if s.c is None { remove_or_merge(s) } else { s };
-            Fl { git: false, pc: Pc::W0, wat: false, wr: s.pend, ..s1 }
+            let s2 = read_merge(s1);
+            Fl { git: false, pc: if s.pend { Pc::W0 } else { Pc::Idle }, wat: false, wr: true, ..s2 }
         },
         Act::Step => match s.pc {
             Pc::W0 => {
                 let n2 = if s.wat && s.n > 0 { (s.n - 1) as nat } else { s.n };
-                let r = read_merge(s);
+                // a watcher event reads the file whatever the record; a write first looks only at
+                // a file the daemon has a record of (`write_file_now`): a file it never saw on
+                // disk is not one that was deleted there
+                let r = if s.wat || s.dc is Some { read_merge(s) } else { s };
                 Fl { pc: if s.wr { Pc::W1 } else { Pc::Idle }, n: n2, wat: false, ..r }
             }
             Pc::W1 => match s.c {
@@ -172,9 +177,10 @@ pub open spec fn step(s: Fl, a: Act) -> Fl {
 
 pub open spec fn inv(s: Fl) -> bool {
     &&& (!(s.pc is Idle) ==> !s.git)
-    // every outside change is covered by a queued event; the exception is the file deleted on disk
-    // while an editor has it open (shared text becomes empty, the disk file stays absent)
-    &&& ((!s.git && !(s.pc is W0) && s.n == 0) ==>
+    // every outside change is covered by a queued event; the exceptions are the file deleted on
+    // disk while an editor has it open (shared text becomes empty, the disk file stays absent),
+    // and a handler about to look at the file (a watcher event, or a write with a record)
+    &&& ((!s.git && !(s.pc is W0 && (s.wat || s.dc is Some)) && s.n == 0) ==>
             (s.dc == s.d || (s.own && s.d is None && s.dc is Some)))
     &&& ((s.pc is Idle && !s.pend) ==> s.dc == s.c)
     &&& ((s.pc is W0 && !s.wr && !s.pend) ==> s.dc == s.c)
@@ -225,6 +231,24 @@ pub proof fn example_owned_deletion(t: int)
 {
     axiom_merge_clean(t, empty_t());
 }
+
+
+// Non-vacuity of creation by a peer: a file that neither the shared document nor the disk has
+// arrives from a peer and is written. (A write that read the disk whatever the record would take
+// the missing file for one deleted there and delete the peer's file: negative
+// `full_write_looks_without_record.rs`.)
+pub proof fn example_peer_creates_a_file(t: int)
+    ensures ({
+        let s0 = Fl { pc: Pc::Idle, c: None, dc: None, d: None, n: 0, lc: t, wat: false, wr: false, pend: false, own: false, git: false, lost: false, repl: false };
+        let s1 = step(s0, Act::CrdtChange(t));
+        let s2 = step(s1, Act::Step);            // W0: no record, so no look
+        let s3 = step(s2, Act::Step);            // W1
+        let s4 = step(s3, Act::Step);            // W2: the disk differs
+        let s5 = step(s4, Act::Step);            // W3: written
+        let s6 = step(s5, Act::Step);            // W4
+        inv(s0) && s6.pc is Idle && !s6.pend && s6.c == Some(t) && s6.d == Some(t) && s6.dc == Some(t)
+    }),
+{}
 
 
 // Non-vacuity of failed removal: a peer's delete fails to unlink, the record is kept, the retry

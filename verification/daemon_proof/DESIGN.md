@@ -20,6 +20,8 @@ Goal: the daemon event loop (`daemon.rs`) stays coherent with several editors an
 
 `disk_full.rs` transitions:
 - tied by pure decisions extracted from `daemon.rs`: `merge_plan` (`read_merge`), `displaced_action` (W3 merge), `removed_action` (`remove_or_merge`), plus `pending_recovery` in `../git_persist_proof/crash/model.rs`; each has a lemma linking it to the model's step.
+- a write (`write_file_now`) first looks at the disk only for a file the daemon has a record of; watcher events and rescans (also the one in `finish_git`) look whatever the record. `example_peer_creates_a_file`: a file that neither the document nor the disk had arrives from a peer and is written; negative `full_write_looks_without_record.rs` (a look whatever the record takes the missing file for a deleted one and deletes the peer's file).
+- found by reading the model against the code, not by a checker: the model always read a missing file as deleted, while the code's test for "missing" never matched (it compared the wrong error type), and the model deleted every file a peer created. Both are fixed; neither is tied textually.
 - not tied textually: the step order inside `try_write_file`, `finish_git`, `retry_removals` and the watcher event bookkeeping (`n`); those are checked by the randomized tests in `daemon_race_tests.rs` and `daemon_save_tests.rs`.
 
 ## Simulation: faults at every point of disk access
