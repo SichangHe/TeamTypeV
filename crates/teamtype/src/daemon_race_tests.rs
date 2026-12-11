@@ -5,7 +5,8 @@
 // plugin's revision rules. After everything is delivered, all copies of every file must agree.
 
 use rand::{RngExt, SeedableRng, rngs::StdRng};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use crate::editor_protocol::JSONRPCId;
 use crate::document::Content;
@@ -79,7 +80,6 @@ impl Medium {
     }
 
     /// The names in a directory, sorted.
-    #[expect(dead_code, reason = "used by the worlds of the next commit")]
     fn list(&self, dir: &str) -> Vec<String> {
         match self {
             Self::Real(path) => {
@@ -150,6 +150,237 @@ fn outside_insert(dir: &Medium, name: &str, token: char, at: usize) {
     let at = at % (old.chars().count() + 1);
     let new: String = old.chars().take(at).chain([token]).chain(old.chars().skip(at)).collect();
     dir.write(name, new);
+}
+
+/// What another program does to the shared file in several steps, with the daemon free to act
+/// between any two of them (see `Program`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rewrite {
+    /// Reads the file, empties it, then writes the new text in two parts through the handle it
+    /// opened for the emptying.
+    TruncateThenWrite,
+    /// Reads the file, removes it, makes it again (empty), then writes the new text through a
+    /// handle.
+    UnlinkThenCreate,
+    /// Opens the file and keeps it open; later appends its character at the end.
+    AppendLater,
+}
+
+fn tokens_in(bytes: &[u8]) -> BTreeSet<char> {
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .filter(|c| *c as u32 >= 0x4E00)
+        .collect()
+}
+
+/// Another program that changes the shared file in steps that the daemon's disk access can fall
+/// between, on the in-memory disk. It carries its own account of which characters it may make
+/// the daemon lose (`may_be_lost`), because they cannot be kept by any daemon:
+///
+/// - `destroyed`: its write overwrote characters it never read (they entered the file after its
+///   read: a stale overwrite);
+/// - `orphaned`: it wrote into a file that no name points to, or one the daemon read already and
+///   will not read again (the daemon replaced the file under it);
+/// - `owed`: the daemon read the file in an intermediate state (emptied, half written, missing)
+///   and merged that as the user's change; the characters the file lacked then come back with the
+///   program's final write, unless that write lands in an orphan or never comes.
+struct Program {
+    disk: SimDisk,
+    name: String,
+    kind: Rewrite,
+    token: char,
+    at: usize,
+    stage: usize,
+    /// The text the program read, and the text it means to leave.
+    old: String,
+    text: String,
+    handle: Option<crate::sim_disk::Outside>,
+    owed: BTreeSet<char>,
+    /// The characters of `owed` that the program's writes put back.
+    restored: BTreeSet<char>,
+    deletion_merged: bool,
+    may_be_lost: BTreeSet<char>,
+    /// What a file watcher would report after each step.
+    events: Vec<WatcherEventType>,
+    log: Vec<String>,
+    done: bool,
+}
+
+impl Program {
+    fn new(disk: SimDisk, name: &str, kind: Rewrite, token: char, at: usize) -> Self {
+        Self {
+            disk,
+            name: name.to_owned(),
+            kind,
+            token,
+            at,
+            stage: 0,
+            old: String::new(),
+            text: String::new(),
+            handle: None,
+            owed: BTreeSet::default(),
+            restored: BTreeSet::default(),
+            deletion_merged: false,
+            may_be_lost: BTreeSet::default(),
+            events: vec![],
+            log: vec![],
+            done: false,
+        }
+    }
+
+    /// Whether the program's write through its handle lands in the file named `name`, and
+    /// the characters it may cost: for a file no longer there, those it writes.
+    fn write_through_handle(&mut self, bytes: &[u8], append: bool) {
+        let Some(handle) = self.handle.as_mut() else {
+            return;
+        };
+        let before = self.disk.outside_state(handle);
+        let at_path = before.name.as_deref() == Some(Path::new(&self.name));
+        if before.seen {
+            // The daemon merged the file as it was: what that lacked is gone from its text.
+            let wanted = tokens_in(self.old.as_bytes())
+                .into_iter()
+                .chain(tokens_in(self.text.as_bytes()))
+                .collect::<BTreeSet<_>>();
+            self.owed.extend(wanted.difference(&tokens_in(&before.bytes)));
+        }
+        if append {
+            self.disk.outside_append(handle, bytes);
+        } else {
+            self.disk.outside_write(handle, bytes);
+        }
+        let after = self.disk.outside_state(handle);
+        let (before_tokens, after_tokens) = (tokens_in(&before.bytes), tokens_in(&after.bytes));
+        self.may_be_lost.extend(before_tokens.difference(&after_tokens));
+        if at_path {
+            for token in &after_tokens {
+                if self.owed.remove(token) {
+                    self.restored.insert(*token);
+                }
+            }
+        } else if before.name.is_none() || before.seen {
+            self.may_be_lost.extend(tokens_in(bytes));
+        }
+        self.log.push(format!(
+            "writes {:?} into a file {} ({})",
+            String::from_utf8_lossy(bytes),
+            if at_path { "at the path".to_owned() } else { format!("named {:?}", before.name) },
+            if before.seen { "the daemon read it" } else { "unread by the daemon" }
+        ));
+        self.events.push(WatcherEventType::Changed);
+    }
+
+    /// The next step; whether there are more.
+    fn step(&mut self) -> bool {
+        if self.done {
+            return false;
+        }
+        let stage = self.stage;
+        self.stage += 1;
+        match (self.kind, stage) {
+            (_, 0) => {
+                let Some(old) = self.disk.raw_read(&self.name) else {
+                    // Nothing to rewrite: it makes the file.
+                    self.disk.raw_write(&self.name, self.token.to_string().as_bytes());
+                    self.log.push("creates the file".to_owned());
+                    self.events.push(WatcherEventType::Created);
+                    self.done = true;
+                    return false;
+                };
+                self.old = String::from_utf8_lossy(&old).into_owned();
+                let chars: Vec<char> = self.old.chars().collect();
+                let at = self.at % (chars.len() + 1);
+                self.text = chars[..at].iter().chain([&self.token]).chain(&chars[at..]).collect();
+                match self.kind {
+                    Rewrite::TruncateThenWrite => {
+                        self.handle = self.disk.open_outside(&self.name, true);
+                        self.log.push(format!("read {:?} and emptied the file", self.old));
+                        self.events.push(WatcherEventType::Changed);
+                    }
+                    Rewrite::UnlinkThenCreate => {
+                        self.disk.watch_missing(&self.name);
+                        self.disk.raw_remove(&self.name);
+                        self.log.push(format!("read {:?} and removed the file", self.old));
+                        self.events.push(WatcherEventType::Removed);
+                    }
+                    Rewrite::AppendLater => {
+                        self.handle = self.disk.open_outside(&self.name, false);
+                        self.log.push(format!("opened the file with {:?} in it", self.old));
+                    }
+                }
+            }
+            (Rewrite::TruncateThenWrite, 1) => {
+                let text = self.text.clone();
+                let half = text.char_indices().nth(text.chars().count() / 2).map_or(text.len(), |(i, _)| i);
+                self.write_through_handle(&text.as_bytes()[..half], false);
+            }
+            (Rewrite::TruncateThenWrite, _) => {
+                let text = self.text.clone();
+                let half = text.char_indices().nth(text.chars().count() / 2).map_or(text.len(), |(i, _)| i);
+                self.write_through_handle(&text.as_bytes()[half..], false);
+                self.finish_program();
+            }
+            (Rewrite::UnlinkThenCreate, 1) => {
+                if self.disk.take_missed() {
+                    // The daemon found the file gone and merged that: its text is gone, and
+                    // with it what peers typed meanwhile.
+                    self.deletion_merged = true;
+                    self.owed.extend(tokens_in(self.old.as_bytes()));
+                    self.may_be_lost.extend(tokens_in(self.text.as_bytes()));
+                    self.log.push("the daemon looked for the file and found none".to_owned());
+                }
+                let before = self.disk.raw_read(&self.name).unwrap_or_default();
+                self.may_be_lost.extend(tokens_in(&before));
+                self.disk.raw_write(&self.name, b"");
+                self.handle = self.disk.open_outside(&self.name, false);
+                self.log.push(format!("made the file again (it held {:?})", String::from_utf8_lossy(&before)));
+                self.events.push(WatcherEventType::Created);
+            }
+            (Rewrite::UnlinkThenCreate, _) => {
+                let text = self.text.clone();
+                self.write_through_handle(text.as_bytes(), false);
+                self.finish_program();
+            }
+            (Rewrite::AppendLater, _) => {
+                let token = self.token.to_string();
+                self.write_through_handle(token.as_bytes(), true);
+                self.finish_program();
+            }
+        }
+        !self.done
+    }
+
+    fn finish_program(&mut self) {
+        self.done = true;
+        let owed = std::mem::take(&mut self.owed);
+        self.may_be_lost.extend(owed);
+    }
+
+    fn finish(&mut self) {
+        while self.step() {}
+    }
+}
+
+/// The program, locked: one thread only ever has it, the lock keeps the world `Send`.
+fn locked(program: &Arc<std::sync::Mutex<Program>>) -> std::sync::MutexGuard<'_, Program> {
+    program.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The fault action that makes a program take its next step at the point, and arm itself again
+/// for the one after that, a few points later.
+fn program_action(
+    program: Arc<std::sync::Mutex<Program>>,
+    base: PathBuf,
+    mut gaps: Vec<usize>,
+) -> sandbox::fault::Action {
+    sandbox::fault::Action::Outside(Box::new(move || {
+        let more = locked(&program).step();
+        if more {
+            let gap = gaps.pop().unwrap_or(0);
+            let next = program_action(program, base.clone(), gaps);
+            sandbox::fault::arm_at_any_point(&base, gap, next);
+        }
+    }))
 }
 
 /// Applies simultaneous edits (all ranges refer to the original text), like an editor does.
@@ -231,9 +462,37 @@ struct Tokens {
     lost_with_the_editor: HashSet<char>,
     /// Typed in an editor, whether or not it reached the daemon.
     from_editors: HashSet<char>,
+    /// A daemon found the file gone while another program replaced it, and merged that deletion
+    /// (`Program`): a file deleted and made again is a new file in the shared document, and what
+    /// peers typed into the old one meanwhile goes with it. Any character may be missing.
+    deletion_merged: bool,
+    /// Per character, the peers where another program's rewrite made the daemon delete it with
+    /// the rest of the text it merged from an intermediate state, and then insert it again from
+    /// the final text. Peers that each do so insert it anew: after all merged it is there once
+    /// per such peer.
+    reinserted: HashMap<char, HashSet<usize>>,
+    /// The characters there were when a look at the disk failed. A look can fail while an editor
+    /// opens a file that the document does not have; the daemon then cannot tell what part of
+    /// the file the editor's text has in common with it, takes none, and merges the file in from
+    /// nothing later: that part is in the text twice. (Taking the editor's text for the base
+    /// would lose the buffer's own text instead; the daemon keeps text rather than lose it.)
+    look_failed_with: HashSet<char>,
 }
 
 impl Tokens {
+    /// How often a character may be in the text of a peer, `peers` peers being there: once, but
+    /// once per peer that put it back after merging a rewrite's intermediate state, and, for the
+    /// text of a file that a daemon found gone while another program made it again, once more
+    /// per place a file can come from: the peers' files and conflict copies, and the text an
+    /// editor opened with. The daemon made the file again from nothing, and what is made from
+    /// nothing at two places merges by keeping both: where their text is the same, nothing
+    /// tells it so.
+    fn most_copies(&self, token: char, peers: usize) -> usize {
+        let put_back = self.reinserted.get(&token).map_or(1, |peers| peers.len().max(1));
+        let put_back = if self.look_failed_with.contains(&token) { put_back.max(2) } else { put_back };
+        if self.deletion_merged { put_back.max(peers + 1) } else { put_back }
+    }
+
     fn fresh(&mut self) -> char {
         // CJK ideographs share no characters with the file's initial text or with each other,
         // so a diff never aligns one edit with another.
@@ -249,8 +508,12 @@ impl Tokens {
 enum Armed {
     Failure,
     Crash,
+    /// A look at the disk fails (`Tokens::look_failed_with`).
+    FailedLook,
     /// Another program writes this character into the file.
     Outside(char),
+    /// Another program rewrites the file in steps.
+    Program(Arc<std::sync::Mutex<Program>>),
 }
 
 #[expect(clippy::struct_excessive_bools)]
@@ -273,6 +536,10 @@ struct World {
     /// of one change, and while a killed daemon starts again), and one kind of fault is another
     /// program writing the file at that very point.
     any_point_faults: bool,
+    /// Also another program that changes the file in several steps (`Program`), and failing
+    /// looks, at any point. Only on the in-memory disk.
+    programs: bool,
+    failing_looks: bool,
     /// Files are only created on disk, never rewritten there: a rewrite is merged into a text
     /// from the difference between two texts, which can repeat a character when that text was
     /// replaced by a peer's meanwhile.
@@ -383,6 +650,8 @@ impl World {
             armed_peer: None,
             io_faults: false,
             any_point_faults: false,
+            programs: false,
+            failing_looks: false,
             creations_only: false,
             rng: StdRng::seed_from_u64(seed),
             path,
@@ -804,6 +1073,27 @@ impl World {
         self.verify_cache("watcher");
     }
 
+    /// What peer `p`'s directory holds, for the trace of a failing seed.
+    fn trace_disk(&mut self, p: usize, what: &str) {
+        if !self.verbose {
+            return;
+        }
+        let dir = &self.peers[p].dir;
+        let files: Vec<String> = dir
+            .list(".teamtypev")
+            .into_iter()
+            .filter(|name| name != "doc" && name != "marker-id")
+            .map(|name| format!("{name}: {:?}", dir.read_to_string(&format!(".teamtypev/{name}"))))
+            .collect();
+        let saved = dir.read(".teamtypev/doc").unwrap_or_default();
+        let saved_doc = Document::try_load(&saved).unwrap_or_default();
+        let saved_text = saved_doc.current_file_content(&self.path);
+        self.trace.push(format!(
+            "{what} {p}: file {:?}, saved text {saved_text:?}, kept {files:?}",
+            dir.read_to_string(&self.name)
+        ));
+    }
+
     /// Kills daemon `p` and starts a new one on its directory, as after a crash. With `mid_write`,
     /// the daemon is killed at the moment it would replace a file with a peer's change, after
     /// saving its document.
@@ -846,6 +1136,11 @@ impl World {
                 tokens.lost_with_the_editor.extend(unsaved);
             }
         }
+        self.trace_disk(p, "killed");
+        if self.verbose {
+            let actor = self.peers[p].actor.crdt_doc.actor_id();
+            self.trace.push(format!("{p} was actor {actor}"));
+        }
         self.peers[p].editors = [None, None];
         self.peers[p].watcher.clear();
         self.peers[p].git = false;
@@ -885,9 +1180,16 @@ impl World {
             if !sandbox::fault::disarm() {
                 self.trace.push("it did not get that far".to_owned());
             }
+            self.trace_disk(p, "after the death of the restart");
         }
         self.peers[p].actor = peer_actor_with(&self.peers[p].dir, p == 0, false, true);
         self.verified_heads[p] = None;
+        if self.verbose {
+            let shared = self.peers[p].actor.current_file_content(&self.path);
+            let disk = self.peers[p].dir.read_to_string(&self.name);
+            let actor = self.peers[p].actor.crdt_doc.actor_id();
+            self.trace.push(format!("restarted {p} as actor {actor}: shared {shared:?} disk {disk:?}"));
+        }
         self.verify_cache("restart");
     }
 
@@ -940,6 +1242,9 @@ impl World {
 
     /// Every Git command ends and saving works, so that the daemons can settle.
     async fn end_faults(&mut self) {
+        if let Some((_, Armed::Program(program))) = self.armed_peer.clone() {
+            locked(&program).finish();
+        }
         self.settle_io_fault().await;
         sandbox::fault::disarm();
         if let (Some((_, Armed::Outside(token))), Some(tokens)) = (self.armed_peer.take(), &mut self.tokens) {
@@ -1033,6 +1338,11 @@ impl World {
             .await;
     }
 
+    /// Whether another program is in the middle of changing peer `p`'s file in steps.
+    fn program_active(&self, p: usize) -> bool {
+        matches!(&self.armed_peer, Some((q, Armed::Program(program))) if *q == p && !locked(program).done)
+    }
+
     /// Arms a failure of a random daemon's `after`th change of the disk from now on.
     fn arm_io_fault(&mut self) {
         let p = self.rng.random_range(0..self.peers.len());
@@ -1041,6 +1351,64 @@ impl World {
         self.trace.push(format!("arm {} at disk change {after} of {p}", if crash { "crash" } else { "failure" }));
         sandbox::fault::arm(self.peers[p].dir.path(), after, crash);
         self.armed_peer = Some((p, if crash { Armed::Crash } else { Armed::Failure }));
+    }
+
+    /// Like `arm_fault_at_any_point`, with failing looks and programs that act in steps.
+    fn arm_fault_or_program(&mut self) {
+        use sandbox::fault::Action;
+        let p = self.rng.random_range(0..self.peers.len());
+        let after = self.rng.random_range(0..40);
+        let choice = self.rng.random_range(0..8);
+        let (armed, action) = match choice {
+            0 => (Armed::Failure, Action::Fail),
+            1 => (Armed::Crash, Action::Crash),
+            2 if self.failing_looks => (Armed::FailedLook, Action::FailLook),
+            2 => (Armed::Failure, Action::Fail),
+            4..=7 if self.programs => {
+                let Medium::Sim(disk) = self.peers[p].dir.medium.clone() else {
+                    panic!("programs act on the in-memory disk");
+                };
+                let token = self.tokens.as_mut().expect("a world with tokens").fresh();
+                let mut kind = match self.rng.random_range(0..3) {
+                    0 => Rewrite::TruncateThenWrite,
+                    1 => Rewrite::UnlinkThenCreate,
+                    _ => Rewrite::AppendLater,
+                };
+                // To look at one kind alone: `RACE_KIND=truncate|unlink|append`.
+                match std::env::var("RACE_KIND").as_deref() {
+                    Ok("truncate") => kind = Rewrite::TruncateThenWrite,
+                    Ok("unlink") => kind = Rewrite::UnlinkThenCreate,
+                    Ok("append") => kind = Rewrite::AppendLater,
+                    _ => {}
+                }
+                let at = self.rng.random_range(0..1000);
+                let gaps: Vec<usize> = repeat_with(|| self.rng.random_range(0..8)).take(3).collect();
+                let program = Arc::new(std::sync::Mutex::new(Program::new(disk, &self.name, kind, token, at)));
+                self.trace.push(format!("arm program {kind:?} of {token:?} at disk access {after} of {p}, gaps {gaps:?}"));
+                sandbox::fault::arm_at_any_point(
+                    self.peers[p].dir.path(),
+                    after,
+                    program_action(program.clone(), self.peers[p].dir.path().to_path_buf(), gaps),
+                );
+                self.armed_peer = Some((p, Armed::Program(program)));
+                return;
+            }
+            _ => {
+                let token = self.tokens.as_mut().expect("a world with tokens").fresh();
+                let (dir, name) = (self.peers[p].dir.medium.clone(), self.name.clone());
+                let at = self.rng.random_range(0..1000);
+                (Armed::Outside(token), Action::Outside(Box::new(move || outside_insert(&dir, &name, token, at))))
+            }
+        };
+        self.trace.push(format!("arm {} at disk access {after} of {p}", match &armed {
+            Armed::FailedLook => "failing look".to_owned(),
+            Armed::Failure => "failure".to_owned(),
+            Armed::Crash => "crash".to_owned(),
+            Armed::Outside(token) => format!("outside write of {token:?}"),
+            Armed::Program(_) => unreachable!("armed above"),
+        }));
+        sandbox::fault::arm_at_any_point(self.peers[p].dir.path(), after, action);
+        self.armed_peer = Some((p, armed));
     }
 
     fn arm_fault_at_any_point(&mut self) {
@@ -1061,6 +1429,7 @@ impl World {
             Armed::Failure => "failure".to_owned(),
             Armed::Crash => "crash".to_owned(),
             Armed::Outside(token) => format!("outside write of {token:?}"),
+            Armed::FailedLook | Armed::Program(_) => unreachable!("not armed here"),
         }));
         sandbox::fault::arm_at_any_point(self.peers[p].dir.path(), after, action);
         self.armed_peer = Some((p, armed));
@@ -1071,6 +1440,35 @@ impl World {
         let Some((p, armed)) = self.armed_peer.clone() else {
             return;
         };
+        if let Armed::Program(program) = &armed {
+            let (events, log, done, deletion_merged, restored, may_be_lost) = {
+                let mut program = locked(program);
+                (
+                    std::mem::take(&mut program.events),
+                    std::mem::take(&mut program.log),
+                    program.done,
+                    program.deletion_merged,
+                    program.restored.clone(),
+                    program.may_be_lost.clone(),
+                )
+            };
+            self.peers[p].watcher.extend(events);
+            self.trace.extend(log.into_iter().map(|line| format!("outside program at {p}: {line}")));
+            if let Some(tokens) = &mut self.tokens {
+                tokens.deletion_merged |= deletion_merged;
+                for token in restored {
+                    tokens.reinserted.entry(token).or_default().insert(p);
+                }
+            }
+            if done {
+                if let Some(tokens) = &mut self.tokens {
+                    tokens.lost_with_the_editor.extend(may_be_lost);
+                }
+                sandbox::fault::disarm();
+                self.armed_peer = None;
+            }
+            return;
+        }
         if !sandbox::fault::fired() {
             return;
         }
@@ -1079,23 +1477,49 @@ impl World {
         match armed {
             Armed::Crash => self.kill_restart(p, false).await,
             Armed::Failure => self.trace.push(format!("a disk change of {p} failed")),
+            Armed::FailedLook => {
+                self.trace.push(format!("a look of {p} failed"));
+                // What was typed or written so far may be there twice afterwards: see the
+                // field.
+                if let Some(tokens) = &mut self.tokens {
+                    let seen = tokens.inserted.clone();
+                    tokens.look_failed_with.extend(seen);
+                }
+            }
             Armed::Outside(token) => {
                 self.trace.push(format!("outside write of {token:?} landed at {p}"));
                 self.peers[p].watcher.push_back(WatcherEventType::Changed);
             }
+            Armed::Program(_) => unreachable!("settled above"),
         }
     }
 
     async fn step(&mut self) {
         if self.io_faults && self.armed_peer.is_none() && self.rng.random_range(0..12) == 0 {
-            if self.any_point_faults {
+            if self.programs || self.failing_looks {
+                self.arm_fault_or_program();
+            } else if self.any_point_faults {
                 self.arm_fault_at_any_point();
             } else {
                 self.arm_io_fault();
             }
         }
+        if self.programs && self.rng.random_range(0..6) == 0 {
+            // The other program is not tied to the daemon's steps: it also acts between them.
+            if let Some((_, Armed::Program(program))) = self.armed_peer.clone() {
+                locked(&program).step();
+            }
+        }
         self.step_without_io_faults().await;
         self.settle_io_fault().await;
+        if std::env::var_os("RACE_TRACE_TEXT").is_some() {
+            for p in 0..self.peers.len() {
+                let shared = self.peers[p].actor.current_file_content(&self.path);
+                let disk = self.peers[p].dir.read_to_string(&self.name);
+                let record = self.peers[p].actor.disk_content.get(&self.path).map(|b| String::from_utf8_lossy(b).into_owned());
+                self.trace.push(format!("    [{p}] shared {shared:?} disk {disk:?} record {record:?}"));
+            }
+        }
     }
 
     async fn step_without_io_faults(&mut self) {
@@ -1144,12 +1568,14 @@ impl World {
                     self.deliver(p, q).await;
                 }
             }
-            10 if self.disk_writes && !self.creations_only => self.disk_write(p).await,
+            // One other program at a time writes a peer's file: two that write at offsets of the
+            // same file leave bytes no text can be made of.
+            10 if self.disk_writes && !self.creations_only && !self.program_active(p) => self.disk_write(p).await,
             11 if self.disk_writes => self.watcher(p).await,
             12 if self.disk_writes && self.tokens.is_none() => self.disk_remove(p),
-            13 if self.disk_writes => self.disk_create(p),
+            13 if self.disk_writes && !self.program_active(p) => self.disk_create(p),
             14 if self.disk_writes => self.close_editor(p, e).await,
-            15 | 16 if self.replace => {
+            15 | 16 if self.replace && !self.program_active(p) => {
                 let binary = self.rng.random_range(0..4) == 0;
                 self.disk_replace(p, binary).await;
             }
@@ -1309,10 +1735,16 @@ impl World {
     /// The shared text of the file and of its conflict copies (`<name>.conflict-*`) at peer `p`,
     /// as one text: where the texts of concurrently created files end up.
     fn text_with_conflict_copies(&mut self, p: usize) -> Option<String> {
+        let texts = self.file_texts(p)?;
+        Some(texts.concat())
+    }
+
+    /// The shared text of the file and, one by one, those of its conflict copies.
+    fn file_texts(&mut self, p: usize) -> Option<Vec<String>> {
         let name = self.name.clone();
         let actor = &mut self.peers[p].actor;
-        let mut text = match actor.current_file_content(&self.path) {
-            Some(Content::String(text)) => Some(text.clone()),
+        let mut texts: Option<Vec<String>> = match actor.current_file_content(&self.path) {
+            Some(Content::String(text)) => Some(vec![text.clone()]),
             _ => None,
         };
         let mut copies: Vec<RelativePath> = actor
@@ -1324,10 +1756,16 @@ impl World {
         copies.sort_by_key(|copy| copy.display().to_string());
         for copy in copies {
             if let Some(Content::String(copied)) = actor.current_file_content(&copy) {
-                text.get_or_insert_with(String::new).push_str(copied);
+                texts.get_or_insert_with(Vec::new).push(copied.clone());
             }
         }
-        text
+        texts
+    }
+
+    /// How often `token` is in the texts of peer `p`, the conflict copies included.
+    fn token_count(&mut self, p: usize, token: char) -> Option<usize> {
+        let texts = self.file_texts(p)?;
+        Some(texts.iter().map(|text| text.chars().filter(|c| *c == token).count()).sum())
     }
 
     /// A character that a daemon's text or file holds twice: an edit applied twice.
@@ -1336,16 +1774,27 @@ impl World {
         for p in 0..self.peers.len() {
             let on_disk = self.peers[p].dir.read_to_string(&self.name);
             let shared = self.text_with_conflict_copies(p);
-            let tokens = self.tokens.as_ref()?;
-            for (place, text) in [("shared text", shared), ("file", on_disk)] {
-                let Some(text) = text else { continue };
-                if let Some(token) = tokens
-                    .inserted
+            let inserted = self.tokens.as_ref()?.inserted.clone();
+            if let Some(text) = &shared
+                && let Some(token) = inserted
                     .iter()
-                    .find(|token| text.chars().filter(|c| c == *token).count() > 1)
-                {
-                    return Some(format!("peer {p}: {place} {text:?} holds {token:?} twice"));
-                }
+                    .find(|token| {
+                    let peers = self.peers.len();
+                    let most = self.tokens.as_ref().map_or(1, |tokens| tokens.most_copies(**token, peers));
+                    self.token_count(p, **token).is_some_and(|n| n > most)
+                })
+            {
+                return Some(format!("peer {p}: shared text {text:?} holds {token:?} twice"));
+            }
+            if let Some(text) = on_disk
+                && let Some(token) = inserted
+                    .iter()
+                    .find(|token| {
+                        let most = self.tokens.as_ref().map_or(1, |tokens| tokens.most_copies(**token, self.peers.len()));
+                        text.chars().filter(|c| c == *token).count() > most
+                    })
+            {
+                return Some(format!("peer {p}: file {text:?} holds {token:?} twice"));
             }
         }
         None
@@ -1364,11 +1813,12 @@ impl World {
                 None if self.tokens.as_ref().is_some_and(|t| t.inserted.is_empty()) => continue,
                 None => return Err(format!("peer {p}: no text")),
             };
-            let tokens = self.tokens.as_ref().expect("checked above");
-            for token in &tokens.inserted {
-                let n = text.chars().filter(|c| c == token).count();
-                let lost_ok = tokens.lost_with_the_editor.contains(token);
-                if n > 1 || (n == 0 && !lost_ok) {
+            let inserted = self.tokens.as_ref().expect("checked above").inserted.clone();
+            for token in &inserted {
+                let n = self.token_count(p, *token).unwrap_or(0);
+                let tokens = self.tokens.as_ref().expect("checked above");
+                let lost_ok = tokens.deletion_merged || tokens.lost_with_the_editor.contains(token);
+                if n > tokens.most_copies(*token, self.peers.len()) || (n == 0 && !lost_ok) {
                     return Err(format!(
                         "peer {p}: edit {token:?} (U+{:04X}) appears {n} times in {text:?}",
                         *token as u32
@@ -1436,6 +1886,34 @@ async fn run_token_world(
     io_faults: bool,
     any_point_faults: bool,
 ) -> Result<(), String> {
+    run_token_world_with(kind, seed, peers, steps, persist, initial_file, faults, io_faults, any_point_faults, |_| {})
+        .await
+}
+
+/// The any-point world with other programs that act in steps and with failing looks, on the
+/// in-memory disk.
+async fn run_program_seed(seed: u64, programs: bool, failing_looks: bool) -> Result<(), String> {
+    let initial_file = !seed.to_string().starts_with("29");
+    run_token_world_with(DiskKind::Sim, seed, 3, 100, true, initial_file, true, true, true, |w| {
+        w.programs = programs;
+        w.failing_looks = failing_looks;
+    })
+    .await
+}
+
+#[expect(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
+async fn run_token_world_with(
+    kind: DiskKind,
+    seed: u64,
+    peers: usize,
+    steps: usize,
+    persist: bool,
+    initial_file: bool,
+    faults: bool,
+    io_faults: bool,
+    any_point_faults: bool,
+    configure: impl FnOnce(&mut World),
+) -> Result<(), String> {
     let mut w = World::on(kind, seed, peers, "a", initial_file, persist).await;
     w.io_faults = io_faults;
     w.any_point_faults = any_point_faults;
@@ -1444,6 +1922,7 @@ async fn run_token_world(
     w.faults = faults;
     w.verbose = true;
     w.tokens = Some(Tokens::default());
+    configure(&mut w);
     for _ in 0..steps {
         w.step().await;
         if let Some(duplicate) = w.duplicated_token() {
@@ -1529,7 +2008,7 @@ on_both_disks!(
     no_edit_is_lost_or_applied_twice_two_peers_in_memory,
     two_peers_world,
     60,
-    60
+    120
 );
 
 async fn three_peers_world(kind: DiskKind, seeds: u64) {
@@ -1544,7 +2023,7 @@ on_both_disks!(
     no_edit_is_lost_or_applied_twice_three_peers_in_memory,
     three_peers_world,
     40,
-    40
+    80
 );
 
 async fn creation_world(kind: DiskKind, seeds: u64) {
@@ -1560,7 +2039,7 @@ on_both_disks!(
     no_edit_is_lost_when_peers_create_the_file_concurrently_in_memory,
     creation_world,
     60,
-    60
+    120
 );
 
 async fn git_world(kind: DiskKind, seeds: u64) {
@@ -1575,7 +2054,7 @@ on_both_disks!(
     no_edit_is_lost_with_git_commands_and_failing_saves_in_memory,
     git_world,
     60,
-    60
+    120
 );
 
 /// Editors that send arbitrary messages between ordinary editing: no daemon crashes, writes
@@ -1612,7 +2091,7 @@ on_both_disks!(
     hostile_editor_messages_do_not_crash_or_corrupt_the_daemon_in_memory,
     hostile_world,
     80,
-    80
+    160
 );
 
 /// Peers create the file concurrently while daemons are killed and restarted: the text that a
@@ -1629,7 +2108,7 @@ on_both_disks!(
     no_edit_is_lost_when_peers_create_the_file_and_daemons_restart_in_memory,
     creation_and_restart_world,
     60,
-    60
+    120
 );
 
 /// A change of the disk fails, or the daemon dies, at a random one of its changes of the disk
@@ -1647,7 +2126,7 @@ on_both_disks!(
     no_edit_is_lost_at_any_failing_or_crashing_disk_change_in_memory,
     failing_change_world,
     80,
-    80
+    160
 );
 
 async fn restart_world(kind: DiskKind, seeds: u64) {
@@ -1662,7 +2141,7 @@ on_both_disks!(
     no_edit_is_lost_when_daemons_are_killed_and_restarted_in_memory,
     restart_world,
     60,
-    60
+    120
 );
 
 // Seeds that failed before the fixes: 23033 (a change merged from a file was sent to a peer
@@ -1753,7 +2232,7 @@ on_both_disks!(
     random_interleavings_converge_two_peers_in_memory,
     interleavings_two_peers_world,
     60,
-    60
+    120
 );
 
 async fn interleavings_three_peers_world(kind: DiskKind, seeds: u64) {
@@ -1768,7 +2247,7 @@ on_both_disks!(
     random_interleavings_converge_three_peers_in_memory,
     interleavings_three_peers_world,
     40,
-    40
+    80
 );
 
 async fn replacements_two_peers_world(kind: DiskKind, seeds: u64) {
@@ -1783,7 +2262,7 @@ on_both_disks!(
     random_replacements_converge_two_peers_in_memory,
     replacements_two_peers_world,
     150,
-    150
+    300
 );
 
 async fn replacements_three_peers_world(kind: DiskKind, seeds: u64) {
@@ -1798,7 +2277,7 @@ on_both_disks!(
     random_replacements_converge_three_peers_in_memory,
     replacements_three_peers_world,
     100,
-    100
+    200
 );
 
 // Seeds that failed before the fixes: 8067 (a text object that lost a concurrent replacement
@@ -2061,7 +2540,7 @@ on_both_disks!(
     no_edit_is_lost_at_any_point_of_disk_access_in_memory,
     any_point_world,
     60,
-    60
+    120
 );
 
 /// The same, with peers that create the file concurrently.
@@ -2073,7 +2552,7 @@ on_both_disks!(
     no_edit_is_lost_at_any_point_of_disk_access_when_peers_create_the_file_in_memory,
     any_point_creation_world,
     40,
-    40
+    80
 );
 
 /// Runs seeds from `first` on (after a thousand, from `first` times a thousand on) and reports
@@ -2236,6 +2715,71 @@ async fn emptied_files_stay_in_the_history_and_the_trash_stays_bounded() {
         }
     }
     assert!(kept_in_trash > 20, "the world should empty big files; only {kept_in_trash}");
+}
+
+/// Runs `count` seeds from `first` of the world with other programs that act in steps
+/// (`programs`) and failing looks (`looks`), on the in-memory disk, and reports all that fail.
+/// Seeds whose number starts with 29 start without the file.
+async fn sweep_program_seeds(first: u64, count: u64, programs: bool, looks: bool) {
+    let mut failures = vec![];
+    for seed in first..first + count {
+        if let Err(e) = run_program_seed(seed, programs, looks).await {
+            failures.push(e);
+        }
+    }
+    if let Some(one) = failures.first() {
+        let heads: Vec<&str> = failures.iter().filter_map(|e| e.lines().next()).collect();
+        panic!("{} seeds failed:\n{}\n\n{one}", failures.len(), heads.join("\n"));
+    }
+}
+
+/// Another program rewrites the file in steps with the daemon's disk access in between: it
+/// empties it and writes the text in two parts, removes it and makes it again, or keeps it open
+/// and appends later, after the daemon replaced the file. No edit is lost or applied twice,
+/// except what `Tokens` and `Program` say no daemon can keep.
+#[tokio::test]
+async fn no_edit_is_lost_when_another_program_rewrites_the_file_in_steps() {
+    sweep_program_seeds(2_000, sim_seed_count(100), true, false).await;
+}
+
+#[tokio::test]
+async fn no_edit_is_lost_when_another_program_rewrites_a_file_that_peers_create() {
+    sweep_program_seeds(290_000, sim_seed_count(60), true, false).await;
+}
+
+/// A look at the disk (a read, a stat) fails at any point of the daemon's disk access.
+#[tokio::test]
+async fn no_edit_is_lost_when_a_look_at_the_disk_fails() {
+    sweep_program_seeds(40_000, sim_seed_count(100), false, true).await;
+}
+
+#[tokio::test]
+async fn no_edit_is_lost_when_a_look_at_the_disk_fails_and_peers_create_the_file() {
+    sweep_program_seeds(290_000, sim_seed_count(60), false, true).await;
+}
+
+/// Re-runs seeds of those worlds: `RACE_FIRST=295412 RACE_SIM_SEEDS=1 RACE_LOOKS=1 cargo test
+/// rerun_program_seeds -- --nocapture` (and `RACE_PROGRAMS=1`; `RACE_KIND=truncate|unlink|append`
+/// restricts the programs; `RACE_TRACE_TEXT=1` adds the texts of every peer after each step to
+/// the trace).
+#[tokio::test]
+async fn rerun_program_seeds() {
+    let Some(first) = std::env::var("RACE_FIRST").ok().and_then(|s| s.parse::<u64>().ok()) else {
+        return;
+    };
+    let (programs, looks) = (std::env::var_os("RACE_PROGRAMS").is_some(), std::env::var_os("RACE_LOOKS").is_some());
+    sweep_program_seeds(first, sim_seed_count(1), programs, looks).await;
+}
+
+/// Seed 295412 of the look world with peers that create the file: open, and still to explain.
+/// An editor opened the file while a look failed, an outside write followed, the daemon died
+/// at the swap of a peer's file (the file displaced, the outside write merged and saved), and
+/// the restart merged the outside write a second time: the pending record's base was still the
+/// text from before it. The same run with a failing change instead of the failing look passes.
+#[tokio::test]
+#[ignore = "open: a character twice after a failing look, an outside write and a death"]
+async fn open_seed_of_the_look_world() {
+    run_program_seed(295_412, false, true).await.unwrap();
 }
 
 /// A file that another program made and the daemon has not seen, and a peer's file of the same

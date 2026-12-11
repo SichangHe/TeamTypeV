@@ -14,7 +14,7 @@
 // The tree is locked for a whole primitive on purpose: a primitive is one atomic step.
 #![allow(clippy::significant_drop_tightening, clippy::single_match_else)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -38,6 +38,11 @@ struct Tree {
     nodes: Vec<Node>,
     /// Makes the names `create_unique` gives.
     unique: u64,
+    /// The files the daemon read since they were last written: what it knows of them.
+    seen: BTreeSet<Id>,
+    /// A path another program watches the daemon look for: the path, and whether the daemon
+    /// looked there and found nothing.
+    watched: Option<(Rel, bool)>,
 }
 
 fn not_a_directory() -> DiskError {
@@ -59,6 +64,15 @@ impl Tree {
                 entries: BTreeMap::new(),
             }],
             unique: 0,
+            seen: BTreeSet::new(),
+            watched: None,
+        }
+    }
+
+    /// The daemon looked at `path` and found nothing there.
+    fn missed(&mut self, path: &Rel) {
+        if let Some((watched, missed)) = &mut self.watched {
+            *missed |= watched == path;
         }
     }
 
@@ -113,7 +127,9 @@ impl Tree {
             }
     }
 
+    /// A file to change: what the daemon read of it is no longer all there is.
     fn file(&mut self, id: Id) -> DiskResult<(&mut Vec<u8>, &mut u32)> {
+        self.seen.remove(&id);
         match self.nodes.get_mut(id) {
             Some(Node::File { bytes, mode }) => Ok((bytes, mode)),
             _ => Err(is_a_directory()),
@@ -161,8 +177,16 @@ pub struct SimDisk {
     tree: Arc<Mutex<Tree>>,
 }
 
+/// What a program with a file open can tell of it: its bytes, the first name below the base
+/// directory that points to it (none once unlinked), and whether the daemon read it since it was
+/// last written.
+pub struct OutsideState {
+    pub bytes: Vec<u8>,
+    pub name: Option<PathBuf>,
+    pub seen: bool,
+}
+
 /// A file another program has open.
-#[expect(dead_code, reason = "used by the worlds of the next commit")]
 pub struct Outside {
     id: Id,
     offset: usize,
@@ -186,7 +210,12 @@ impl SimDisk {
 
     /// The file's bytes as another program sees them.
     pub fn raw_read(&self, name: &str) -> Option<Vec<u8>> {
-        self.read(&Self::rel(name)).ok()
+        let tree = self.tree();
+        let id = tree.walk(&Self::rel(name)).ok()?;
+        match tree.nodes.get(id)? {
+            Node::File { bytes, .. } => Some(bytes.clone()),
+            Node::Dir { .. } => None,
+        }
     }
 
     /// Creates or empties the file and writes it, in one step (the parent must exist).
@@ -210,7 +239,7 @@ impl SimDisk {
     }
 
     pub fn raw_exists(&self, name: &str) -> bool {
-        matches!(self.stat(&Self::rel(name)), Ok(Some(_)))
+        self.tree().walk(&Self::rel(name)).is_ok()
     }
 }
 
@@ -252,16 +281,32 @@ impl SimDisk {
         }
     }
 
-    /// The bytes of the file a program has open, and whether a name points to it, below the
-    /// base directory: `Some(path)` of the first name found.
-    pub fn outside_state(&self, file: &Outside) -> (Vec<u8>, Option<PathBuf>) {
-        let mut tree = self.tree();
-        let bytes = tree
-            .file(file.id)
-            .map(|(bytes, _)| bytes.clone())
-            .unwrap_or_default();
-        let found = Self::name_of(&tree, 0, file.id, &PathBuf::new());
-        (bytes, found)
+    /// What a program with a file open can tell of it now.
+    pub fn outside_state(&self, file: &Outside) -> OutsideState {
+        let tree = self.tree();
+        let bytes = match tree.nodes.get(file.id) {
+            Some(Node::File { bytes, .. }) => bytes.clone(),
+            _ => vec![],
+        };
+        OutsideState {
+            bytes,
+            name: Self::name_of(&tree, 0, file.id, &PathBuf::new()),
+            seen: tree.seen.contains(&file.id),
+        }
+    }
+
+    /// From now on, notes whether the daemon looks for `name` and finds nothing.
+    pub fn watch_missing(&self, name: &str) {
+        self.tree().watched = Some((Self::rel(name), false));
+    }
+
+    /// Whether the daemon looked for the watched name and found nothing since the watch began
+    /// or this was last asked.
+    pub fn take_missed(&self) -> bool {
+        self.tree()
+            .watched
+            .as_mut()
+            .is_some_and(|(_, missed)| std::mem::take(missed))
     }
 
     fn name_of(tree: &Tree, dir: Id, id: Id, prefix: &Path) -> Option<PathBuf> {
@@ -361,13 +406,24 @@ impl Disk for SimDisk {
 
     fn read(&self, path: &Rel) -> DiskResult<Vec<u8>> {
         let mut tree = self.tree();
-        let id = tree.walk(path)?;
-        tree.file(id).map(|(bytes, _)| bytes.clone())
+        let id = match tree.walk(path) {
+            Ok(id) => id,
+            Err(error) => {
+                if error.kind == Kind::NotFound {
+                    tree.missed(path);
+                }
+                return Err(error);
+            }
+        };
+        let bytes = tree.file(id).map(|(bytes, _)| bytes.clone())?;
+        tree.seen.insert(id);
+        Ok(bytes)
     }
 
     fn stat(&self, path: &Rel) -> DiskResult<Option<Stat>> {
-        let tree = self.tree();
+        let mut tree = self.tree();
         let Ok(id) = tree.walk(path) else {
+            tree.missed(path);
             return Ok(None);
         };
         Ok(Some(match &tree.nodes[id] {
