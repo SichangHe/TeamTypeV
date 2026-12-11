@@ -9,6 +9,7 @@
 //! The functions in this module are supposed to prevent file I/O outside the base directory.
 //! All our file I/O should go through them.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
@@ -249,14 +250,9 @@ pub fn replace_file_keeping(
     let path = check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
     let parent = path.parent().context("File has no parent")?;
     create_dir_all(absolute_base_dir, parent)?;
-    let metadata_dir = absolute_base_dir.join(".teamtypev");
-    create_dir_all(absolute_base_dir, &metadata_dir)?;
-    mid_point(absolute_base_dir)?;
     // Kept until removed below: a process that dies half-way leaves what it had staged.
-    let (file, staged) = tempfile::Builder::new()
-        .prefix(keep_prefix.unwrap_or(".tmp"))
-        .tempfile_in(&metadata_dir)?
-        .keep()?;
+    let (meta, file, staged) =
+        create_in_metadata_dir(absolute_base_dir, keep_prefix.unwrap_or(".tmp"))?;
     let sidecar = keep_prefix
         .and(base)
         .map(|base| (sidecar_of(&staged), base));
@@ -266,26 +262,71 @@ pub fn replace_file_keeping(
         &path,
         content,
         file,
-        &staged,
+        (&meta, &staged),
         sidecar
             .as_ref()
-            .map(|(sidecar, base)| (sidecar.as_path(), *base)),
+            .map(|(sidecar, base)| (sidecar.as_os_str(), *base)),
         &mut holds,
     );
     // Displaced bytes the caller asked to keep stay also when they could not be read back: they
     // may be the only copy of what another program wrote.
     let keep = keep_prefix.is_some() && holds == Staged::Displaced;
     if !keep && mid_point(absolute_base_dir).is_ok() {
-        let _ = fs::remove_file(&staged);
-        let _ = fs::remove_file(sidecar_of(&staged));
+        let _ = rustix::fs::unlinkat(&meta, &staged, AtFlags::empty());
+        let _ = rustix::fs::unlinkat(&meta, sidecar_of(&staged), AtFlags::empty());
     }
-    result.map(|displaced| (displaced, keep.then_some(staged)))
+    result.map(|displaced| {
+        let kept = keep.then(|| absolute_base_dir.join(".teamtypev").join(&staged));
+        (displaced, kept)
+    })
 }
 
-fn sidecar_of(staged: &Path) -> PathBuf {
-    let mut name = staged.as_os_str().to_owned();
+/// Creates a new empty file, named `prefix` and random characters, in `.teamtypev` (made if
+/// missing). Returns that directory, opened without following a symbolic link, the file, and its
+/// name: whatever the caller then does with the name it does relative to the directory, so a
+/// directory another program swaps in later never receives it.
+fn create_in_metadata_dir(
+    absolute_base_dir: &Path,
+    prefix: &str,
+) -> Result<(OwnedFd, File, OsString)> {
+    use rand::RngExt;
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+    let metadata_dir = absolute_base_dir.join(".teamtypev");
+    create_dir_all(absolute_base_dir, &metadata_dir)?;
+    mid_point(absolute_base_dir)?;
+    let meta: OwnedFd = open_beneath(
+        absolute_base_dir,
+        &metadata_dir,
+        OFlags::DIRECTORY | OFlags::RDONLY,
+    )?
+    .into();
+    mid_point(absolute_base_dir)?;
+    let mut rng = rand::rng();
+    loop {
+        let mut name = OsString::from(prefix);
+        let random: String =
+            std::iter::repeat_with(|| char::from(CHARS[rng.random_range(0..CHARS.len())]))
+                .take(8)
+                .collect();
+        name.push(random);
+        match rustix::fs::openat(
+            &meta,
+            &name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => return Ok((meta, File::from(fd), name)),
+            Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn sidecar_of(staged: &OsStr) -> OsString {
+    let mut name = staged.to_owned();
     name.push(".base");
-    PathBuf::from(name)
+    name
 }
 
 /// Fills the staged file and exchanges it with the file at `path`; the bytes that were there.
@@ -294,14 +335,20 @@ fn exchange(
     path: &Path,
     content: &[u8],
     mut file: File,
-    staged: &Path,
-    sidecar: Option<(&Path, &[u8])>,
+    (meta, staged): (&OwnedFd, &OsStr),
+    sidecar: Option<(&OsStr, &[u8])>,
     holds: &mut Staged,
 ) -> Result<Option<Vec<u8>>> {
     file.write_all(content)?;
     if let Some((sidecar, base)) = sidecar {
         mid_point(absolute_base_dir)?;
-        fs::write(sidecar, base)?;
+        let fd = rustix::fs::openat(
+            meta,
+            sidecar,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )?;
+        File::from(fd).write_all(base)?;
     }
     let (dir, name) = open_parent_beneath(absolute_base_dir, path)?;
     if let Ok(stat) = rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -320,17 +367,22 @@ fn exchange(
     ))]
     loop {
         mid_point(absolute_base_dir)?;
-        match rustix::fs::renameat_with(CWD, staged, &dir, &name, rustix::fs::RenameFlags::EXCHANGE)
-        {
+        match rustix::fs::renameat_with(
+            meta,
+            staged,
+            &dir,
+            &name,
+            rustix::fs::RenameFlags::EXCHANGE,
+        ) {
             Ok(()) => {
                 *holds = Staged::Displaced;
                 mid_point(absolute_base_dir)?;
-                return read_no_follow(staged).map(Some);
+                return read_no_follow(meta, staged).map(Some);
             }
             Err(rustix::io::Errno::NOENT) => {
                 mid_point(absolute_base_dir)?;
                 match rustix::fs::renameat_with(
-                    CWD,
+                    meta,
                     staged,
                     &dir,
                     &name,
@@ -354,7 +406,7 @@ fn exchange(
         target_os = "redox"
     )))]
     {
-        let _ = (dir, name, staged, holds);
+        let _ = (dir, name, meta, staged, holds);
         Err(anyhow::anyhow!(
             "Atomic file exchange is unsupported on this platform"
         ))
@@ -363,10 +415,10 @@ fn exchange(
 
 /// Reads a file the daemon moved into `.teamtypev`. What was moved may be a symbolic link that
 /// another program put in the file's place; following it would read outside the base directory.
-fn read_no_follow(path: &Path) -> Result<Vec<u8>> {
+fn read_no_follow(dir: &OwnedFd, name: &OsStr) -> Result<Vec<u8>> {
     let fd = rustix::fs::openat(
-        CWD,
-        path,
+        dir,
+        name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
@@ -377,11 +429,14 @@ fn read_no_follow(path: &Path) -> Result<Vec<u8>> {
 
 /// Removes a displaced file kept by `replace_file_keeping` and its stored base.
 pub fn remove_displaced(absolute_base_dir: &Path, kept: &Path) {
+    let Ok((dir, name)) = open_parent_beneath(absolute_base_dir, kept) else {
+        return;
+    };
     if mid_point(absolute_base_dir).is_ok() {
-        let _ = fs::remove_file(kept);
+        let _ = rustix::fs::unlinkat(&dir, &name, AtFlags::empty());
     }
     if mid_point(absolute_base_dir).is_ok() {
-        let _ = fs::remove_file(sidecar_of(kept));
+        let _ = rustix::fs::unlinkat(&dir, sidecar_of(name.as_os_str()), AtFlags::empty());
     }
 }
 
@@ -455,38 +510,36 @@ pub fn remove_file_returning(
 ) -> Result<(Vec<u8>, Option<PathBuf>)> {
     io_point(absolute_base_dir)?;
     let path = check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
-    let metadata_dir = absolute_base_dir.join(".teamtypev");
-    create_dir_all(absolute_base_dir, &metadata_dir)?;
     let (dir, name) = open_parent_beneath(absolute_base_dir, &path)?;
-    mid_point(absolute_base_dir)?;
     // Kept until removed below: a process that dies half-way leaves what it had taken.
-    let taken = tempfile::Builder::new()
-        .prefix(keep_prefix.unwrap_or(".removed"))
-        .tempfile_in(&metadata_dir)?
-        .into_temp_path()
-        .keep()?;
-    // Replaces the reserved empty temporary file.
+    let (meta, reserved, taken) =
+        create_in_metadata_dir(absolute_base_dir, keep_prefix.unwrap_or(".removed"))?;
+    drop(reserved);
+    // Replaces the reserved empty file.
     let moved = mid_point(absolute_base_dir)
-        .and_then(|()| Ok(rustix::fs::renameat(&dir, &name, CWD, &taken)?));
+        .and_then(|()| Ok(rustix::fs::renameat(&dir, &name, &meta, &taken)?));
     if let Err(error) = moved {
         if mid_point(absolute_base_dir).is_ok() {
-            let _ = fs::remove_file(&taken);
+            let _ = rustix::fs::unlinkat(&meta, &taken, AtFlags::empty());
         }
         return Err(error);
     }
-    match mid_point(absolute_base_dir).and_then(|()| read_no_follow(&taken)) {
-        Ok(bytes) if keep_prefix.is_some() => Ok((bytes, Some(taken))),
+    match mid_point(absolute_base_dir).and_then(|()| read_no_follow(&meta, &taken)) {
+        Ok(bytes) if keep_prefix.is_some() => Ok((
+            bytes,
+            Some(absolute_base_dir.join(".teamtypev").join(&taken)),
+        )),
         Ok(bytes) => {
             // A leftover is clutter; the caller must still get the bytes.
             if mid_point(absolute_base_dir).is_ok() {
-                let _ = fs::remove_file(&taken);
+                let _ = rustix::fs::unlinkat(&meta, &taken, AtFlags::empty());
             }
             Ok((bytes, None))
         }
         Err(error) => {
             // Not a regular file we can read: put it back.
             if mid_point(absolute_base_dir).is_ok() {
-                let _ = put_back(&taken, &dir, &name);
+                let _ = put_back((&meta, &taken), &dir, &name);
             }
             Err(error)
         }
@@ -495,7 +548,11 @@ pub fn remove_file_returning(
 
 /// Moves what `remove_file_returning` took back to its name, unless a new file is there by now
 /// (where the system can tell): that one is another program's and stays.
-fn put_back(taken: &Path, dir: &OwnedFd, name: &Path) -> rustix::io::Result<()> {
+fn put_back(
+    (from, taken): (&OwnedFd, &OsStr),
+    dir: &OwnedFd,
+    name: &Path,
+) -> rustix::io::Result<()> {
     #[cfg(any(
         target_os = "linux",
         target_os = "android",
@@ -503,14 +560,14 @@ fn put_back(taken: &Path, dir: &OwnedFd, name: &Path) -> rustix::io::Result<()> 
         target_os = "redox"
     ))]
     let result =
-        rustix::fs::renameat_with(CWD, taken, dir, name, rustix::fs::RenameFlags::NOREPLACE);
+        rustix::fs::renameat_with(from, taken, dir, name, rustix::fs::RenameFlags::NOREPLACE);
     #[cfg(not(any(
         target_os = "linux",
         target_os = "android",
         target_vendor = "apple",
         target_os = "redox"
     )))]
-    let result = rustix::fs::renameat(CWD, taken, dir, name);
+    let result = rustix::fs::renameat(from, taken, dir, name);
     result
 }
 
@@ -528,18 +585,24 @@ pub fn restore_taken(
         path.parent().context("File has no parent")?,
     )?;
     let (dir, name) = open_parent_beneath(absolute_base_dir, &path)?;
-    Ok(put_back(taken, &dir, &name)?)
+    let (from, taken_name) = open_parent_beneath(absolute_base_dir, taken)?;
+    Ok(put_back((&from, taken_name.as_os_str()), &dir, &name)?)
 }
 
 pub fn create_dir(absolute_base_dir: &Path, absolute_dir_path: &Path) -> Result<()> {
     io_point(absolute_base_dir)?;
     let canonical_dir_path =
         check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_dir_path)?;
-    let has_dir = canonical_dir_path.exists() && canonical_dir_path.is_dir();
-    if !has_dir {
-        fs::create_dir(&canonical_dir_path)?;
-        let permissions = fs::Permissions::from_mode(0o700);
-        fs::set_permissions(canonical_dir_path, permissions)?;
+    let (dir, name) = open_parent_beneath(absolute_base_dir, &canonical_dir_path)?;
+    match rustix::fs::mkdirat(&dir, &name, Mode::from_raw_mode(0o700)) {
+        Ok(()) => {
+            // Opened without following a symbolic link: one swapped in since is not changed.
+            let created = open_dir_nofollow(&dir, name.as_os_str())?;
+            rustix::fs::fchmod(&created, Mode::from_raw_mode(0o700))?;
+        }
+        // Also an error when what is there is not a directory (or is a symbolic link).
+        Err(rustix::io::Errno::EXIST) => drop(open_dir_nofollow(&dir, name.as_os_str())?),
+        Err(error) => return Err(error.into()),
     }
     Ok(())
 }
@@ -581,7 +644,21 @@ pub fn exists(absolute_base_dir: &Path, absolute_file_path: &Path) -> Result<boo
     look_point(absolute_base_dir)?;
     let canonical_file_path =
         check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
-    Ok(canonical_file_path.exists())
+    if canonical_file_path == absolute_and_canonicalized(absolute_base_dir)? {
+        return Ok(canonical_file_path.exists());
+    }
+    // Like `Path::exists`, any failure to look means "no". The look starts at the base directory
+    // and follows no symbolic link: one swapped in after the check is not looked through. A
+    // symbolic link still there after canonicalization points nowhere (it would have been
+    // resolved otherwise), which `Path::exists` also calls missing.
+    let Ok((dir, name)) = open_parent_beneath(absolute_base_dir, &canonical_file_path) else {
+        return Ok(false);
+    };
+    Ok(
+        rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|stat| {
+            rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Symlink
+        }),
+    )
 }
 
 pub fn enumerate_non_ignored_files(app_config: &AppConfig) -> Vec<PathBuf> {
@@ -664,7 +741,7 @@ fn open_base_and_relative(base_dir: &Path, path: &Path) -> Result<(OwnedFd, Path
     Ok((dir, relative))
 }
 
-fn open_dir_nofollow(dir: &OwnedFd, name: &std::ffi::OsStr) -> Result<OwnedFd> {
+fn open_dir_nofollow(dir: &OwnedFd, name: &OsStr) -> Result<OwnedFd> {
     Ok(rustix::fs::openat(
         dir,
         name,
@@ -939,15 +1016,10 @@ mod tests {
         let project_dir = tempdir().expect("project").keep();
         fs::write(project_dir.join("fine.txt"), b"x").expect("file");
         // macOS refuses to create such names, so there is nothing to scan there.
-        if fs::write(
-            project_dir.join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt")),
-            b"y",
-        )
-        .is_err()
-        {
+        if fs::write(project_dir.join(OsStr::from_bytes(b"caf\xe9.txt")), b"y").is_err() {
             return;
         }
-        let odd_dir = project_dir.join(std::ffi::OsStr::from_bytes(b"d\xffir"));
+        let odd_dir = project_dir.join(OsStr::from_bytes(b"d\xffir"));
         if fs::create_dir(&odd_dir).is_err() || fs::write(odd_dir.join("in.txt"), b"z").is_err() {
             return;
         }
@@ -1112,6 +1184,7 @@ mod dangling_symlink_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod toctou_tests {
     use super::*;
+    use std::os::unix::fs::symlink;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1126,7 +1199,7 @@ mod toctou_tests {
         fs::create_dir(&outside).unwrap();
         fs::write(base.join("d/x"), b"inside").unwrap();
         fs::write(outside.join("x"), b"SECRET").unwrap();
-        std::os::unix::fs::symlink(&outside, base.join("s")).unwrap();
+        symlink(&outside, base.join("s")).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let adversary = {
             let (stop, a, b) = (stop.clone(), base.join("d"), base.join("s"));
@@ -1172,7 +1245,7 @@ mod toctou_tests {
                     fault::Action::Outside(Box::new(move || {
                         // The file may be out of the way at this point.
                         let _ = fs::remove_file(&file);
-                        std::os::unix::fs::symlink(&target, &file).unwrap();
+                        symlink(&target, &file).unwrap();
                     })),
                 );
                 let taken = if removing {
@@ -1193,6 +1266,139 @@ mod toctou_tests {
                 assert_eq!(fs::read(&secret).unwrap(), b"SECRET");
             }
         }
+    }
+
+    /// Another program swaps `.teamtypev` for a symbolic link to a directory outside the base
+    /// directory at any point of a replacement or removal. Nothing the daemon stages, keeps or
+    /// takes may land outside.
+    #[test]
+    fn nothing_is_staged_outside_when_the_metadata_directory_is_swapped() {
+        for (replacing, keep) in [(true, false), (true, true), (false, false), (false, true)] {
+            for after in 0..40 {
+                let dir = tempfile::tempdir().unwrap();
+                let base = dir.path().join("project");
+                let outside = dir.path().join("outside");
+                fs::create_dir_all(base.join(".teamtypev")).unwrap();
+                fs::create_dir(&outside).unwrap();
+                fs::write(base.join("a"), b"inside").unwrap();
+                let (meta, moved, target) = (
+                    base.join(".teamtypev"),
+                    base.join(".moved"),
+                    outside.clone(),
+                );
+                fault::arm_at_any_point(
+                    &base,
+                    after,
+                    fault::Action::Outside(Box::new(move || {
+                        fs::rename(&meta, &moved).unwrap();
+                        symlink(&target, &meta).unwrap();
+                    })),
+                );
+                let prefix = keep.then_some("displaced-");
+                let _ = if replacing {
+                    replace_file_keeping(&base, &base.join("a"), b"new", prefix, Some(b"old"))
+                        .map(|_| ())
+                } else {
+                    remove_file_returning(&base, &base.join("a"), prefix).map(|_| ())
+                };
+                fault::disarm();
+                let leaked: Vec<_> = fs::read_dir(&outside).unwrap().collect();
+                assert!(
+                    leaked.is_empty(),
+                    "replacing {replacing}, keep {keep}, swapped at point {after}: {leaked:?}"
+                );
+            }
+        }
+    }
+
+    /// Two directories inside and outside, swapped with each other over and over by another
+    /// program; returns the base directory, the swapped name inside, and the outside directory.
+    fn swapping_dirs(
+        dir: &Path,
+    ) -> (
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let base = dir.join("project");
+        let outside = dir.join("outside");
+        fs::create_dir_all(base.join("d")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, base.join("s")).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let adversary = {
+            let (stop, a, b) = (stop.clone(), base.join("d"), base.join("s"));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    rustix::fs::renameat_with(CWD, &a, CWD, &b, rustix::fs::RenameFlags::EXCHANGE)
+                        .unwrap();
+                }
+            })
+        };
+        let d = base.join("d");
+        (base, d, outside, stop, adversary)
+    }
+
+    /// `exists` does not tell whether a file outside the base directory exists, when a checked
+    /// directory is swapped for a symbolic link between the check and the look.
+    #[test]
+    fn exists_does_not_look_outside_when_a_dir_is_swapped_for_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, d, outside, stop, adversary) = swapping_dirs(dir.path());
+        fs::write(outside.join("x"), b"SECRET").unwrap();
+        let mut escaped = false;
+        for _ in 0..20_000 {
+            if exists(&base, &d.join("x")).unwrap_or(false) {
+                escaped = true;
+                break;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        adversary.join().unwrap();
+        assert!(!escaped, "escaped: saw a file outside the base directory");
+    }
+
+    /// `create_dir` creates nothing outside the base directory, and changes the permissions of
+    /// nothing there, when a checked directory is swapped for a symbolic link.
+    #[test]
+    fn create_dir_does_not_escape_when_a_dir_is_swapped_for_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, d, outside, stop, adversary) = swapping_dirs(dir.path());
+        for i in 0..5_000 {
+            let _ = create_dir(&base, &d.join(format!("n{i}")));
+        }
+        stop.store(true, Ordering::Relaxed);
+        adversary.join().unwrap();
+        let leaked: Vec<_> = fs::read_dir(&outside).unwrap().collect();
+        assert!(leaked.is_empty(), "escaped: created {leaked:?}");
+    }
+
+    /// The fd-relative `exists` and `create_dir` keep the meaning of the path-based ones.
+    #[test]
+    fn exists_and_create_dir_keep_their_meaning() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().join("project");
+        fs::create_dir(&base)?;
+        fs::write(base.join("f"), b"x")?;
+        symlink(base.join("f"), base.join("to_f"))?;
+        symlink(base.join("none"), base.join("dangling"))?;
+        assert!(exists(&base, &base)?);
+        assert!(exists(&base, &base.join("f"))?);
+        assert!(exists(&base, &base.join("to_f"))?);
+        assert!(!exists(&base, &base.join("dangling"))?);
+        assert!(!exists(&base, &base.join("none"))?);
+        assert!(!exists(&base, &base.join("none/deeper"))?);
+        assert!(!exists(&base, &base.join("f/deeper"))?);
+        create_dir(&base, &base.join("c"))?;
+        let mode = fs::metadata(base.join("c"))?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        create_dir(&base, &base.join("c"))?;
+        assert!(create_dir(&base, &base.join("f")).is_err());
+        assert!(create_dir(&base, &base.join("dangling")).is_err());
+        assert!(!base.join("none").exists());
+        Ok(())
     }
 }
 
