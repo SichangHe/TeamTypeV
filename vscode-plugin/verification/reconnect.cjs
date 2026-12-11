@@ -435,11 +435,19 @@ class FakeProcess extends EventEmitter {
         this.exitCode = null
         this.signalCode = null
         this.dead = false
+        this.exited = false
         this.stdout = {process: this}
         this.stdin = {}
     }
+    /** The `exit` event, once. */
+    emitExit() {
+        if (this.exited) return
+        this.exited = true
+        this.emit("exit")
+    }
     kill() {
         this.dead = true
+        setImmediate(() => this.emitExit())
     }
 }
 
@@ -449,6 +457,7 @@ class Connection {
         this.world = world
         this.process = process
         this.closed = false
+        this.broken = false
         this.toDaemon = []
         this.toEditor = []
         this.pending = new Map()
@@ -473,6 +482,8 @@ class Connection {
     }
     sendRequest(type, params) {
         if (this.closed) throw new Error("Connection is closed")
+        // The process ended, which its `exit` event has not told yet: the write to its pipe fails.
+        if (this.broken) return Promise.reject(new Error("Cannot call write after a stream was destroyed"))
         const method = typeof type === "string" ? type : type.method
         const id = this.nextId++
         const request = {id, method, params: JSON.parse(JSON.stringify(params))}
@@ -492,7 +503,7 @@ class Connection {
         return new Promise((resolve, reject) => this.pending.set(id, {resolve, reject, request}))
     }
     get live() {
-        return !this.closed && !this.process.dead && this.world.up
+        return !this.closed && !this.broken && !this.process.dead && this.world.up
     }
 }
 
@@ -530,6 +541,7 @@ function makeWorld(seed, {interleave = true} = {}) {
         hang: false, // the daemon accepts connections and never answers
         nRefused: 0,
         nOpens: 0,
+        slowDead: [], // connections of a daemon that died, whose process exit is not seen yet
         gapped: false, // an edit was processed and not answered before a death
         doubledBreaks: 0, // line breaks typed in such edits
     }
@@ -565,6 +577,7 @@ function makeWorld(seed, {interleave = true} = {}) {
                 this.method = method
             }
         },
+        ResponseError: class extends Error {},
         NotificationType: class {
             constructor(method) {
                 this.method = method
@@ -582,7 +595,7 @@ function makeWorld(seed, {interleave = true} = {}) {
             // `teamtypev client` exits at once when no daemon listens.
             if (!world.up) {
                 process.dead = true
-                setImmediate(() => process.emit("exit"))
+                setImmediate(() => process.emitExit())
             }
             return process
         },
@@ -654,7 +667,7 @@ function makeWorld(seed, {interleave = true} = {}) {
         "syncAnswered", "syncDaemonEdit", "startSharedSession", "waitForClosedSession", "closingKey",
         "closingDocuments", "closeType", "editType", "processEditFromDaemon", "processUserEdit", "processLocalEdit",
         "processUserClose", "clientsForDocument", "clientTracksDocument", "editsOfChanges", "recover", "NOT_SHARED", "SharedFileSystem", "PROBE_TIMEOUT_MS",
-        "findOrCreateClient", "activateConfigForTextDocument", "openSharedDocument", "hasLoneCarriageReturn",
+        "isRefusal", "connectionFailed", "attachWithoutDaemon", "findOrCreateClient", "activateConfigForTextDocument", "openSharedDocument", "hasLoneCarriageReturn",
         "rememberNativeCleanContent",
         "vsCodeRangeToTeamtypevRange", "vsCodePositionToTeamtypevPosition",
         "UTF16CodeUnitOffsetToCharOffset", "teamtypevDeltasToVSCodeTextEdits", "teamtypevRangeToVSCodeRange",
@@ -734,7 +747,7 @@ function makeWorld(seed, {interleave = true} = {}) {
             if (message.response) {
                 const {resolve, reject, request} = connection.pending.get(message.id)
                 connection.pending.delete(message.id)
-                if (message.error) reject(new Error(message.error))
+                if (message.error) reject(new rpc.ResponseError(message.error))
                 else {
                     if (request.method === "edit" && request.session === connection.session.get(request.params.uri))
                         learn(connection, request.params.uri, request.n)
@@ -825,8 +838,36 @@ function makeWorld(seed, {interleave = true} = {}) {
             c.toDaemon = []
             c.toEditor = []
             c.process.dead = true
-            c.process.emit("exit")
+            c.process.emitExit()
         }
+    }
+    /** The daemon is gone but the plugin has not seen the process exit: writes fail, nothing arrives. */
+    world.dieSlow = () => {
+        world.nDeaths++
+        world.refuse = 0
+        for (const ch of world.gap()) world.doubled.add(ch)
+        const edits = world.gapEdits()
+        world.gapped ||= edits.length > 0
+        world.doubledBreaks += edits.join("").split("\n").length - 1
+        const live = world.liveConnections()
+        world.up = false
+        for (const c of live) {
+            c.broken = true
+            c.toDaemon = []
+            c.toEditor = []
+            world.slowDead.push(c)
+        }
+    }
+    /** The plugin sees the processes exit. */
+    world.finishDeaths = async () => {
+        const dead = world.slowDead.splice(0)
+        for (const c of dead) {
+            c.closed = true
+            c.process.dead = true
+            c.process.emitExit()
+        }
+        if (dead.length) await flush()
+        return dead.length > 0
     }
     world.start = () => {
         world.up = true
@@ -891,11 +932,18 @@ function daemonHandle(world, connection, request) {
     }
 }
 
-/** Opens the tab as `openSharedDocument` does, then lets the daemon answer. */
-async function openTab(world) {
+/**
+ * Opens the tab as `openSharedDocument` does, then lets the daemon answer. `early`: the daemon dies
+ * after the client was chosen and before the tab is attached to it, at once ("fast") or without the
+ * plugin having seen the process exit ("slow").
+ */
+async function openTab(world, early) {
     const {context, fns, document} = world
     const client = new fns.Client("teamtypev", ["teamtypev", "client"], directory)
     context.clients = [client]
+    if (early === "fast") world.die()
+    if (early === "slow") world.dieSlow()
+    await flush()
     const started = fns.startSharedSession(client, uri, document.getText().split("\n"), BASE, BASE, async () => {})
     await flush()
     await world.deliverAll()
@@ -938,6 +986,7 @@ function check(world, ctx) {
 async function settle(world, ctx) {
     world.start()
     for (let round = 0; round < 80; round++) {
+        await world.finishDeaths()
         await world.deliverAll()
         const lost = world.context.clients.some((c) => c.lost)
         const busy = world.inflight || world.context.clients.some((c) => c.reconnecting)
@@ -1203,6 +1252,71 @@ async function cases() {
         assert.deepEqual(w.errors, [])
         assert.equal(w.context.opening.size, 0, "the file can be opened again")
     }
+    // The daemon dies between choosing the client for a file and attaching the tab to it: the tab is
+    // kept by the client that is to reconnect, and is shared when the daemon runs again.
+    for (const early of ["fast", "slow"]) {
+        const w = makeWorld(early === "fast" ? 19 : 20)
+        const client = await openTab(w, early)
+        assert.equal(tabClients(w).length, 1, early + ": a client holds the tab")
+        assert.ok(w.context.clients.includes(client), early + ": the client is kept")
+        const token = tabToken(920)
+        w.typed.add(token)
+        tabEdit(w, 3, token) // typed while there is no daemon
+        await settle(w, early + " death before attaching")
+        check(w, early + " death before attaching")
+    }
+    // A write to the pipe of a process that ended fails before its exit is seen. That is no refusal of
+    // the daemon: the tab keeps its text, nobody is told, and it reconnects when the daemon is back.
+    {
+        const w = makeWorld(21)
+        const client = await openTab(w)
+        w.dieSlow()
+        const token = tabToken(922)
+        w.typed.add(token)
+        tabEdit(w, 3, token)
+        await flush()
+        await w.finishDeaths()
+        assert.ok(client.lost)
+        assert.deepEqual(w.errors, [])
+        assert.equal(tabClients(w).length, 1)
+        await settle(w, "pipe write failed")
+        check(w, "pipe write failed")
+        assert.equal(w.nOpens, 2, "one open on the first client, one on the new one; no re-open in between")
+    }
+    // The same for the client that was just taken over by the reconnect, when its process ends while
+    // the tabs are attached.
+    {
+        const w = makeWorld(22)
+        await openTab(w)
+        const token = tabToken(924)
+        w.typed.add(token)
+        tabEdit(w, 3, token)
+        w.die()
+        w.start()
+        const release = await w.context.mutex.acquire()
+        await w.retryNow()
+        await w.deliverAll() // the probe is answered; the attempt waits for the mutex
+        w.dieSlow()
+        release()
+        await flush()
+        assert.deepEqual(w.errors, [], "a failed write is no reason to give up the tab")
+        assert.equal(tabClients(w).length, 1)
+        await settle(w, "new client broke while attaching")
+        check(w, "new client broke while attaching")
+    }
+    // Closing a tab when the connection is closed but the exit is not seen yet does not throw.
+    {
+        const w = makeWorld(23)
+        const client = await openTab(w)
+        w.conns[0].closed = true
+        w.fns.processUserClose(w.document)
+        assert.ok(!(uri in client.ot_states))
+        await flush()
+        w.context.clients.forEach((c) => c.process.emitExit())
+        await flush()
+        assert.equal(w.context.clients.length, 0)
+        assert.deepEqual(w.errors, [])
+    }
     // Closing the last tab of a lost client while a probe waits for an answer kills the probe.
     {
         const w = makeWorld(17)
@@ -1309,7 +1423,8 @@ async function scenario(seed) {
     const lines = seed % 3 === 0
     const w = makeWorld(seed)
     const {rnd} = w
-    await openTab(w)
+    // Some tabs open while the daemon dies: between the client being chosen and the tab attached.
+    await openTab(w, seed % 7 === 0 ? (seed % 2 ? "fast" : "slow") : undefined)
     const ctx = `seed ${seed}`
     // The tab's changes since the daemon last knew its text stay below the limit of stretches that
     // `editsBetween` sends one by one; the coarser edit for more is tested on its own.
@@ -1321,7 +1436,7 @@ async function scenario(seed) {
         return at.length ? at[rnd(at.length)] : -1
     }
     for (let step = 0; step < 70; step++) {
-        const kind = rnd(18)
+        const kind = rnd(20)
         const where = `${ctx} step ${step} kind ${kind}`
         if (kind <= 3 || (kind >= 13 && kind <= 15)) {
             if (changesLeft <= 0) continue
@@ -1355,7 +1470,9 @@ async function scenario(seed) {
                 // The gap repeats characters; a second one on top would repeat repeated characters,
                 // which the diff of equal characters cannot tell apart. One gap per scenario.
                 if (w.gapped && w.gapEdits().length) await w.deliverAll()
-                w.die()
+                // Some deaths are not seen at once: writes to the pipe fail before the exit is.
+                if (rnd(3) === 0) w.dieSlow()
+                else w.die()
             }
         } else if (kind === 10) {
             if (!w.up) w.start()
@@ -1368,7 +1485,8 @@ async function scenario(seed) {
         }
         else if (kind === 16) {
             if (w.up) w.refuse = 1 // the daemon refuses the next edit it gets
-        } else await w.deliverSome()
+        } else if (kind === 17) await w.finishDeaths()
+        else await w.deliverSome()
         await flush()
         assert.deepEqual(w.errors, [], where + " error messages")
         assert.deepEqual(w.violations, [], where + " refused requests")

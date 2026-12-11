@@ -324,8 +324,18 @@ class SharedFileSystem implements vscode.FileSystemProvider {
                     throw vscode.FileSystemError.Unavailable("TeamTypeV daemon is disconnected")
                 }
                 const protocol = protocolUri(document!)
-                const request = client.connection.sendRequest("save", {uri: protocol})
+                let request: Promise<unknown>
+                try {
+                    request = client.connection.sendRequest("save", {uri: protocol})
+                } catch {
+                    connectionFailed(client)
+                    throw vscode.FileSystemError.Unavailable("TeamTypeV daemon is disconnected")
+                }
                 const saved = await unlessLost(client, request).catch((error) => {
+                    if (!isRefusal(error)) {
+                        connectionFailed(client)
+                        throw vscode.FileSystemError.Unavailable("TeamTypeV daemon is disconnected")
+                    }
                     if (String(error).includes(NOT_SHARED)) {
                         refusal.client = client
                         refusal.state = client.ot_states[protocol]
@@ -608,14 +618,33 @@ async function applyEdit(client: Client, document: vscode.TextDocument, edit: Ed
  * what the daemon has. The returned request does not settle if the client is lost.
  */
 function sendEdit(client: Client, state: DocumentOTState, edit: Edit, text: string): Promise<string> {
-    const request = client.connection.sendRequest(editType, edit)
+    let request: Promise<string>
+    try {
+        request = client.connection.sendRequest(editType, edit)
+    } catch (error) {
+        // The connection ended before the process was seen to exit: nothing is sent, the reconnect has it.
+        request = Promise.reject(error)
+    }
     const count = syncLocalEdit(state.sync, text)
     state.revision.editor += 1
     request.then(
         () => syncAnswered(state.sync, count),
-        (error) => recover(client, edit.uri, state, error),
+        (error) => (isRefusal(error) ? recover(client, edit.uri, state, error) : connectionFailed(client)),
     )
     return request
+}
+
+/** Only an error the daemon answers is a refusal; any other failure of a request is the connection. */
+function isRefusal(error: unknown): boolean {
+    return error instanceof rpc.ResponseError
+}
+
+/**
+ * A request failed without an answer of the daemon (a write to a pipe of a process that ended): the
+ * client is as good as lost. Make sure its exit is seen, so that the tabs it holds are reconnected.
+ */
+function connectionFailed(client: Client) {
+    if (!client.lost) client.process.kill()
 }
 
 /**
@@ -647,6 +676,7 @@ function recover(client: Client, uri: string, refused: DocumentOTState, error: u
                 "again",
             )
             settled.catch((reason) => {
+                if (!isRefusal(reason)) return connectionFailed(client)
                 if (client.ot_states[uri] !== again) return
                 delete client.ot_states[uri]
                 vscode.window.showErrorMessage(
@@ -763,6 +793,8 @@ async function reconnectTabs(lost: Client): Promise<boolean> {
                 settled.then(
                     () => void document.save(),
                     (error) => {
+                        // The new client failing is not the daemon's refusal: it keeps the tab and reconnects it.
+                        if (!isRefusal(error)) return connectionFailed(fresh)
                         if (fresh.ot_states[uri] === state) delete fresh.ot_states[uri]
                         vscode.window.showErrorMessage(
                             `TeamTypeV could not reconnect ${decodeURI(uri)}: ${error}. Close this tab and reopen the file.`,
@@ -887,14 +919,41 @@ async function startSharedSession(
     show: () => Thenable<unknown>,
 ) {
     await waitForClosedSession(client, uri)
-    const {state, settled} = attachSession(client, uri, lines, initialContent, transferredContent)
+    let attached: ReturnType<typeof attachSession> | undefined
+    if (!client.lost) {
+        try {
+            attached = attachSession(client, uri, lines, initialContent, transferredContent)
+        } catch {
+            // The connection ended before the process was seen to exit.
+            connectionFailed(client)
+        }
+    }
+    if (!attached) {
+        // The daemon went away since the client was chosen: the tab waits for the reconnect.
+        attachWithoutDaemon(client, uri, lines, initialContent, transferredContent)
+        await show()
+        return
+    }
+    const {state, settled} = attached
     await show()
     // A lost client never answers: the tab stays attached, and a reconnect takes it over.
     await unlessLost(client, settled).catch((error) => {
+        // A failed connection is no refusal: the tab stays for the reconnect.
+        if (!isRefusal(error)) return connectionFailed(client)
         // A failed open of an earlier session must not end a session reopened since.
         if (client.ot_states[uri] === state) delete client.ot_states[uri]
         throw error
     })
+}
+
+/**
+ * Attaches the tab to a client that cannot reach the daemon: the text the daemon has is `base`, and
+ * a reconnect sends the rest. The client is kept, or put back, among those with tabs to reconnect.
+ */
+function attachWithoutDaemon(client: Client, uri: string, lines: string[], base: string, content: string) {
+    client.ot_states[uri] = {revision: new Revision(), content: lines, text: content, sync: syncStart(base)}
+    if (!clients.includes(client)) clients.push(client)
+    if (client.lost) scheduleRetry(client)
 }
 
 /**
@@ -1207,8 +1266,13 @@ function processUserClose(document: vscode.TextDocument) {
         const uri = protocolUri(document)
         // A lost client has no daemon to tell, and no answer to wait for.
         if (!client.lost) {
-            const closing = unlessLost(client, client.connection.sendRequest(closeType, {uri})).catch(() => {})
-            closingDocuments.set(closingKey(client, uri), closing)
+            try {
+                const closing = unlessLost(client, client.connection.sendRequest(closeType, {uri})).catch(() => {})
+                closingDocuments.set(closingKey(client, uri), closing)
+            } catch {
+                // The connection ended before the process was seen to exit: nothing to tell.
+                connectionFailed(client)
+            }
         }
 
         delete client.ot_states[uri]
