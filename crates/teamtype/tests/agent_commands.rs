@@ -226,12 +226,15 @@ fn blocked_read_snapshots_only_the_bytes_printed() {
 #[test]
 fn daemon_survives_more_editor_connections_than_it_can_hold() {
     use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex};
+
+    const REFUSAL: &str = "Could not take an editor's connection";
 
     let dir = tempfile::tempdir().expect("project");
     let metadata = dir.path().join(".teamtypev");
     std::fs::create_dir(&metadata).expect("metadata");
     let mut child = Command::new("sh")
-        .args(["-c", "ulimit -n 160; exec \"$@\"", "teamtypev-test"])
+        .args(["-c", "ulimit -n 100; exec \"$@\"", "teamtypev-test"])
         .arg(env!("CARGO_BIN_EXE_teamtypev"))
         .arg("--directory")
         .arg(dir.path())
@@ -240,51 +243,64 @@ fn daemon_survives_more_editor_connections_than_it_can_hold() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("daemon");
-    // Read as it comes: a daemon that cannot write its log would wait, not fail.
-    let mut output = child.stdout.take().expect("output");
-    let log = std::thread::spawn(move || {
-        let mut log = String::new();
-        let _ = output.read_to_string(&mut log);
-        log
-    });
+    // The daemon's output as it comes: it says when it takes a connection and when it cannot.
+    let log = Arc::new(Mutex::new(String::new()));
+    let output = BufReader::new(child.stdout.take().expect("output"));
+    let reader = {
+        let log = Arc::clone(&log);
+        std::thread::spawn(move || {
+            for line in output.lines().map_while(Result::ok) {
+                let mut log = log.lock().expect("log");
+                log.push_str(&line);
+                log.push('\n');
+            }
+        })
+    };
+    let said = |text: &str| log.lock().expect("log").matches(text).count();
+    let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(
+                Instant::now() < deadline,
+                "{what} did not happen: {}",
+                log.lock().expect("log")
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
     let socket = metadata.join("socket");
     wait_until_listening(&mut child, &socket);
 
-    // More than the daemon may hold: it takes the first ones, the rest wait in the socket's
-    // queue. Where that queue is short (128 on macOS) a full one refuses the next connection,
-    // which is as good: the daemon has stopped taking them.
+    // One connection at a time, each taken before the next is made, until the daemon says that
+    // it cannot take one (Linux says so as soon as no file can be opened, before a connection
+    // waits). At most one then waits in the socket's queue: how long that queue may get, and
+    // whether a full one refuses a connection (macOS) or makes it wait (Linux), does not matter.
     let mut held = vec![];
-    for _ in 0..200 {
-        match UnixStream::connect(&socket) {
-            Ok(connection) => held.push(connection),
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => break,
-            Err(error) => panic!("connection {}: {error}", held.len()),
-        }
+    while said(REFUSAL) == 0 {
+        assert!(held.len() < 400, "the limit on open files does not apply");
+        let taken = said(" connected.");
+        held.push(UnixStream::connect(&socket).expect("connection"));
+        wait_until("taking or refusing a connection", &|| {
+            said(" connected.") > taken || said(REFUSAL) > 0
+        });
     }
-    std::thread::sleep(Duration::from_secs(1));
+    std::thread::sleep(Duration::from_millis(500));
     assert!(
         child.try_wait().expect("daemon status").is_none(),
-        "daemon stopped with {} connections",
-        held.len()
+        "daemon stopped with {} connections: {}",
+        held.len(),
+        log.lock().expect("log")
     );
     drop(held);
 
-    // The queue empties as the daemon takes and drops what waited in it.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while UnixStream::connect(&socket).is_err() {
-        assert!(Instant::now() < deadline, "the daemon takes no connection");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // The daemon says that it takes connections again with the first one it takes.
     assert_serves_editors(&mut child, &socket);
+    wait_until("taking connections again", &|| {
+        said("Editors can connect again.") > 0
+    });
     child.kill().expect("stop daemon");
     let _ = child.wait();
-    let log = log.join().expect("log");
-    // Otherwise the limit was never reached and nothing was tested.
-    assert!(
-        log.contains("Could not take an editor's connection"),
-        "{log}"
-    );
-    assert!(log.contains("Editors can connect again."), "{log}");
+    reader.join().expect("log reader");
 }
 
 /// A daemon whose output nobody reads any more (its terminal is gone, the program it was piped
