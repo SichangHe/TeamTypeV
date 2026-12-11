@@ -8,6 +8,7 @@
 ../convert_proof/apply_proof.rs
 ../liveness_proof/teamtype_liveness.rs
 ../git_persist_proof/crash/model.rs
+../git_persist_proof/pending/pending_multi.rs
 ../daemon_proof/daemon_proof.rs
 ../daemon_proof/disk_proof.rs
 ../daemon_proof/disk_full.rs
