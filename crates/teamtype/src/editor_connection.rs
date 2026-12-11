@@ -4,12 +4,11 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::collections::HashMap;
-
 use tracing::debug;
 
 use crate::{
     config::AppConfig,
+    conn_core::Sessions,
     editor_protocol::{
         EditorProtocolMessageError, EditorProtocolMessageFromEditor, EditorProtocolMessageToEditor,
     },
@@ -27,7 +26,7 @@ pub struct EditorConnection {
     // TODO: Feels duplicated here?
     app_config: AppConfig,
     /// There's one [`OTServer`] per open buffer.
-    ot_servers: HashMap<RelativePath, OTServer>,
+    ot_servers: Sessions<OTServer>,
     /// The name other people see.
     username: Option<String>,
 }
@@ -38,28 +37,34 @@ impl EditorConnection {
             id,
             username: app_config.username.clone(),
             app_config,
-            ot_servers: HashMap::new(),
+            ot_servers: Sessions::new(),
         }
     }
 
     #[cfg(test)]
     pub fn debug_ot(&self, file_path: &RelativePath) -> String {
-        format!("{:?}", self.ot_servers.get(file_path))
+        format!("{:?}", self.ot_servers.get(file_path.as_bytes()))
     }
 
     #[cfg(test)]
     pub fn server_text(&self, file_path: &RelativePath) -> Option<&str> {
-        self.ot_servers.get(file_path).map(OTServer::current_text)
+        self.ot_servers
+            .get(file_path.as_bytes())
+            .map(OTServer::current_text)
+    }
+
+    pub(crate) fn sessions(&self) -> &Sessions<OTServer> {
+        &self.ot_servers
     }
 
     #[must_use]
     pub fn owns(&self, file_path: &RelativePath) -> bool {
-        self.ot_servers.contains_key(file_path)
+        self.ot_servers.contains(file_path.as_bytes())
     }
 
     /// Requires a fresh open after the shared file stops being text.
     pub fn invalidate_file(&mut self, file_path: &RelativePath) {
-        self.ot_servers.remove(file_path);
+        self.ot_servers.drop_file(file_path.as_bytes());
     }
 
     /// A message from inside is either an edit from another local editor or an edit that came
@@ -71,7 +76,7 @@ impl EditorConnection {
     ) -> Vec<EditorProtocolMessageToEditor> {
         match message {
             ComponentMessage::Edit { file_path, delta } => {
-                if let Some(ot_server) = self.ot_servers.get_mut(file_path) {
+                if let Some(ot_server) = self.ot_servers.get_mut(file_path.as_bytes()) {
                     debug!("Applying incoming CRDT patch for {file_path}");
                     let rev_text_delta_for_editor = ot_server.apply_crdt_change(delta).expect("Failed to apply delta originating from another component to OT Server. Probably the delta is invalid.");
 
@@ -199,7 +204,8 @@ impl EditorConnection {
                     });
                 }
                 let ot_server = OTServer::new(content.clone());
-                self.ot_servers.insert(relative_path.clone(), ot_server);
+                self.ot_servers
+                    .open(relative_path.as_bytes().to_vec(), ot_server);
 
                 Ok((
                     ComponentMessage::Open {
@@ -217,7 +223,7 @@ impl EditorConnection {
                         .map_err(anyhow_err_to_protocol_err)?;
 
                 debug!("Got a 'close' message for {relative_path}");
-                self.ot_servers.remove(&relative_path);
+                self.ot_servers.drop_file(relative_path.as_bytes());
 
                 Ok((
                     ComponentMessage::Close {
@@ -242,7 +248,7 @@ impl EditorConnection {
                     RelativePath::try_from_absolute(&self.app_config.base_dir, &absolute_path)
                         .map_err(anyhow_err_to_protocol_err)?;
 
-                if self.ot_servers.get_mut(&relative_path).is_none() {
+                if !self.ot_servers.contains(relative_path.as_bytes()) {
                     return Err(EditorProtocolMessageError {
                         code: -1,
                         message: "File not found".into(),
@@ -254,7 +260,7 @@ impl EditorConnection {
 
                 let ot_server = self
                     .ot_servers
-                    .get_mut(&relative_path)
+                    .get_mut(relative_path.as_bytes())
                     .expect("Could not find OT server.");
 
                 let rev_delta = RevisionedEditorTextDelta {
@@ -268,7 +274,7 @@ impl EditorConnection {
                     // The editor applied this edit and counted it, but we did not, so the daemon
                     // no longer knows the editor's text. Forget the file for this editor until it
                     // opens it again; the open answer then makes the editor match the daemon.
-                    self.ot_servers.remove(&relative_path);
+                    self.ot_servers.drop_file(relative_path.as_bytes());
                     return Err(EditorProtocolMessageError {
                         code: -1,
                         message: "Invalid edit".into(),

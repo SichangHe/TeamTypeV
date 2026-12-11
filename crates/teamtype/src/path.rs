@@ -74,6 +74,13 @@ impl RelativePath {
         Self(path.into())
     }
 
+    /// The key of this file in `conn_core`: equal bytes iff equal paths, as `checked` admits
+    /// one spelling per file.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_os_str().as_encoded_bytes()
+    }
+
     /// Checks a name that did not come from us, such as a key a peer put in the document.
     pub fn try_new(path: &str) -> Result<Self, anyhow::Error> {
         Self::try_from(PathBuf::from(path))

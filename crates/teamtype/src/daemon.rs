@@ -35,6 +35,7 @@ use crate::disk_core::{
     Base, DisplacedAction, MergePlan, PendingRecovery, RemovedAction, displaced_action,
     merge_marks_pending, merge_plan, pending_recovery, removed_action, same_opt,
 };
+use crate::conn_core;
 use crate::document::{self, Document};
 use crate::editor::{self, EditorId, EditorWriter};
 use crate::editor_connection::EditorConnection;
@@ -465,10 +466,12 @@ impl DocumentActor {
     /// If any editor owns the file, it means that the daemon doesn't have ownership.
     #[must_use]
     fn owns(&self, file_path: &RelativePath) -> bool {
-        !self
+        let sessions: Vec<_> = self
             .editor_connections
             .values()
-            .any(|connection| connection.0.owns(file_path))
+            .map(|connection| connection.0.sessions())
+            .collect();
+        !conn_core::held_by_any(&sessions, file_path.as_bytes())
     }
 
     /// Whether the path of the shared directory no longer leads to the directory the daemon
@@ -3552,6 +3555,84 @@ mod tests {
                 actor.editor_connections[&2].0.server_text(&path),
                 Some(shared.as_str())
             );
+        }
+
+        /// `conn_core` per-editor sessions with three editors: two on one file, one on another.
+        #[tokio::test]
+        async fn three_editors_keep_their_own_sessions() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let (a, b) = (RelativePath::new("file1"), RelativePath::new("file2"));
+            let uri = |path: &RelativePath| {
+                actor
+                    .absolute_path_for_file_path(path)
+                    .to_file_uri()
+                    .to_string()
+            };
+            let (uri_a, uri_b) = (uri(&a), uri(&b));
+            let mut readers = vec![];
+            for (id, uri, content) in [
+                (1, &uri_a, "content1"),
+                (2, &uri_a, "content1"),
+                (3, &uri_b, "content2"),
+            ] {
+                let (stream, reader) = tokio::net::UnixStream::pair().expect("editor socket");
+                let (_, writer) = tokio::io::split(stream);
+                readers.push(reader);
+                actor.editor_connections.insert(
+                    id,
+                    (
+                        EditorConnection::new("test".into(), actor.app_config.clone()),
+                        tokio_util::codec::FramedWrite::new(writer, editor::OutgoingProtocolCodec),
+                    ),
+                );
+                let open = EditorProtocolMessageFromEditor::Open {
+                    uri: uri.clone(),
+                    content: content.into(),
+                    saves_file: false,
+                    daemon_writes: true,
+                };
+                actor
+                    .react_to_message_from_editor(id, &open)
+                    .await
+                    .expect("open");
+            }
+            let owns = |actor: &DocumentActor, id: EditorId, path: &RelativePath| {
+                actor.editor_connections[&id].0.owns(path)
+            };
+            assert!(!actor.owns(&a) && !actor.owns(&b));
+            let edit = |revision, delta| EditorProtocolMessageFromEditor::Edit {
+                uri: uri_a.clone(),
+                revision,
+                delta,
+            };
+            // Editor 1's edit is out of range: only editor 1 forgets `file1`.
+            let bad = edit(
+                0,
+                crate::types::factories::ed_delta_single((5, 0), (5, 0), "x"),
+            );
+            assert!(actor.react_to_message_from_editor(1, &bad).await.is_err());
+            actor.release_files();
+            assert!(!owns(&actor, 1, &a) && owns(&actor, 2, &a) && owns(&actor, 3, &b));
+            assert!(!actor.owns(&a) && actor.files_open_in_editors.contains(&a));
+            // Editor 2's session still works.
+            let typed = edit(
+                0,
+                crate::types::factories::ed_delta_single((0, 0), (0, 0), "X"),
+            );
+            actor
+                .react_to_message_from_editor(2, &typed)
+                .await
+                .expect("edit");
+            // Editor 2's connection closes: `file1` is released and written, `file2` stays held.
+            actor.editor_connections.remove(&2);
+            actor.release_files();
+            assert!(actor.owns(&a) && !actor.files_open_in_editors.contains(&a));
+            let disk = std::fs::read_to_string(dir.path().join("file1")).expect("read");
+            assert_eq!(disk, "Xcontent1");
+            assert!(owns(&actor, 3, &b) && !actor.owns(&b));
+            assert!(actor.files_open_in_editors.contains(&b));
+            drop(readers);
         }
 
         /// The failure the queue leak caused: a peer's sync delta, relative to a text that includes

@@ -7,6 +7,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod config;
+mod conn_core;
 pub mod daemon;
 mod disk_core;
 pub mod document;

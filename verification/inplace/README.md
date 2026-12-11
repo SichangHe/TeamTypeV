@@ -62,3 +62,5 @@ Ropey did O(n) build + O(log n) lookup: same order per call (both rebuild from `
   extra dependencies' compile time.
 - Recommendation: adopt for pure arithmetic cores (positions, length bookkeeping) if the extra
   dependencies and build time are acceptable; keep corr.py for the code that cannot be made pure.
+
+See `conn.md` for the editor-session core (`conn_core.rs`, `check_conn.sh`).
