@@ -36,6 +36,9 @@ pub enum WatcherEventType {
     Created,
     Removed,
     Changed,
+    /// The system lost events, or the watcher failed: any file may have changed. The path is
+    /// the shared directory.
+    Lost,
 }
 
 struct PendingEvent {
@@ -111,13 +114,22 @@ impl Watcher {
                     }
                 }
                 event = self.notify_receiver.recv() => {
-                    // The watcher can report errors (for example a full inotify queue). Losing
-                    // events must not kill the daemon; the periodic rescan catches up.
-                    let Some(Ok(event)) = event else {
-                        if event.is_none() { return; }
-                        continue;
-                    };
-                    self.handle(&event);
+                    let Some(event) = event else { return };
+                    match event {
+                        Ok(event) if !event.need_rescan() => self.handle(&event),
+                        // The system dropped events (its queue was full) or the watcher reports
+                        // an error. That must not end the daemon; but which files changed is
+                        // unknown now, and no later event may come: the daemon looks at all.
+                        _ => {
+                            let lost = WatcherEvent {
+                                file_path: self.app_config.base_dir.clone(),
+                                event_type: WatcherEventType::Lost,
+                            };
+                            if self.event_tx.send(lost).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
                 }
             };
         }
@@ -334,6 +346,38 @@ mod tests {
             .await
             .expect("the watcher ends")
             .expect("without a panic");
+    }
+
+    /// When more files change at once than the system queues events for, it drops events and
+    /// says so. Nothing was done about that: changes whose events were dropped stayed unseen
+    /// until some later event. The same for an error of the watcher.
+    #[tokio::test]
+    async fn lost_events_are_reported_so_that_every_file_is_looked_at() {
+        let (_dir, dir_path, app_config) = create_temp_dir_and_app_config();
+        let (event_tx, mut event_rx) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(1);
+        let mut watcher = Watcher {
+            _inner: notify::recommended_watcher(|_: NotifyResult<Event>| {}).expect("a watcher"),
+            app_config,
+            notify_receiver: rx,
+            event_tx,
+            pending_events: HashMap::default(),
+        };
+        let task = tokio::spawn(async move { watcher.run().await });
+        let lost = || {
+            Some(WatcherEvent {
+                file_path: dir_path.clone(),
+                event_type: WatcherEventType::Lost,
+            })
+        };
+
+        let dropped = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        for report in [Ok(dropped), Err(notify::Error::generic("failed"))] {
+            tx.send(report).await.expect("sent");
+            let told = tokio::time::timeout(Duration::from_secs(10), event_rx.recv()).await;
+            assert_eq!(told.expect("the daemon is told"), lost());
+        }
+        task.abort();
     }
 
     /// An event without a path, or with more paths than usual, does not stop the watching.

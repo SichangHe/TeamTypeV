@@ -1326,6 +1326,8 @@ impl DocumentActor {
                         self.write_file(&relative_file_path);
                     }
                 }
+                // Handled where the events arrive (`spawn_file_watcher`): a rescan follows.
+                WatcherEventType::Lost => {}
                 WatcherEventType::Removed => {
                     let absolute = self.absolute_path_for_file_path(&relative_file_path);
                     if sandbox::exists(&self.app_config.base_dir, &absolute).unwrap_or(false) {
@@ -2848,6 +2850,12 @@ fn spawn_file_watcher(app_config: &AppConfig, document_handle: DocumentActorHand
             tokio::select! {
                 maybe_event = event_rx.recv() => {
                     if let Some(watcher_event) = maybe_event {
+                        if watcher_event.event_type == WatcherEventType::Lost {
+                            // Not about one file: only the look at all files follows.
+                            debounce_timer.as_mut().reset(Instant::now() + debounce_duration);
+                            rescan_required = true;
+                            continue;
+                        }
                         if watcher_event.file_path.strip_prefix(document_handle.base_dir())
                             .is_ok_and(git_forward::excluded) {
                             continue;
