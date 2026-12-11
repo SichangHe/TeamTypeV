@@ -36,7 +36,7 @@ use crate::editor::{self, EditorId, EditorWriter};
 use crate::editor_connection::EditorConnection;
 use crate::editor_protocol::{
     EditorProtocolMessageError, EditorProtocolMessageFromEditor, EditorProtocolMessageToEditor,
-    IncomingMessage, JSONRPCResponse, OutgoingMessage,
+    IGNORED_ERROR_CODE, IncomingMessage, JSONRPCResponse, OutgoingMessage, editor_error,
 };
 use crate::git_forward;
 use crate::path::{AbsolutePath, FileUri, RelativePath};
@@ -568,6 +568,139 @@ impl DocumentActor {
             .expect("base_dir should be absolute")
     }
 
+    fn path_from_uri(&self, uri: &str) -> Result<RelativePath, EditorProtocolMessageError> {
+        FileUri::try_from(uri.to_string())
+            .and_then(|uri| {
+                RelativePath::try_from_absolute(&self.app_config.base_dir, &uri.to_absolute_path())
+            })
+            .map_err(|error| editor_error(error.to_string()))
+    }
+
+    /// Errors with `IGNORED_ERROR_CODE` if the path is ignored. Creates the file to check it
+    /// when it does not exist, and removes it again if ignored.
+    fn check_not_ignored(&self, path: &RelativePath) -> Result<(), EditorProtocolMessageError> {
+        let absolute = self.absolute_path_for_file_path(path);
+        let base = &self.app_config.base_dir;
+        let existed = sandbox::exists(base, &absolute).map_err(|e| editor_error(e.to_string()))?;
+        if !existed {
+            sandbox::write_file(base, &absolute, b"").map_err(|e| editor_error(e.to_string()))?;
+        }
+        let ignored = sandbox::ignored(&self.app_config, &absolute)
+            .map_err(|e| editor_error(e.to_string()))?;
+        if ignored && !existed {
+            self.remove_disk_file(path);
+        }
+        if ignored {
+            return Err(EditorProtocolMessageError {
+                code: IGNORED_ERROR_CODE,
+                message: format!("File {absolute} is ignored"),
+                data: Some("This file is not shared with other peers".into()),
+            });
+        }
+        Ok(())
+    }
+
+    /// Applies `bytes` as the new disk content, merged with shared and outside changes.
+    fn write_bytes(&mut self, path: &RelativePath, bytes: Vec<u8>) -> Result<()> {
+        self.file_created_or_changed(path);
+        let absolute = self.absolute_path_for_file_path(path);
+        if self.persist {
+            self.persist()?;
+        }
+        let displaced = sandbox::replace_file(&self.app_config.base_dir, &absolute, &bytes)?;
+        if let Some(displaced) = displaced {
+            self.merge_disk_content(path, displaced);
+        }
+        self.merge_disk_content(path, bytes);
+        Ok(())
+    }
+
+    /// `writeFile`, `renameFile`, and `deleteFile`: the editor, not the disk watcher, tells the
+    /// daemon about file operations.
+    fn react_to_file_operation(
+        &mut self,
+        message: &EditorProtocolMessageFromEditor,
+    ) -> Result<(), EditorProtocolMessageError> {
+        if self.git_running {
+            return Err(editor_error(
+                "Git is running; retry when the command finishes".into(),
+            ));
+        }
+        match message {
+            EditorProtocolMessageFromEditor::WriteFile {
+                uri,
+                content,
+                base64,
+            } => {
+                let path = self.path_from_uri(uri)?;
+                let bytes = if *base64 {
+                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, content)
+                        .map_err(|e| editor_error(format!("Invalid base64: {e}")))?
+                } else {
+                    content.clone().into_bytes()
+                };
+                if self.is_open_in_editor(&path) {
+                    return Err(editor_error(format!(
+                        "{path} is open in an editor; send edits instead"
+                    )));
+                }
+                self.check_not_ignored(&path)?;
+                self.write_bytes(&path, bytes)
+                    .map_err(|e| editor_error(format!("Could not write {path}: {e:#}")))
+            }
+            EditorProtocolMessageFromEditor::RenameFile { from, to } => {
+                let (from, to) = (self.path_from_uri(from)?, self.path_from_uri(to)?);
+                let base = &self.app_config.base_dir;
+                let exists = |p: &RelativePath| {
+                    sandbox::exists(base, &self.absolute_path_for_file_path(p))
+                        .map_err(|e| editor_error(e.to_string()))
+                };
+                if !exists(&from)? {
+                    return Err(editor_error(format!("{from} does not exist")));
+                }
+                if exists(&to)? {
+                    return Err(editor_error(format!("{to} already exists")));
+                }
+                if self.is_open_in_editor(&from) {
+                    return Err(editor_error(format!(
+                        "{from} is open in an editor; close it first"
+                    )));
+                }
+                self.check_not_ignored(&from)?;
+                self.file_created_or_changed(&from);
+                let bytes = match self.current_file_content(&from) {
+                    Some(document::Content::String(text)) => text.clone().into_bytes(),
+                    Some(document::Content::Bytes(bytes)) => bytes.clone(),
+                    None => return Err(editor_error(format!("{from} is not shared"))),
+                };
+                self.check_not_ignored(&to)?;
+                self.write_bytes(&to, bytes)
+                    .map_err(|e| editor_error(format!("Could not write {to}: {e:#}")))?;
+                self.remove_shared_file(&from);
+                Ok(())
+            }
+            EditorProtocolMessageFromEditor::DeleteFile { uri } => {
+                let path = self.path_from_uri(uri)?;
+                self.check_not_ignored(&path)?;
+                self.remove_shared_file(&path);
+                Ok(())
+            }
+            _ => unreachable!("Only file operations are handled here"),
+        }
+    }
+
+    fn is_open_in_editor(&self, path: &RelativePath) -> bool {
+        !self.owns(path)
+    }
+
+    /// Deletes the file from disk and the shared history.
+    fn remove_shared_file(&mut self, path: &RelativePath) {
+        self.invalidate_editor_file(path);
+        self.remove_disk_file(path);
+        self.file_removed(path);
+        self.release_files();
+    }
+
     // Returns the messages to send back to the editor which made the request.
     async fn react_to_message_from_editor(
         &mut self,
@@ -578,18 +711,7 @@ impl DocumentActor {
             return Ok(vec![]);
         }
         if let EditorProtocolMessageFromEditor::Save { uri } = message {
-            let path = FileUri::try_from(uri.clone())
-                .and_then(|uri| {
-                    RelativePath::try_from_absolute(
-                        &self.app_config.base_dir,
-                        &uri.to_absolute_path(),
-                    )
-                })
-                .map_err(|error| EditorProtocolMessageError {
-                    code: -1,
-                    message: error.to_string(),
-                    data: None,
-                })?;
+            let path = self.path_from_uri(uri)?;
             if !self
                 .editor_connections
                 .get(&editor_id)
@@ -620,6 +742,16 @@ impl DocumentActor {
                 message: format!("Could not save shared file: {error:#}"),
                 data: None,
             })?;
+            return Ok(vec![]);
+        }
+        if matches!(
+            message,
+            EditorProtocolMessageFromEditor::WriteFile { .. }
+                | EditorProtocolMessageFromEditor::RenameFile { .. }
+                | EditorProtocolMessageFromEditor::DeleteFile { .. }
+        ) {
+            self.react_to_file_operation(message)?;
+            self.send_disk_edits().await;
             return Ok(vec![]);
         }
         if let EditorProtocolMessageFromEditor::Open { uri, .. }

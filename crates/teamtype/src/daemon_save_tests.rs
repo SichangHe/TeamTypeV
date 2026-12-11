@@ -188,3 +188,63 @@ fn displaced_binary_bytes_are_reconciled() -> Result<()> {
     assert_eq!(std::fs::read(dir.path().join("file1"))?, [0xff, 2]);
     Ok(())
 }
+
+#[tokio::test]
+async fn editor_file_operations_skip_the_disk_watcher_and_respect_ignores() -> Result<()> {
+    let dir = setup_filesystem_for_testing();
+    std::fs::write(dir.path().join(".gitignore"), "secret/\n")?;
+    let mut actor = DocumentActor::setup_for_testing(&dir);
+    let base = actor.app_config.base_dir.clone();
+    let uri = move |name: &str| {
+        AbsolutePath::from_parts(&base, &RelativePath::new(name))
+            .expect("absolute")
+            .to_file_uri()
+            .to_string()
+    };
+    let mut ask = async |actor: &mut DocumentActor, message| {
+        actor.react_to_message_from_editor(1, &message).await
+    };
+    let (_, _reader) = open_test_editor(&mut actor, &RelativePath::new("file1")).await;
+    let write = |name: &str, content: &str, base64: bool| EditorProtocolMessageFromEditor::WriteFile {
+        uri: uri(name),
+        content: content.into(),
+        base64,
+    };
+
+    ask(&mut actor, write("new/a.md", "hello", false)).await.expect("create");
+    actor.assert_file_content(&RelativePath::new("new/a.md"), "hello");
+    assert_eq!(std::fs::read_to_string(dir.path().join("new/a.md"))?, "hello");
+    ask(&mut actor, write("new/a.md", "hello world", false)).await.expect("replace");
+    actor.assert_file_content(&RelativePath::new("new/a.md"), "hello world");
+
+    ask(&mut actor, write("new/b.bin", "/wA=", true)).await.expect("binary");
+    assert_eq!(std::fs::read(dir.path().join("new/b.bin"))?, [0xff, 0x00]);
+
+    let rename = EditorProtocolMessageFromEditor::RenameFile {
+        from: uri("new/a.md"),
+        to: uri("moved.md"),
+    };
+    ask(&mut actor, rename).await.expect("rename");
+    actor.assert_file_content(&RelativePath::new("moved.md"), "hello world");
+    assert!(actor.current_file_content(&RelativePath::new("new/a.md")).is_none());
+    assert!(!dir.path().join("new/a.md").exists());
+    let onto_existing = EditorProtocolMessageFromEditor::RenameFile {
+        from: uri("moved.md"),
+        to: uri("file2"),
+    };
+    assert!(ask(&mut actor, onto_existing).await.is_err());
+
+    ask(&mut actor, EditorProtocolMessageFromEditor::DeleteFile { uri: uri("moved.md") })
+        .await
+        .expect("delete");
+    assert!(actor.current_file_content(&RelativePath::new("moved.md")).is_none());
+    assert!(!dir.path().join("moved.md").exists());
+
+    let open_file = write("file1", "x", false);
+    assert!(ask(&mut actor, open_file).await.is_err(), "open files take edits instead");
+    let error = ask(&mut actor, write("secret/s.md", "x", false)).await.expect_err("ignored");
+    assert_eq!(error.code, crate::editor_protocol::IGNORED_ERROR_CODE);
+    assert!(!dir.path().join("secret/s.md").exists());
+    assert!(actor.current_file_content(&RelativePath::new("secret/s.md")).is_none());
+    Ok(())
+}

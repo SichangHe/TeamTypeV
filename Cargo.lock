@@ -4543,6 +4543,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "automerge",
+ "base64",
  "blake3",
  "clap",
  "clap_complete",

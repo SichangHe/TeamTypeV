@@ -113,6 +113,18 @@ pub struct EditorProtocolMessageError {
     pub data: Option<String>,
 }
 
+/// The error code for operations on files that are not shared because they are ignored.
+pub const IGNORED_ERROR_CODE: i32 = -2;
+
+#[must_use]
+pub fn editor_error(message: String) -> EditorProtocolMessageError {
+    EditorProtocolMessageError {
+        code: -1,
+        message,
+        data: None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
 pub enum EditorProtocolMessageFromEditor {
@@ -130,6 +142,22 @@ pub enum EditorProtocolMessageFromEditor {
         daemon_writes: bool,
     },
     Close {
+        uri: DocumentUri,
+    },
+    /// Creates the file or replaces its whole content, for files the editor has not `open`ed.
+    /// `content` is base64 when `base64` is set, which allows binary files.
+    WriteFile {
+        uri: DocumentUri,
+        content: String,
+        #[serde(default)]
+        base64: bool,
+    },
+    /// Moves a file that no editor connection has open to a path that does not exist yet.
+    RenameFile {
+        from: DocumentUri,
+        to: DocumentUri,
+    },
+    DeleteFile {
         uri: DocumentUri,
     },
     Edit {

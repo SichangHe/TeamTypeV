@@ -27,6 +27,14 @@ editor buffers
   - disk timestamps never trigger native conflict prompts for shared buffers
   - disconnects leave shared saves blocked
 
+editor file operations
+- 🧑 "handles ... file content changes directly through Obsidian. Instead of through file writes and listening to the disk."
+- `writeFile`, `renameFile`, `deleteFile` arrive as editor requests; the daemon writes the disk and merges at once (`react_to_file_operation`)
+  - `writeFile` merges like an outside write, but without waiting for the watcher
+  - ignored paths fail with code `-2` (`IGNORED_ERROR_CODE`) and leave no file behind; the editor then uses the disk itself
+  - files open in an editor are refused: edits go through `edit`
+- the watcher still sees the daemon's own writes; they equal the recorded disk bytes, so they change nothing
+
 outside changes
 - the actor keeps the last disk bytes as the merge base
 - watcher events, rescans, edits, and saves reconcile disk against that base

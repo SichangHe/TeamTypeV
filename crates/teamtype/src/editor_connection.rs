@@ -12,6 +12,7 @@ use crate::{
     config::AppConfig,
     editor_protocol::{
         EditorProtocolMessageError, EditorProtocolMessageFromEditor, EditorProtocolMessageToEditor,
+        IGNORED_ERROR_CODE,
     },
     ot::OTServer,
     path::{AbsolutePath, FileUri, RelativePath},
@@ -165,7 +166,7 @@ impl EditorConnection {
                     .expect("Could not check ignore status of opened file")
                 {
                     return Err(EditorProtocolMessageError {
-                        code: -1,
+                        code: IGNORED_ERROR_CODE,
                         message: format!("File {absolute_path} is ignored"),
                         data: Some("This file should not be shared with other peers".into()),
                     });
@@ -297,7 +298,10 @@ impl EditorConnection {
                 ))
             }
             EditorProtocolMessageFromEditor::DaemonWriter {}
-            | EditorProtocolMessageFromEditor::Save { .. } => {
+            | EditorProtocolMessageFromEditor::Save { .. }
+            | EditorProtocolMessageFromEditor::WriteFile { .. }
+            | EditorProtocolMessageFromEditor::RenameFile { .. }
+            | EditorProtocolMessageFromEditor::DeleteFile { .. } => {
                 unreachable!("Handled by document actor")
             }
         }

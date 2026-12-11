@@ -96,6 +96,26 @@ These should be sent as JSON-RPC requests, so that the daemon can send back erro
 - Sent when the editor closes the file.
   It is no longer interested in receiving updates.
 
+#### `"writeFile" {uri: DocumentUri, content: string, base64?: boolean}`
+
+- Creates the file, or replaces its whole content, without the editor opening it.
+  The daemon writes the disk, so editors need not write shared files and the daemon need not notice the change on disk.
+- Set `base64` to `true` if `content` is base64 for binary data.
+- Errors if the file is open in an editor (send `edit` instead), or is ignored (error code `-2`).
+  For an ignored file, the editor may write the disk itself; it is not shared.
+
+#### `"renameFile" {from: DocumentUri, to: DocumentUri}`
+
+- Moves a file that is not open to a path that does not exist yet.
+  Errors, with code `-2` if either path is ignored.
+
+#### `"deleteFile" {uri: DocumentUri}`
+
+- Deletes the file for everyone.
+  Errors with code `-2` if it is ignored.
+
+Directories are not shared; the daemon creates parent directories as needed and leaves empty ones behind.
+
 #### `"edit" {uri: DocumentUri, revision: number, delta: Delta}`
 
 - Sent when the user edits an open document, or when the text editor makes a change to a text buffer content for any reason.
