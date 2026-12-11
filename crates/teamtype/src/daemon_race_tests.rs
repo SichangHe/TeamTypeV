@@ -2272,3 +2272,25 @@ async fn a_death_while_swapping_in_a_peers_file_keeps_the_unseen_file() {
         death_while_swapping_in_a_peers_file(kind).await;
     }
 }
+
+/// A look at the disk that fails while the daemon reads its marker id (a read error, not a
+/// missing file) must not make it save another id over the one in the file: the changes in its
+/// saved document carry that id, and the next start would be another author than they are, so
+/// that text it made would no longer be copied to a file of its own when peers create the same
+/// file concurrently.
+#[test]
+fn a_failing_read_of_the_marker_id_keeps_the_saved_id() {
+    for kind in [DiskKind::Real, DiskKind::Sim] {
+        let dir = Dir::new(kind, 1, 0);
+        let disk = dir.disk();
+        dir.mkdir(".teamtypev");
+        let marker = format!("0123456789abcdef\n{}", disk.canonical_base().display());
+        dir.write(".teamtypev/marker-id", &marker);
+        sandbox::fault::arm_at_any_point(dir.path(), 0, sandbox::fault::Action::FailLook);
+        let id = load_marker_owner(&*disk);
+        assert!(sandbox::fault::disarm(), "{kind:?}: the look did not fail");
+        assert_ne!(id, "0123456789abcdef");
+        assert_eq!(dir.read_to_string(".teamtypev/marker-id").as_deref(), Some(marker.as_str()), "{kind:?}");
+        assert_eq!(load_marker_owner(&*disk), "0123456789abcdef", "{kind:?}");
+    }
+}

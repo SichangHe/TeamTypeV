@@ -100,18 +100,32 @@ fn load_marker_owner(disk: &dyn sandbox::Disk) -> String {
     // A copied `.teamtypev` carries the id of the original: two daemons with one id would make
     // different changes under one actor and sequence number. The id is tied to its directory.
     let here = disk.canonical_base().display().to_string();
-    if let Ok(bytes) = disk.read_file(&file)
-        && let Ok(text) = String::from_utf8(bytes)
-        && let Some((id, dir)) = text.split_once('\n')
-        && dir == here
-        && id.len() == 16
-        && id.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return id.to_owned();
+    let random_id = || -> String {
+        repeat_with(|| format!("{:02x}", rand::rng().random::<u8>()))
+            .take(8)
+            .collect()
+    };
+    match disk.read_file(&file) {
+        Ok(bytes) => {
+            if let Ok(text) = String::from_utf8(bytes)
+                && let Some((id, dir)) = text.split_once('\n')
+                && dir == here
+                && id.len() == 16
+                && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return id.to_owned();
+            }
+        }
+        Err(error) if sandbox::is_not_found(&error) => {}
+        Err(error) => {
+            // A file that cannot be read now may hold the id that this daemon's changes carry:
+            // a new id saved over it would make the next start another author than the one of
+            // the changes in its saved document.
+            warn!("Could not read the marker id, using another for now: {error:#}");
+            return random_id();
+        }
     }
-    let id: String = repeat_with(|| format!("{:02x}", rand::rng().random::<u8>()))
-        .take(8)
-        .collect();
+    let id = random_id();
     if let Err(error) = disk.write_file(&file, format!("{id}\n{here}").as_bytes()) {
         warn!("Could not save the marker id: {error:#}");
     }
