@@ -162,7 +162,7 @@ impl OTServer {
         &&& fold(self.last_confirmed_editor_content@, ops(self.editor_queue@)) == self.current_content@
     }
 
-    // corr: crates/teamtype/src/ot.rs :: OTServer::new
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::new
     pub fn new(initial_content: String) -> (r: Self)
         ensures r.wf(), r.editor_revision == 0, r.daemon_revision == 0,
     {
@@ -173,9 +173,9 @@ impl OTServer {
             operations: Vec::new(), editor_queue: Vec::new(),
         }
     }
-    // corr-end
+    // formerly corr-end
 
-    // corr: crates/teamtype/src/ot.rs :: OTServer::apply_crdt_change
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::apply_crdt_change
     pub fn apply_crdt_change(&mut self, delta: &TextDelta) -> (r: Result<RevisionedEditorTextDelta>)
         requires old(self).wf(), old(self).daemon_revision < usize::MAX,
         ensures
@@ -217,7 +217,7 @@ impl OTServer {
             delta: editor_delta,
         })
     }
-    // corr-end
+    // formerly corr-end
 
     pub fn apply_editor_operation(
         &mut self,
@@ -408,7 +408,7 @@ impl OTServer {
     }
     // (apply_editor_operation[_fixed] NOT marked: the fixed variant is a proposed fix not in main; main still advances editor_revision on rejected edits)
 
-    // corr: crates/teamtype/src/ot.rs :: OTServer::deltas_for_editor
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::deltas_for_editor
     fn deltas_for_editor(&self) -> (r: Vec<RevisionedEditorTextDelta>)
         ensures
             r@.len() == self.editor_queue@.len(),
@@ -436,7 +436,7 @@ impl OTServer {
         }
         to_editor
     }
-    // corr-end
+    // formerly corr-end
 }
 
 // what transform_through_operations guarantees, for any start text d
@@ -450,7 +450,7 @@ proof fn transform_spec_inst(d: Seq<char>, t0: int, my: Seq<int>, t: int, out: S
     ensures ap(fold(d, my), t) == fold(ap(d, t0), out),
 {}
 
-// corr: crates/teamtype/src/ot.rs :: transform_through_operations
+// formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: transform_through_operations
 fn transform_through_operations(
     their_op_seq: OperationSeq,
     my_operations: &Vec<OperationSeq>,
@@ -509,7 +509,7 @@ fn transform_through_operations(
     proof { assert(ops(my_operations@).subrange(0, i as int) =~= ops(my_operations@)); }
     (their_op_seq, transformed_my_operations)
 }
-// corr-end
+// formerly corr-end
 
 fn main() {}
 
