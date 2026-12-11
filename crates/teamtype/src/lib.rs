@@ -28,6 +28,7 @@ mod ot_core;
 mod patch_shape_tests;
 pub mod path;
 pub mod peer;
+mod pending_core;
 pub mod perf;
 mod position_core;
 pub mod sandbox;
