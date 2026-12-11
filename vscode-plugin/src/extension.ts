@@ -144,9 +144,11 @@ class Client {
     cmd: string[]
     /** The process ended or never started, so nothing reaches the daemon through this client. */
     lost = false
-    /** Settles when the client is lost; requests of a lost client never settle on their own. */
-    lostSignal: Promise<void>
-    private signalLost!: () => void
+    /**
+     * Called once when the client is lost; requests of a lost client never settle on their own.
+     * `unlessLost` adds one per wait and removes it when the wait is over, so nothing piles up.
+     */
+    lostCallbacks = new Set<() => void>()
     /** A client that only finds out whether a daemon runs: its failure is neither reported nor retried. */
     probing: boolean
     /** While lost with open files: the pending attempt to reconnect them, and the wait before the next one. */
@@ -161,7 +163,6 @@ class Client {
         this.directory = directory
         this.cmd = cmd
         this.probing = probing
-        this.lostSignal = new Promise((resolve) => (this.signalLost = resolve))
 
         cmd = resolveLocalCommand(cmd)
         this.process = cp.spawn(cmd[0], cmd.slice(1), {cwd: directory})
@@ -207,9 +208,15 @@ class Client {
      * opened after TeamTypeV has started then gets a new connection. One with open files stays,
      * and tries to reconnect them.
      */
-    private forget() {
+    private markLost() {
         this.lost = true
-        this.signalLost()
+        const callbacks = [...this.lostCallbacks]
+        this.lostCallbacks.clear()
+        callbacks.forEach((callback) => callback())
+    }
+
+    private forget() {
+        this.markLost()
         if (!hasTabs(this)) {
             clients = clients.filter((client) => client !== this)
         } else if (!this.probing) {
@@ -219,8 +226,7 @@ class Client {
 
     /** Ends a client that is not wanted: a probe that found no daemon. */
     discard() {
-        this.lost = true
-        this.signalLost()
+        this.markLost()
         this.connection.dispose()
         this.process.kill()
     }
@@ -1091,8 +1097,22 @@ function editsOfChanges(
 }
 
 /** Waits for `promise`, or for the client to be lost, which it reports as `false`. */
-async function unlessLost(client: Client, promise: Promise<unknown>): Promise<boolean> {
-    return Promise.race([promise.then(() => true), client.lostSignal.then(() => false)])
+function unlessLost(client: Client, promise: Promise<unknown>): Promise<boolean> {
+    return new Promise((resolve, reject) => {
+        const onLost = () => resolve(false)
+        if (client.lost) onLost()
+        else client.lostCallbacks.add(onLost)
+        promise.then(
+            () => {
+                client.lostCallbacks.delete(onLost)
+                resolve(true)
+            },
+            (error) => {
+                client.lostCallbacks.delete(onLost)
+                reject(error)
+            },
+        )
+    })
 }
 
 function hasLoneCarriageReturn(text: string): boolean {

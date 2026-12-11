@@ -20,6 +20,8 @@
 const assert = require("node:assert/strict")
 const path = require("node:path")
 const {EventEmitter} = require("node:events")
+const v8 = require("node:v8")
+const vm = require("node:vm")
 const {Mutex} = require("async-mutex")
 const {loadReal} = require("./real.cjs")
 
@@ -1167,6 +1169,30 @@ async function cases() {
         w.hang = false
         await settle(w, "hung probe")
         check(w, "hung probe")
+    }
+    // Waiting for a request or for the loss of the client leaves nothing behind once the request is
+    // answered: a save runs on every keystroke and the client lives for the whole session.
+    {
+        const w = makeWorld(16)
+        const client = await openTab(w)
+        v8.setFlagsFromString("--expose-gc")
+        const gc = vm.runInNewContext("gc")
+        const heap = () => (gc(), process.memoryUsage().heapUsed)
+        await w.fns.unlessLost(client, Promise.resolve())
+        const before = heap()
+        for (let i = 0; i < 150000; i++) await w.fns.unlessLost(client, Promise.resolve())
+        const grown = heap() - before
+        assert.ok(grown < 8 * 1024 * 1024, `150000 settled waits kept ${(grown / 1024 / 1024).toFixed(1)} MB`)
+        // A wait that is pending when the client is lost still ends, and one that rejects still rejects.
+        let rejectIt
+        const pending = w.fns.unlessLost(client, new Promise((_, reject) => (rejectIt = reject)))
+        const rejected = assert.rejects(pending, /nope/)
+        rejectIt(new Error("nope"))
+        await rejected
+        const stuck = w.fns.unlessLost(client, new Promise(() => {}))
+        w.die()
+        assert.equal(await stuck, false)
+        assert.equal(await w.fns.unlessLost(client, new Promise(() => {})), false, "a lost client ends the wait at once")
     }
     // Deactivating kills a probe that waits for an answer.
     {

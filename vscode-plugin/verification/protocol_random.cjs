@@ -86,7 +86,7 @@ async function scenario(seed) {
     const client = {
         name: "c",
         directory: "/d",
-        lostSignal: new Promise(() => {}),
+        lostCallbacks: new Set(),
         ot_states: {},
         connection: {
             sendRequest(type, p) {

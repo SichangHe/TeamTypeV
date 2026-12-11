@@ -122,7 +122,7 @@ async function main() {
         let answerClose
         const closeAnswer = new Promise(r => { answerClose = r })
         const client = {
-            name: "c", directory: "/d", lostSignal: new Promise(() => {}), ot_states: {[uri]: {revision: {daemon: 0, editor: 0}, content: []}},
+            name: "c", directory: "/d", lostCallbacks: new Set(), ot_states: {[uri]: {revision: {daemon: 0, editor: 0}, content: []}},
             connection: {sendRequest: (type, p) => (type === "close" ? closeAnswer : Promise.resolve(sent.push(p)))},
         }
         const mutex = new Mutex()
