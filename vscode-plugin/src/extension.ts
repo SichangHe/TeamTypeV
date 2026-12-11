@@ -833,7 +833,10 @@ export async function openSharedDocument(name: string, document: vscode.TextDocu
                 "the file contains a carriage return (CR) not followed by a line feed, which editors count differently",
             )
         }
-        await client.connection.sendRequest("daemonWriter", {})
+        // A daemon that dies after the request was written never answers it: the client is then lost.
+        if (!(await unlessLost(client, client.connection.sendRequest("daemonWriter", {})))) {
+            throw new Error("TeamTypeV is not running")
+        }
         showStatus(true, directory)
         await prepareNativeHandoff(original)
     } catch (error) {

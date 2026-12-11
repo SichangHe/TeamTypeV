@@ -612,6 +612,14 @@ function makeWorld(seed, {interleave = true} = {}) {
         rememberNativeChange() {},
         documentForUri: (u) => (u === uri ? document : undefined),
         protocolUri: () => uri,
+        configurations: {main: {cmd: ["teamtypev", "client"]}},
+        opening: new Set(),
+        nativeCleanContents: new WeakMap(),
+        pendingNativeCleanContents: new WeakMap(),
+        sharedContents: new Map(),
+        fs: require("node:fs"),
+        TextDecoder,
+        prepareNativeHandoff: async () => {},
         getLines: (d) => d.getText().split("\n"),
         setTimeout(fn, ms) {
             const id = nextTimer++
@@ -646,6 +654,8 @@ function makeWorld(seed, {interleave = true} = {}) {
         "syncAnswered", "syncDaemonEdit", "startSharedSession", "waitForClosedSession", "closingKey",
         "closingDocuments", "closeType", "editType", "processEditFromDaemon", "processUserEdit", "processLocalEdit",
         "processUserClose", "clientsForDocument", "clientTracksDocument", "editsOfChanges", "recover", "NOT_SHARED", "SharedFileSystem", "PROBE_TIMEOUT_MS",
+        "findOrCreateClient", "activateConfigForTextDocument", "openSharedDocument", "hasLoneCarriageReturn",
+        "rememberNativeCleanContent",
         "vsCodeRangeToTeamtypevRange", "vsCodePositionToTeamtypevPosition",
         "UTF16CodeUnitOffsetToCharOffset", "teamtypevDeltasToVSCodeTextEdits", "teamtypevRangeToVSCodeRange",
         "teamtypevPositionToVSCodePosition", "charOffsetToUTF16CodeUnitOffset", "contentAfterEdits", "deactivate", "isHighSurrogate", "isLowSurrogate",
@@ -1169,6 +1179,29 @@ async function cases() {
         w.hang = false
         await settle(w, "hung probe")
         check(w, "hung probe")
+    }
+    // The daemon dies after the first request of opening a file was written: the opening ends (it is
+    // silent: the status bar says TeamTypeV is not running), and the file can be opened again.
+    {
+        const w = makeWorld(18)
+        const file = path.join(require("node:os").tmpdir(), `reconnect-open-${process.pid}.txt`)
+        require("node:fs").writeFileSync(file, BASE)
+        const native = {
+            uri: {scheme: "file", fsPath: file, toString: () => "file:///native.txt"},
+            isDirty: false,
+            version: 1,
+            getText: () => BASE,
+        }
+        w.hang = true
+        const run = w.fns.activateConfigForTextDocument("main", native, directory)
+        await flush()
+        assert.equal(w.conns.length, 1)
+        w.die()
+        const result = await Promise.race([run.then(() => "returned"), flush().then(() => "hung")])
+        require("node:fs").rmSync(file)
+        assert.equal(result, "returned", "opening a file must not hang when the daemon dies")
+        assert.deepEqual(w.errors, [])
+        assert.equal(w.context.opening.size, 0, "the file can be opened again")
     }
     // Closing the last tab of a lost client while a probe waits for an answer kills the probe.
     {
