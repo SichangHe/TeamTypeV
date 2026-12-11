@@ -27,6 +27,7 @@ use tracing::{debug, info, warn};
 
 use self::cli::{Cli, Commands, ShareJoinFlags};
 
+mod agent_core;
 mod agent_edit;
 mod cli;
 
