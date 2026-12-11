@@ -635,7 +635,7 @@ impl Position {
     pub open spec fn ok(&self, s: Seq<char>) -> bool { valid(s, self.line as int, self.character as int) }
     pub open spec fn off(&self, s: Seq<char>) -> int { gof(s, self.line as int, self.character as int) }
 
-    // corr: crates/teamtype/src/types.rs :: Position::try_from_offset
+    // formerly corr (old Ropey body; the real code is now verified in place in position_core.rs): crates/teamtype/src/types.rs :: Position::try_from_offset
     // src: `fn try_from_offset(full_offset: usize, content: &str) -> Result<Self>`
     pub fn try_from_offset(full_offset: usize, content: &str) -> (r: Result<Self, Error>)
         ensures
@@ -651,9 +651,9 @@ impl Position {
         let character = full_offset - st;
         Ok(Self { line, character })
     }
-    // corr-end
+    // formerly corr-end
 
-    // corr: crates/teamtype/src/types.rs :: Position::try_to_offset
+    // formerly corr (old Ropey body; the real code is now verified in place in position_core.rs): crates/teamtype/src/types.rs :: Position::try_to_offset
     // src: `fn try_to_offset(&self, content: &str) -> Result<usize>`
     pub fn try_to_offset(&self, content: &str) -> (r: Result<usize, Error>)
         ensures
@@ -688,7 +688,7 @@ impl Position {
         let st = match rope.try_line_to_char(self.line) { Ok(x) => x, Err(e) => return Err(e) };
         Ok(st + self.character)
     }
-    // corr-end
+    // formerly corr-end
 }
 
 pub struct Range { pub start: Position, pub end: Position }

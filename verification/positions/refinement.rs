@@ -115,7 +115,7 @@ pub open spec fn g_fixed_ok(s: Seq<char>, l: int, c: int) -> bool { 0 <= l < nli
 
 // ---------- the real code ----------
 impl Position {
-    // corr: crates/teamtype/src/types.rs :: Position::try_from_offset
+    // formerly corr (old Ropey body; the real code is now verified in place in position_core.rs): crates/teamtype/src/types.rs :: Position::try_from_offset
     fn try_from_offset(full_offset: usize, content: &str) -> (r: Result<Self, Error>)
         ensures
             full_offset <= n(content@) ==> (r matches Ok(p) && {
@@ -131,7 +131,7 @@ impl Position {
         let character = full_offset - rope.try_line_to_char(line)?;
         Ok(Self { line, character })
     }
-    // corr-end
+    // formerly corr-end
 
     fn try_to_offset_orig(&self, content: &str) -> (r: Result<usize, Error>)
         ensures
@@ -164,7 +164,7 @@ impl Position {
     }
 
     // the fix, now the real code (23c37e2 / types.rs): only the `if` condition differs from try_to_offset_orig
-    // corr: crates/teamtype/src/types.rs :: Position::try_to_offset
+    // formerly corr (old Ropey body; the real code is now verified in place in position_core.rs): crates/teamtype/src/types.rs :: Position::try_to_offset
     fn try_to_offset(&self, content: &str) -> (r: Result<usize, Error>)
         ensures
             g_fixed_ok(content@, self.line as int, self.character as int)
@@ -187,7 +187,7 @@ impl Position {
         }
         Ok(rope.try_line_to_char(self.line)? + self.character)
     }
-    // corr-end
+    // formerly corr-end
 }
 
 // ---------- properties of the specs proved above ----------
