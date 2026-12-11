@@ -73,9 +73,12 @@ microxdg = "0.2"
 netwatch = "0.19"
 operational-transform = "0.6"
 path-clean = "1"
+# `vstd`, `verus_builtin` and `verus_builtin_macros` let `src/position_core.rs` be both compiled by
+# cargo and verified by Verus (verification/inplace/README.md); the macro erases the specs.
+verus_builtin = "=0.0.0-2026-09-06-0133"
+verus_builtin_macros = "=0.0.0-2026-09-06-0133"
+vstd = "=0.0.0-2026-09-06-0133"
 rand = "0.10"
-# default features add Unicode and lone-CR line breaks that no editor shares; keep `\n` only
-ropey = { version = "1", default-features = false }
 rust-ini = "0.21"
 serde_json.workspace = true
 tempfile.workspace = true
@@ -133,6 +136,8 @@ features = ["ansi", "fmt", "time", "env-filter"]
 [dev-dependencies]
 pretty_assertions.workspace = true
 tracing-test = "0.2"
+# the reference the verified position_core is tested against; line breaks at `\n` only (23c37e2)
+ropey = { version = "1", default-features = false }
 
 [lints]
 workspace = true

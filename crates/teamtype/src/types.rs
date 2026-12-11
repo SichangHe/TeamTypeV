@@ -13,11 +13,11 @@ use automerge::{
 };
 use dissimilar::Chunk;
 use operational_transform::{Operation, OperationSeq};
-use ropey::Rope;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use crate::path::RelativePath;
+use crate::position_core;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TextDelta(pub Vec<TextOp>);
@@ -273,37 +273,44 @@ pub struct Position {
     pub character: usize,
 }
 
+/// Line-start table of `content` (lines end at `\n` only) and its length in chars, as
+/// `position_core` expects.
+fn line_starts(content: &str) -> (Vec<usize>, usize) {
+    let mut starts = vec![0];
+    let mut total = 0;
+    for c in content.chars() {
+        total += 1;
+        if c == '\n' {
+            starts.push(total);
+        }
+    }
+    (starts, total)
+}
+
 impl Position {
-    /// will panic when used with not matching offset/content
+    /// The conversion logic lives in the verified `position_core`.
     fn try_from_offset(full_offset: usize, content: &str) -> Result<Self> {
-        let rope = Rope::from_str(content);
-        let line = rope.try_char_to_line(full_offset)?;
-        let character = full_offset - rope.try_line_to_char(line)?;
+        let (starts, total) = line_starts(content);
+        let Some((line, character)) = position_core::from_offset(&starts, total, full_offset)
+        else {
+            bail!("Offset {full_offset} is past the end of the content ({total} chars)")
+        };
         Ok(Self { line, character })
     }
 
     fn try_to_offset(&self, content: &str) -> Result<usize> {
-        let rope = Rope::from_str(content);
-
-        // Ropey allows line indices that are one-past-the-end, but we don't want to.
-        if self.line >= rope.len_lines() {
-            bail!("Position is referencing a line that doesn't exist in the content")
-        }
-
+        let (starts, total) = line_starts(content);
         // Ropey is built without its `cr_lines` and `unicode_lines` features, so a line ends
         // at `\n` only, as in every editor. Every line except the last ends with that one
-        // character; exclude it so a column cannot alias the next line's start.
-        let line = rope.line(self.line);
-        let mut line_length = line.len_chars();
-        if self.line + 1 < rope.len_lines() {
-            line_length -= 1;
+        // character; `position_core` excludes it so a column cannot alias the next line's start.
+        if self.line >= starts.len() {
+            bail!("Position is referencing a line that doesn't exist in the content")
         }
-
-        if self.character > line_length {
+        let Some(offset) = position_core::to_offset(&starts, total, self.line, self.character)
+        else {
             bail!("Position is referencing a character that doesn't exist in the given line")
-        }
-
-        Ok(rope.try_line_to_char(self.line)? + self.character)
+        };
+        Ok(offset)
     }
 }
 
@@ -876,6 +883,75 @@ pub mod factories {
 
 #[cfg(test)]
 mod tests {
+    /// The verified `position_core` against the Rope-based code it replaced, on every string
+    /// of up to 5 chars over an alphabet with LF, CR, CRLF-forming chars, and a non-BMP char.
+    mod position_vs_ropey {
+        use super::super::{Position, line_starts};
+        use anyhow::{Result, bail};
+        use ropey::Rope;
+
+        fn old_from(full_offset: usize, content: &str) -> Result<(usize, usize)> {
+            let rope = Rope::from_str(content);
+            let line = rope.try_char_to_line(full_offset)?;
+            let character = full_offset - rope.try_line_to_char(line)?;
+            Ok((line, character))
+        }
+
+        fn old_to(line: usize, character: usize, content: &str) -> Result<usize> {
+            let rope = Rope::from_str(content);
+            if line >= rope.len_lines() {
+                bail!("line")
+            }
+            let l = rope.line(line);
+            let mut len = l.len_chars();
+            if line + 1 < rope.len_lines() {
+                len -= 1;
+            }
+            if character > len {
+                bail!("char")
+            }
+            Ok(rope.try_line_to_char(line)? + character)
+        }
+
+        #[test]
+        fn matches_ropey_exhaustively() {
+            let alphabet = ['a', '\n', '\r', '\u{2028}', '😀'];
+            let mut checked = 0;
+            for len in 0..=5u32 {
+                for code in 0..alphabet.len().pow(len) {
+                    let mut n = code;
+                    let text: String = std::iter::repeat_with(|| {
+                        let c = alphabet[n % alphabet.len()];
+                        n /= alphabet.len();
+                        c
+                    })
+                    .take(len as usize)
+                    .collect();
+                    let (_, total) = line_starts(&text);
+                    for off in 0..=total + 1 {
+                        let new =
+                            Position::try_from_offset(off, &text).map(|p| (p.line, p.character));
+                        let old = old_from(off, &text);
+                        assert_eq!(new.ok(), old.ok(), "from_offset {off} in {text:?}");
+                    }
+                    for line in 0..total + 3 {
+                        for character in 0..total + 3 {
+                            let new = Position { line, character }.try_to_offset(&text);
+                            let old = old_to(line, character, &text);
+                            assert_eq!(
+                                new.ok(),
+                                old.ok(),
+                                "to_offset ({line},{character}) in {text:?}"
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+            assert!(checked > 100_000);
+        }
+    }
+
     use pretty_assertions::assert_eq;
 
     use super::factories::*;
