@@ -8,6 +8,7 @@
 
 pub mod config;
 pub mod daemon;
+mod disk_core;
 pub mod document;
 pub mod editor;
 pub mod editor_connection;

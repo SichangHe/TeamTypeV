@@ -31,6 +31,10 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::config::{self, AppConfig};
+use crate::disk_core::{
+    Base, DisplacedAction, MergePlan, PendingRecovery, RemovedAction, displaced_action,
+    merge_marks_pending, merge_plan, pending_recovery, removed_action, same_opt,
+};
 use crate::document::{self, Document};
 use crate::editor::{self, EditorId, EditorWriter};
 use crate::editor_connection::EditorConnection;
@@ -995,22 +999,14 @@ impl DocumentActor {
             }
             let absolute = self.absolute_path_for_file_path(&path);
             let on_disk = sandbox::read_file(&self.app_config.base_dir, &absolute).ok();
-            let in_document = self.crdt_doc.file_exists(&path);
-            let matches_document = in_document
-                && on_disk.as_ref().is_some_and(|bytes| {
-                    self.current_file_content(&path)
-                        .is_some_and(|content| match content {
-                            document::Content::String(text) => text.as_bytes() == bytes.as_slice(),
-                            document::Content::Bytes(shared) => shared == bytes,
-                        })
+            let doc = self
+                .current_file_content(&path)
+                .map(|content| match content {
+                    document::Content::String(text) => text.as_bytes(),
+                    document::Content::Bytes(shared) => shared.as_slice(),
                 });
-            let matches_base = on_disk.is_some() && base == on_disk;
-            match pending_recovery(
-                on_disk.is_some(),
-                in_document,
-                matches_document,
-                matches_base,
-            ) {
+            let in_document = doc.is_some();
+            match pending_recovery(on_disk.as_deref(), doc, base.as_deref()) {
                 PendingRecovery::Finished => {
                     // The write finished; only clearing the record was interrupted. Merging
                     // would apply the document's own change to itself a second time.
@@ -1488,30 +1484,28 @@ impl DocumentActor {
     }
 
     fn merge_disk_content(&mut self, relative_file_path: &RelativePath, new_content: Vec<u8>) {
-        let record = self.disk_content.get(relative_file_path);
-        let new_text = std::str::from_utf8(&new_content).ok();
+        let record = self.disk_content.get(relative_file_path).map(Vec::as_slice);
+        let record_text = record.and_then(|bytes| std::str::from_utf8(bytes).ok());
         let shared_text = match self.current_file_content(relative_file_path) {
-            Some(document::Content::String(current)) => Some(current.as_str()),
+            Some(document::Content::String(current)) => Some(current.as_bytes()),
             _ => None,
         };
-        // The text the disk and the shared text both come from. Without a record of the disk,
-        // while running, the file is new: it and the shared text were made from nothing
-        // separately (a peer created the same file), and both are kept.
-        let base_text: Option<&str> = match record {
-            Some(bytes) => std::str::from_utf8(bytes).ok(),
-            None if self.started && shared_text.is_some_and(|text| !text.is_empty()) => Some(""),
-            None => None,
-        };
+        // Without a record of the disk, while running, the file is new: it and the shared text
+        // were made from nothing separately (a peer created the same file), and both are kept.
         let plan = merge_plan(
-            record == Some(&new_content),
-            new_text.is_some(),
-            new_text.is_some() && shared_text == new_text,
-            base_text.is_some() && shared_text.is_some(),
+            record,
+            record_text.is_some(),
+            &new_content,
+            std::str::from_utf8(&new_content).is_ok(),
+            shared_text,
+            self.started,
         );
-        if plan == MergePlan::Unchanged {
-            return;
-        }
-        if plan != MergePlan::Binary && self.started {
+        let base_text = match plan {
+            MergePlan::Unchanged => return,
+            MergePlan::ThreeWay(Base::Record) => record_text,
+            _ => Some(""),
+        };
+        if merge_marks_pending(plan, self.started) {
             // (Not during startup, when no file has a record yet: that would record "no file".)
             // The merge changes the document before anything is saved. Recorded after it, the
             // base of the pending write would be the new disk bytes, and a crash then made the
@@ -1526,7 +1520,7 @@ impl DocumentActor {
                     .insert(relative_file_path.clone(), new_content.into_bytes());
                 return;
             }
-            let desired = if plan == MergePlan::ThreeWay {
+            let desired = if let MergePlan::ThreeWay(_) = plan {
                 let (Some(base), Some(document::Content::String(current))) =
                     (base_text, self.current_file_content(relative_file_path))
                 else {
@@ -1799,13 +1793,9 @@ impl DocumentActor {
         )
         .with_context(|| format!("Failed to write to file {abs_path}"))?;
         if let Some(displaced) = displaced {
-            let record = self.disk_content.get(file_path);
-            let outside = record != Some(&displaced);
-            let action = displaced_action(
-                record.is_some(),
-                record == Some(&displaced),
-                displaced.is_empty(),
-            );
+            let record = self.disk_content.get(file_path).map(Vec::as_slice);
+            let outside = !same_opt(record, Some(&displaced));
+            let action = displaced_action(record, &displaced);
             // Also without a record: a file created outside and not yet seen by the watcher
             // would otherwise be lost, since its watcher event only finds our bytes. An empty
             // file without a record holds nothing to lose (it may be the placeholder that
@@ -2186,8 +2176,7 @@ impl DocumentActor {
             prefix.as_deref(),
         ) {
             Ok((removed, taken))
-                if removed_action(last_seen.is_some(), last_seen.as_ref() == Some(&removed))
-                    == RemovedAction::MergeBack =>
+                if removed_action(last_seen.as_deref(), &removed) == RemovedAction::MergeBack =>
             {
                 // An outside write landed between the daemon's last look and the removal: the
                 // edit wins, is shared again and the file is written back. The removal is undone
@@ -2873,116 +2862,6 @@ fn spawn_file_watcher(app_config: &AppConfig, document_handle: DocumentActorHand
             }
         }
     });
-}
-
-/// What restart recovery does with one pending-write record (`apply_pending_writes`).
-#[derive(Debug, PartialEq, Eq)]
-enum PendingRecovery {
-    /// The disk already holds the document's bytes: only clear the record.
-    Finished,
-    /// Merge the disk's bytes against the record's base, then write the result.
-    MergeThenWrite,
-    /// Peers deleted the file but it changed on disk: drop the record, the rescan shares the edit.
-    KeepOutsideEdit,
-    /// Write the document's file, or remove the disk file if the document has none.
-    Write,
-}
-
-/// Pure decision of `apply_pending_writes`, mirrored by `restart` in the crash-consistency proof.
-#[expect(clippy::fn_params_excessive_bools)]
-fn pending_recovery(
-    on_disk: bool,
-    in_document: bool,
-    disk_matches_document: bool,
-    disk_matches_base: bool,
-) -> PendingRecovery {
-    if on_disk && in_document && disk_matches_document {
-        PendingRecovery::Finished
-    } else if on_disk && in_document {
-        PendingRecovery::MergeThenWrite
-    } else if on_disk && !disk_matches_base {
-        PendingRecovery::KeepOutsideEdit
-    } else {
-        PendingRecovery::Write
-    }
-}
-
-/// How `merge_disk_content` folds bytes found on disk into the shared document.
-#[derive(PartialEq, Eq, Debug)]
-enum MergePlan {
-    /// The bytes are what the daemon last saw: nothing happened outside.
-    Unchanged,
-    /// The bytes equal the shared text: record them, do not merge (it would apply a change twice).
-    AdoptShared,
-    /// Transform the outside edit (against the record's base) over the shared text.
-    ThreeWay,
-    /// No base to merge against: the outside text becomes the shared text.
-    TakeOutside,
-    /// Not UTF-8: the file becomes binary.
-    Binary,
-}
-
-/// Pure decision, mirrored by `read_merge` in the disk-coherence proof.
-#[expect(clippy::fn_params_excessive_bools)]
-fn merge_plan(
-    record_equals_new: bool,
-    new_is_text: bool,
-    shared_equals_new: bool,
-    record_and_shared_are_text: bool,
-) -> MergePlan {
-    if record_equals_new {
-        MergePlan::Unchanged
-    } else if !new_is_text {
-        MergePlan::Binary
-    } else if shared_equals_new {
-        MergePlan::AdoptShared
-    } else if record_and_shared_are_text {
-        MergePlan::ThreeWay
-    } else {
-        MergePlan::TakeOutside
-    }
-}
-
-/// What `ensure_file_has_bytes` does with the bytes its write displaced.
-#[derive(PartialEq, Eq, Debug)]
-enum DisplacedAction {
-    /// The bytes are what the daemon last saw (or an empty file nobody has seen): nothing to keep.
-    Ignore,
-    /// Outside bytes: merge them into the shared text.
-    Merge,
-}
-
-/// Pure decision, mirrored by `w3` in the disk-coherence proof. A file without a record that
-/// holds bytes was created outside before its watcher event; an empty one may be the placeholder
-/// that opening a new file creates, and merging it would replace the shared text.
-fn displaced_action(
-    has_record: bool,
-    record_equals_displaced: bool,
-    displaced_is_empty: bool,
-) -> DisplacedAction {
-    if !record_equals_displaced && (has_record || !displaced_is_empty) {
-        DisplacedAction::Merge
-    } else {
-        DisplacedAction::Ignore
-    }
-}
-
-/// How `remove_disk_file` treats the bytes it removed.
-#[derive(PartialEq, Eq, Debug)]
-enum RemovedAction {
-    /// They are what the daemon last saw, or there is no record: the removal stands.
-    Delete,
-    /// They differ from the record: an outside write won the race; share it and write it back.
-    MergeBack,
-}
-
-/// Pure decision, mirrored by `remove_or_merge` in the disk-coherence proof.
-fn removed_action(has_record: bool, record_equals_removed: bool) -> RemovedAction {
-    if has_record && !record_equals_removed {
-        RemovedAction::MergeBack
-    } else {
-        RemovedAction::Delete
-    }
 }
 
 /// File name prefix of a displaced file kept while `path` is replaced.
