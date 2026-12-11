@@ -30,3 +30,4 @@
 ../daemon_proof/pending_copy.rs
 ../daemon_proof/git_queue.rs
 ../daemon_proof/len_link.rs --verify-root
+../git_persist_proof/sandbox_fd/beneath.rs
