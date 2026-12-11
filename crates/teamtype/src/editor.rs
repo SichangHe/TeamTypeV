@@ -168,6 +168,13 @@ pub fn spawn_socket_listener(
                         handle_editor_connection(stream, document_handle_clone.clone(), id).await;
                     });
                 }
+                // The connection that waited is gone again, or the call was interrupted:
+                // nothing is wrong with accepting, the next one is taken at once.
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted
+                    ) => {}
                 // Such as too many open files. The editors already connected and the peers go
                 // on; the connection that waits is taken once accepting works again.
                 Err(err) => {
