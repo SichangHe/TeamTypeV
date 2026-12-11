@@ -1170,6 +1170,24 @@ async function cases() {
         await settle(w, "hung probe")
         check(w, "hung probe")
     }
+    // Closing the last tab of a lost client while a probe waits for an answer kills the probe.
+    {
+        const w = makeWorld(17)
+        const client = await openTab(w)
+        w.die()
+        w.start()
+        w.hang = true
+        await w.fireTimer()
+        const probe = client.probe
+        assert.ok(probe && !probe.process.dead)
+        w.fns.processUserClose(w.document)
+        assert.ok(probe.process.dead, "the probe is killed when its tabs are closed")
+        await flush()
+        assert.equal(w.timers.size, 0)
+        assert.deepEqual(w.errors, [])
+        assert.equal(w.inflight, 0)
+        assert.equal(w.context.clients.length, 0)
+    }
     // Waiting for a request or for the loss of the client leaves nothing behind once the request is
     // answered: a save runs on every keystroke and the client lives for the whole session.
     {

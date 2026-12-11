@@ -678,6 +678,8 @@ function findOrCreateClient(name: string, directory: string): Client {
 function dropClient(client: Client) {
     clearTimeout(client.retryTimer)
     client.retryTimer = undefined
+    // The attempt that is running is for tabs that are no more.
+    client.probe?.discard()
     clients = clients.filter((other) => other !== client)
 }
 
