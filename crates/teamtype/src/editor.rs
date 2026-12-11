@@ -142,14 +142,19 @@ pub fn spawn_socket_listener(
     // The extra song and dance to change into the parent directory first is not needed by our CLI
     // (which already changes to that location) but it will make this API usable when linked as a
     // library without changing the parent thread's location for keeps.
-    let previous_cwd = env::current_dir()?;
+    // The working directory may be gone (deleted under this process): then there is none to
+    // return to.
+    let previous_cwd = env::current_dir().ok();
     env::set_current_dir(
         socket_path
             .parent()
             .context("Invalid socket creation location")?,
     )?;
-    let listener = UnixListener::bind(strip_current_dir(socket_path))?;
-    env::set_current_dir(previous_cwd)?;
+    let listener = UnixListener::bind(strip_current_dir(socket_path));
+    if let Some(previous_cwd) = previous_cwd {
+        env::set_current_dir(previous_cwd)?;
+    }
+    let listener = listener?;
     debug!("Listening on UNIX socket: {}", socket_path.display());
 
     tokio::spawn(async move {

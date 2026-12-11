@@ -225,6 +225,44 @@ fn blocked_read_snapshots_only_the_bytes_printed() {
     assert!(diff.contains("+unseen\n"));
 }
 
+/// A command run from a working directory that has been deleted reached no daemon: finding the
+/// socket began with asking for the working directory, and failed there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_command_runs_from_a_deleted_working_directory() {
+    let dir = tempfile::tempdir().expect("project");
+    std::fs::create_dir(dir.path().join(".teamtypev")).expect("metadata");
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, "hello\n").expect("initial text");
+    let config = teamtypev::config::AppConfig {
+        base_dir: dir.path().into(),
+        ..teamtypev::config::AppConfig::default()
+    };
+    let document = teamtypev::daemon::DocumentActorHandle::new(&config, true, true, true);
+    spawn_editor_listener(&dir.path().join(".teamtypev/socket"), document);
+    let gone = tempfile::tempdir().expect("working directory");
+
+    let output = Command::new("sh")
+        .args(["-c", "rmdir \"$PWD\"; exec \"$@\"", "teamtypev-test"])
+        .arg(env!("CARGO_BIN_EXE_teamtypev"))
+        .arg("--directory")
+        .arg(dir.path())
+        .args(["agent-edit", "--file", "note.txt"])
+        .args(["--old", "hello", "--new", "world"])
+        .current_dir(gone.path())
+        .env_remove("TEAMTYPEV_AGENT")
+        .output()
+        .expect("agent command");
+
+    // Where a process's working directory cannot be deleted, this test shows nothing.
+    #[cfg(target_os = "linux")]
+    assert!(!gone.path().exists());
+    successful(output);
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("edited file"),
+        "world\n"
+    );
+}
+
 /// With more editor connections than the daemon may hold open files, taking the next one fails.
 /// The daemon stopped then (a panic); it must go on and take connections once some have closed.
 #[test]
