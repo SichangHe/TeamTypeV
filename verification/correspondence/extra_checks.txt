@@ -7,3 +7,4 @@
 ../agent_keep/check.sh
 ../inplace/check_ot.sh
 ../inplace/check_pending.sh
+../inplace/check_conn.sh

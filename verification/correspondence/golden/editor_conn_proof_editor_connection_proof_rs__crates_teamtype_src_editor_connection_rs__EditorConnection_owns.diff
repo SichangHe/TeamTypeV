@@ -2,8 +2,9 @@
 +++ proof
 -#[must_use]
 -pub fn owns(&self, file_path: &RelativePath) -> bool {
+-    self.ot_servers.contains(file_path.as_bytes())
 +pub fn owns(&self, file_path: &RelativePath) -> (r: bool)
 +    ensures r == self.ot_servers@.contains_key(file_path@),
 +{
-     self.ot_servers.contains_key(file_path)
++    self.ot_servers.contains_key(file_path)
  }
