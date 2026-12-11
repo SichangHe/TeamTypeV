@@ -173,7 +173,7 @@ proof fn witness_trace() {
 }
 
 // ---- Restart recovery decision: the real code's pure core, checked against `restart`. ----
-// corr: crates/teamtype/src/daemon.rs :: enum PendingRecovery
+// formerly corr (bool model of the decider; the real decider is now verified in place in disk_core.rs): crates/teamtype/src/daemon.rs :: enum PendingRecovery
 /// What restart recovery does with one pending-write record (`apply_pending_writes`).
 #[derive(Debug, PartialEq, Eq)]
 enum PendingRecovery {
@@ -186,9 +186,9 @@ enum PendingRecovery {
     /// Write the document's file, or remove the disk file if the document has none.
     Write,
 }
-// corr-end
+// formerly corr-end
 
-// corr: crates/teamtype/src/daemon.rs :: pending_recovery
+// formerly corr (bool model of the decider; the real decider is now verified in place in disk_core.rs): crates/teamtype/src/daemon.rs :: pending_recovery
 /// Pure decision of `apply_pending_writes`, mirrored by `restart` in the crash-consistency proof.
 #[expect(clippy::fn_params_excessive_bools)]
 fn pending_recovery(
@@ -213,7 +213,7 @@ fn pending_recovery(
         PendingRecovery::Write
     }
 }
-// corr-end
+// formerly corr-end
 
 /// The real decision on a model state after a kill: the document is the persisted one (`pd`),
 /// `None` means missing. Result of `pending_recovery` with these flags.

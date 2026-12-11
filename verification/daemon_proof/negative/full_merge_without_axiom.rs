@@ -269,7 +269,7 @@ pub proof fn example_failed_removal(t: int, u: int)
 
 
 // ---- Decisions extracted from daemon.rs, checked against the model's transitions. ----
-// corr: crates/teamtype/src/daemon.rs :: enum DisplacedAction
+// formerly corr (bool model of the decider; the real decider is now verified in place in disk_core.rs): crates/teamtype/src/daemon.rs :: enum DisplacedAction
 /// What `ensure_file_has_bytes` does with the bytes its write displaced.
 #[derive(PartialEq, Eq, Debug)]
 enum DisplacedAction {
@@ -278,9 +278,9 @@ enum DisplacedAction {
     /// Outside bytes: merge them into the shared text.
     Merge,
 }
-// corr-end
+// formerly corr-end
 
-// corr: crates/teamtype/src/daemon.rs :: displaced_action
+// formerly corr (bool model of the decider; the real decider is now verified in place in disk_core.rs): crates/teamtype/src/daemon.rs :: displaced_action
 /// Pure decision, mirrored by `w3` in the disk-coherence proof. A file without a record that
 /// holds bytes was created outside before its watcher event; an empty one may be the placeholder
 /// that opening a new file creates, and merging it would replace the shared text.
@@ -298,9 +298,9 @@ fn displaced_action(
         DisplacedAction::Ignore
     }
 }
-// corr-end
+// formerly corr-end
 
-// corr: crates/teamtype/src/daemon.rs :: enum RemovedAction
+// formerly corr (bool model of the decider; the real decider is now verified in place in disk_core.rs): crates/teamtype/src/daemon.rs :: enum RemovedAction
 /// How `remove_disk_file` treats the bytes it removed.
 #[derive(PartialEq, Eq, Debug)]
 enum RemovedAction {
@@ -309,9 +309,9 @@ enum RemovedAction {
     /// They differ from the record: an outside write won the race; share it and write it back.
     MergeBack,
 }
-// corr-end
+// formerly corr-end
 
-// corr: crates/teamtype/src/daemon.rs :: removed_action
+// formerly corr (bool model of the decider; the real decider is now verified in place in disk_core.rs): crates/teamtype/src/daemon.rs :: removed_action
 /// Pure decision, mirrored by `remove_or_merge` in the disk-coherence proof.
 fn removed_action(has_record: bool, record_equals_removed: bool) -> (r: RemovedAction)
     ensures
@@ -323,9 +323,9 @@ fn removed_action(has_record: bool, record_equals_removed: bool) -> (r: RemovedA
         RemovedAction::Delete
     }
 }
-// corr-end
+// formerly corr-end
 
-// corr: crates/teamtype/src/daemon.rs :: enum MergePlan
+// formerly corr (bool model of the decider; the real decider is now verified in place in disk_core.rs): crates/teamtype/src/daemon.rs :: enum MergePlan
 /// How `merge_disk_content` folds bytes found on disk into the shared document.
 #[derive(PartialEq, Eq, Debug)]
 enum MergePlan {
@@ -340,9 +340,9 @@ enum MergePlan {
     /// Not UTF-8: the file becomes binary.
     Binary,
 }
-// corr-end
+// formerly corr-end
 
-// corr: crates/teamtype/src/daemon.rs :: merge_plan
+// formerly corr (bool model of the decider; the real decider is now verified in place in disk_core.rs): crates/teamtype/src/daemon.rs :: merge_plan
 /// Pure decision, mirrored by `read_merge` in the disk-coherence proof.
 #[expect(clippy::fn_params_excessive_bools)]
 fn merge_plan(
@@ -372,7 +372,7 @@ fn merge_plan(
         MergePlan::TakeOutside
     }
 }
-// corr-end
+// formerly corr-end
 
 // The plan's flags for a text file in the model (texts are opaque ints, all text): the record
 // equals the bytes, the shared text equals them, and a record and shared text both exist.
