@@ -383,8 +383,12 @@ impl DocumentActor {
             persist,
             started: false,
             joining: false,
-            // A fresh start takes the files as they are: records of an earlier run are void.
-            pending: std::cell::RefCell::new(PendingWrites::new(persist && init)),
+            // A fresh start takes the files as they are: records of an earlier run are void. So
+            // are records without a saved document to load them for; left in the file, the next
+            // save of the document would make them look like its records.
+            pending: std::cell::RefCell::new(PendingWrites::new(
+                persist && (init || !persistence_file_exists),
+            )),
             marker_owner: std::cell::OnceCell::new(),
             files_open_in_editors: HashSet::default(),
             disk_content: HashMap::new(),
