@@ -2578,5 +2578,133 @@ pub proof fn lemma_merge_no_panic_w(base: Seq<char>, cur: Seq<char>, sh: int, ou
 {
     axiom_len_tr(sh, out);
 }
+
+// ---- tv3: three editor connections on one document (non-vacuity of the N-editor invariant) ----
+// Three connections open f (the first creates it from c, the others find it equal), editor 1 edits
+// with op o that fits c: every step is allowed, the CRDT and every other server accept the op
+// (`inside_fits`), and afterwards all three servers hold the document text.
+pub proof fn example_three_editors(f: int, c: Seq<char>, o: int)
+    requires fits(c, o),
+    ensures ({
+        let s0 = empty_state();
+        let s1 = dapply(s0, Step::NewConn { e: 1 });
+        let s2 = dapply(s1, Step::NewConn { e: 2 });
+        let s3 = dapply(s2, Step::NewConn { e: 3 });
+        let s4 = dapply(s3, Step::EditorOpen { e: 1, f, c, d: None });
+        let s5 = dapply(s4, Step::EditorOpen { e: 2, f, c, d: None });
+        let s6 = dapply(s5, Step::EditorOpen { e: 3, f, c, d: None });
+        let ed = Step::EditorEdit { e: 1, f, rev: 0, o };
+        let s7 = dapply(s6, ed);
+        &&& reachable(s6) && step_ok(s6, ed) && inside_fits(s6, ed) && reachable(s7)
+        &&& is_open(s7, 1, f) && is_open(s7, 2, f) && is_open(s7, 3, f)
+        &&& s7.eds[1][f].cur == s7.eds[2][f].cur && s7.eds[2][f].cur == s7.eds[3][f].cur
+        &&& fold(s7.eds[3][f].cur, pq(s7, f)) == doc_text(s7, f)
+    }),
+{
+    let s0 = empty_state();
+    assert(trace_ok(s0, Seq::<Step>::empty()) && run(s0, Seq::<Step>::empty()) == s0);
+    assert(reachable(s0));
+    assert forall|g: int| #[trigger] pq(s0, g).len() == 0 by {}
+    let s1 = dapply(s0, Step::NewConn { e: 1 });
+    theorem_daemon_expects_no_panic(s0, Step::NewConn { e: 1 });
+    assert forall|g: int| #[trigger] pq(s1, g).len() == 0 by { assert(s1.pend == s0.pend); }
+    let s2 = dapply(s1, Step::NewConn { e: 2 });
+    theorem_daemon_expects_no_panic(s1, Step::NewConn { e: 2 });
+    assert forall|g: int| #[trigger] pq(s2, g).len() == 0 by { assert(s2.pend == s0.pend); }
+    let s3 = dapply(s2, Step::NewConn { e: 3 });
+    theorem_daemon_expects_no_panic(s2, Step::NewConn { e: 3 });
+    assert forall|g: int| #[trigger] pq(s3, g).len() == 0 by { assert(s3.pend == s0.pend); }
+    assert(!is_text(s3, f));
+    let o1 = Step::EditorOpen { e: 1, f, c, d: None };
+    assert(step_ok(s3, o1));
+    let s4 = dapply(s3, o1);
+    theorem_daemon_expects_no_panic(s3, o1);
+    assert(is_text(s4, f) && doc_text(s4, f) == c);
+    assert forall|g: int| #[trigger] pq(s4, g).len() == 0 by { assert(s4.pend == s0.pend); }
+    let o2 = Step::EditorOpen { e: 2, f, c, d: None };
+    assert(step_ok(s4, o2));
+    let s5 = dapply(s4, o2);
+    theorem_daemon_expects_no_panic(s4, o2);
+    assert forall|g: int| #[trigger] pq(s5, g).len() == 0 by { assert(s5.pend == s0.pend); }
+    let o3 = Step::EditorOpen { e: 3, f, c, d: None };
+    assert(step_ok(s5, o3));
+    let s6 = dapply(s5, o3);
+    theorem_daemon_expects_no_panic(s5, o3);
+    assert forall|g: int| #[trigger] pq(s6, g).len() == 0 by { assert(s6.pend == s0.pend); }
+    assert(is_open(s6, 1, f) && is_open(s6, 2, f) && is_open(s6, 3, f));
+    let sv = s6.eds[1][f];
+    assert(sv == fresh_srv(c));
+    assert(sv.q.subrange(0, 0) =~= Seq::<int>::empty());
+    assert(lc1_of(sv, 0) == c);
+    let ed = Step::EditorEdit { e: 1, f, rev: 0, o };
+    assert(step_ok(s6, ed));
+    theorem_daemon_expects_no_panic(s6, ed);
+    let s7 = dapply(s6, ed);
+    assert(is_open(s7, 1, f) && is_open(s7, 2, f) && is_open(s7, 3, f));
+    lemma_reachable_dinv(s7);
+}
+
+// ---- tv3: peer removal decision extracted from daemon.rs (`ReceiveSyncMessage`, FileRemoval) ----
+// corr: crates/teamtype/src/daemon.rs :: enum RemovalPlan
+/// What a peer's removal of a file does (`PatchEffect::FileRemoval` in `ReceiveSyncMessage`).
+#[derive(PartialEq, Eq, Debug)]
+enum RemovalPlan {
+    /// The file is not shared (Git-internal): nothing.
+    Skip,
+    /// No editor has it open and a peer's file of the same name replaced it: written later.
+    Rewrite,
+    /// No editor has it open, Git is running: removed when Git finishes.
+    Defer,
+    /// No editor has it open: removed now, unless an outside write wins (`removed_action`).
+    RemoveOrMerge,
+    /// Some editor has it open: editors get a delete-all; the file stays as the empty text.
+    EmptyForEditors,
+}
+// corr-end
+
+// corr: crates/teamtype/src/daemon.rs :: removal_plan
+/// Pure decision, mirrored by `removal_step` in the panic-freedom proof (`panic_wired.rs`).
+#[expect(clippy::fn_params_excessive_bools)]
+fn removal_plan(excluded: bool, owned: bool, exists_after: bool, git_running: bool) -> (r: RemovalPlan)
+    ensures r == removal_plan_spec(excluded, owned, exists_after, git_running),
+{
+    if excluded {
+        RemovalPlan::Skip
+    } else if !owned {
+        RemovalPlan::EmptyForEditors
+    } else if exists_after {
+        RemovalPlan::Rewrite
+    } else if git_running {
+        RemovalPlan::Defer
+    } else {
+        RemovalPlan::RemoveOrMerge
+    }
+}
+// corr-end
+
+// `owns(f)` in daemon.rs: no connection has f open
+pub open spec fn owned_in(st: DState, f: int) -> bool { forall|e: int| !(#[trigger] is_open(st, e, f)) }
+
+// The model step for each plan: the document-only plans are `FreeDoc` (no editor sees them), the
+// editor plan is `SyncRemoval`. Refinement of the decision: a plan that touches the document
+// without editors is taken only when no editor has the file open, so its `FreeDoc` step is allowed;
+// with an editor open the code takes the `SyncRemoval` path (its other preconditions, queue drained
+// and `before` = text before the sync, are the step's existing assumptions).
+proof fn lemma_removal_plan_refines(st: DState, f: int, excluded: bool, exists_after: bool, git: bool, nc: Option<DocContent>)
+    ensures ({
+        let owned = owned_in(st, f);
+        let p = removal_plan_spec(excluded, owned, exists_after, git);
+        &&& (p == RemovalPlan::Rewrite || p == RemovalPlan::Defer || p == RemovalPlan::RemoveOrMerge)
+                ==> step_ok(st, Step::FreeDoc { f, nc })
+        &&& p == RemovalPlan::EmptyForEditors ==> exists|e: int| #[trigger] is_open(st, e, f)
+    }),
+{}
+
+spec fn removal_plan_spec(excluded: bool, owned: bool, exists_after: bool, git_running: bool) -> RemovalPlan {
+    if excluded { RemovalPlan::Skip } else if !owned { RemovalPlan::EmptyForEditors }
+    else if exists_after { RemovalPlan::Rewrite } else if git_running { RemovalPlan::Defer }
+    else { RemovalPlan::RemoveOrMerge }
+}
+
 } // verus!
 fn main() {}

@@ -11,9 +11,11 @@ for f in negative/*.rs; do
 done
 echo "== diff_proof.rs (expect: 4 verified, 0 errors; imports tp1_id.rs, --verify-root verifies only this file)"
 timeout 600 $V diff_proof.rs --verify-root 2>&1 | grep "verification results"
-echo "== panic_wired.rs (expect: 76 verified, 0 errors; negative/wired_editor_edit_unchecked.rs must error)"
+echo "== panic_wired.rs (expect: 79 verified, 0 errors; negative/wired_*.rs must error)"
 timeout 900 $V panic_wired.rs 2>&1 | grep "verification results"
 echo "== persist_order.rs (expect: 5 verified, 0 errors; its negative must error)"
 timeout 300 $V persist_order.rs 2>&1 | grep "verification results"
 echo "== pending_copy.rs (expect: 4 verified, 0 errors; its two negatives must error, each with a verified counterexample)"
 timeout 300 $V pending_copy.rs 2>&1 | grep "verification results"
+echo "== len_link.rs (expect: 3 verified, 0 errors; imports tp1_id.rs; negative/len_link_tr_swapped.rs must error)"
+timeout 900 $V len_link.rs --verify-root 2>&1 | grep "verification results"

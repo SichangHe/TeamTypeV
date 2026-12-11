@@ -31,7 +31,10 @@ pub struct Fl {
     pub git: bool,       // git_running
     pub repl: bool,      // ghost: the shared text was replaced by outside bytes created concurrently with it
     pub lost: bool,      // ghost: a write displaced outside bytes (differing from the record, not the
-                         // empty file without a record) without merging them into the shared text
+                         // empty file without a record) without merging them into the shared text;
+                         // set by the generic check in `step` for every act (tv3)
+    pub ab: Option<int>, // ghost: disk bytes this act absorbed into the shared text (merged, adopted,
+                         // or equal to it); reset at every act
 }
 
 pub enum Act {
@@ -56,12 +59,12 @@ pub open spec fn read_merge(s: Fl) -> Fl {
         Some(t) => if s.dc == Some(t) { s } else {
             match (s.c, s.dc) {
                 // the outside bytes equal the shared text: only the record changes (`AdoptShared`)
-                (Some(cur), Some(_)) if cur == t => Fl { dc: Some(t), ..s },
-                (Some(cur), Some(b)) => Fl { c: Some(merge(b, cur, t)), dc: Some(t), ..s },
+                (Some(cur), Some(_)) if cur == t => Fl { dc: Some(t), ab: Some(t), ..s },
+                (Some(cur), Some(b)) => Fl { c: Some(merge(b, cur, t)), dc: Some(t), ab: Some(t), ..s },
                 // no record while running: the file is new, made from nothing like the shared
                 // text; both are kept (`base_text` is empty in `merge_disk_content`)
-                (Some(cur), None) => Fl { c: Some(merge(empty_t(), cur, t)), dc: Some(t), ..s },
-                _ => Fl { c: Some(t), dc: Some(t), ..s },
+                (Some(cur), None) => Fl { c: Some(merge(empty_t(), cur, t)), dc: Some(t), ab: Some(t), ..s },
+                _ => Fl { c: Some(t), dc: Some(t), ab: Some(t), ..s },
             }
         },
         None => if s.own {
@@ -82,8 +85,8 @@ pub open spec fn displaced_unmerged(s: Fl) -> bool {
 // a deferred or immediate removal of a daemon-owned file deleted by a peer (c is None)
 pub open spec fn remove_or_merge(s: Fl) -> Fl {
     match s.d {
-        Some(x) => if s.dc != Some(x) { Fl { c: Some(x), dc: Some(x), ..s } }
-            else { Fl { c: None, d: None, dc: None, lost: s.lost || displaced_unmerged(s), ..s } },
+        Some(x) => if s.dc != Some(x) { Fl { c: Some(x), dc: Some(x), ab: Some(x), ..s } }
+            else { Fl { c: None, d: None, dc: None, ..s } },
         None => Fl { c: None, d: None, dc: None, ..s },
     }
 }
@@ -110,16 +113,25 @@ pub open spec fn enabled(s: Fl, a: Act) -> bool {
 pub open spec fn w3(s: Fl) -> Fl {
     match (s.d, s.dc) {
             (Some(x), Some(b)) if x != b =>
-                Fl { pc: Pc::W4, c: Some(merge(b, s.lc, x)), d: Some(s.lc), dc: Some(s.lc), ..s },
+                Fl { pc: Pc::W4, c: Some(merge(b, s.lc, x)), d: Some(s.lc), dc: Some(s.lc), ab: Some(x), ..s },
             // no record (file created outside, its event not yet handled): the record becomes the
             // empty base and `merge_disk_content` merges both creations (equal text: unchanged)
             (Some(x), None) if x != empty_t() =>
-                Fl { pc: Pc::W4, c: if s.c == Some(x) { s.c } else { Some(merge(empty_t(), s.lc, x)) }, d: Some(s.lc), dc: Some(s.lc), ..s },
-            _ => Fl { pc: Pc::W4, d: Some(s.lc), dc: Some(s.lc), lost: s.lost || displaced_unmerged(s), ..s },
+                Fl { pc: Pc::W4, c: if s.c == Some(x) { s.c } else { Some(merge(empty_t(), s.lc, x)) }, d: Some(s.lc), dc: Some(s.lc), ab: Some(x), ..s },
+            _ => Fl { pc: Pc::W4, d: Some(s.lc), dc: Some(s.lc), ..s },
         }
 }
 
+// Generic loss check (tv3), applied to EVERY daemon act: when the disk holds unhandled outside
+// bytes (`displaced_unmerged`) and the act overwrites or deletes them, or advances the record to
+// them (so they would no longer count as outside), the act must have absorbed exactly those bytes.
 pub open spec fn step(s: Fl, a: Act) -> Fl {
+    let r = step_raw(Fl { ab: None, ..s }, a);
+    let clobbered = !(a is Outside) && displaced_unmerged(s) && (r.d != s.d || r.dc == s.d) && r.ab != s.d;
+    Fl { lost: s.lost || clobbered, ..r }
+}
+
+pub open spec fn step_raw(s: Fl, a: Act) -> Fl {
     match a {
         Act::Outside(t) => Fl { d: t, n: s.n, ..s },
         Act::CrdtChange(c2) => if s.git { Fl { c: Some(c2), pend: true, ..s } }
@@ -164,7 +176,7 @@ pub open spec fn step(s: Fl, a: Act) -> Fl {
                 None => Fl { pc: Pc::Idle, pend: s.pend && (s.d is Some || s.dc is Some), ..s },
                 Some(x) => Fl { pc: Pc::W2, lc: x, ..s },
             },
-            Pc::W2 => if s.d == Some(s.lc) { Fl { pc: Pc::W4, dc: Some(s.lc), ..s } }
+            Pc::W2 => if s.d == Some(s.lc) { Fl { pc: Pc::W4, dc: Some(s.lc), ab: Some(s.lc), ..s } }
                 else { Fl { pc: Pc::W3, ..s } },
             // `replace_file_keeping` + merge of the displaced bytes (`ensure_file_has_bytes`)
             Pc::W3 => w3(s),
@@ -211,7 +223,7 @@ pub proof fn theorem_idle_agreement(s: Fl)
 {}
 
 pub proof fn lemma_init(t: int)
-    ensures inv(Fl { pc: Pc::Idle, c: Some(t), dc: Some(t), d: Some(t), n: 0, lc: t, wat: false, wr: false, pend: false, own: false, git: false, lost: false, repl: false }),
+    ensures inv(Fl { pc: Pc::Idle, c: Some(t), dc: Some(t), d: Some(t), n: 0, lc: t, wat: false, wr: false, pend: false, own: false, git: false, lost: false, repl: false, ab: None }),
 {}
 
 // Non-vacuity: an editor opens the file, the file is deleted on disk, the watcher event is handled:
@@ -219,7 +231,7 @@ pub proof fn lemma_init(t: int)
 // from the shared document.
 pub proof fn example_owned_deletion(t: int)
     ensures ({
-        let s0 = Fl { pc: Pc::Idle, c: Some(t), dc: Some(t), d: Some(t), n: 0, lc: t, wat: false, wr: false, pend: false, own: false, git: false, lost: false, repl: false };
+        let s0 = Fl { pc: Pc::Idle, c: Some(t), dc: Some(t), d: Some(t), n: 0, lc: t, wat: false, wr: false, pend: false, own: false, git: false, lost: false, repl: false, ab: None };
         let s1 = step(s0, Act::Own(true));
         let s2 = step(s1, Act::Outside(None));
         let s3 = step(s2, Act::Watch);
@@ -241,7 +253,7 @@ pub proof fn example_owned_deletion(t: int)
 // `full_write_looks_without_record.rs`.)
 pub proof fn example_peer_creates_a_file(t: int)
     ensures ({
-        let s0 = Fl { pc: Pc::Idle, c: None, dc: None, d: None, n: 0, lc: t, wat: false, wr: false, pend: false, own: false, git: false, lost: false, repl: false };
+        let s0 = Fl { pc: Pc::Idle, c: None, dc: None, d: None, n: 0, lc: t, wat: false, wr: false, pend: false, own: false, git: false, lost: false, repl: false, ab: None };
         let s1 = step(s0, Act::CrdtChange(t));
         let s2 = step(s1, Act::Step);            // W0: no record, so no look
         let s3 = step(s2, Act::Step);            // W1
@@ -258,7 +270,7 @@ pub proof fn example_peer_creates_a_file(t: int)
 pub proof fn example_failed_removal(t: int, u: int)
     requires u != t,
     ensures ({
-        let s0 = Fl { pc: Pc::Idle, c: Some(t), dc: Some(t), d: Some(t), n: 0, lc: t, wat: false, wr: false, pend: false, own: false, git: false, lost: false, repl: false };
+        let s0 = Fl { pc: Pc::Idle, c: Some(t), dc: Some(t), d: Some(t), n: 0, lc: t, wat: false, wr: false, pend: false, own: false, git: false, lost: false, repl: false, ab: None };
         let s1 = step(s0, Act::FailRemove);
         let s2 = step(s1, Act::Retry);
         let o1 = step(s1, Act::Outside(Some(u)));

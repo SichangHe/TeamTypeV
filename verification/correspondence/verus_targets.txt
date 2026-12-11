@@ -29,3 +29,4 @@
 ../daemon_proof/persist_order.rs
 ../daemon_proof/pending_copy.rs
 ../daemon_proof/git_queue.rs
+../daemon_proof/len_link.rs --verify-root

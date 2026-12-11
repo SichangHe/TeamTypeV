@@ -632,19 +632,26 @@ impl DocumentActor {
                             file_deltas.push(file_text_delta);
                         }
                         PatchEffect::FileRemoval(file_path) => {
-                            if git_forward::excluded(&file_path) {
+                            let owned = self.owns(&file_path);
+                            let plan = removal_plan(
+                                git_forward::excluded(&file_path),
+                                owned,
+                                owned && self.crdt_doc.file_exists(&file_path),
+                                self.git_running,
+                            );
+                            if plan == RemovalPlan::Skip {
                                 continue;
                             }
-                            if self.owns(&file_path) && self.crdt_doc.file_exists(&file_path) {
+                            if plan == RemovalPlan::Rewrite {
                                 // A peer's file of the same name replaced ours; no further
                                 // patch arrives for it if it is empty.
                                 rewrite.insert(file_path);
-                            } else if self.owns(&file_path) {
+                            } else if plan == RemovalPlan::Defer {
                                 info!("Removing file {file_path}.");
-                                if self.git_running {
-                                    self.deferred_removals.insert(file_path);
-                                } else if let Some(bytes) = self.unhandled_outside_write(&file_path)
-                                {
+                                self.deferred_removals.insert(file_path);
+                            } else if plan == RemovalPlan::RemoveOrMerge {
+                                info!("Removing file {file_path}.");
+                                if let Some(bytes) = self.unhandled_outside_write(&file_path) {
                                     // Changed on disk while a peer deleted it: the edit wins and is
                                     // shared again (as on restart, `apply_pending_writes`).
                                     self.merge_disk_content(&file_path, bytes);
@@ -2862,6 +2869,37 @@ fn spawn_file_watcher(app_config: &AppConfig, document_handle: DocumentActorHand
             }
         }
     });
+}
+
+/// What a peer's removal of a file does (`PatchEffect::FileRemoval` in `ReceiveSyncMessage`).
+#[derive(PartialEq, Eq, Debug)]
+enum RemovalPlan {
+    /// The file is not shared (Git-internal): nothing.
+    Skip,
+    /// No editor has it open and a peer's file of the same name replaced it: written later.
+    Rewrite,
+    /// No editor has it open, Git is running: removed when Git finishes.
+    Defer,
+    /// No editor has it open: removed now, unless an outside write wins (`removed_action`).
+    RemoveOrMerge,
+    /// Some editor has it open: editors get a delete-all; the file stays as the empty text.
+    EmptyForEditors,
+}
+
+/// Pure decision, mirrored by `removal_step` in the panic-freedom proof (`panic_wired.rs`).
+#[expect(clippy::fn_params_excessive_bools)]
+fn removal_plan(excluded: bool, owned: bool, exists_after: bool, git_running: bool) -> RemovalPlan {
+    if excluded {
+        RemovalPlan::Skip
+    } else if !owned {
+        RemovalPlan::EmptyForEditors
+    } else if exists_after {
+        RemovalPlan::Rewrite
+    } else if git_running {
+        RemovalPlan::Defer
+    } else {
+        RemovalPlan::RemoveOrMerge
+    }
 }
 
 /// File name prefix of a displaced file kept while `path` is replaced.
