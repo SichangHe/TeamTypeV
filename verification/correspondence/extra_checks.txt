@@ -4,3 +4,4 @@
 ../inplace/check_disk.sh
 ../inplace/check_agent.sh
 ../git_persist_proof/check.sh
+../inplace/check_ot.sh
