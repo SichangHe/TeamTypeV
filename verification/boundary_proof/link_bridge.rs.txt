@@ -1,0 +1,298 @@
+// (authored by agents) tv3 item 5: boundary's ASSUMED patch semantics (bnd::step_view / bnd::replay)
+// follow from the trusted Automerge patch contract of ../automerge_proof/patch_fidelity.rs (am::am_contract),
+// for every file key, plus one shape condition (`shape`) that am_contract does not state.
+mod lnk {
+use vstd::prelude::*;
+use crate::am;
+use crate::bnd;
+verus! {
+
+// text unit: boundary uses abstract ints; the char -> int coding is arbitrary
+pub uninterp spec fn ci(c: char) -> int;
+pub open spec fn mp(s: Seq<char>) -> Seq<int> { s.map_values(|c: char| ci(c)) }
+pub open spec fn mb(b: Seq<u8>) -> Seq<int> { b.map_values(|x: u8| x as int) }
+
+// types.rs PatchEffect::from_patch shapes: PutMap Text -> PutText, Bytes -> PutBytes, any other value or
+// DeleteMap -> removal, Conflict -> Conflict (replaced_text_objects_as_puts already applied by am::convert)
+pub open spec fn tr(p: am::P) -> bnd::Patch {
+    let k = p.key as nat;
+    match p.act {
+        am::Act::PutText(_) => bnd::Patch::PutText(k),
+        am::Act::PutBytes(b) => bnd::Patch::PutBytes(k, mb(b)),
+        am::Act::PutOther | am::Act::DelMap => bnd::Patch::Delete(k),
+        am::Act::Conflict => bnd::Patch::Conflict(k),
+        am::Act::Ed(am::Edit::Splice(i, v)) => bnd::Patch::Splice(k, i as int, mp(v)),
+        am::Act::Ed(am::Edit::Del(i, n)) => bnd::Patch::DelSeq(k, i as int, n as int),
+    }
+}
+pub open spec fn trs(ps: Seq<am::P>, be: spec_fn(int) -> am::Val, af: spec_fn(int) -> am::Val) -> Seq<bnd::Patch> {
+    ps.map_values(|p: am::P| tr(am::convert(p, be, af)))
+}
+pub open spec fn ent(v: am::Val) -> Option<bnd::Entry> {
+    match v {
+        am::Val::Text(_, t) => Some(bnd::Entry::Text(mp(t))),
+        am::Val::Bytes(b) => Some(bnd::Entry::Bytes(mb(b))),
+        am::Val::Absent => None,
+    }
+}
+
+// step_view projected to one key
+pub open spec fn kstep(e: Option<bnd::Entry>, pt: bnd::Patch, k: nat) -> Option<Option<bnd::Entry>> {
+    if bnd::tpath(pt) != k { Some(e) } else {
+        match pt {
+            bnd::Patch::PutText(_) => Some(Some(bnd::Entry::Text(Seq::empty()))),
+            bnd::Patch::PutBytes(_, b) => Some(Some(bnd::Entry::Bytes(b))),
+            bnd::Patch::Delete(_) => Some(None),
+            bnd::Patch::Conflict(_) => Some(e),
+            bnd::Patch::Splice(_, i, s) => match e {
+                Some(bnd::Entry::Text(t)) => if bnd::rep_ok(t, i, 0) { Some(Some(bnd::Entry::Text(bnd::rep(t, i, 0, s)))) } else { None },
+                _ => None },
+            bnd::Patch::DelSeq(_, i, n) => match e {
+                Some(bnd::Entry::Text(t)) => if bnd::rep_ok(t, i, n) { Some(Some(bnd::Entry::Text(bnd::rep(t, i, n, Seq::empty())))) } else { None },
+                _ => None },
+        }
+    }
+}
+pub open spec fn kfold(e: Option<bnd::Entry>, ps: Seq<bnd::Patch>, k: nat) -> Option<Option<bnd::Entry>> decreases ps.len() {
+    if ps.len() == 0 { Some(e) } else {
+        match kfold(e, ps.drop_last(), k) { Some(e1) => kstep(e1, ps.last(), k), None => None }
+    }
+}
+
+proof fn lemma_replay_snoc(v: bnd::View, ps: Seq<bnd::Patch>, x: bnd::Patch)
+    ensures bnd::replay(v, ps.push(x)) == (match bnd::replay(v, ps) { Some(w) => bnd::step_view(w, x), None => None }),
+    decreases ps.len(),
+{
+    reveal_with_fuel(bnd::replay, 2);
+    if ps.len() == 0 {
+        assert(ps.push(x).drop_first() =~= Seq::<bnd::Patch>::empty());
+        assert(ps.push(x)[0] == x);
+    } else {
+        assert(ps.push(x).drop_first() =~= ps.drop_first().push(x));
+        assert(ps.push(x)[0] == ps[0]);
+        match bnd::step_view(v, ps[0]) { Some(v1) => lemma_replay_snoc(v1, ps.drop_first(), x), None => {} }
+    }
+}
+
+proof fn lemma_step_proj(w: bnd::View, x: bnd::Patch)
+    requires kstep(bnd::get(w, bnd::tpath(x)), x, bnd::tpath(x)) is Some,
+    ensures bnd::step_view(w, x) is Some,
+        forall|k: nat| #[trigger] bnd::get(bnd::step_view(w, x)->Some_0, k) == kstep(bnd::get(w, k), x, k)->Some_0,
+{
+}
+
+proof fn lemma_proj(v: bnd::View, ps: Seq<bnd::Patch>)
+    requires forall|k: nat| #[trigger] kfold(bnd::get(v, k), ps, k) is Some,
+    ensures bnd::replay(v, ps) is Some,
+        forall|k: nat| #[trigger] bnd::get(bnd::replay(v, ps)->Some_0, k) == kfold(bnd::get(v, k), ps, k)->Some_0,
+    decreases ps.len(),
+{
+    if ps.len() > 0 {
+        let a = ps.drop_last();
+        let x = ps.last();
+        assert forall|k: nat| #[trigger] kfold(bnd::get(v, k), a, k) is Some by { assert(kfold(bnd::get(v, k), ps, k) is Some); }
+        lemma_proj(v, a);
+        let w = bnd::replay(v, a)->Some_0;
+        assert(kfold(bnd::get(v, bnd::tpath(x)), ps, bnd::tpath(x)) is Some);
+        lemma_step_proj(w, x);
+        assert(ps =~= a.push(x));
+        lemma_replay_snoc(v, a, x);
+        assert forall|k: nat| #[trigger] bnd::get(bnd::replay(v, ps)->Some_0, k) == kfold(bnd::get(v, k), ps, k)->Some_0 by {
+            assert(kfold(bnd::get(v, k), ps, k) is Some);
+        }
+    }
+}
+
+proof fn lemma_kfold_append(e: Option<bnd::Entry>, a: Seq<bnd::Patch>, b: Seq<bnd::Patch>, k: nat)
+    ensures kfold(e, a + b, k) == (match kfold(e, a, k) { Some(e1) => kfold(e1, b, k), None => None }),
+    decreases b.len(),
+{
+    if b.len() == 0 { assert(a + b =~= a); } else {
+        assert((a + b).drop_last() =~= a + b.drop_last());
+        assert((a + b).last() == b.last());
+        lemma_kfold_append(e, a, b.drop_last(), k);
+    }
+}
+
+// last map action on key k that is not a kept Conflict (after replaced_text_objects_as_puts)
+pub open spec fn lastmap(ps: Seq<am::P>, k: int, be: spec_fn(int) -> am::Val, af: spec_fn(int) -> am::Val) -> Option<am::Act> decreases ps.len() {
+    if ps.len() == 0 { None } else {
+        let c = am::convert(ps.last(), be, af);
+        if c.key == k && !(c.act is Conflict) { Some(c.act) } else { lastmap(ps.drop_last(), k, be, af) }
+    }
+}
+pub open spec fn eff(a: am::Act) -> Option<bnd::Entry> {
+    match a {
+        am::Act::PutText(_) => Some(bnd::Entry::Text(Seq::empty())),
+        am::Act::PutBytes(b) => Some(bnd::Entry::Bytes(mb(b))),
+        _ => None,
+    }
+}
+proof fn lemma_maps(e: Option<bnd::Entry>, ps: Seq<am::P>, k: int, be: spec_fn(int) -> am::Val, af: spec_fn(int) -> am::Val)
+    requires k >= 0, forall|i: int| 0 <= i < ps.len() ==> am::is_map(#[trigger] ps[i].act) && ps[i].key >= 0,
+    ensures kfold(e, trs(ps, be, af), k as nat) == Some(match lastmap(ps, k, be, af) { Some(a) => eff(a), None => e }),
+    decreases ps.len(),
+{
+    if ps.len() > 0 {
+        let a = ps.drop_last();
+        assert(trs(ps, be, af).drop_last() =~= trs(a, be, af));
+        assert(trs(ps, be, af).last() == tr(am::convert(ps.last(), be, af)));
+        assert(ps.last() == ps[ps.len() - 1]);
+        lemma_maps(e, a, k, be, af);
+    }
+}
+proof fn lemma_texts(s: Seq<char>, ps: Seq<am::P>, k: int, be: spec_fn(int) -> am::Val, af: spec_fn(int) -> am::Val)
+    requires k >= 0, forall|i: int| 0 <= i < ps.len() ==> (#[trigger] ps[i].act) is Ed && ps[i].key >= 0,
+    ensures kfold(Some(bnd::Entry::Text(mp(s))), trs(ps, be, af), k as nat) ==
+        (match am::fold(s, am::edits_of(ps, k)) { Some(t) => Some(Some(bnd::Entry::Text(mp(t)))), None => None }),
+    decreases ps.len(),
+{
+    if ps.len() > 0 {
+        let a = ps.drop_last();
+        let p = ps.last();
+        assert(p == ps[ps.len() - 1]);
+        assert(trs(ps, be, af).drop_last() =~= trs(a, be, af));
+        assert(trs(ps, be, af).last() == tr(am::convert(p, be, af)));
+        assert(am::convert(p, be, af) == p);
+        lemma_texts(s, a, k, be, af);
+        if p.key == k {
+            assert(am::edits_of(ps, k).drop_last() =~= am::edits_of(a, k));
+            match am::fold(s, am::edits_of(a, k)) {
+                Some(t) => {
+                    match p.act {
+                        am::Act::Ed(am::Edit::Splice(i, v)) => {
+                            if i <= t.len() {
+                                assert(bnd::rep(mp(t), i as int, 0, mp(v)) =~=
+                                    mp(t.subrange(0, i as int) + v + t.subrange(i as int, t.len() as int)));
+                            }
+                        }
+                        am::Act::Ed(am::Edit::Del(i, n)) => {
+                            if i + n <= t.len() {
+                                assert(bnd::rep(mp(t), i as int, n as int, Seq::empty()) =~=
+                                    mp(t.subrange(0, i as int) + t.subrange((i + n) as int, t.len() as int)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+}
+proof fn lemma_no_edits(e: Option<bnd::Entry>, ps: Seq<am::P>, k: int, be: spec_fn(int) -> am::Val, af: spec_fn(int) -> am::Val)
+    requires k >= 0, am::edits_of(ps, k).len() == 0,
+        forall|i: int| 0 <= i < ps.len() ==> (#[trigger] ps[i].act) is Ed && ps[i].key >= 0,
+    ensures kfold(e, trs(ps, be, af), k as nat) == Some(e),
+    decreases ps.len(),
+{
+    if ps.len() > 0 {
+        let a = ps.drop_last();
+        let p = ps.last();
+        assert(p == ps[ps.len() - 1]);
+        assert(trs(ps, be, af).drop_last() =~= trs(a, be, af));
+        assert(am::convert(p, be, af) == p);
+        if p.key == k { assert(am::edits_of(ps, k).len() == am::edits_of(a, k).len() + 1); }
+        lemma_no_edits(e, a, k, be, af);
+    }
+}
+// without a final text, convert leaves key k alone, so lastmap is am's lnc
+proof fn lemma_lastmap_lnc(ps: Seq<am::P>, k: int, be: spec_fn(int) -> am::Val, af: spec_fn(int) -> am::Val)
+    requires !(af(k) is Text), forall|i: int| 0 <= i < ps.len() ==> am::is_map(#[trigger] ps[i].act),
+    ensures lastmap(ps, k, be, af) == am::lnc(ps, k),
+    decreases ps.len(),
+{
+    if ps.len() > 0 { assert(ps.last() == ps[ps.len() - 1]); lemma_lastmap_lnc(ps.drop_last(), k, be, af); }
+}
+// with no reset and no PutBytes on k, lastmap is None
+proof fn lemma_lastmap_none(ps: Seq<am::P>, k: int, be: spec_fn(int) -> am::Val, af: spec_fn(int) -> am::Val)
+    requires forall|i: int| 0 <= i < ps.len() ==> am::is_map(#[trigger] ps[i].act),
+        forall|i: int| 0 <= i < ps.len() ==> !am::resets(#[trigger] ps[i], k, be, af),
+        forall|i: int| 0 <= i < ps.len() && #[trigger] ps[i].key == k ==> !(ps[i].act is PutBytes),
+    ensures lastmap(ps, k, be, af) is None,
+    decreases ps.len(),
+{
+    if ps.len() > 0 {
+        let a = ps.drop_last();
+        assert(ps.last() == ps[ps.len() - 1]);
+        assert(!am::resets(ps[ps.len() - 1], k, be, af));
+        assert forall|i: int| 0 <= i < a.len() implies !am::resets(#[trigger] a[i], k, be, af) by { assert(a[i] == ps[i]); }
+        assert forall|i: int| 0 <= i < a.len() && #[trigger] a[i].key == k implies !(a[i].act is PutBytes) by { assert(a[i] == ps[i]); }
+        assert forall|i: int| 0 <= i < a.len() implies am::is_map(#[trigger] a[i].act) by { assert(a[i] == ps[i]); }
+        lemma_lastmap_none(a, k, be, af);
+    }
+}
+
+/// NOT in am_contract (so an added trust item): on a key whose final value is text, if the message resets
+/// the text object, the last such map action is the PutMap of a text object (no later delete/other value);
+/// a key that ends absent does not end with a text PutMap. Both are what Automerge's patch log does for one
+/// visible object per key (PATCH_DESIGN.md); boundary's step_view needs them, TeamTypeV's cache fold does not
+/// (it reads the final document).
+pub open spec fn shape(maps: Seq<am::P>, k: int, be: spec_fn(int) -> am::Val, af: spec_fn(int) -> am::Val) -> bool {
+    &&& (af(k) is Text && (exists|i: int| 0 <= i < maps.len() && #[trigger] am::resets(maps[i], k, be, af)))
+            ==> (lastmap(maps, k, be, af) is Some && lastmap(maps, k, be, af)->Some_0 is PutText)
+    &&& af(k) is Absent ==> !(am::lnc(maps, k) is Some && am::lnc(maps, k)->Some_0 is PutText)
+}
+
+proof fn per_key(ps: Seq<am::P>, m: int, k: int, be: spec_fn(int) -> am::Val, af: spec_fn(int) -> am::Val)
+    requires k >= 0, am::am_contract(ps, m, k, be, af), shape(ps.subrange(0, m), k, be, af),
+        forall|i: int| 0 <= i < ps.len() ==> (#[trigger] ps[i]).key >= 0,
+    ensures kfold(ent(be(k)), trs(ps, be, af), k as nat) == Some(ent(af(k))),
+{
+    let maps = ps.subrange(0, m);
+    let texts = ps.subrange(m, ps.len() as int);
+    assert(ps =~= maps + texts);
+    assert(trs(ps, be, af) =~= trs(maps, be, af) + trs(texts, be, af));
+    lemma_kfold_append(ent(be(k)), trs(maps, be, af), trs(texts, be, af), k as nat);
+    assert forall|i: int| 0 <= i < maps.len() implies am::is_map(#[trigger] maps[i].act) && maps[i].key >= 0 by { assert(maps[i] == ps[i]); }
+    assert forall|i: int| 0 <= i < texts.len() implies (#[trigger] texts[i].act) is Ed && texts[i].key >= 0 by { assert(texts[i] == ps[m + i]); }
+    lemma_maps(ent(be(k)), maps, k, be, af);
+    let es = am::edits_of(texts, k);
+    match af(k) {
+        am::Val::Text(o, t) => {
+            if exists|i: int| 0 <= i < m && #[trigger] am::resets(ps[i], k, be, af) {
+                let i = choose|i: int| 0 <= i < m && #[trigger] am::resets(ps[i], k, be, af);
+                assert(maps[i] == ps[i]);
+                assert(Seq::<int>::empty() =~= mp(Seq::<char>::empty()));
+                lemma_texts(Seq::<char>::empty(), texts, k, be, af);
+            } else {
+                assert forall|i: int| 0 <= i < maps.len() implies !am::resets(#[trigger] maps[i], k, be, af) by { assert(maps[i] == ps[i]); }
+                assert forall|i: int| 0 <= i < maps.len() && #[trigger] maps[i].key == k implies !(maps[i].act is PutBytes) by { assert(maps[i] == ps[i]); assert(ps[i].key == k); }
+                lemma_lastmap_none(maps, k, be, af);
+                lemma_texts(be(k)->Text_1, texts, k, be, af);
+            }
+        }
+        _ => {
+            lemma_lastmap_lnc(maps, k, be, af);
+            let mid = match lastmap(maps, k, be, af) { Some(a) => eff(a), None => ent(be(k)) };
+            lemma_no_edits(mid, texts, k, be, af);
+        }
+    }
+}
+
+/// Main link: if every file key satisfies am_contract (same map/text split m) and `shape`, the boundary
+/// assumption `replay(c0, patches) == Some(f)` holds for the translated, converted patch sequence.
+pub proof fn contract_gives_replay(ps: Seq<am::P>, m: int, be: spec_fn(int) -> am::Val, af: spec_fn(int) -> am::Val,
+    c0: bnd::View, f: bnd::View)
+    requires
+        forall|i: int| 0 <= i < ps.len() ==> (#[trigger] ps[i]).key >= 0,
+        forall|k: int| k >= 0 ==> #[trigger] am::am_contract(ps, m, k, be, af) && shape(ps.subrange(0, m), k, be, af),
+        forall|k: nat| #[trigger] bnd::get(c0, k) == ent(be(k as int)),
+        forall|k: nat| #[trigger] bnd::get(f, k) == ent(af(k as int)),
+    ensures bnd::replay(c0, trs(ps, be, af)) == Some(f),
+{
+    let qs = trs(ps, be, af);
+    assert forall|k: nat| #[trigger] kfold(bnd::get(c0, k), qs, k) is Some && kfold(bnd::get(c0, k), qs, k)->Some_0 == bnd::get(f, k) by {
+        assert(am::am_contract(ps, m, k as int, be, af));
+        per_key(ps, m, k as int, be, af);
+    }
+    lemma_proj(c0, qs);
+    let w = bnd::replay(c0, qs)->Some_0;
+    assert forall|k: nat| #[trigger] bnd::get(w, k) == bnd::get(f, k) by { assert(kfold(bnd::get(c0, k), qs, k) is Some); }
+    assert(w =~= f) by {
+        assert forall|k: nat| w.dom().contains(k) == f.dom().contains(k) by { assert(bnd::get(w, k) == bnd::get(f, k)); }
+        assert forall|k: nat| w.dom().contains(k) implies w[k] == f[k] by { assert(bnd::get(w, k) == bnd::get(f, k)); }
+    }
+}
+}
+}

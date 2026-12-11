@@ -70,3 +70,12 @@ Each removes one mechanism of the fix in 6146e00, so the theorem needs each.
 - types.rs patch classification and replaced_text_objects_as_puts assumed
 - async interleaving, editor-rejected changes, editor-drop ownership release, multiple daemons
 - editors never own excluded paths is assumed in pre; Open path not checked
+
+## tv3 (Dec 11): git_finish.rs, link_proof.rs
+- git_finish.rs (4 verified, 0 errors): one shared path no editor has open, through any number of received changes and git writes/deletes while git runs, then finish_git (retry_removals, read_current_content_from_dir, deferred writes, failed ones re-queued). `finish_git_correct`: afterwards disk == cache unless a failed write/removal is queued again; if git left the file unchanged, the received content survives
+  - trusted: `axiom_merge_id`, `axiom_merge_none` (3-way merge facts); paths independent; flush_git_files, the MergeBack race inside remove_disk_file, editor edits during git not modelled
+  - negatives n15 (rescan drops a file a peer created during git), n16 (removal not deferred) fail
+- link_proof.rs = make_link.sh(../automerge_proof/patch_fidelity.rs as `am` + boundary.rs as `bnd` + link_bridge.rs.txt), 55 verified, 0 errors. `contract_gives_replay`: if every file key satisfies `am::am_contract` and `shape`, boundary's assumed `replay(c0, patches) == Some(f)` holds, so boundary's patch semantics reduce to am_contract plus `shape`
+  - NEW trusted condition `shape` (not in am_contract): a key ending as text that is reset in the message has a text PutMap as its last map action; a key ending absent does not end with a text PutMap. Not fuzzed
+  - negative n17 (drop `shape`) fails
+- no candidate bug found; no crate change
