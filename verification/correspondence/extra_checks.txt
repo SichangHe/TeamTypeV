@@ -6,3 +6,4 @@
 ../git_persist_proof/check.sh
 ../agent_keep/check.sh
 ../inplace/check_ot.sh
+../inplace/check_pending.sh
