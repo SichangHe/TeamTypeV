@@ -140,7 +140,7 @@ const flush = async () => {
 // The edits of a change event (`editsOfChanges`): one single-operation edit per change, applied one
 // after another they give the text after the event, in whatever order VS Code lists the changes.
 {
-    const {fns} = loadReal(["editsOfChanges", "editsBetween", "handoffDelta", "changedStretches", "MAX_DIFF_COST", "MAX_DIFF_WORK", "MAX_EDITS"], {}, file)
+    const {fns} = loadReal(["isHighSurrogate", "isLowSurrogate", "wellFormed", "editsOfChanges", "editsBetween", "handoffDelta", "changedStretches", "MAX_DIFF_COST", "MAX_DIFF_WORK", "MAX_EDITS"], {}, file)
     const chars = (text) => Array.from(text)
     const offset = (text, p) => {
         const lines = text.split("\n")
@@ -210,6 +210,54 @@ const flush = async () => {
         fast++
     }
     assert.ok(fast > 5000)
+    // Changes at offsets that fall in the middle of a surrogate pair (a half of a character is replaced,
+    // or inserted next to the other half). The daemon counts characters and holds no lone surrogate:
+    // whatever is sent, applied by its model to what it has, must give the text of the tab with each
+    // half as one character, so that both sides agree on every position that follows.
+    {
+        const wf = fns.wellFormed
+        const cpsOf = (text) => Array.from(text)
+        const daemonApply = (text, delta) => {
+            assert.equal(delta.length, 1)
+            const [d] = delta
+            const lines = text.split("\n")
+            const at = (p) => cpsOf(lines.slice(0, p.line).join("\n")).length + (p.line ? 1 : 0) + p.character
+            assert.ok(d.range.start.line < lines.length && d.range.end.line < lines.length, "line exists")
+            const c = cpsOf(text)
+            return c.slice(0, at(d.range.start)).join("") + wf(d.replacement) + c.slice(at(d.range.end)).join("")
+        }
+        const pieces = ["a", "b", "\n", "\u{1f955}", "é", "\u{1f600}", "\ud83e", "\udd55"] // the last two: lone halves
+        let diverged = 0
+        for (let i = 0; i < 6000; i++) {
+            const before = Array.from({length: 1 + rnd(12)}, () => pieces[rnd(pieces.length)]).join("")
+            const cuts = []
+            for (let at = 0, k = 1 + rnd(3); k > 0 && at <= before.length; k--) {
+                const start = Math.min(before.length, at + rnd(5))
+                const end = Math.min(before.length, start + (rnd(2) ? 0 : rnd(4)))
+                cuts.push({s: start, e: end, text: ["", "X", "\ud83e", "\udd55", "\u{1f955}", "\n"][rnd(6)]})
+                at = end
+            }
+            let after = ""
+            let to = 0
+            for (const c of cuts) {
+                after += before.slice(to, c.s) + c.text
+                to = c.e
+            }
+            after += before.slice(to)
+            const event = cuts.map((c) => ({
+                range: {start: utf16Position(before, c.s), end: utf16Position(before, c.e)},
+                text: c.text,
+            }))
+            const edits = fns.editsOfChanges(before, event, after)
+            let daemon = wf(before)
+            for (const edit of edits) daemon = daemonApply(daemon, edit.delta)
+            const ctx = JSON.stringify({before, event, after})
+            assert.equal(daemon, wf(after), "the daemon's text is the tab's, a lone half as U+FFFD: " + ctx)
+            assert.equal(cpsOf(daemon).length, cpsOf(after).length, "the same number of characters: " + ctx)
+            diverged += cuts.some((c) => /[\ud800-\udfff]/.test(c.text) || (before[c.s] >= "\udc00" && before[c.s] <= "\udfff")) ? 1 : 0
+        }
+        assert.ok(diverged > 500, "the test reaches changes inside pairs")
+    }
     // A change event that does not add up (overlapping, or a result that is not the after text) falls
     // back to the difference of the two texts; still single-operation edits, still the after text.
     {
@@ -667,7 +715,7 @@ function makeWorld(seed, {interleave = true} = {}) {
         "syncAnswered", "syncDaemonEdit", "startSharedSession", "waitForClosedSession", "closingKey",
         "closingDocuments", "closeType", "editType", "processEditFromDaemon", "processUserEdit", "processLocalEdit",
         "processUserClose", "clientsForDocument", "clientTracksDocument", "editsOfChanges", "recover", "NOT_SHARED", "SharedFileSystem", "PROBE_TIMEOUT_MS",
-        "isRefusal", "connectionFailed", "attachWithoutDaemon", "findOrCreateClient", "activateConfigForTextDocument", "openSharedDocument", "hasLoneCarriageReturn",
+        "isRefusal", "wellFormed", "connectionFailed", "attachWithoutDaemon", "findOrCreateClient", "activateConfigForTextDocument", "openSharedDocument", "hasLoneCarriageReturn",
         "rememberNativeCleanContent",
         "vsCodeRangeToTeamtypevRange", "vsCodePositionToTeamtypevPosition",
         "UTF16CodeUnitOffsetToCharOffset", "teamtypevDeltasToVSCodeTextEdits", "teamtypevRangeToVSCodeRange",
@@ -1315,6 +1363,17 @@ async function cases() {
         w.context.clients.forEach((c) => c.process.emitExit())
         await flush()
         assert.equal(w.context.clients.length, 0)
+        assert.deepEqual(w.errors, [])
+    }
+    // A lone half of a surrogate pair in the tab is never sent: the daemon's JSON has none, and it
+    // would refuse the message.
+    {
+        const w = makeWorld(24)
+        await openTab(w)
+        w.tabChange(3, 3, "\ud83e")
+        const [request] = w.conns[0].toDaemon
+        assert.equal(request.method, "edit")
+        assert.equal(request.params.delta[0].replacement, "\ufffd")
         assert.deepEqual(w.errors, [])
     }
     // Closing the last tab of a lost client while a probe waits for an answer kills the probe.

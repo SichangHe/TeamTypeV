@@ -620,7 +620,8 @@ async function applyEdit(client: Client, document: vscode.TextDocument, edit: Ed
 function sendEdit(client: Client, state: DocumentOTState, edit: Edit, text: string): Promise<string> {
     let request: Promise<string>
     try {
-        request = client.connection.sendRequest(editType, edit)
+        const wire = {...edit, delta: edit.delta.map((d) => ({...d, replacement: wellFormed(d.replacement)}))}
+        request = client.connection.sendRequest(editType, wire)
     } catch (error) {
         // The connection ended before the process was seen to exit: nothing is sent, the reconnect has it.
         request = Promise.reject(error)
@@ -632,6 +633,15 @@ function sendEdit(client: Client, state: DocumentOTState, edit: Edit, text: stri
         (error) => (isRefusal(error) ? recover(client, edit.uri, state, error) : connectionFailed(client)),
     )
     return request
+}
+
+/**
+ * The text as the daemon can hold it: it is Rust text, which has no lone surrogate (a half of a pair
+ * a tab can end up with), and JSON with one is refused. Each counts as one character either way, so
+ * positions stay the same; the daemon keeps U+FFFD where the tab has the half.
+ */
+function wellFormed(text: string): string {
+    return text.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "\ufffd")
 }
 
 /** Only an error the daemon answers is a refusal; any other failure of a request is the connection. */
@@ -976,7 +986,7 @@ function attachSession(
         sync: syncStart(base),
         opening,
     }
-    const opened = client.connection.sendRequest("open", {uri, content: base, daemonWrites: true})
+    const opened = client.connection.sendRequest("open", {uri, content: wellFormed(base), daemonWrites: true})
     const edited = editsBetween(base, content).map(({delta, text}) =>
         sendEdit(client, state, {uri, revision: 0, delta}, text),
     )
@@ -1120,7 +1130,8 @@ function editsBetween(before: string, after: string): {delta: Delta[]; text: str
  * those of `before` and VS Code does not promise an order, so they are applied from the last
  * position to the first, where each leaves the positions of the next valid, each edit with the text
  * it leaves. Changes at one position are tried in both orders. When the changes overlap, are too
- * many, or do not give `after`, the edits come from the difference of the texts instead.
+ * many, split or make a surrogate pair, or do not give `after`, the edits come from the difference
+ * of the texts instead.
  */
 function editsOfChanges(
     before: string,
@@ -1149,12 +1160,29 @@ function editsOfChanges(
             const order = [...parsed].sort((a, b) => b.start - a.start || b.end - a.end || sign * (b.index - a.index))
             if (order.some((change, i) => i > 0 && change.end > order[i - 1].start)) break
             let text = before
+            let counted = true
             const edits = order.map((change) => {
+                // The daemon counts characters (code points): a change in the middle of a surrogate pair,
+                // or one that makes a pair of its neighbours, would not count the same there.
+                const [left, removed, right] = [
+                    text.slice(Math.max(0, change.start - 1), change.start),
+                    text.slice(change.start, change.end),
+                    text.slice(change.end, change.end + 1),
+                ]
+                const splits = (at: number) =>
+                    at > 0 &&
+                    at < text.length &&
+                    isHighSurrogate(text.charCodeAt(at - 1)) &&
+                    isLowSurrogate(text.charCodeAt(at))
+                if (splits(change.start) || splits(change.end)) counted = false
+                const length = (chars: string) => Array.from(chars).length
+                const grows = length(change.text) - length(removed)
+                if (length(left + change.text + right) - length(left + removed + right) !== grows) counted = false
                 text = text.slice(0, change.start) + change.text + text.slice(change.end)
                 const range = {start: position(change.start), end: position(change.end)}
                 return {delta: [{range, replacement: change.text}], text}
             })
-            if (text === after) return edits
+            if (counted && text === after) return edits
         }
     }
     return editsBetween(before, after)

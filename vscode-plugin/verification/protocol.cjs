@@ -20,7 +20,7 @@ function setup({applyEdit, convert = () => [], content = () => "new", withDocume
         ot_states: {[uri]: {revision: {daemon, editor}, content: ["base"], text: "base"}},
         connection: {sendRequest: (type, edit) => { sent.push(edit); return Promise.resolve() }},
     }
-    const {context, fns} = loadReal(["processEditFromDaemon", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "syncDaemonEdit"], {
+    const {context, fns} = loadReal(["processEditFromDaemon", "wellFormed", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "syncDaemonEdit"], {
         mutex: new Mutex(), pendingRemote: null, editType: "edit", debug() {},
         documentForUri: () => (withDocument ? document : undefined),
         teamtypevDeltasToVSCodeTextEdits: convert, contentAfterEdits: content,
