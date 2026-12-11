@@ -263,6 +263,10 @@ pub struct DocumentActor {
     /// The Document is the main I/O managed resource of this actor.
     crdt_doc: Document,
     app_config: AppConfig,
+    /// The shared directory as it was at the start: see `base_is_gone`.
+    base_id: Option<sandbox::DirectoryId>,
+    /// The shared directory is no longer the one this daemon started in; it does nothing more.
+    base_lost: bool,
     save_fully: bool,
     persist: bool,
     pending: std::cell::RefCell<PendingWrites>,
@@ -299,6 +303,18 @@ pub struct DocumentActor {
     /// Test hook: `Some(n)` lets `n` more `persist` calls succeed, then they fail.
     #[cfg(test)]
     persist_successes_left: Option<usize>,
+}
+
+/// Whether the program ends at once when a document task finds that its shared directory is no
+/// longer the one it started in (`DocumentActor::base_is_gone`).
+static END_PROGRAM_WHEN_DIRECTORY_IS_LOST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// For a program that is the daemon and nothing else: when the shared directory is lost, it
+/// ends there and then (exit code 1), before any other task writes below the old path. Without
+/// this the document task only stops handling messages, as a program that hosts it may want.
+pub fn end_program_when_directory_is_lost() {
+    END_PROGRAM_WHEN_DIRECTORY_IS_LOST.store(true, Ordering::Relaxed);
 }
 
 impl DocumentActor {
@@ -362,6 +378,8 @@ impl DocumentActor {
             ephemeral_message_tx,
             editor_connections: HashMap::default(),
             ephemeral_states: HashMap::default(),
+            base_id: sandbox::directory_id(&app_config.base_dir),
+            base_lost: false,
             app_config,
             crdt_doc,
             save_fully: true,
@@ -449,7 +467,43 @@ impl DocumentActor {
             .any(|connection| connection.0.owns(file_path))
     }
 
+    /// Whether the path of the shared directory no longer leads to the directory the daemon
+    /// started in: it was moved or its disk went away, and the path is missing or names another
+    /// directory (an empty mount point, a fresh copy). Every file would then look deleted or
+    /// changed, and the others would get that as this user's doing.
+    fn base_is_gone(&self) -> bool {
+        self.base_id
+            .is_some_and(|id| sandbox::directory_id(&self.app_config.base_dir) != Some(id))
+    }
+
+    /// Stops for good when the shared directory is gone: no message is handled any more, so
+    /// nothing more is read, written, saved or sent, also not what a handler made of the
+    /// missing files before this was noticed. Whether it stopped.
+    fn stop_if_base_is_gone(&mut self) -> bool {
+        if !self.base_lost && self.base_is_gone() {
+            self.base_lost = true;
+            error!(
+                "'{}' is no longer the directory that TeamTypeV was started in: it was moved or replaced, or its disk went away. TeamTypeV stops here, so that nobody's files are deleted or overwritten because of it. Start it again in the directory, where it is now.",
+                self.app_config.base_dir.display()
+            );
+            if END_PROGRAM_WHEN_DIRECTORY_IS_LOST.load(Ordering::Relaxed) {
+                std::process::exit(1);
+            }
+        }
+        self.base_lost
+    }
+
     async fn handle_message(&mut self, message: DocMessage) {
+        if self.stop_if_base_is_gone() {
+            return;
+        }
+        self.handle_checked_message(message).await;
+        // The directory may have gone while the message was handled: the next message, which
+        // could send or save what this one made of it, is not handled then.
+        self.stop_if_base_is_gone();
+    }
+
+    async fn handle_checked_message(&mut self, message: DocMessage) {
         debug!("Handling doc message: {message:?}");
         // Proof assumption (verification/editor_conn_proof): nothing is queued when a message is
         // handled, so deltas reach editors in the order the document changed. Startup (loading,
@@ -3057,6 +3111,67 @@ mod tests {
             sandbox::write_file(dir_path, &file2, b"content2").unwrap();
             sandbox::write_file(dir_path, &file3, b"content3").unwrap();
             dir
+        }
+
+        /// The shared directory is moved away and an empty one is at its path: as a mount point
+        /// is once its disk went away, or a fresh copy made in its place.
+        fn replace_with_an_empty_directory(dir: &Path, away: &Path) {
+            std::fs::rename(dir, away.join("moved")).unwrap();
+            std::fs::create_dir(dir).unwrap();
+        }
+
+        /// A rescan then took every file for deleted, and the others' files were deleted with
+        /// the next sync. Now the daemon stops and nothing is deleted, written or saved.
+        #[tokio::test]
+        async fn a_replaced_shared_directory_stops_the_daemon_and_deletes_nothing() {
+            let dir = setup_filesystem_for_testing();
+            let away = tempdir().unwrap();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            actor.read_current_content_from_dir(true);
+            replace_with_an_empty_directory(dir.path(), away.path());
+
+            actor.handle_message(DocMessage::RescanFiles).await;
+            actor.handle_message(DocMessage::Persist).await;
+
+            actor.assert_file_content(&RelativePath::new("file1"), "content1");
+            actor.assert_file_content(&RelativePath::new("sub/file3"), "content3");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+            assert!(actor.base_lost);
+        }
+
+        /// The same in the middle of a rescan, which then has taken files for deleted already:
+        /// no message for a peer is made from that.
+        #[tokio::test]
+        async fn a_shared_directory_replaced_during_a_rescan_sends_nothing() {
+            for point in 0..6 {
+                let dir = setup_filesystem_for_testing();
+                let away = tempdir().unwrap();
+                let mut actor = DocumentActor::setup_for_testing(&dir);
+                actor.read_current_content_from_dir(true);
+                let (base, moved_to) = (dir.path().to_path_buf(), away.path().to_path_buf());
+                sandbox::fault::arm_at_any_point(
+                    dir.path(),
+                    point,
+                    sandbox::fault::Action::Outside(Box::new(move || {
+                        replace_with_an_empty_directory(&base, &moved_to);
+                    })),
+                );
+
+                actor.handle_message(DocMessage::RescanFiles).await;
+                assert!(sandbox::fault::disarm(), "point {point} was not reached");
+
+                let (response_tx, response_rx) = oneshot::channel();
+                actor
+                    .handle_message(DocMessage::GenerateSyncMessage {
+                        state: SyncState::new(),
+                        response_tx,
+                    })
+                    .await;
+                assert!(
+                    response_rx.await.is_err(),
+                    "point {point}: a message was made"
+                );
+            }
         }
 
         #[test]

@@ -557,6 +557,26 @@ pub fn create_dir_all(absolute_base_dir: &Path, absolute_dir_path: &Path) -> Res
     Ok(())
 }
 
+/// Which directory a path names: the same again only while the path still leads to that
+/// directory, and not to one that was put in its place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectoryId {
+    device: u64,
+    inode: u64,
+}
+
+/// The directory that `path` names now, if it names one.
+#[must_use]
+pub fn directory_id(path: &Path) -> Option<DirectoryId> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = fs::metadata(path).ok()?;
+    metadata.is_dir().then(|| DirectoryId {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
+}
+
 pub fn exists(absolute_base_dir: &Path, absolute_file_path: &Path) -> Result<bool> {
     look_point(absolute_base_dir)?;
     let canonical_file_path =

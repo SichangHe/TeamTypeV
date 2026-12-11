@@ -115,6 +115,7 @@ async fn main() -> Result<()> {
         teamtypev::perf::event("proc.start", &[]);
     }
 
+    teamtypev::daemon::end_program_when_directory_is_lost();
     let _handle = match cli.command {
         Commands::Perf => unreachable!("Handled before the daemon starts"),
         Commands::Client => return run_client(directory.clone()).await,

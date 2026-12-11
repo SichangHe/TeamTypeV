@@ -374,6 +374,62 @@ fn daemon_stops_cleanly_after_its_directory_was_removed() {
     assert_eq!(rest.status.code(), Some(0), "{log}");
 }
 
+/// The shared directory is moved away while the daemon runs, and an empty directory is at its
+/// path (as a mount point is once its disk went away, or a fresh copy made in its place). The
+/// daemon took every file for deleted and told the others so; it must stop instead.
+#[test]
+fn daemon_stops_when_its_directory_was_replaced() {
+    let root = tempfile::tempdir().expect("root");
+    let dir = root.path().join("p");
+    std::fs::create_dir_all(dir.join(".teamtypev")).expect("metadata");
+    std::fs::write(dir.join("note.txt"), "kept\n").expect("file");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_teamtypev"))
+        .arg("--directory")
+        .arg(&dir)
+        .args(["share", "--no-join-code"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("daemon");
+    wait_until_listening(&mut child, &dir.join(".teamtypev/socket"));
+    let mut output = BufReader::new(child.stdout.take().expect("output"));
+    let mut log = String::new();
+    while !log.contains("Keep this running") {
+        let read = output.read_line(&mut log).expect("a line");
+        assert!(read > 0, "daemon stopped: {log}");
+    }
+
+    let moved = root.path().join("m");
+    std::fs::rename(&dir, &moved).expect("move the directory away");
+    std::fs::create_dir(&dir).expect("an empty directory in its place");
+    // An editor that connects makes the daemon act.
+    let editor = std::os::unix::net::UnixStream::connect(moved.join(".teamtypev/socket"));
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("daemon status") {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the daemon goes on");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    drop(editor);
+    output
+        .read_to_string(&mut log)
+        .expect("the rest of the output");
+    assert_eq!(status.code(), Some(1), "{log}");
+    assert!(
+        log.contains("is no longer the directory that TeamTypeV was started in"),
+        "{log}"
+    );
+    assert!(!log.contains("Removing"), "{log}");
+    assert_eq!(
+        std::fs::read_to_string(moved.join("note.txt")).expect("the moved file"),
+        "kept\n"
+    );
+    assert_eq!(std::fs::read_dir(&dir).expect("old path").count(), 0);
+}
+
 fn wait_until_listening(daemon: &mut std::process::Child, socket: &Path) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while std::os::unix::net::UnixStream::connect(socket).is_err() {
