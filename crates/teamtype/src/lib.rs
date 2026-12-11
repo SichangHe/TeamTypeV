@@ -21,6 +21,7 @@ pub mod history;
 pub mod jsonrpc_forwarder;
 pub mod logging;
 pub mod ot;
+mod ot_core;
 #[cfg(test)]
 mod patch_shape_tests;
 pub mod path;
