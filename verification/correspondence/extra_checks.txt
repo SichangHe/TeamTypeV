@@ -2,3 +2,4 @@
 ../boundary_proof/check.sh
 ../inplace/check.sh
 ../inplace/check_disk.sh
+../inplace/check_agent.sh
