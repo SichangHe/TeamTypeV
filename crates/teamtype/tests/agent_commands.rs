@@ -240,29 +240,51 @@ fn daemon_survives_more_editor_connections_than_it_can_hold() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("daemon");
+    // Read as it comes: a daemon that cannot write its log would wait, not fail.
+    let mut output = child.stdout.take().expect("output");
+    let log = std::thread::spawn(move || {
+        let mut log = String::new();
+        let _ = output.read_to_string(&mut log);
+        log
+    });
     let socket = metadata.join("socket");
     wait_until_listening(&mut child, &socket);
 
-    // More than the limit: the first ones are taken, the rest wait in the socket's queue.
-    let held: Vec<UnixStream> =
-        std::iter::repeat_with(|| UnixStream::connect(&socket).expect("queued connection"))
-            .take(300)
-            .collect();
-    std::thread::sleep(Duration::from_secs(1));
-    let stopped = child.try_wait().expect("daemon status");
-    if stopped.is_some() {
-        let output = child.wait_with_output().expect("daemon output");
-        panic!(
-            "daemon stopped: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    // More than the daemon may hold: it takes the first ones, the rest wait in the socket's
+    // queue. Where that queue is short (128 on macOS) a full one refuses the next connection,
+    // which is as good: the daemon has stopped taking them.
+    let mut held = vec![];
+    for _ in 0..200 {
+        match UnixStream::connect(&socket) {
+            Ok(connection) => held.push(connection),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => break,
+            Err(error) => panic!("connection {}: {error}", held.len()),
+        }
     }
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        child.try_wait().expect("daemon status").is_none(),
+        "daemon stopped with {} connections",
+        held.len()
+    );
     drop(held);
 
+    // The queue empties as the daemon takes and drops what waited in it.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while UnixStream::connect(&socket).is_err() {
+        assert!(Instant::now() < deadline, "the daemon takes no connection");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert_serves_editors(&mut child, &socket);
     child.kill().expect("stop daemon");
     let _ = child.wait();
+    let log = log.join().expect("log");
+    // Otherwise the limit was never reached and nothing was tested.
+    assert!(
+        log.contains("Could not take an editor's connection"),
+        "{log}"
+    );
+    assert!(log.contains("Editors can connect again."), "{log}");
 }
 
 /// A daemon whose output nobody reads any more (its terminal is gone, the program it was piped
