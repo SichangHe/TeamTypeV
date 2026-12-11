@@ -65,23 +65,44 @@ fn forward(tx: &Sender<NotifyResult<Event>>, event: NotifyResult<Event>) {
     let _ = executor::block_on(tx.send(event));
 }
 
+/// Why the shared directory cannot be watched, and what helps where that is known.
+fn watch_failure(directory: &Path, error: &notify::Error) -> String {
+    let advice = match &error.kind {
+        notify::ErrorKind::MaxFilesWatch => {
+            " The directory has more subdirectories than the system lets one user watch. On Linux, raise the limit with `sudo sysctl fs.inotify.max_user_watches=1048576` and start again."
+        }
+        notify::ErrorKind::Io(io) if io.raw_os_error() == Some(24) => {
+            " Too many programs of this user watch files. On Linux, raise the limit with `sudo sysctl fs.inotify.max_user_instances=1024`, or stop some of them, and start again."
+        }
+        _ => "",
+    };
+    format!(
+        "Cannot watch '{}' for changes: {error}.{advice}",
+        directory.display()
+    )
+}
+
 impl Watcher {
-    pub fn spawn(app_config: AppConfig) -> Receiver<WatcherEvent> {
-        Self::start(app_config).0
+    /// # Errors
+    ///
+    /// When the system refuses to watch the directory.
+    pub fn spawn(app_config: AppConfig) -> anyhow::Result<Receiver<WatcherEvent>> {
+        Ok(Self::start(app_config)?.0)
     }
 
     /// Also returns the task that runs the watcher, which ends when nobody listens any more.
-    fn start(app_config: AppConfig) -> (Receiver<WatcherEvent>, JoinHandle<()>) {
+    fn start(app_config: AppConfig) -> anyhow::Result<(Receiver<WatcherEvent>, JoinHandle<()>)> {
         let (event_tx, event_rx) = mpsc::channel(1);
 
         let (tx, rx) = mpsc::channel(1);
+        let failure = |error| anyhow::anyhow!(watch_failure(&app_config.base_dir, &error));
         let mut watcher =
             notify::recommended_watcher(move |res: NotifyResult<Event>| forward(&tx, res))
-                .expect("Could not construct watcher");
+                .map_err(failure)?;
 
         watcher
             .watch(&app_config.base_dir, RecursiveMode::Recursive)
-            .expect("Failed to watch directory");
+            .map_err(failure)?;
 
         let mut watcher = Self {
             // Keep the watcher, so that it's not dropped.
@@ -96,7 +117,7 @@ impl Watcher {
             watcher.run().await;
         });
 
-        (event_rx, task)
+        Ok((event_rx, task))
     }
 
     async fn run(&mut self) {
@@ -339,13 +360,31 @@ mod tests {
     #[tokio::test]
     async fn the_watcher_ends_when_nobody_listens() {
         let (_dir, dir_path, app_config) = create_temp_dir_and_app_config();
-        let (events, task) = Watcher::start(app_config);
+        let (events, task) = Watcher::start(app_config).expect("watching");
         drop(events);
         sandbox::write_file(&dir_path, &dir_path.join("file"), b"hi").expect("written");
         tokio::time::timeout(Duration::from_secs(10), task)
             .await
             .expect("the watcher ends")
             .expect("without a panic");
+    }
+
+    /// A directory that cannot be watched was a panic with the bare error. It is an error that
+    /// says what to do, where that is known (Linux counts watched directories per user).
+    #[tokio::test]
+    async fn a_directory_that_cannot_be_watched_is_an_error_with_advice() {
+        let (dir, dir_path, mut app_config) = create_temp_dir_and_app_config();
+        app_config.base_dir = dir_path.join("missing");
+        let error = Watcher::spawn(app_config).expect_err("refused");
+        assert!(error.to_string().contains("Cannot watch"), "{error}");
+        drop(dir);
+
+        let full = notify::Error::new(notify::ErrorKind::MaxFilesWatch);
+        let text = watch_failure(Path::new("/shared"), &full);
+        assert!(text.contains("fs.inotify.max_user_watches"), "{text}");
+        let many = notify::Error::io(std::io::Error::from_raw_os_error(24));
+        let text = watch_failure(Path::new("/shared"), &many);
+        assert!(text.contains("fs.inotify.max_user_instances"), "{text}");
     }
 
     /// When more files change at once than the system queues events for, it drops events and
@@ -420,7 +459,7 @@ mod tests {
         let mut file = dir_path.clone();
         file.push("file");
 
-        let mut watcher = Watcher::spawn(app_config);
+        let mut watcher = Watcher::spawn(app_config).expect("watching");
         sandbox::write_file(&dir_path, &file, b"hi").unwrap();
 
         assert_eq!(
@@ -441,7 +480,7 @@ mod tests {
         file.push("file");
         sandbox::write_file(&dir_path, &file, b"hi").unwrap();
 
-        let mut watcher = Watcher::spawn(app_config);
+        let mut watcher = Watcher::spawn(app_config).expect("watching");
 
         sandbox::write_file(&dir_path, &file, b"yo").unwrap();
 
@@ -462,7 +501,7 @@ mod tests {
         file.push("file");
         sandbox::write_file(&dir_path, &file, b"hi").unwrap();
 
-        let mut watcher = Watcher::spawn(app_config);
+        let mut watcher = Watcher::spawn(app_config).expect("watching");
 
         sandbox::remove_file(&dir_path, &file).unwrap();
 
@@ -485,7 +524,7 @@ mod tests {
         file_new.push("file2");
         sandbox::write_file(&dir_path, &file, b"hi").unwrap();
 
-        let mut watcher = Watcher::spawn(app_config);
+        let mut watcher = Watcher::spawn(app_config).expect("watching");
 
         sandbox::rename_file(&dir_path, &file, &file_new).unwrap();
 
@@ -515,7 +554,7 @@ mod tests {
         sandbox::write_file(&dir_path, &gitignore, b"file").unwrap();
 
         sleep(Duration::from_millis(100)).await;
-        let mut watcher = Watcher::spawn(app_config);
+        let mut watcher = Watcher::spawn(app_config).expect("watching");
 
         let mut file = dir_path.clone();
         file.push("file");
@@ -542,7 +581,7 @@ mod tests {
         file.push("file");
         sandbox::write_file(&dir_path, &file, b"hi").unwrap();
 
-        let mut watcher = Watcher::spawn(app_config);
+        let mut watcher = Watcher::spawn(app_config).expect("watching");
 
         sandbox::remove_file(&dir_path, &file).unwrap();
         sandbox::write_file(&dir_path, &file, b"i'm back").unwrap();
