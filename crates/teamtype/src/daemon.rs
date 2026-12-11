@@ -1650,7 +1650,10 @@ impl DocumentActor {
                 &abs_path,
                 bytes,
                 prefix.as_deref(),
-                self.disk_content.get(file_path).map(Vec::as_slice),
+                // Without a record the displaced bytes merge from the empty base (below); stored
+                // so, a restart after a kill merges them the same way, not from the base that
+                // the pending record has by then (our own bytes).
+                Some(self.disk_content.get(file_path).map_or(&[], Vec::as_slice)),
             )
             .with_context(|| format!("Failed to write to file {abs_path}"))?;
         if let Some(displaced) = displaced {
