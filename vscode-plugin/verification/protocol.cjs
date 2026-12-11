@@ -92,7 +92,7 @@ async function main() {
 
     // handoffDelta: applying the delta to `before` (daemon positions: LF-only lines, char columns) gives `after`
     {
-        const {fns} = loadReal(["handoffDelta"], {})
+        const {fns} = loadReal(["handoffDelta", "insideLineBreak"], {})
         const atoms = ["a", "b", "\n", "\r\n", "\r", "🥕", " ", "é", "字", "\u0085"]
         let seed = 12345
         const rnd = n => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n }

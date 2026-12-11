@@ -68,7 +68,7 @@ const flush = async () => {
 // The edits of `editsBetween` applied one after another turn `before` into `after`, each leaves the
 // text it says, and there is one per changed stretch (last first), so text between stretches is kept.
 {
-    const {fns} = loadReal(["editsBetween", "handoffDelta", "changedStretches", "MAX_DIFF_COST", "MAX_DIFF_WORK", "MAX_EDITS"], {}, file)
+    const {fns} = loadReal(["editsBetween", "handoffDelta", "changedStretches", "MAX_DIFF_COST", "MAX_DIFF_WORK", "keepLineBreaksWhole", "insideLineBreak", "insideLineBreakOf", "lineBreakSafeEdit", "MAX_EDITS"], {}, file)
     const offset = (chars, p) => {
         const lines = chars.join("").split("\n")
         assert.ok(p.line < lines.length && p.character <= [...lines[p.line]].length)
@@ -140,7 +140,7 @@ const flush = async () => {
 // The edits of a change event (`editsOfChanges`): one single-operation edit per change, applied one
 // after another they give the text after the event, in whatever order VS Code lists the changes.
 {
-    const {fns} = loadReal(["isHighSurrogate", "isLowSurrogate", "wellFormed", "editsOfChanges", "editsBetween", "handoffDelta", "changedStretches", "MAX_DIFF_COST", "MAX_DIFF_WORK", "MAX_EDITS"], {}, file)
+    const {fns} = loadReal(["isHighSurrogate", "isLowSurrogate", "wellFormed", "editsOfChanges", "editsBetween", "handoffDelta", "changedStretches", "MAX_DIFF_COST", "MAX_DIFF_WORK", "keepLineBreaksWhole", "insideLineBreak", "insideLineBreakOf", "lineBreakSafeEdit", "MAX_EDITS"], {}, file)
     const chars = (text) => Array.from(text)
     const offset = (text, p) => {
         const lines = text.split("\n")
@@ -271,6 +271,135 @@ const flush = async () => {
         for (const edit of fns.editsOfChanges(before, overlap, after)) text = apply(text, edit.delta)
         assert.equal(text, after)
         assert.equal(fns.editsOfChanges("x", [], "x").length, 0)
+    }
+}
+
+// Line breaks. The daemon starts a line after each "\n" only, so the CR of a CRLF break is a character
+// of the line, and a position between the CR and the LF exists there; VS Code has none. Both
+// directions must never need it: what the plugin sends (the difference of two texts, the whole-text
+// fallback) must not start or end a change between them, and what the daemon sends must reach a tab.
+{
+    const names = [
+        "editsBetween", "changedStretches", "MAX_DIFF_COST", "MAX_DIFF_WORK", "keepLineBreaksWhole", "insideLineBreak", "insideLineBreakOf", "lineBreakSafeEdit", "MAX_EDITS", "handoffDelta",
+        "insideLineBreak", "keepLineBreaksWhole", "insideLineBreakOf", "lineBreakSafeEdit",
+        "teamtypevDeltasToVSCodeTextEdits", "teamtypevRangeToVSCodeRange", "teamtypevPositionToVSCodePosition",
+        "charOffsetToUTF16CodeUnitOffset", "contentAfterEdits",
+    ]
+    class P {
+        constructor(line, character) {
+            this.line = line
+            this.character = character
+        }
+    }
+    class R {
+        constructor(start, end) {
+            this.start = start
+            this.end = end
+        }
+    }
+    const vscode = {Position: P, Range: R, TextEdit: {replace: (range, newText) => ({range, newText})}}
+    const {fns} = loadReal(names, {vscode}, file)
+    const chars = (t) => Array.from(t)
+    let seed = 4242
+    const rnd = (n) => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff), (seed >> 8) % n)
+    // 1. The plugin's edits, in the daemon's model of lines and characters.
+    const atoms = ["a", "b", "\r\n", "\r\n", "\n", "\r", "\u{1f955}"]
+    const gen = (max) => Array.from({length: rnd(max)}, () => atoms[rnd(atoms.length)]).join("")
+    const daemonOffset = (text, p) => {
+        const lines = text.split("\n")
+        assert.ok(p.line < lines.length && p.character <= chars(lines[p.line]).length, "a position of the daemon")
+        return chars(lines.slice(0, p.line).join("\n")).length + (p.line ? 1 : 0) + p.character
+    }
+    const checkEdits = (before, after, edits) => {
+        let text = before
+        for (const edit of edits) {
+            const [d] = edit.delta
+            assert.equal(edit.delta.length, 1)
+            const c = chars(text)
+            const [s, e] = [daemonOffset(text, d.range.start), daemonOffset(text, d.range.end)]
+            const where = JSON.stringify({before, after, text, edit})
+            assert.ok(!(c[s - 1] === "\r" && c[s] === "\n"), "starts inside a line break: " + where)
+            assert.ok(!(c[e - 1] === "\r" && c[e] === "\n"), "ends inside a line break: " + where)
+            text = c.slice(0, s).join("") + d.replacement + c.slice(e).join("")
+            assert.equal(text, edit.text, "snapshot")
+        }
+        assert.equal(text, after)
+    }
+    let near = 0
+    for (let i = 0; i < 8000; i++) {
+        const before = gen(14)
+        const after = rnd(3) ? gen(14) : before.replace(/\r\n/g, rnd(2) ? "\n" : "\r\n\r\n")
+        checkEdits(before, after, fns.editsBetween(before, after))
+        // the fallback of one edit for the whole span
+        const whole = fns.handoffDelta(before, after)
+        if (before !== after) {
+            checkEdits(before, after, [{delta: whole, text: after}])
+            near++
+        } else assert.equal(whole.length, 0)
+    }
+    assert.ok(near > 6000)
+    // The case that a diff gets wrong without care: an inserted line break next to a line break.
+    for (const [before, after] of [
+        ["a\r\nb", "a\r\n\r\nb"],
+        ["a\r\nb", "a\nb"],
+        ["a\r\n\r\nb", "a\r\nb"],
+        ["\r\n", "\r\n\r\n"],
+    ])
+        checkEdits(before, after, fns.editsBetween(before, after))
+
+    // 2. The daemon's edits in a tab of VS Code (lines end at CRLF or LF; no lone CR is shared).
+    for (const eol of ["\r\n", "\n"]) {
+        const document = (text) => {
+            const lines = text.split(eol)
+            const starts = lines.reduce((acc, l) => [...acc, acc.at(-1) + l.length + eol.length], [0])
+            return {
+                lineCount: lines.length,
+                lineAt: (n) => {
+                    if (n < 0 || n >= lines.length) throw new Error("Illegal value for line")
+                    return {text: lines[n]}
+                },
+                getText: () => text,
+                offsetAt: (p) => starts[p.line] + Math.min(p.character, lines[p.line].length),
+            }
+        }
+        const pieces = ["a", "b", "\u{1f955}", eol, eol]
+        const gen2 = (max) => Array.from({length: rnd(max)}, () => pieces[rnd(pieces.length)]).join("")
+        let reached = 0
+        for (let i = 0; i < 6000; i++) {
+            const text = gen2(12)
+            const c = chars(text)
+            // changes of the daemon, by character offsets, not overlapping; some inside a CRLF
+            const deltas = []
+            const lines = text.split("\n")
+            const position = (off) => {
+                const ls = chars(c.slice(0, off).join("")).join("").split("\n")
+                return {line: ls.length - 1, character: chars(ls.at(-1)).length}
+            }
+            let at = 0
+            for (let k = 1 + rnd(3); k > 0 && at <= c.length; k--) {
+                const start = Math.min(c.length, at + rnd(6))
+                const end = Math.min(c.length, start + (rnd(2) ? 0 : rnd(4)))
+                const replacement = ["", "x", "x" + eol, eol, "\u{1f955}"][rnd(5)]
+                if (rnd(2) && start === end && start === at && deltas.length) continue
+                deltas.push({range: {start: position(start), end: position(end)}, replacement, s: start, e: end})
+                at = end
+            }
+            let expected = ""
+            let to = 0
+            for (const d of deltas) {
+                expected += c.slice(to, d.s).join("") + d.replacement
+                to = d.e
+            }
+            expected += c.slice(to).join("")
+            const doc = document(text)
+            const edits = fns.teamtypevDeltasToVSCodeTextEdits(doc, deltas.map(({range, replacement}) => ({range, replacement})))
+            for (const e of edits)
+                for (const q of [e.range.start, e.range.end])
+                    assert.ok(q.character <= doc.lineAt(q.line).text.length, "a position of VS Code: " + JSON.stringify({text, deltas, e}))
+            assert.equal(fns.contentAfterEdits(doc, edits), expected, JSON.stringify({text, deltas}))
+            if (deltas.some((d) => [d.range.start, d.range.end].some((q) => q.line + 1 < lines.length && q.character === chars(lines[q.line]).length))) reached++
+        }
+        if (eol === "\r\n") assert.ok(reached > 500, `the test reaches positions between CR and LF (${reached})`)
     }
 }
 
@@ -449,6 +578,9 @@ class OT {
 // --------------------------------------------------------------------------------- the world
 const BASE = "abcdefgh\nijklmnop\nqrstuvwx\n"
 const isOriginal = (c) => c >= "a" && c <= "x"
+// The text of the file. With CRLF line breaks it has blank lines: runs of equal line breaks are where
+// a diff can put a change between the CR and the LF.
+const baseOf = (eol) => (eol === "\n" ? BASE : "abcdefgh\n\nijklmnop\n\n\nqrstuvwx\n").replaceAll("\n", eol)
 // Tokens alternate between one UTF-16 unit and a surrogate pair (an astral character).
 const tabToken = (n) => (n % 2 ? String.fromCodePoint(0x1f300 + n) : String.fromCharCode(0x4e00 + n))
 const peerToken = (n) => (n % 2 ? String.fromCodePoint(0x1f600 + n) : String.fromCharCode(0x5e00 + n))
@@ -555,7 +687,7 @@ class Connection {
     }
 }
 
-function makeWorld(seed, {interleave = true} = {}) {
+function makeWorld(seed, {interleave = true, eol = "\n"} = {}) {
     let s = seed
     const rnd = (n) => {
         s = (s + 0x6d2b79f5) | 0
@@ -565,8 +697,10 @@ function makeWorld(seed, {interleave = true} = {}) {
     }
     const world = {
         rnd,
+        eol, // the line break of the file: LF, or CRLF, which VS Code counts as one and the daemon as two characters
+        base: baseOf(eol),
         up: true,
-        text: BASE, // the daemon's text (CRDT document)
+        text: baseOf(eol), // the daemon's text (CRDT document)
         conns: [],
         timers: new Map(),
         errors: [],
@@ -596,20 +730,20 @@ function makeWorld(seed, {interleave = true} = {}) {
     const document = {
         uri: {scheme: "teamtypev", toString: () => "teamtypev:/note.txt"},
         version: 1,
-        text: BASE,
+        text: baseOf(eol),
         getText() {
             return this.text
         },
         get lineCount() {
-            return this.text.split("\n").length
+            return this.text.split(eol).length
         },
         lineAt(n) {
-            const lines = this.text.split("\n")
+            const lines = this.text.split(eol)
             if (n < 0 || n >= lines.length) throw new Error(`Illegal value for line ${n}`)
             return {text: lines[n]}
         },
         offsetAt(p) {
-            return this.text.split("\n").slice(0, p.line).reduce((a, l) => a + l.length + 1, 0) + p.character
+            return this.text.split(eol).slice(0, p.line).reduce((a, l) => a + l.length + eol.length, 0) + p.character
         },
         save: async () => true,
     }
@@ -681,7 +815,7 @@ function makeWorld(seed, {interleave = true} = {}) {
         fs: require("node:fs"),
         TextDecoder,
         prepareNativeHandoff: async () => {},
-        getLines: (d) => d.getText().split("\n"),
+        getLines: (d) => d.getText().split(eol),
         setTimeout(fn, ms) {
             const id = nextTimer++
             world.timers.set(id, {fn, ms})
@@ -711,7 +845,7 @@ function makeWorld(seed, {interleave = true} = {}) {
     const names = [
         "Client", "Revision", "hasTabs", "dropClient", "RETRY_FIRST_MS", "RETRY_LAST_MS", "nextRetryDelayMs",
         "scheduleRetry", "retry", "retryNow", "reconnect", "reconnectTabs", "attachSession", "editsBetween",
-        "changedStretches", "MAX_DIFF_COST", "MAX_DIFF_WORK", "MAX_EDITS", "handoffDelta", "unlessLost", "sendEdit", "syncStart", "syncLocalEdit",
+        "changedStretches", "MAX_DIFF_COST", "MAX_DIFF_WORK", "keepLineBreaksWhole", "insideLineBreak", "insideLineBreakOf", "lineBreakSafeEdit", "MAX_EDITS", "handoffDelta", "unlessLost", "sendEdit", "syncStart", "syncLocalEdit",
         "syncAnswered", "syncDaemonEdit", "startSharedSession", "waitForClosedSession", "closingKey",
         "closingDocuments", "closeType", "editType", "processEditFromDaemon", "processUserEdit", "processLocalEdit",
         "processUserClose", "clientsForDocument", "clientTracksDocument", "editsOfChanges", "recover", "NOT_SHARED", "SharedFileSystem", "PROBE_TIMEOUT_MS",
@@ -730,7 +864,7 @@ function makeWorld(seed, {interleave = true} = {}) {
     // The tab: an edit changes the text and fires onDidChangeTextDocument (processUserEdit).
     // VS Code positions count UTF-16 units of a line.
     const positionAt = (offset, text) => {
-        const lines = text.slice(0, offset).split("\n")
+        const lines = text.slice(0, offset).split(eol)
         return new Position(lines.length - 1, lines.at(-1).length)
     }
     const rangeOf = (a, b, text) => new Range(positionAt(a, text), positionAt(b, text))
@@ -992,7 +1126,7 @@ async function openTab(world, early) {
     if (early === "fast") world.die()
     if (early === "slow") world.dieSlow()
     await flush()
-    const started = fns.startSharedSession(client, uri, document.getText().split("\n"), BASE, BASE, async () => {})
+    const started = fns.startSharedSession(client, uri, document.getText().split(world.eol), world.base, world.base, async () => {})
     await flush()
     await world.deliverAll()
     await started
@@ -1016,8 +1150,9 @@ function check(world, ctx) {
     }
     for (const c of BASE) if (isOriginal(c)) assert.equal(count(c), world.deleted.has(c) ? 0 : 1, `${ctx} original ${c}`)
     // Line breaks: those of the text, the typed and not the deleted ones; typed ones of the gap may be twice.
+    if (world.eol === "\r\n") assert.ok(!/\r(?!\n)|(?<!\r)\n/.test(text), `${ctx} only whole CRLF line breaks: ${JSON.stringify(text)}`)
     const breaks = count("\n")
-    const exact = 3 + world.nlTyped - world.nlDeleted
+    const exact = world.base.split(world.eol).length - 1 + world.nlTyped - world.nlDeleted
     assert.ok(
         breaks >= exact && breaks <= exact + world.doubledBreaks,
         `${ctx} line breaks ${breaks}, expected ${exact}`,
@@ -1158,7 +1293,7 @@ async function cases() {
         const w = makeWorld(10)
         const client = new w.fns.Client("teamtypev", ["teamtypev", "client"], directory)
         w.context.clients = [client]
-        const started = w.fns.startSharedSession(client, uri, w.document.getText().split("\n"), BASE, BASE, async () => {})
+        const started = w.fns.startSharedSession(client, uri, w.document.getText().split("\n"), w.base, w.base, async () => {})
         await flush()
         w.die()
         const settled = await Promise.race([started.then(() => "settled"), flush().then(() => "hung")])
@@ -1443,34 +1578,43 @@ async function cases() {
  * With `lines` the changes add and remove line breaks.
  */
 function randomChanges(w, count, lines) {
-    const deletable = (c) => isOriginal(c) || (lines && c === "\n")
-    const {rnd} = w
+    const {rnd, eol} = w
+    const deletable = (c) => isOriginal(c) || (lines && c === eol)
     const text = w.tabText()
-    const chars = cps(text)
-    const changes = [] // {s, e, text} in code points, by position
+    // Units of the tab's text: a character, or a whole line break (VS Code has no position inside one).
+    const units = []
+    const unitCp = [] // the character offset of each unit
+    const all = cps(text)
+    for (let i = 0; i < all.length; i++) {
+        unitCp.push(i)
+        if (all[i] === "\r" && all[i + 1] === "\n") (units.push("\r\n"), i++)
+        else units.push(all[i])
+    }
+    unitCp.push(all.length)
+    const changes = [] // {s, e, text} in units, by position
     let cursor = 0
     for (let k = 0; k < count; k++) {
         const last = changes.at(-1)
-        let start = Math.min(chars.length, cursor + (rnd(3) === 0 ? 0 : rnd(Math.min(chars.length - cursor, 12) + 1)))
+        let start = Math.min(units.length, cursor + (rnd(3) === 0 ? 0 : rnd(Math.min(units.length - cursor, 12) + 1)))
         let end = start
         if (last && rnd(4) === 0) start = end = last.s // an insertion at the position of the change just made
-        else if (rnd(2)) while (end - start < 1 + rnd(3) && end < chars.length && deletable(chars[end])) end++
+        else if (rnd(2)) while (end - start < 1 + rnd(3) && end < units.length && deletable(units[end])) end++
         let inserted = ""
         if (end === start || rnd(2)) {
             const token = () => w.newToken(tabToken, w.typed)
             const forms = [() => token(), () => token() + token(), () => token(), () => token() + token(), () => token()]
-            if (lines) forms.push(() => token() + "\n", () => "\n" + token(), () => "\n")
+            if (lines) forms.push(() => token() + eol, () => eol + token(), () => eol)
             inserted = forms[rnd(forms.length)]()
         }
         for (let i = start; i < end; i++) {
-            if (chars[i] === "\n") w.nlDeleted++
-            else w.deleted.add(chars[i])
+            if (units[i] === eol) w.nlDeleted++
+            else w.deleted.add(units[i])
         }
-        w.nlTyped += [...inserted].filter((c) => c === "\n").length
+        w.nlTyped += inserted.split(eol).length - 1
         changes.push({s: start, e: end, text: inserted})
         cursor = Math.max(cursor, end)
     }
-    return changes.map((c) => ({a: u16(text, c.s), b: u16(text, c.e), text: c.text}))
+    return changes.map((c) => ({a: u16(text, unitCp[c.s]), b: u16(text, unitCp[c.e]), text: c.text}))
 }
 
 // Texts are compared by diff at a reconnect (the daemon's `open` diffs from the editor's text, the
@@ -1479,9 +1623,19 @@ function randomChanges(w, count, lines) {
 // death can end up repeated or undone, which no plugin can prevent. Scenarios of the first kind
 // (`lines`) therefore have no deaths and only peers that insert; the others never touch line breaks.
 async function scenario(seed) {
-    const lines = seed % 3 === 0
-    const w = makeWorld(seed)
+    // Every fifth file has CRLF line breaks: one position for VS Code, two characters for the daemon.
+    const eol = seed % 5 === 2 ? "\r\n" : "\n"
+    const lines = seed % 3 === 0 || eol === "\r\n"
+    const w = makeWorld(seed, {eol})
     const {rnd} = w
+    // A place for an insertion: never between the CR and the LF of a line break, where a person cannot be.
+    const placeIn = (text) => {
+        const all = cps(text)
+        for (;;) {
+            const at = rnd(all.length + 1)
+            if (!(all[at - 1] === "\r" && all[at] === "\n")) return at
+        }
+    }
     // Some tabs open while the daemon dies: between the client being chosen and the tab attached.
     await openTab(w, seed % 7 === 0 ? (seed % 2 ? "fast" : "slow") : undefined)
     const ctx = `seed ${seed}`
@@ -1502,7 +1656,7 @@ async function scenario(seed) {
         }
         if (kind <= 2) {
             changesLeft--
-            const at = u16(w.tabText(), rnd(cpLen(w.tabText()) + 1))
+            const at = u16(w.tabText(), placeIn(w.tabText()))
             tabEdit(w, at, w.newToken(tabToken, w.typed))
         } else if (kind === 3) {
             const at = originalAt(w.tabText())
@@ -1515,8 +1669,12 @@ async function scenario(seed) {
         } else if (kind <= 7) await w.deliverSome()
         else if (kind === 8) {
             if (lines || rnd(2)) {
-                const at = rnd(cpLen(w.text) + 1)
-                w.peerChange([{r: at}, {i: w.newToken(peerToken, w.peers)}])
+                const at = placeIn(w.text)
+                const token = w.newToken(peerToken, w.peers)
+                // A peer also adds line breaks (only where nobody deletes any: see above).
+                const inserted = lines && rnd(3) === 0 ? (rnd(2) ? token + w.eol : w.eol + token) : token
+                if (inserted !== token) w.nlTyped++
+                w.peerChange([{r: at}, {i: inserted}])
             } else {
                 const at = originalAt(w.text)
                 if (at >= 0) {

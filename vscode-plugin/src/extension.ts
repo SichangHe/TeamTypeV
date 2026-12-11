@@ -438,7 +438,66 @@ function teamtypevRangeToVSCodeRange(document: vscode.TextDocument, range: Range
     )
 }
 
+/**
+ * The daemon counts the CR of a CRLF line break as a character of the line, so it can name the
+ * position between the CR and the LF, which VS Code cannot.
+ */
+function insideLineBreakOf(document: vscode.TextDocument, position: Position): boolean {
+    return (
+        position.line + 1 < document.lineCount &&
+        position.character === Array.from(document.lineAt(position.line).text).length + 1
+    )
+}
+
+/**
+ * The edits of `deltas` in a document where one of them starts or ends inside a line break: the
+ * result of all of them as one replacement of the text that differs, which does not.
+ */
+function lineBreakSafeEdit(document: vscode.TextDocument, deltas: Delta[]): vscode.TextEdit {
+    const chars = Array.from(document.getText())
+    const lineStarts = [0]
+    chars.forEach((char, i) => char === "\n" && lineStarts.push(i + 1))
+    const offset = (p: Position) => {
+        if (p.line >= lineStarts.length) throw new Error(`Line ${p.line} does not exist`)
+        return lineStarts[p.line] + p.character
+    }
+    const changes = deltas.map((d, index) => ({
+        start: offset(d.range.start),
+        end: offset(d.range.end),
+        text: Array.from(d.replacement),
+        index,
+    }))
+    changes.sort((x, y) => y.start - x.start || y.end - x.end || y.index - x.index)
+    const result = [...chars]
+    for (const c of changes) result.splice(c.start, c.end - c.start, ...c.text)
+    let from = 0
+    while (from < chars.length && from < result.length && chars[from] === result[from]) from++
+    let to = chars.length
+    let resultTo = result.length
+    while (to > from && resultTo > from && chars[to - 1] === result[resultTo - 1]) {
+        to--
+        resultTo--
+    }
+    while (insideLineBreak(chars, from) || insideLineBreak(result, from)) from--
+    while (insideLineBreak(chars, to) || insideLineBreak(result, resultTo)) {
+        to++
+        resultTo++
+    }
+    const positionAt = (at: number) => {
+        let line = lineStarts.length - 1
+        while (lineStarts[line] > at) line--
+        return new vscode.Position(line, chars.slice(lineStarts[line], at).join("").length)
+    }
+    return vscode.TextEdit.replace(
+        new vscode.Range(positionAt(from), positionAt(to)),
+        result.slice(from, resultTo).join(""),
+    )
+}
+
 function teamtypevDeltasToVSCodeTextEdits(document: vscode.TextDocument, deltas: Delta[]): vscode.TextEdit[] {
+    if (deltas.some((d) => insideLineBreakOf(document, d.range.start) || insideLineBreakOf(document, d.range.end))) {
+        return [lineBreakSafeEdit(document, deltas)]
+    }
     return deltas.map((delta) => {
         let range = teamtypevRangeToVSCodeRange(document, delta.range)
         return vscode.TextEdit.replace(range, delta.replacement)
@@ -1098,12 +1157,11 @@ function editsBetween(before: string, after: string): {delta: Delta[]; text: str
     const whole = () => [{delta: handoffDelta(before, after), text: after}]
     const found = changedStretches(a.slice(start, endA), b.slice(start, endB))
     if (!found || found.length > MAX_EDITS) return whole()
-    const stretches = found.map((s) => ({
-        aFrom: start + s.aFrom,
-        aTo: start + s.aTo,
-        bFrom: start + s.bFrom,
-        bTo: start + s.bTo,
-    }))
+    const stretches = keepLineBreaksWhole(
+        a,
+        b,
+        found.map((s) => ({aFrom: start + s.aFrom, aTo: start + s.aTo, bFrom: start + s.bFrom, bTo: start + s.bTo})),
+    )
     const lineStarts = [0]
     a.forEach((char, offset) => char === "\n" && lineStarts.push(offset + 1))
     const position = (offset: number): Position => {
@@ -1211,6 +1269,41 @@ function hasLoneCarriageReturn(text: string): boolean {
     return /\r(?!\n)/.test(text)
 }
 
+/** `at` lies between the CR and the LF of a line break. VS Code has no position there; the daemon has. */
+function insideLineBreak(chars: string[], at: number): boolean {
+    return at > 0 && at < chars.length && chars[at - 1] === "\r" && chars[at] === "\n"
+}
+
+/**
+ * Widens the stretches that start or end between the CR and the LF of a line break (a diff may
+ * place a change there when both texts have such breaks next to each other) by that line break's
+ * characters, which are the same on both sides, and merges those that then touch.
+ */
+function keepLineBreaksWhole(
+    a: string[],
+    b: string[],
+    stretches: {aFrom: number; aTo: number; bFrom: number; bTo: number}[],
+) {
+    const out: typeof stretches = []
+    for (const stretch of stretches) {
+        const s = {...stretch}
+        while (insideLineBreak(a, s.aFrom) || insideLineBreak(b, s.bFrom)) {
+            s.aFrom--
+            s.bFrom--
+        }
+        while (insideLineBreak(a, s.aTo) || insideLineBreak(b, s.bTo)) {
+            s.aTo++
+            s.bTo++
+        }
+        const last = out[out.length - 1]
+        if (last && s.aFrom <= last.aTo) {
+            last.aTo = Math.max(last.aTo, s.aTo)
+            last.bTo = Math.max(last.bTo, s.bTo)
+        } else out.push(s)
+    }
+    return out
+}
+
 /** Preserves local edits as one operation against the native document's original version. */
 function handoffDelta(before: string, after: string): Delta[] {
     const oldChars = Array.from(before)
@@ -1224,6 +1317,12 @@ function handoffDelta(before: string, after: string): Delta[] {
         newEnd--
     }
     if (start === end && start === newEnd) return []
+    // Not between the CR and the LF of a line break, where VS Code has no position.
+    while (insideLineBreak(oldChars, start) || insideLineBreak(newChars, start)) start--
+    while (insideLineBreak(oldChars, end) || insideLineBreak(newChars, newEnd)) {
+        end++
+        newEnd++
+    }
     const position = (offset: number): Position => {
         const lines = oldChars.slice(0, offset).join("").split("\n")
         return {line: lines.length - 1, character: Array.from(lines[lines.length - 1]).length}
