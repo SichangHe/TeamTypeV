@@ -19,6 +19,7 @@ use anyhow::bail;
 use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use path_clean::PathClean;
+use rand::RngExt;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags};
 
 use crate::config::AppConfig;
@@ -555,6 +556,200 @@ pub fn create_dir_all(absolute_base_dir: &Path, absolute_dir_path: &Path) -> Res
         dir = open_dir_nofollow(&dir, component.as_os_str())?;
     }
     Ok(())
+}
+
+/// What a path holds, found without following a symbolic link at any component.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    File,
+    Dir,
+    Socket,
+    /// A symbolic link, a pipe, a device.
+    Other,
+}
+
+/// What `look_no_follow` found: the kind of a path and its permission bits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Entry {
+    pub kind: Kind,
+    pub mode: Mode,
+}
+
+/// The plain names of `relative`, a path from the base directory on: no `..`, no root.
+fn plain_names(relative: &Path) -> Result<Vec<&std::ffi::OsStr>> {
+    relative
+        .components()
+        .map(|component| match component {
+            Component::Normal(name) => Ok(name),
+            other => bail!("{other:?} is not a plain name in {}", relative.display()),
+        })
+        .collect()
+}
+
+/// Opens the directory that `names` lead to from the base directory. No component is a followed
+/// symbolic link, so something that replaced one of them cannot redirect what follows. Unlike
+/// the functions above, which accept any path inside the base directory and resolve links on the
+/// way, this one is for paths the daemon itself names under the base directory.
+fn open_dir_beneath(base_dir: &Path, names: &[&std::ffi::OsStr]) -> Result<OwnedFd> {
+    let mut dir = rustix::fs::openat(
+        CWD,
+        base_dir,
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    for name in names {
+        dir = open_dir_nofollow(&dir, name)?;
+    }
+    Ok(dir)
+}
+
+/// The directory `relative` leads to and the last name of it.
+fn open_parent_of(base_dir: &Path, relative: &Path) -> Result<(OwnedFd, std::ffi::OsString)> {
+    let names = plain_names(relative)?;
+    let (name, parents) = names
+        .split_last()
+        .context("A path inside the base directory needs a name")?;
+    Ok((open_dir_beneath(base_dir, parents)?, (*name).to_owned()))
+}
+
+/// Whether the base directory is still the one it was: another directory at its path (a mount,
+/// a copy that took its place) has another identity.
+pub fn base_identity(base_dir: &Path) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    look_point(base_dir)?;
+    let meta = fs::metadata(base_dir)?;
+    anyhow::ensure!(meta.is_dir(), "{} is not a directory", base_dir.display());
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// What `relative` (a path from the base directory on) holds; `None` if it is not there.
+/// A symbolic link is reported as `Kind::Other`, and one on the way is an error.
+pub fn look_no_follow(base_dir: &Path, relative: &Path) -> Result<Option<Entry>> {
+    look_point(base_dir)?;
+    let (dir, name) = match open_parent_of(base_dir, relative) {
+        Ok(found) => found,
+        Err(error) if is_not_found(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some(Entry {
+            kind: match rustix::fs::FileType::from_raw_mode(stat.st_mode) {
+                rustix::fs::FileType::RegularFile => Kind::File,
+                rustix::fs::FileType::Directory => Kind::Dir,
+                rustix::fs::FileType::Socket => Kind::Socket,
+                _ => Kind::Other,
+            },
+            mode: Mode::from_raw_mode(stat.st_mode & 0o7777),
+        })),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The bytes of the regular file at `relative` (see `look_no_follow`), or `None` when it has
+/// more than `max_len`. Never blocks on a pipe that was put in the file's place.
+pub fn read_small_beneath(
+    base_dir: &Path,
+    relative: &Path,
+    max_len: usize,
+) -> Result<Option<Vec<u8>>> {
+    look_point(base_dir)?;
+    let (dir, name) = open_parent_of(base_dir, relative)?;
+    let fd = rustix::fs::openat(
+        &dir,
+        &name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    anyhow::ensure!(
+        rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode)
+            == rustix::fs::FileType::RegularFile,
+        "{} is not a regular file",
+        relative.display()
+    );
+    let mut bytes = Vec::new();
+    File::from(fd)
+        .take(max_len as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() <= max_len).then_some(bytes))
+}
+
+/// Makes the directory `relative` with exactly `mode` (until it has it, the umask has narrowed it,
+/// never widened it); its parent must exist. A directory that is there already is left as it is,
+/// and the result is whether this call made it. Something else there, such as a symbolic link, is
+/// an error.
+pub fn create_dir_beneath(base_dir: &Path, relative: &Path, mode: Mode) -> Result<bool> {
+    io_point(base_dir)?;
+    let (dir, name) = open_parent_of(base_dir, relative)?;
+    let created = match rustix::fs::mkdirat(&dir, &name, mode) {
+        Ok(()) => true,
+        Err(rustix::io::Errno::EXIST) => false,
+        Err(error) => return Err(error.into()),
+    };
+    mid_point(base_dir)?;
+    let opened = open_dir_nofollow(&dir, &name)?;
+    if created {
+        // The umask may have narrowed the mode that `mkdirat` was given.
+        rustix::fs::fchmod(&opened, mode)?;
+    }
+    Ok(created)
+}
+
+/// Sets the permission bits of the directory `relative`, not following a symbolic link.
+pub fn set_dir_mode_beneath(base_dir: &Path, relative: &Path, mode: Mode) -> Result<()> {
+    io_point(base_dir)?;
+    let (dir, name) = open_parent_of(base_dir, relative)?;
+    Ok(rustix::fs::fchmod(open_dir_nofollow(&dir, &name)?, mode)?)
+}
+
+/// Fills the private file `staged` and links it to `name`; whether `name` was free.
+fn fill_and_link(
+    base_dir: &Path,
+    dir: &OwnedFd,
+    (fd, staged): (OwnedFd, &std::ffi::OsStr),
+    name: &std::ffi::OsStr,
+    content: &[u8],
+    mode: Mode,
+) -> Result<bool> {
+    let mut file = File::from(fd);
+    file.write_all(content)?;
+    mid_point(base_dir)?;
+    rustix::fs::fchmod(&file, mode)?;
+    file.sync_all()?;
+    mid_point(base_dir)?;
+    match rustix::fs::linkat(dir, staged, dir, name, AtFlags::empty()) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::EXIST) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Makes the file `relative` with exactly `content` and `mode`, all at once: no reader, and no
+/// process that dies half-way, sees a file with part of it or with other permissions. A file
+/// that is there already is never replaced, and the result is whether this call made the file.
+/// The bytes go to a private file next to it first, which is then linked to the name and
+/// removed; the parent must exist.
+pub fn create_file_beneath(
+    base_dir: &Path,
+    relative: &Path,
+    content: &[u8],
+    mode: Mode,
+) -> Result<bool> {
+    io_point(base_dir)?;
+    let (dir, name) = open_parent_of(base_dir, relative)?;
+    let staged = std::ffi::OsString::from(format!(".repair-{:016x}", rand::rng().random::<u64>()));
+    let fd = rustix::fs::openat(
+        &dir,
+        &staged,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    let linked = fill_and_link(base_dir, &dir, (fd, &staged), &name, content, mode);
+    // A process that dies before this leaves the private file: harmless, and never at the name.
+    if mid_point(base_dir).is_ok() {
+        let _ = rustix::fs::unlinkat(&dir, &staged, AtFlags::empty());
+    }
+    linked
 }
 
 pub fn exists(absolute_base_dir: &Path, absolute_file_path: &Path) -> Result<bool> {
@@ -1214,5 +1409,212 @@ mod walk_contract_tests {
         // The symlink itself is yielded; reading it must still fail the sandbox check.
         assert!(files.contains(&base.join("filelink")));
         assert!(read_file(&base, &base.join("filelink")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod beneath_tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use tempfile::tempdir;
+
+    /// A missing `doc` makes the append fail, which is what makes the next save a full one. An
+    /// append that created the file would leave one holding only the newest changes.
+    #[test]
+    fn appending_does_not_create_a_missing_file() -> Result<()> {
+        let dir = tempdir()?;
+        let file = dir.path().join("doc");
+        assert!(append_file(dir.path(), &file, b"more").is_err());
+        assert!(!file.exists());
+        fs::write(&file, b"saved")?;
+        append_file(dir.path(), &file, b"more")?;
+        assert_eq!(fs::read(&file)?, b"savedmore");
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_is_made_with_its_mode_and_never_replaced() -> Result<()> {
+        let dir = tempdir()?;
+        let name = Path::new("key");
+        assert!(create_file_beneath(
+            dir.path(),
+            name,
+            b"first",
+            Mode::RUSR | Mode::WUSR
+        )?);
+        assert!(!create_file_beneath(
+            dir.path(),
+            name,
+            b"second",
+            Mode::RWXU
+        )?);
+        let path = dir.path().join(name);
+        assert_eq!(fs::read(&path)?, b"first");
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o7777, 0o600);
+        // Nothing else is left in the directory.
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    /// A file or directory made with a mode the usual umask narrows (group write) has the mode
+    /// asked for.
+    #[test]
+    fn the_mode_is_exact_whatever_the_umask() -> Result<()> {
+        let dir = tempdir()?;
+        let mode = Mode::RWXU | Mode::RWXG | Mode::ROTH | Mode::XOTH;
+        create_file_beneath(dir.path(), Path::new("shim"), b"#!/bin/sh\n", mode)?;
+        create_dir_beneath(dir.path(), Path::new("bin"), mode)?;
+        for name in ["shim", "bin"] {
+            assert_eq!(
+                fs::metadata(dir.path().join(name))?.permissions().mode() & 0o7777,
+                0o775
+            );
+        }
+        Ok(())
+    }
+
+    /// Killed at any point of making a file, the name holds all of the bytes or nothing.
+    #[test]
+    fn a_file_is_there_whole_or_not_at_all() -> Result<()> {
+        let mut points = 0;
+        for after in 0..8 {
+            let dir = tempdir()?;
+            fault::arm_at_any_point(dir.path(), after, fault::Action::Crash);
+            let result = create_file_beneath(
+                dir.path(),
+                Path::new("key"),
+                &[3; 64],
+                Mode::RUSR | Mode::WUSR,
+            );
+            let fired = fault::disarm();
+            let path = dir.path().join("key");
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    assert_eq!(bytes, [3; 64], "after {after} points");
+                    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o7777, 0o600);
+                }
+                Err(_) => assert!(fired && result.is_err(), "after {after} points"),
+            }
+            points += usize::from(fired);
+        }
+        assert!(points >= 3, "the faults went off at {points} points only");
+        Ok(())
+    }
+
+    #[test]
+    fn nothing_is_made_through_a_link() -> Result<()> {
+        let dir = tempdir()?;
+        let base = dir.path().join("base");
+        let outside = dir.path().join("outside");
+        fs::create_dir(&base)?;
+        fs::create_dir(&outside)?;
+        // A link instead of the directory.
+        symlink(&outside, base.join(".teamtypev"))?;
+        let key = Path::new(".teamtypev/key");
+        assert!(create_file_beneath(&base, key, b"x", Mode::RUSR).is_err());
+        assert!(create_dir_beneath(&base, Path::new(".teamtypev/bin"), Mode::RWXU).is_err());
+        assert!(set_dir_mode_beneath(&base, Path::new(".teamtypev"), Mode::RWXU).is_err());
+        assert!(look_no_follow(&base, key).is_err());
+        assert_eq!(
+            look_no_follow(&base, Path::new(".teamtypev"))?.map(|entry| entry.kind),
+            Some(Kind::Other)
+        );
+        assert_eq!(fs::read_dir(&outside)?.count(), 0);
+        // A link instead of the file, one that leads nowhere.
+        fs::remove_file(base.join(".teamtypev"))?;
+        fs::create_dir(base.join(".teamtypev"))?;
+        symlink(outside.join("target"), base.join(".teamtypev/key"))?;
+        assert!(!create_file_beneath(&base, key, b"x", Mode::RUSR)?);
+        assert!(!outside.join("target").exists());
+        assert!(read_small_beneath(&base, key, 100).is_err());
+        assert_eq!(
+            look_no_follow(&base, key)?.map(|entry| entry.kind),
+            Some(Kind::Other)
+        );
+        // A link instead of the directory that is made.
+        symlink(&outside, base.join(".teamtypev/bin"))?;
+        assert!(create_dir_beneath(&base, Path::new(".teamtypev/bin"), Mode::RWXU).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn looking_tells_what_is_there() -> Result<()> {
+        let dir = tempdir()?;
+        let base = dir.path();
+        fs::create_dir(base.join("d"))?;
+        fs::write(base.join("d/f"), b"bytes")?;
+        let socket = std::os::unix::net::UnixListener::bind(base.join("d/s"))?;
+        fs::set_permissions(base.join("d/f"), fs::Permissions::from_mode(0o640))?;
+        let kind = |path: &str| look_no_follow(base, Path::new(path)).map(|e| e.map(|e| e.kind));
+        assert_eq!(kind("d")?, Some(Kind::Dir));
+        assert_eq!(kind("d/f")?, Some(Kind::File));
+        assert_eq!(kind("d/s")?, Some(Kind::Socket));
+        assert_eq!(kind("d/none")?, None);
+        assert_eq!(kind("none/f")?, None);
+        assert_eq!(
+            look_no_follow(base, Path::new("d/f"))?.map(|e| e.mode),
+            Some(Mode::RUSR | Mode::WUSR | Mode::RGRP)
+        );
+        assert_eq!(
+            read_small_beneath(base, Path::new("d/f"), 5)?,
+            Some(b"bytes".to_vec())
+        );
+        assert_eq!(read_small_beneath(base, Path::new("d/f"), 4)?, None);
+        assert!(kind("../x").is_err());
+        drop(socket);
+        Ok(())
+    }
+
+    /// A pipe in the place of a file is not opened for reading: that would wait for a writer.
+    #[test]
+    fn a_pipe_does_not_block_reading() -> Result<()> {
+        let dir = tempdir()?;
+        rustix::fs::mknodat(
+            CWD,
+            dir.path().join("pipe"),
+            rustix::fs::FileType::Fifo,
+            Mode::RUSR | Mode::WUSR,
+            0,
+        )?;
+        assert_eq!(
+            look_no_follow(dir.path(), Path::new("pipe"))?.map(|entry| entry.kind),
+            Some(Kind::Other)
+        );
+        assert!(read_small_beneath(dir.path(), Path::new("pipe"), 10).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_made_directory_has_its_mode_and_an_existing_one_is_left() -> Result<()> {
+        let dir = tempdir()?;
+        assert!(create_dir_beneath(dir.path(), Path::new("d"), Mode::RWXU)?);
+        fs::set_permissions(dir.path().join("d"), fs::Permissions::from_mode(0o750))?;
+        assert!(!create_dir_beneath(dir.path(), Path::new("d"), Mode::RWXU)?);
+        assert_eq!(
+            fs::metadata(dir.path().join("d"))?.permissions().mode() & 0o7777,
+            0o750
+        );
+        set_dir_mode_beneath(dir.path(), Path::new("d"), Mode::RWXU)?;
+        assert_eq!(
+            fs::metadata(dir.path().join("d"))?.permissions().mode() & 0o7777,
+            0o700
+        );
+        // Its parent must be there.
+        assert!(create_dir_beneath(dir.path(), Path::new("none/d"), Mode::RWXU).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_base_directory_has_another_identity() -> Result<()> {
+        let dir = tempdir()?;
+        let base = dir.path().join("base");
+        fs::create_dir(&base)?;
+        let before = base_identity(&base)?;
+        assert_eq!(base_identity(&base)?, before);
+        fs::rename(&base, dir.path().join("moved"))?;
+        assert!(base_identity(&base).is_err());
+        fs::create_dir(&base)?;
+        assert_ne!(base_identity(&base)?, before);
+        Ok(())
     }
 }
