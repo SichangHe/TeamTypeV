@@ -382,7 +382,7 @@ impl DocumentActor {
             ephemeral_message_tx,
             editor_connections: HashMap::default(),
             ephemeral_states: HashMap::default(),
-            base_id: sandbox::directory_id(&app_config.base_dir),
+            base_id: sandbox::pin_base_dir(&app_config.base_dir),
             base_lost: false,
             app_config,
             crdt_doc,

@@ -628,6 +628,51 @@ pub struct DirectoryId {
     inode: u64,
 }
 
+/// Base directories whose path must keep naming the directory it named when pinned.
+static PINNED_BASE_DIRS: std::sync::Mutex<Vec<(PathBuf, DirectoryId)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// From now on, every read and write in `base_dir` fails if the path names another directory
+/// than now (it was moved away and another put in its place), instead of landing in that other
+/// directory. The daemon checks the same between messages, but a message handled while the
+/// directory is replaced would otherwise still write into the new one. Returns the directory.
+pub fn pin_base_dir(base_dir: &Path) -> Option<DirectoryId> {
+    let id = directory_id(base_dir)?;
+    let mut pinned = pinned_base_dirs();
+    pinned.retain(|(path, _)| path != base_dir);
+    pinned.push((base_dir.to_path_buf(), id));
+    drop(pinned);
+    Some(id)
+}
+
+fn pinned_base_dirs() -> std::sync::MutexGuard<'static, Vec<(PathBuf, DirectoryId)>> {
+    PINNED_BASE_DIRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn check_pinned(base_dir: &Path, dir: &OwnedFd) -> Result<()> {
+    let Some(id) = pinned_base_dirs()
+        .iter()
+        .find(|(path, _)| path == base_dir)
+        .map(|(_, id)| *id)
+    else {
+        return Ok(());
+    };
+    let stat = rustix::fs::fstat(dir)?;
+    let now = DirectoryId {
+        device: stat.st_dev as u64,
+        inode: stat.st_ino as u64,
+    };
+    if now != id {
+        bail!(
+            "'{}' is no longer the directory TeamTypeV was started in",
+            base_dir.display()
+        );
+    }
+    Ok(())
+}
+
 /// The directory that `path` names now, if it names one.
 #[must_use]
 pub fn directory_id(path: &Path) -> Option<DirectoryId> {
@@ -738,6 +783,7 @@ fn open_base_and_relative(base_dir: &Path, path: &Path) -> Result<(OwnedFd, Path
         OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
+    check_pinned(base_dir, &dir)?;
     Ok((dir, relative))
 }
 
@@ -850,6 +896,23 @@ pub(crate) fn absolute_and_canonicalized(path: &Path) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// A write that runs while the base directory is replaced fails instead of putting the file
+    /// (or `.teamtypev`) into the directory now at that path.
+    #[test]
+    fn nothing_is_written_into_a_directory_put_in_place_of_a_pinned_base() {
+        let root = tempdir().unwrap();
+        let base = root.path().join("p");
+        fs::create_dir(&base).unwrap();
+        assert!(pin_base_dir(&base).is_some());
+        replace_file(&base, &base.join("a.txt"), b"before").unwrap();
+        fs::rename(&base, root.path().join("m")).unwrap();
+        fs::create_dir(&base).unwrap();
+        assert!(replace_file(&base, &base.join("a.txt"), b"after").is_err());
+        assert!(create_dir(&base, &base.join("d")).is_err());
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+        assert_eq!(fs::read(root.path().join("m/a.txt")).unwrap(), b"before");
+    }
+
     /// A missing file, and a file in a missing directory, are told apart from other failures,
     /// whatever the type of the error the system call gave.
     #[test]
