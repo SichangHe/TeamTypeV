@@ -26,10 +26,10 @@ Rules
 Commands
 - `python3 corr.py check [--repo DIR] [--proofs F...]` fails on: drift, missing golden, orphan golden, 0 or >1 selector matches.
 - `SKIP_VERUS=1 ./run_all.sh` marker check only (cheap).
-- `./run_all.sh` marker check, then Verus on each target; requires >=60 GiB MemAvailable.
+- `./run_all.sh` marker check, then Verus on each target; needs only ~4 GiB (MIN_GB; measured peak ~0.4 GB per run); `ONLY=/dir/ ./run_all.sh` runs one proof dir.
 
 CI
-- `.github/workflows/proofs.yml`: runs the cheap correspondence job on every push and PR (python only). The Verus job is disabled (`if: false`) until a self-hosted runner with ~60 GiB exists. Proof copies live under `verification/`.
+- `.github/workflows/proofs.yml`: runs the cheap correspondence job on every push and PR (python only). The `verus` matrix job (one per proof dir, plus `inplace`) runs every target on ubuntu-latest with Verus pinned to 0.2026.11.02 (round2_deltas fails with rlimit in `lemma_chain_app` on 0.2026.11.29 and 0.2026.12.06; bump the pin only after fixing that). Proof copies live under `verification/`.
 
 ## Limits (honest)
 - Textual, not semantic: golden diffs are only as good as the review. A spec-only edit in a proof also changes the diff and needs re-review (intended, noisy).
