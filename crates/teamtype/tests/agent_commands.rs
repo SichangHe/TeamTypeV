@@ -342,7 +342,9 @@ fn daemon_survives_more_editor_connections_than_it_can_hold() {
     // the stream, with no answer). That is the same refusal as the one the loop above allows.
     // That is one per connection, but for the last one, which was still waiting to be taken, and
     // one more for the probe that waited for the daemon to listen.
-    wait_until("closing the connections", &|| said(" disconnected.") >= count);
+    wait_until("closing the connections", &|| {
+        said(" disconnected.") >= count
+    });
 
     // The daemon says that it takes connections again with the first one it takes.
     assert_serves_editors(&mut child, &socket);
