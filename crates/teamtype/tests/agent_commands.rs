@@ -334,7 +334,15 @@ fn daemon_survives_more_editor_connections_than_it_can_hold() {
         held.len(),
         log.lock().expect("log")
     );
+    let count = held.len();
     drop(held);
+    // The daemon has the files of the closed connections back once it says they are gone. A
+    // connection that arrives before is not served on macOS: taking it fails with too many open
+    // files, and the kernel drops a connection that fails to be taken (its peer reads the end of
+    // the stream, with no answer). That is the same refusal as the one the loop above allows.
+    // That is one per connection, but for the last one, which was still waiting to be taken, and
+    // one more for the probe that waited for the daemon to listen.
+    wait_until("closing the connections", &|| said(" disconnected.") >= count);
 
     // The daemon says that it takes connections again with the first one it takes.
     assert_serves_editors(&mut child, &socket);
@@ -1118,6 +1126,11 @@ fn teamtypev_in(directory: &Path, args: &[&str], answers: &str) -> Output {
         .take()
         .expect("stdin")
         .write_all(answers.as_bytes())
+        // A command that asks nothing ends without reading its input: writing may then fail.
+        .or_else(|err| match err.kind() {
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(err),
+        })
         .expect("answer");
     child.wait_with_output().expect("teamtypev exit")
 }

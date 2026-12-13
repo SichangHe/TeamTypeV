@@ -1715,7 +1715,9 @@ mod tests {
         // that only reads would start (return true) as soon as writes are no longer deferred.
         let answered = timeout(Duration::from_secs(30), async {
             loop {
-                if host.git_started(heads.clone(), false).await? {
+                // Writes are released once the group is dead, which can happen between two
+                // checks: only releasing them while it still runs is wrong.
+                if host.git_started(heads.clone(), false).await? && alive() {
                     bail!(
                         "file writes were released while the Git group still ran (alive: {})",
                         alive()
