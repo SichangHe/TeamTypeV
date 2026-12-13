@@ -6,6 +6,8 @@
 
 #![doc = include_str!("../README.md")]
 
+#[cfg(test)]
+mod agent_keep_tests;
 pub mod config;
 pub mod daemon;
 mod disk_core;

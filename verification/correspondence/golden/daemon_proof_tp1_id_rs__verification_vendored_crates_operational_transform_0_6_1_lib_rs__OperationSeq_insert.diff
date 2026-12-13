@@ -2,12 +2,13 @@
 +++ proof
 -pub fn insert(&mut self, s: &str) {
 -    if s.is_empty() {
-+#[verifier::spinoff_prover] #[verifier::rlimit(60)]
++#[verifier::spinoff_prover] #[verifier::rlimit(400)]
 +pub fn insert(&mut self, s: &str)
 +    requires old(self).wf(), old(self).target_len + s@.len() <= MAXL,
 +    ensures
 +        final(self).wf(), final(self).base_len == old(self).base_len, final(self).target_len == old(self).target_len + s@.len(),
 +        ins(final(self).v()) == ins(old(self).v()) + s@.len(),
++        insn(final(self).v()) <= insn(old(self).v()) + 1, itx(final(self).v()) =~= itx(old(self).v()) + s@,
 +        forall|t: Seq<char>| t.len() == final(self).base_len ==>
 +            #[trigger] sem(t, final(self).v()) == sem(t, old(self).v()) + s@,
 +{
@@ -17,6 +18,7 @@
 +            #[trigger] sem(t, final(self).v()) == sem(t, o) + s@ by {
 +            assert(sem(t, o) + s@ =~= sem(t, o));
 +        }
++        assert(itx(o) + s@ =~= itx(o));
          return;
      }
 -    self.target_len += num_chars(s.as_bytes());
@@ -51,6 +53,7 @@
 +                lemma_one(t.skip(cons(p) as int), SOp::I(s_last + s@));
 +                assert(sem(t.take(cons(p) as int), p) + (s_last + s@) =~= sem(t.take(cons(p) as int), p) + s_last + s@);
 +            }
++            assert(itx(p) + (s_last + s@) =~= (itx(p) + s_last) + s@);
          }
 -        [.., Operation::Insert(s_pre_last), Operation::Delete(_)] => {
 -            *s_pre_last += s;
@@ -81,6 +84,7 @@
 +                lemma_id(s_pre + s@, k, t.skip(cons(p) as int));
 +                assert(sem(t.take(cons(p) as int), p) + (s_pre + s@) =~= sem(t.take(cons(p) as int), p) + s_pre + s@);
 +            }
++            assert(itx(p) + (s_pre + s@) =~= (itx(p) + s_pre) + s@);
          }
 -        [.., op_last @ Operation::Delete(_)] => {
 -            let new_last = op_last.clone();
@@ -113,6 +117,7 @@
 +                lemma_one(t.skip(cons(p) as int), SOp::D(k));
 +                assert(sem(t.take(cons(p) as int), p) + seq![] =~= sem(t.take(cons(p) as int), p));
 +            }
++            assert(itx(p) + s@ =~= itx(p) + s@ + seq![]);
          }
 -        _ => Operation::Insert(s.to_owned()),
 -    };

@@ -70,6 +70,14 @@ pub open spec fn prod(p: Seq<SOp>) -> nat decreases p.len()
 pub open spec fn ins(p: Seq<SOp>) -> nat decreases p.len()
 { if p.len() == 0 { 0 } else { ins(p.drop_last()) + ins_of(p.last()) } }
 
+// NEW (agent_keep): number of Insert elements, and the concatenation of the inserted texts
+pub open spec fn insn_of(o: SOp) -> nat { match o { SOp::I(_) => 1, _ => 0 } }
+pub open spec fn itx_of(o: SOp) -> Seq<char> { match o { SOp::I(s) => s, _ => seq![] } }
+pub open spec fn insn(p: Seq<SOp>) -> nat decreases p.len()
+{ if p.len() == 0 { 0 } else { insn(p.drop_last()) + insn_of(p.last()) } }
+pub open spec fn itx(p: Seq<SOp>) -> Seq<char> decreases p.len()
+{ if p.len() == 0 { seq![] } else { itx(p.drop_last()) + itx_of(p.last()) } }
+
 // one op applied to exactly the text it consumes
 pub open spec fn sem1(u: Seq<char>, o: SOp) -> Seq<char>
 { match o { SOp::R(_) => u, SOp::D(_) => seq![], SOp::I(s) => s } }
@@ -103,6 +111,8 @@ pub proof fn lemma_split(t: Seq<char>, p: Seq<SOp>, q: Seq<SOp>)
         cons(p + q) == cons(p) + cons(q),
         prod(p + q) == prod(p) + prod(q),
         ins(p + q) == ins(p) + ins(q),
+        insn(p + q) == insn(p) + insn(q),
+        itx(p + q) =~= itx(p) + itx(q),
         sem(t, p + q) == sem(t.take(cons(p) as int), p) + sem(t.skip(cons(p) as int), q),
     decreases q.len(),
 {
@@ -126,6 +136,7 @@ pub proof fn lemma_split(t: Seq<char>, p: Seq<SOp>, q: Seq<SOp>)
 
 pub proof fn lemma_add(p: Seq<SOp>, q: Seq<SOp>)
     ensures cons(p + q) == cons(p) + cons(q), prod(p + q) == prod(p) + prod(q), ins(p + q) == ins(p) + ins(q),
+        insn(p + q) == insn(p) + insn(q), itx(p + q) =~= itx(p) + itx(q),
 { lemma_split(blank((cons(p) + cons(q)) as int), p, q); }
 
 pub proof fn lemma_len(t: Seq<char>, p: Seq<SOp>)
@@ -139,10 +150,11 @@ pub proof fn lemma_len(t: Seq<char>, p: Seq<SOp>)
 pub proof fn lemma_one(t: Seq<char>, o: SOp)
     requires t.len() == cons_of(o),
     ensures cons(seq![o]) == cons_of(o), prod(seq![o]) == prod_of(o), ins(seq![o]) == ins_of(o),
+            insn(seq![o]) == insn_of(o), itx(seq![o]) =~= itx_of(o),
             sem(t, seq![o]) == sem1(t, o),
 {
     assert(seq![o].drop_last() =~= Seq::<SOp>::empty());
-    reveal_with_fuel(cons, 2); reveal_with_fuel(prod, 2); reveal_with_fuel(ins, 2);
+    reveal_with_fuel(cons, 2); reveal_with_fuel(prod, 2); reveal_with_fuel(ins, 2); reveal_with_fuel(insn, 2); reveal_with_fuel(itx, 2);
     assert(t.skip(0) =~= t);
     assert(sem(t.take(0), Seq::<SOp>::empty()) + sem1(t, o) =~= sem1(t, o));
 }
@@ -151,7 +163,8 @@ pub proof fn lemma_one(t: Seq<char>, o: SOp)
 pub proof fn lemma_id(x: Seq<char>, k: nat, u: Seq<char>)
     requires u.len() == k,
     ensures ({ let qq = seq![SOp::I(x), SOp::D(k)];
-        cons(qq) == k && prod(qq) == x.len() && ins(qq) == x.len() && sem(u, qq) == x }),
+        cons(qq) == k && prod(qq) == x.len() && ins(qq) == x.len() && sem(u, qq) == x
+        && insn(qq) == 1 && itx(qq) =~= x }),
 {
     let qq = seq![SOp::I(x), SOp::D(k)];
     assert(qq =~= seq![SOp::I(x)] + seq![SOp::D(k)]);
@@ -287,6 +300,38 @@ pub proof fn lemma_adv_part(ops: Seq<Operation>, o: Operation, i: usize, o2: Ope
     lemma_part(t, vop(o), m, vops(ops.skip(i as int)));
 }
 
+// NEW (agent_keep): Insert elements / inserted text of the remaining input of a transform iterator
+// when the pending op advances whole (`mo` is the next pending op) ...
+pub proof fn lemma_rem_ins(ops: Seq<Operation>, o: Operation, i: usize, mo: Option<Operation>, j: usize)
+    requires
+        i <= ops.len(),
+        i < ops.len() ==> j == i + 1 && mo is Some && vop(mo->Some_0) == vop(ops[i as int]),
+        i == ops.len() ==> j == i && mo is None,
+    ensures
+        insn(rem(ops, Some(o), i)) == insn_of(vop(o)) + insn(rem(ops, mo, j)),
+        itx(rem(ops, Some(o), i)) =~= itx_of(vop(o)) + itx(rem(ops, mo, j)),
+{
+    lemma_rem_some(ops, o, i);
+    lemma_next(ops, i, mo, j);
+    lemma_one(blank(cons_of(vop(o)) as int), vop(o));
+    lemma_add(seq![vop(o)], vops(ops.skip(i as int)));
+}
+
+// ... or is replaced by a shorter op of the same kind (a Retain or Delete cut in two).
+pub proof fn lemma_rem_ins_part(ops: Seq<Operation>, o: Operation, i: usize, o2: Operation)
+    requires !(o is Insert), !(o2 is Insert),
+    ensures
+        insn(rem(ops, Some(o), i)) == insn(rem(ops, Some(o2), i)),
+        itx(rem(ops, Some(o), i)) =~= itx(rem(ops, Some(o2), i)),
+{
+    lemma_rem_some(ops, o, i);
+    lemma_rem_some(ops, o2, i);
+    lemma_one(blank(cons_of(vop(o)) as int), vop(o));
+    lemma_one(blank(cons_of(vop(o2)) as int), vop(o2));
+    lemma_add(seq![vop(o)], vops(ops.skip(i as int)));
+    lemma_add(seq![vop(o2)], vops(ops.skip(i as int)));
+}
+
 // ======================= real code: operational-transform 0.6.1 =======================
 
 pub enum Operation {
@@ -343,7 +388,7 @@ impl OperationSeq {
 
     // src: `#[derive(Default)]`
     pub fn default() -> (r: Self)
-        ensures r.wf(), r.ops@.len() == 0, ins(r.v()) == 0,
+        ensures r.wf(), r.ops@.len() == 0, ins(r.v()) == 0, insn(r.v()) == 0, itx(r.v()) =~= seq![],
     {
         let r = OperationSeq { ops: Vec::new(), base_len: 0, target_len: 0 };
         assert(r.v() =~= Seq::<SOp>::empty());
@@ -356,6 +401,7 @@ impl OperationSeq {
         ensures
             final(self).wf(), final(self).base_len == old(self).base_len + n, final(self).target_len == old(self).target_len,
             ins(final(self).v()) == ins(old(self).v()),
+            insn(final(self).v()) == insn(old(self).v()), itx(final(self).v()) =~= itx(old(self).v()),
             forall|t: Seq<char>| t.len() == final(self).base_len ==>
                 #[trigger] sem(t, final(self).v()) == sem(t.take(old(self).base_len as int), old(self).v()),
     {
@@ -423,6 +469,7 @@ impl OperationSeq {
         ensures
             final(self).wf(), final(self).base_len == old(self).base_len + n, final(self).target_len == old(self).target_len + n,
             ins(final(self).v()) == ins(old(self).v()),
+            insn(final(self).v()) == insn(old(self).v()), itx(final(self).v()) =~= itx(old(self).v()),
             forall|t: Seq<char>| t.len() == final(self).base_len ==>
                 #[trigger] sem(t, final(self).v()) == sem(t.take(old(self).base_len as int), old(self).v()) + t.skip(old(self).base_len as int),
     {
@@ -487,12 +534,13 @@ impl OperationSeq {
     // corr-end
 
     // corr: verification/vendored_crates/operational-transform-0.6.1/lib.rs :: OperationSeq::insert
-    #[verifier::spinoff_prover] #[verifier::rlimit(60)]
+    #[verifier::spinoff_prover] #[verifier::rlimit(400)]
     pub fn insert(&mut self, s: &str)
         requires old(self).wf(), old(self).target_len + s@.len() <= MAXL,
         ensures
             final(self).wf(), final(self).base_len == old(self).base_len, final(self).target_len == old(self).target_len + s@.len(),
             ins(final(self).v()) == ins(old(self).v()) + s@.len(),
+            insn(final(self).v()) <= insn(old(self).v()) + 1, itx(final(self).v()) =~= itx(old(self).v()) + s@,
             forall|t: Seq<char>| t.len() == final(self).base_len ==>
                 #[trigger] sem(t, final(self).v()) == sem(t, old(self).v()) + s@,
     {
@@ -503,6 +551,7 @@ impl OperationSeq {
                 #[trigger] sem(t, final(self).v()) == sem(t, o) + s@ by {
                 assert(sem(t, o) + s@ =~= sem(t, o));
             }
+            assert(itx(o) + s@ =~= itx(o));
             return;
         }
         self.target_len += num_chars(s);
@@ -534,6 +583,7 @@ impl OperationSeq {
                     lemma_one(t.skip(cons(p) as int), SOp::I(s_last + s@));
                     assert(sem(t.take(cons(p) as int), p) + (s_last + s@) =~= sem(t.take(cons(p) as int), p) + s_last + s@);
                 }
+                assert(itx(p) + (s_last + s@) =~= (itx(p) + s_last) + s@);
             }
             return;
         } else if case == 2 {
@@ -562,6 +612,7 @@ impl OperationSeq {
                     lemma_id(s_pre + s@, k, t.skip(cons(p) as int));
                     assert(sem(t.take(cons(p) as int), p) + (s_pre + s@) =~= sem(t.take(cons(p) as int), p) + s_pre + s@);
                 }
+                assert(itx(p) + (s_pre + s@) =~= (itx(p) + s_pre) + s@);
             }
             return;
         } else if case == 3 {
@@ -591,6 +642,7 @@ impl OperationSeq {
                     lemma_one(t.skip(cons(p) as int), SOp::D(k));
                     assert(sem(t.take(cons(p) as int), p) + seq![] =~= sem(t.take(cons(p) as int), p));
                 }
+                assert(itx(p) + s@ =~= itx(p) + s@ + seq![]);
             }
         } else {
             // src: `_ => Operation::Insert(s.to_owned())` then push
@@ -631,6 +683,9 @@ impl OperationSeq {
                 &&& a_prime.target_len <= self.target_len + other.target_len
                 &&& ins(a_prime.v()) == ins(self.v())
                 &&& ins(b_prime.v()) == ins(other.v())
+                // NEW (agent_keep): the inserted text is kept, and Insert elements are not split
+                &&& insn(a_prime.v()) <= insn(self.v()) && itx(a_prime.v()) =~= itx(self.v())
+                &&& insn(b_prime.v()) <= insn(other.v()) && itx(b_prime.v()) =~= itx(other.v())
                 // convergence of the real transform
                 &&& sem(sem(doc, self.v()), b_prime.v()) == sem(sem(doc, other.v()), a_prime.v())
                 // NEW: transforming an all-Retain op leaves it all-Retain (no insert, no delete)
@@ -666,6 +721,10 @@ impl OperationSeq {
             assert(b_prime.v() =~= Seq::<SOp>::empty());
             if maybe_op1 is Some { assert(vop(maybe_op1->Some_0) == self.v()[0]); }
             if maybe_op2 is Some { assert(vop(maybe_op2->Some_0) == other.v()[0]); }
+            assert(rem(self.ops@, maybe_op1, i1) =~= self.v());
+            assert(rem(other.ops@, maybe_op2, i2) =~= other.v());
+            assert(itx(a_prime.v()) + itx(self.v()) =~= itx(self.v()));
+            assert(itx(b_prime.v()) + itx(other.v()) =~= itx(other.v()));
         }
         loop
             invariant
@@ -685,6 +744,10 @@ impl OperationSeq {
                 other.target_len == tb.len() + prod(rem(other.ops@, maybe_op2, i2)),
                 ins(self.v()) == ins(a_prime.v()) + ins(rem(self.ops@, maybe_op1, i1)),
                 ins(other.v()) == ins(b_prime.v()) + ins(rem(other.ops@, maybe_op2, i2)),
+                insn(a_prime.v()) + insn(rem(self.ops@, maybe_op1, i1)) <= insn(self.v()),
+                insn(b_prime.v()) + insn(rem(other.ops@, maybe_op2, i2)) <= insn(other.v()),
+                itx(self.v()) =~= itx(a_prime.v()) + itx(rem(self.ops@, maybe_op1, i1)),
+                itx(other.v()) =~= itx(b_prime.v()) + itx(rem(other.ops@, maybe_op2, i2)),
                 a_prime.wf(), b_prime.wf(),
                 a_prime.base_len == tb.len(), b_prime.base_len == ta.len(),
                 a_prime.target_len == b_prime.target_len,
@@ -702,6 +765,8 @@ impl OperationSeq {
                 sem(doc, self.v()) == ta, sem(doc, other.v()) == tb,
                 self.target_len == ta.len(), other.target_len == tb.len(),
                 ins(self.v()) == ins(a_prime.v()), ins(other.v()) == ins(b_prime.v()),
+                insn(a_prime.v()) <= insn(self.v()), insn(b_prime.v()) <= insn(other.v()),
+                itx(self.v()) =~= itx(a_prime.v()), itx(other.v()) =~= itx(b_prime.v()),
                 allr(self.ops@) ==> a_prime.target_len == a_prime.base_len,
             decreases
                 (if maybe_op1 is Some { 1int } else { 0int }) + self.ops.len() - i1
@@ -715,8 +780,8 @@ impl OperationSeq {
             let ghost bp = b_prime;
             let ghost t = doc.skip(k as int);
             proof {
-                if mo1 is None { assert(rem(self.ops@, mo1, j1) =~= Seq::<SOp>::empty()); }
-                if mo2 is None { assert(rem(other.ops@, mo2, j2) =~= Seq::<SOp>::empty()); }
+                if mo1 is None { assert(rem(self.ops@, mo1, j1) =~= Seq::<SOp>::empty()); assert(itx(Seq::<SOp>::empty()) =~= Seq::<char>::empty()); }
+                if mo2 is None { assert(rem(other.ops@, mo2, j2) =~= Seq::<SOp>::empty()); assert(itx(Seq::<SOp>::empty()) =~= Seq::<char>::empty()); }
                 if mo1 is Some { lemma_rem_some(self.ops@, mo1->Some_0, j1); lemma_add(seq![vop(mo1->Some_0)], vops(self.ops@.skip(j1 as int))); lemma_one(blank(cons_of(vop(mo1->Some_0)) as int), vop(mo1->Some_0)); }
                 if mo2 is Some { lemma_rem_some(other.ops@, mo2->Some_0, j2); lemma_add(seq![vop(mo2->Some_0)], vops(other.ops@.skip(j2 as int))); lemma_one(blank(cons_of(vop(mo2->Some_0)) as int), vop(mo2->Some_0)); }
                 lemma_len(t, rem(self.ops@, mo1, j1));
@@ -739,6 +804,8 @@ impl OperationSeq {
                         let o = mo1->Some_0;
                         let x = o->Insert_0@;
                         lemma_adv_whole(self.ops@, o, j1, maybe_op1, i1, t);
+                        lemma_rem_ins(self.ops@, o, j1, maybe_op1, i1);
+                        assert(itx(ap.v()) + x + itx(rem(self.ops@, maybe_op1, i1)) =~= itx(ap.v()) + (x + itx(rem(self.ops@, maybe_op1, i1))));
                         if maybe_op1 is Some { assert(vop(maybe_op1->Some_0) == self.v()[j1 as int]); }
                         assert(t.take(0) =~= seq![]);
                         assert(t.skip(0) =~= t);
@@ -759,6 +826,8 @@ impl OperationSeq {
                         let o = mo2->Some_0;
                         let x = o->Insert_0@;
                         lemma_adv_whole(other.ops@, o, j2, maybe_op2, i2, t);
+                        lemma_rem_ins(other.ops@, o, j2, maybe_op2, i2);
+                        assert(itx(bp.v()) + x + itx(rem(other.ops@, maybe_op2, i2)) =~= itx(bp.v()) + (x + itx(rem(other.ops@, maybe_op2, i2))));
                         if maybe_op2 is Some { assert(vop(maybe_op2->Some_0) == other.v()[j2 as int]); }
                         assert(t.take(0) =~= seq![]);
                         assert(t.skip(0) =~= t);
@@ -806,6 +875,12 @@ impl OperationSeq {
                         else { lemma_adv_part(self.ops@, mo1->Some_0, j1, maybe_op1->Some_0, m, t); }
                         if j <= i { lemma_adv_whole(other.ops@, mo2->Some_0, j2, maybe_op2, i2, t); }
                         else { lemma_adv_part(other.ops@, mo2->Some_0, j2, maybe_op2->Some_0, m, t); }
+                        if i <= j { lemma_rem_ins(self.ops@, mo1->Some_0, j1, maybe_op1, i1); }
+                        else { lemma_rem_ins_part(self.ops@, mo1->Some_0, j1, maybe_op1->Some_0); }
+                        if j <= i { lemma_rem_ins(other.ops@, mo2->Some_0, j2, maybe_op2, i2); }
+                        else { lemma_rem_ins_part(other.ops@, mo2->Some_0, j2, maybe_op2->Some_0); }
+                        assert(itx(ap.v()) + (seq![] + itx(rem(self.ops@, maybe_op1, i1))) =~= itx(ap.v()) + itx(rem(self.ops@, maybe_op1, i1)));
+                        assert(itx(bp.v()) + (seq![] + itx(rem(other.ops@, maybe_op2, i2))) =~= itx(bp.v()) + itx(rem(other.ops@, maybe_op2, i2)));
                         if i <= j && maybe_op1 is Some { assert(vop(maybe_op1->Some_0) == self.v()[j1 as int]); }
                         if j <= i && maybe_op2 is Some { assert(vop(maybe_op2->Some_0) == other.v()[j2 as int]); }
                         let ua = ta + w;
@@ -844,6 +919,12 @@ impl OperationSeq {
                         else { lemma_adv_part(self.ops@, mo1->Some_0, j1, maybe_op1->Some_0, m, t); }
                         if j <= i { lemma_adv_whole(other.ops@, mo2->Some_0, j2, maybe_op2, i2, t); }
                         else { lemma_adv_part(other.ops@, mo2->Some_0, j2, maybe_op2->Some_0, m, t); }
+                        if i <= j { lemma_rem_ins(self.ops@, mo1->Some_0, j1, maybe_op1, i1); }
+                        else { lemma_rem_ins_part(self.ops@, mo1->Some_0, j1, maybe_op1->Some_0); }
+                        if j <= i { lemma_rem_ins(other.ops@, mo2->Some_0, j2, maybe_op2, i2); }
+                        else { lemma_rem_ins_part(other.ops@, mo2->Some_0, j2, maybe_op2->Some_0); }
+                        assert(itx(ap.v()) + (seq![] + itx(rem(self.ops@, maybe_op1, i1))) =~= itx(ap.v()) + itx(rem(self.ops@, maybe_op1, i1)));
+                        assert(itx(bp.v()) + (seq![] + itx(rem(other.ops@, maybe_op2, i2))) =~= itx(bp.v()) + itx(rem(other.ops@, maybe_op2, i2)));
                         if i <= j && maybe_op1 is Some { assert(vop(maybe_op1->Some_0) == self.v()[j1 as int]); }
                         if j <= i && maybe_op2 is Some { assert(vop(maybe_op2->Some_0) == other.v()[j2 as int]); }
                         assert(t.skip(m as int) =~= doc.skip((k + m) as int));
@@ -878,6 +959,12 @@ impl OperationSeq {
                         else { lemma_adv_part(self.ops@, mo1->Some_0, j1, maybe_op1->Some_0, m, t); }
                         if j <= i { lemma_adv_whole(other.ops@, mo2->Some_0, j2, maybe_op2, i2, t); }
                         else { lemma_adv_part(other.ops@, mo2->Some_0, j2, maybe_op2->Some_0, m, t); }
+                        if i <= j { lemma_rem_ins(self.ops@, mo1->Some_0, j1, maybe_op1, i1); }
+                        else { lemma_rem_ins_part(self.ops@, mo1->Some_0, j1, maybe_op1->Some_0); }
+                        if j <= i { lemma_rem_ins(other.ops@, mo2->Some_0, j2, maybe_op2, i2); }
+                        else { lemma_rem_ins_part(other.ops@, mo2->Some_0, j2, maybe_op2->Some_0); }
+                        assert(itx(ap.v()) + (seq![] + itx(rem(self.ops@, maybe_op1, i1))) =~= itx(ap.v()) + itx(rem(self.ops@, maybe_op1, i1)));
+                        assert(itx(bp.v()) + (seq![] + itx(rem(other.ops@, maybe_op2, i2))) =~= itx(bp.v()) + itx(rem(other.ops@, maybe_op2, i2)));
                         if i <= j && maybe_op1 is Some { assert(vop(maybe_op1->Some_0) == self.v()[j1 as int]); }
                         if j <= i && maybe_op2 is Some { assert(vop(maybe_op2->Some_0) == other.v()[j2 as int]); }
                         let ub = tb + w;
@@ -915,6 +1002,12 @@ impl OperationSeq {
                         else { lemma_adv_part(self.ops@, mo1->Some_0, j1, maybe_op1->Some_0, m, t); }
                         if j <= i { lemma_adv_whole(other.ops@, mo2->Some_0, j2, maybe_op2, i2, t); }
                         else { lemma_adv_part(other.ops@, mo2->Some_0, j2, maybe_op2->Some_0, m, t); }
+                        if i <= j { lemma_rem_ins(self.ops@, mo1->Some_0, j1, maybe_op1, i1); }
+                        else { lemma_rem_ins_part(self.ops@, mo1->Some_0, j1, maybe_op1->Some_0); }
+                        if j <= i { lemma_rem_ins(other.ops@, mo2->Some_0, j2, maybe_op2, i2); }
+                        else { lemma_rem_ins_part(other.ops@, mo2->Some_0, j2, maybe_op2->Some_0); }
+                        assert(itx(ap.v()) + (seq![] + itx(rem(self.ops@, maybe_op1, i1))) =~= itx(ap.v()) + itx(rem(self.ops@, maybe_op1, i1)));
+                        assert(itx(bp.v()) + (seq![] + itx(rem(other.ops@, maybe_op2, i2))) =~= itx(bp.v()) + itx(rem(other.ops@, maybe_op2, i2)));
                         if i <= j && maybe_op1 is Some { assert(vop(maybe_op1->Some_0) == self.v()[j1 as int]); }
                         if j <= i && maybe_op2 is Some { assert(vop(maybe_op2->Some_0) == other.v()[j2 as int]); }
                         let ua = ta + w;
