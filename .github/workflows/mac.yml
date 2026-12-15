@@ -30,7 +30,7 @@ jobs:
       - name: Check native binary and package it
         working-directory: target/release
         run: |
-          lipo -verify_arch ${{ matrix.arch }} teamtypev
+          lipo teamtypev -verify_arch ${{ matrix.arch }}
           ./teamtypev --version
           ./teamtypev join --help
           tar -czf "$archive.tar.gz" teamtypev
