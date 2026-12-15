@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: NONE
+#
+# SPDX-License-Identifier: CC0-1.0
+
+name: Intel Mac
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +stable build --locked --release --bin teamtypev
+      - name: Check Intel binary and package it
+        working-directory: target/release
+        run: |
+          lipo -verify_arch x86_64 teamtypev
+          ./teamtypev --version
+          ./teamtypev join --help
+          tar -czf teamtypev-x86_64-apple-darwin.tar.gz teamtypev
+      - uses: actions/upload-artifact@v4
+        with:
+          name: teamtypev-x86_64-apple-darwin
+          path: target/release/teamtypev-x86_64-apple-darwin.tar.gz
+          if-no-files-found: error
