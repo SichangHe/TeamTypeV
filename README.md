@@ -9,7 +9,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 # TeamTypeV
 (authored by agents unless marked 🧑)
 
-TeamTypeV lets several people edit the files of one directory at the same time, each on their own computer and in their own editor: VS Code, Neovim, or Emacs. What one person types shows up for the others as they type. The files stay ordinary local files, the computers connect peer to peer, and Git commands are forwarded to the person sharing the directory.
+TeamTypeV lets several people edit the files of one directory at the same time, each on their own computer and in their own [editor](#editor-plugins). What one person types shows up for the others as they type. The files stay ordinary local files, the computers connect peer to peer, and Git commands are forwarded to the person sharing the directory.
 
 ```bash
 teamtypev share                      # in the directory to share; prints a join code
@@ -62,7 +62,14 @@ Join from an empty directory if you can. In a directory that has files, TeamType
 
 Leave both commands running while editing; they run the collaboration daemons used by the editor plugins. Stop them with Ctrl+C. To continue later, run `teamtypev share` again, and `teamtypev join` without a code. In VS Code, the commands **TeamTypeV: Share This Folder** and **TeamTypeV: Join a Shared Folder…** run them for you.
 
-Use the plugins shipped in this repository: [Neovim](nvim-plugin/README.md), [VS Code/Codium](vscode-plugin/README.md), and [Emacs](emacs-plugin/README.md). Upstream marketplace plugins may lack TeamTypeV's editor changes.
+## Editor plugins
+
+Use the TeamTypeV plugin for your editor. Upstream marketplace plugins may lack TeamTypeV's editor changes.
+
+- [Neovim](nvim-plugin/README.md)
+- [VS Code/Codium](vscode-plugin/README.md)
+- [Emacs](emacs-plugin/README.md)
+- [Obsidian](https://github.com/SichangHe/teamtypev-obsidian) (experimental, installed separately)
 
 ## Git in a shared directory
 
