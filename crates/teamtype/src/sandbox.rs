@@ -665,13 +665,26 @@ fn check_pinned(base_dir: &Path, dir: &OwnedFd) -> Result<()> {
         inode: stat.st_ino as u64,
     };
     if now != id {
-        bail!(
-            "'{}' is no longer the directory TeamTypeV was started in",
-            base_dir.display()
-        );
+        return Err(BaseReplaced(base_dir.to_path_buf()).into());
     }
     Ok(())
 }
+
+/// A pinned base directory's path names another directory than when it was pinned.
+#[derive(Debug)]
+pub struct BaseReplaced(PathBuf);
+
+impl std::fmt::Display for BaseReplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "'{}' is no longer the directory TeamTypeV was started in",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for BaseReplaced {}
 
 /// The directory that `path` names now, if it names one.
 #[must_use]
@@ -695,9 +708,12 @@ pub fn exists(absolute_base_dir: &Path, absolute_file_path: &Path) -> Result<boo
     // Like `Path::exists`, any failure to look means "no". The look starts at the base directory
     // and follows no symbolic link: one swapped in after the check is not looked through. A
     // symbolic link still there after canonicalization points nowhere (it would have been
-    // resolved otherwise), which `Path::exists` also calls missing.
-    let Ok((dir, name)) = open_parent_beneath(absolute_base_dir, &canonical_file_path) else {
-        return Ok(false);
+    // resolved otherwise), which `Path::exists` also calls missing. A replaced base directory is
+    // an error, not "missing": callers would otherwise treat its files as deleted.
+    let (dir, name) = match open_parent_beneath(absolute_base_dir, &canonical_file_path) {
+        Ok(found) => found,
+        Err(e) if e.is::<BaseReplaced>() => return Err(e),
+        Err(_) => return Ok(false),
     };
     Ok(
         rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|stat| {
