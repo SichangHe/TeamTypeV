@@ -925,6 +925,7 @@ mod tests {
         fs::create_dir(&base).unwrap();
         assert!(replace_file(&base, &base.join("a.txt"), b"after").is_err());
         assert!(create_dir(&base, &base.join("d")).is_err());
+        assert!(exists(&base, &base.join("a.txt")).is_err());
         assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
         assert_eq!(fs::read(root.path().join("m/a.txt")).unwrap(), b"before");
     }
