@@ -849,3 +849,32 @@ fn records_left_without_a_document_are_void() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn records_left_beside_an_unreadable_document_are_void() -> Result<()> {
+    // The saved document is damaged and set aside; the records were made for it, not for the
+    // empty one that replaces it.
+    let dir = setup_filesystem_for_testing();
+    let path = RelativePath::new("shared");
+    std::fs::write(dir.path().join("shared"), "old\n")?;
+    std::fs::create_dir_all(dir.path().join(".teamtypev"))?;
+    std::fs::write(dir.path().join(".teamtypev/doc"), b"not an automerge document")?;
+    let stale: Vec<(String, Option<Vec<u8>>)> = vec![("shared".into(), Some(b"old\n".to_vec()))];
+    std::fs::write(
+        dir.path().join(".teamtypev/pending-writes"),
+        postcard::to_allocvec(&stale)?,
+    )?;
+    let mut actor = restarted_actor(&dir);
+    actor.persist()?;
+    assert!(dir.path().join(".teamtypev/doc.corrupt").exists());
+    assert!(actor.pending.borrow().list().is_empty());
+    actor.assert_file_content(&path, "old\n");
+    drop(actor);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("shared"))?,
+        "old\n"
+    );
+    let restarted = restarted_actor(&dir);
+    restarted.assert_file_content(&path, "old\n");
+    Ok(())
+}

@@ -328,10 +328,11 @@ impl DocumentActor {
         // If there is a persisted version in base_dir/.teamtypev/doc, load it.
         // TODO: Pull out ".teamtypev" string into a constant.
         let persistence_file = app_config.base_dir.join(".teamtypev/doc");
-        let persistence_file_exists = sandbox::exists(&app_config.base_dir, &persistence_file)
+        let mut persistence_file_exists = sandbox::exists(&app_config.base_dir, &persistence_file)
             .expect("Could not check for the existence of the persistence file");
 
         let load_crdt_doc = persistence_file_exists && !init && persist;
+        let mut document_loaded = false;
         let crdt_doc = if load_crdt_doc {
             debug!(
                 "Loading persisted CRDT document from '{}'.",
@@ -345,6 +346,7 @@ impl DocumentActor {
                 ("bytes", bytes.len() as u64),
                 ("ok", u64::from(loaded.is_ok())),
             ]);
+            document_loaded = loaded.is_ok();
             loaded.unwrap_or_else(|error| {
                 // Never crash-loop on a damaged save: keep it for inspection and start empty.
                 error!("Persisted document is unreadable ({error:#}); setting it aside.");
@@ -353,11 +355,15 @@ impl DocumentActor {
                     &persistence_file,
                     &app_config.base_dir.join(".teamtypev/doc.corrupt"),
                 );
+                // There is no saved document any more: the records beside it are void.
+                persistence_file_exists = false;
                 Document::default()
             })
         } else {
             Document::default()
         };
+        let (records_apply, records_void) =
+            pending_core::start_records(persist, init, document_loaded);
         debug!("Loading CRDT document completed.");
         let mut crdt_doc = crdt_doc;
         if let Some(username) = &app_config.username {
@@ -387,9 +393,7 @@ impl DocumentActor {
             // A fresh start takes the files as they are: records of an earlier run are void. So
             // are records without a saved document to load them for; left in the file, the next
             // save of the document would make them look like its records.
-            pending: std::cell::RefCell::new(PendingWrites::new(
-                persist && (init || !persistence_file_exists),
-            )),
+            pending: std::cell::RefCell::new(PendingWrites::new(records_void)),
             marker_owner: std::cell::OnceCell::new(),
             files_open_in_editors: HashSet::default(),
             disk_content: HashMap::new(),
@@ -431,7 +435,7 @@ impl DocumentActor {
 
         s.joining = !is_host && s.starts_or_continues_first_join();
         if persistence_file_exists && persist {
-            if !init {
+            if records_apply {
                 s.check_files_left_open();
                 let pending_before = s.load_pending();
                 s.pending.borrow_mut().load(pending_before.clone());

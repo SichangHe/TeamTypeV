@@ -457,6 +457,20 @@ pub proof fn theorem_kept_injective(kind: Seq<u8>, p1: Seq<u8>, s1: Seq<u8>, p2:
 // ---------------------------------------------------------------------------------------------
 // The pending-write record and its copy on disk
 
+/// What a start does with the record file of an earlier run: `(apply, void)`. The records are
+/// applied only to the saved document they were made for (`document_loaded`: it was read, not
+/// replaced by an empty one after a failed read, and not skipped by `init`); otherwise, when
+/// persisting, they are void and the next document save must overwrite them.
+pub fn start_records(persist: bool, init: bool, document_loaded: bool) -> (r: (bool, bool))
+    ensures
+        r.0 ==> document_loaded && persist && !init,
+        r.0 ==> !r.1,
+        persist ==> (r.0 || r.1),
+        !persist ==> !r.0 && !r.1,
+{
+    (document_loaded && persist && !init, persist && (init || !document_loaded))
+}
+
 /// The in-memory record (`list`), whether the file `.teamtypev/pending-writes` failed to take it
 /// (`unsaved`), and, as ghost state, what that file holds (`disk`): what a restart recovers.
 pub struct Pending<K, B> {
