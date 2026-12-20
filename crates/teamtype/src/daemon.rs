@@ -31,11 +31,11 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::config::{self, AppConfig};
+use crate::conn_core;
 use crate::disk_core::{
     Base, DisplacedAction, MergePlan, PendingRecovery, RemovedAction, displaced_action,
     merge_marks_pending, merge_plan, pending_recovery, removed_action, same_opt,
 };
-use crate::conn_core;
 use crate::document::{self, Document};
 use crate::editor::{self, EditorId, EditorWriter};
 use crate::editor_connection::EditorConnection;
