@@ -25,3 +25,6 @@ mut skip_transform 's/self.current_content = O::apply(\&self.current_content, \&
 mut mutate_before_validate 's/let base = match self.editor_base(rev) {/self.editor_revision = 0; let base = match self.editor_base(rev) {/'
 mut crdt_not_queued 's/self.editor_queue.push(o);/let _ = o;/'
 mut bases_off_by_one 's/r.push(copy_string(\&d));/r.push(O::apply(\&d, \&self.editor_queue[i]));/'
+mut crdt_skips_fit_check 's/if !O::fits_in(\&self.current_content, \&o) {/if false {/'
+mut edit_skips_fit_check 's/if !O::fits_in(\&base, o) {/if false {/'
+mut stale_reported_as_future 's/return Err(Reject::Stale);/return Err(Reject::Future);/'

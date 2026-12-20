@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use operational_transform::OperationSeq;
 use tracing::{debug, warn};
 
-use crate::ot_core::{OtCore, OtOp};
+use crate::ot_core::{OtCore, OtOp, Reject};
 use crate::types::{EditorTextDelta, RevisionedEditorTextDelta, RevisionedTextDelta, TextDelta};
 
 ///    `OTServer` receives operations from both the CRDT world, and one editor and makes sure that
@@ -78,6 +78,10 @@ pub struct OTServer {
 /// Trusted glue: these must meet the `OtOp` ensures in `ot_core.rs` (apply = the op's effect,
 /// transform = TP1-satisfying transform including the base-length padding, copy = clone).
 impl OtOp for OperationSeq {
+    fn fits_in(d: &str, o: &Self) -> bool {
+        o.base_len() <= d.chars().count()
+    }
+
     fn apply(d: &str, o: &Self) -> String {
         OTServer::force_apply(d, o.clone())
     }
@@ -111,6 +115,20 @@ impl OtOp for OperationSeq {
     }
 }
 
+/// The error for a refusal by `OtCore`; the decision itself is verified there.
+fn reject_error(reject: Reject) -> anyhow::Error {
+    match reject {
+        Reject::Future => anyhow::anyhow!("Editor has seen a daemon revision from the future."),
+        Reject::Stale => {
+            anyhow::anyhow!("We don't have enough operations cached. Was this already processed?")
+        }
+        Reject::Overflow => anyhow::anyhow!("Editor revision overflow."),
+        Reject::NoFit => {
+            anyhow::anyhow!("The edit from the editor does not fit the content it is based on.")
+        }
+    }
+}
+
 impl Default for OTServer {
     fn default() -> Self {
         Self::new(String::new())
@@ -133,17 +151,16 @@ impl OTServer {
     /// Err leaves the state unchanged (all checks happen before `OtCore::crdt_change`).
     pub fn apply_crdt_change(&mut self, delta: &TextDelta) -> Result<RevisionedEditorTextDelta> {
         let op_seq: OperationSeq = delta.clone().into();
-        if op_seq.base_len() > self.core.current_content.chars().count() {
-            bail!("CRDT change does not fit the current content.");
-        }
         // Use "previous" content to transform into editor text delta.
         let editor_delta = EditorTextDelta::try_from_delta(delta.clone(), &self.core.current_content).context("Failed to convert delta to editor delta, under the given content. Was the edit invalid?")?;
 
         // We can apply the change immediately.
         // We assume that the editor is up-to-date, and send the operation to it.
         // If it can't accept it, we will transform and send it later.
-        let Some(revision) = self.core.crdt_change(op_seq.clone()) else {
-            bail!("Daemon revision overflow.");
+        let revision = match self.core.crdt_change(op_seq.clone()) {
+            Ok(revision) => revision,
+            Err(Reject::Overflow) => bail!("Daemon revision overflow."),
+            Err(_) => bail!("CRDT change does not fit the current content."),
         };
         self.operations.push(op_seq);
         Ok(RevisionedEditorTextDelta {
@@ -159,15 +176,14 @@ impl OTServer {
         rev_editor_delta: RevisionedEditorTextDelta,
     ) -> Result<(TextDelta, Vec<RevisionedEditorTextDelta>)> {
         let daemon_revision = rev_editor_delta.revision;
-        if daemon_revision > self.core.daemon_revision {
-            bail!("Editor has seen a daemon revision from the future.");
-        }
         // The operation might apply to an older daemon revision; the core transforms it through
         // the daemon operations that have happened since then, and drops the ones the editor
         // has now seen (confirmed) from the editor queue.
-        let Some(base) = self.core.editor_base(daemon_revision) else {
-            bail!("We don't have enough operations cached. Was this already processed?");
-        };
+        let base = self
+            .core
+            .editor_base(daemon_revision)
+            .map_err(reject_error)?;
+        // `editor_base` passed, so `daemon_revision <= self.core.daemon_revision`.
         let daemon_operations_to_transform = self.core.daemon_revision - daemon_revision;
         debug!(
             "Editor is confirming {} operations, there are still {} unconfirmed operations.",
@@ -185,9 +201,11 @@ impl OTServer {
                 "The edit received from the editor has a range that doesn't fit the current content",
             )?;
         let op_seq: OperationSeq = rev_delta.delta.into();
-        let Some(op_seq) = self.core.editor_op(daemon_revision, &op_seq) else {
-            unreachable!("editor_op fails exactly when editor_base does");
-        };
+        // Verified: this fails only if the op does not fit `base` (`editor_base` just passed).
+        let op_seq = self
+            .core
+            .editor_op(daemon_revision, &op_seq)
+            .map_err(reject_error)?;
         self.operations.push(op_seq.clone());
 
         let deltas_for_editor = self.deltas_for_editor();
@@ -225,26 +243,26 @@ impl OTServer {
     }
 }
 
-/// Transforms `their_op_seq` through `my_operations` (what `OtCore::editor_op` does inline).
-fn transform_through_operations(
-    mut their_op_seq: OperationSeq,
-    my_operations: &[OperationSeq],
-) -> (OperationSeq, Vec<OperationSeq>) {
-    let mut transformed_my_operations = Vec::new();
-    for my_op_seq in my_operations {
-        let (my_prime, their_prime) = OtOp::transform(my_op_seq, &their_op_seq);
-        transformed_my_operations.push(my_prime);
-        their_op_seq = their_prime;
-    }
-    (their_op_seq, transformed_my_operations)
-}
-
 #[cfg(test)]
 mod tests {
     use tracing_test::traced_test;
 
     use super::*;
     use crate::types::factories::*;
+
+    /// Transforms `their_op_seq` through `my_operations` (what `OtCore::editor_op` does inline).
+    fn transform_through_operations(
+        mut their_op_seq: OperationSeq,
+        my_operations: &[OperationSeq],
+    ) -> (OperationSeq, Vec<OperationSeq>) {
+        let mut transformed_my_operations = Vec::new();
+        for my_op_seq in my_operations {
+            let (my_prime, their_prime) = OtOp::transform(my_op_seq, &their_op_seq);
+            transformed_my_operations.push(my_prime);
+            their_op_seq = their_prime;
+        }
+        (their_op_seq, transformed_my_operations)
+    }
 
     fn compose(delta1: TextDelta, delta2: TextDelta) -> TextDelta {
         operational_transform_internals::ot_compose(delta1.into(), delta2.into()).into()
@@ -600,6 +618,57 @@ mod tests {
                 queue_prime,
                 vec![ot_compose(ot_delete(1, 1), ot_delete(2, 2))]
             );
+        }
+
+        /// The `axiom_tp1` of `ot_core.rs` (which `OtCore`'s proof assumes) for ops that fit
+        /// the text, including shorter-than-text ops: TP1 and "the transformed ops fit".
+        #[test]
+        fn tp1_axiom_holds_for_fitting_ops() {
+            let mut state = 0x2545_f491_4f6c_dd1du64;
+            let mut next = move |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % n as u64) as usize
+            };
+            let random_op = |next: &mut dyn FnMut(usize) -> usize, len: usize| {
+                // consumes a prefix of the text of random length, so it may be shorter
+                let mut op = OperationSeq::default();
+                let mut left = next(len + 1);
+                while left > 0 {
+                    let n = 1 + next(left);
+                    match next(3) {
+                        0 => op.retain(n as u64),
+                        1 => op.delete(n as u64),
+                        _ => {
+                            op.insert("ab");
+                            continue;
+                        }
+                    }
+                    left -= n;
+                }
+                if next(2) == 0 {
+                    op.insert("x");
+                }
+                op
+            };
+            for _ in 0..3000 {
+                let len = next(12);
+                let doc: String = "abcdefghijkl".chars().take(len).collect();
+                let m = random_op(&mut next, len);
+                let t = random_op(&mut next, len);
+                assert!(OperationSeq::fits_in(&doc, &m) && OperationSeq::fits_in(&doc, &t));
+                let (m2, t2) = <OperationSeq as OtOp>::transform(&m, &t);
+                let after_m = <OperationSeq as OtOp>::apply(&doc, &m);
+                let after_t = <OperationSeq as OtOp>::apply(&doc, &t);
+                assert!(OperationSeq::fits_in(&after_m, &t2), "{doc:?} {m:?} {t:?}");
+                assert!(OperationSeq::fits_in(&after_t, &m2), "{doc:?} {m:?} {t:?}");
+                assert_eq!(
+                    <OperationSeq as OtOp>::apply(&after_m, &t2),
+                    <OperationSeq as OtOp>::apply(&after_t, &m2),
+                    "{doc:?} {m:?} {t:?}"
+                );
+            }
         }
 
         #[test]

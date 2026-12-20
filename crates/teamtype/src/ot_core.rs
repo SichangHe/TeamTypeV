@@ -15,6 +15,12 @@
 //! - Revision accounting: the state invariant `wf` (queue no longer than the daemon revision and
 //!   the current text equals the last confirmed text with the queue applied) holds after `new`
 //!   and is preserved by every call.
+//! - Every refusal is decided here, not in the glue: `crdt_change` and `editor_op` return a
+//!   `Reject` (future/stale revision, overflow, op longer than its text) and change nothing.
+//!   Hence `OtOp::apply`/`transform` are only ever called on ops that fit their text
+//!   (`fits`, `chain_ok`: the queue is a chain of ops each fitting the text before it), which
+//!   is the precondition of the TP1 axiom; the `OperationSeq` panics are unreachable if the
+//!   trusted impl meets the spec.
 //! - Editor and daemon agree at quiescence: `theorem_quiescent_agreement`, over every
 //!   interleaving of CRDT changes, editor edits and both message deliveries, where the daemon's
 //!   steps are exactly the ones these functions perform (`srv_crdt`, `srv_edit`).
@@ -31,10 +37,19 @@ pub uninterp spec fn ap(d: Seq<char>, o: int) -> Seq<char>;
 pub uninterp spec fn tr_my(m: int, t: int) -> int;
 pub uninterp spec fn tr_their(m: int, t: int) -> int;
 
-/// TP1: `m` then `t'` equals `t` then `m'` (ASSUMED; bounded checks only, see DESIGN.md).
+/// Whether op `o` fits text `d`: its base length is at most the length of `d` (`apply` and
+/// `transform` pad a shorter op with a final retain; a longer one makes them fail).
+pub uninterp spec fn fits(o: int, d: Seq<char>) -> bool;
+
+/// TP1: `m` then `t'` equals `t` then `m'` (ASSUMED; bounded checks only, see DESIGN.md), for
+/// two ops that both fit `d`; and the transformed ops fit the texts they are applied to.
 #[verifier::external_body]
 pub proof fn axiom_tp1(d: Seq<char>, m: int, t: int)
-    ensures ap(ap(d, m), tr_their(m, t)) == ap(ap(d, t), tr_my(m, t)),
+    requires fits(m, d), fits(t, d),
+    ensures
+        ap(ap(d, m), tr_their(m, t)) == ap(ap(d, t), tr_my(m, t)),
+        fits(tr_their(m, t), ap(d, m)),
+        fits(tr_my(m, t), ap(d, t)),
 {}
 
 /// An operation; `id` names the abstract op it denotes. Implemented by `OperationSeq` in
@@ -42,11 +57,18 @@ pub proof fn axiom_tp1(d: Seq<char>, m: int, t: int)
 pub trait OtOp: Sized {
     spec fn id(&self) -> int;
 
+    /// Whether `o` fits `d` (base length at most `d`'s length).
+    fn fits_in(d: &str, o: &Self) -> (r: bool)
+        ensures r == fits(o.id(), d@);
+
     fn apply(d: &str, o: &Self) -> (r: String)
+        requires fits(o.id(), d@),
         ensures r@ == ap(d@, o.id());
 
-    /// `(m', t')` of transforming `m` (a queued daemon op) against `t` (an editor op).
+    /// `(m', t')` of transforming `m` (a queued daemon op) against `t` (an editor op), both
+    /// meant for one text that they fit.
     fn transform(m: &Self, t: &Self) -> (r: (Self, Self))
+        requires exists|d: Seq<char>| fits(m.id(), d) && fits(t.id(), d),
         ensures r.0.id() == tr_my(m.id(), t.id()), r.1.id() == tr_their(m.id(), t.id());
 
     fn copy(&self) -> (r: Self)
@@ -97,6 +119,63 @@ pub proof fn lemma_fold_split(d: Seq<char>, q: Seq<int>, k: int)
     }
 }
 
+/// Every op of `q` fits the text it is applied to, one after the other starting from `d`.
+pub open spec fn chain_ok(d: Seq<char>, q: Seq<int>) -> bool
+    decreases q.len(),
+{
+    q.len() == 0 || (fits(q[0], d) && chain_ok(ap(d, q[0]), q.drop_first()))
+}
+
+pub proof fn lemma_chain_snoc(d: Seq<char>, q: Seq<int>, x: int)
+    requires chain_ok(d, q), fits(x, fold(d, q)),
+    ensures chain_ok(d, q.push(x)),
+    decreases q.len(),
+{
+    if q.len() == 0 {
+        assert(q.push(x).drop_first() =~= Seq::<int>::empty());
+        assert(q.push(x)[0] == x);
+        assert(fold(d, q) == d);
+        assert(chain_ok(ap(d, x), Seq::<int>::empty()));
+    } else {
+        assert(q.push(x).drop_first() =~= q.drop_first().push(x));
+        assert(q.push(x)[0] == q[0]);
+        assert(fold(d, q) == fold(ap(d, q[0]), q.drop_first()));
+        lemma_chain_snoc(ap(d, q[0]), q.drop_first(), x);
+    }
+}
+
+/// A chain of ops splits at any point: the prefix chains from `d`, the rest from where the
+/// prefix leaves off.
+pub proof fn lemma_chain_split(d: Seq<char>, q: Seq<int>, k: int)
+    requires chain_ok(d, q), 0 <= k <= q.len(),
+    ensures
+        chain_ok(d, q.subrange(0, k)),
+        chain_ok(fold(d, q.subrange(0, k)), q.subrange(k, q.len() as int)),
+    decreases k,
+{
+    if k == 0 {
+        assert(q.subrange(0, 0) =~= Seq::<int>::empty());
+        assert(q.subrange(0, q.len() as int) =~= q);
+    } else {
+        let d1 = ap(d, q[0]);
+        let df = q.drop_first();
+        lemma_chain_split(d1, df, k - 1);
+        assert(q.subrange(0, k).drop_first() =~= df.subrange(0, k - 1));
+        assert(q.subrange(0, k)[0] == q[0]);
+        assert(q.subrange(k, q.len() as int) =~= df.subrange(k - 1, df.len() as int));
+    }
+}
+
+/// The `i`-th op of a chain fits the text before it.
+pub proof fn lemma_chain_fits(d: Seq<char>, q: Seq<int>, i: int)
+    requires chain_ok(d, q), 0 <= i < q.len(),
+    ensures fits(q[i], fold(d, q.subrange(0, i))),
+{
+    lemma_chain_split(d, q, i);
+    let r = q.subrange(i, q.len() as int);
+    assert(r[0] == q[i]);
+}
+
 /// `transform_through_operations` (their = o, my = q): returns (their', my').
 pub open spec fn tt(o: int, q: Seq<int>) -> (int, Seq<int>)
     decreases q.len(),
@@ -109,10 +188,14 @@ pub open spec fn tt(o: int, q: Seq<int>) -> (int, Seq<int>)
     }
 }
 
+/// Transforming `o` through a chain `q` that, like `o`, starts at `d`: the results fit too.
 pub proof fn lemma_tt(d: Seq<char>, o: int, q: Seq<int>)
+    requires fits(o, d), chain_ok(d, q),
     ensures
         tt(o, q).1.len() == q.len(),
         fold(ap(d, o), tt(o, q).1) == ap(fold(d, q), tt(o, q).0),
+        chain_ok(ap(d, o), tt(o, q).1),
+        fits(tt(o, q).0, fold(d, q)),
     decreases q.len(),
 {
     if q.len() > 0 {
@@ -121,6 +204,7 @@ pub proof fn lemma_tt(d: Seq<char>, o: int, q: Seq<int>)
         lemma_tt(ap(d, m), tr_their(m, o), q.drop_first());
         let rest = tt(tr_their(m, o), q.drop_first()).1;
         assert(seq![tr_my(m, o)].add(rest).drop_first() =~= rest);
+        assert(seq![tr_my(m, o)].add(rest)[0] == tr_my(m, o));
     }
 }
 
@@ -159,7 +243,9 @@ pub struct Up { pub rev: nat, pub op: int }             // editor -> daemon
 pub struct Ed { pub buf: Seq<char>, pub rd: nat, pub re: nat } // plugin's revision.daemon / revision.editor
 
 pub open spec fn confirmed(s: Srv) -> int { s.dr - s.q.len() }
-pub open spec fn swf(s: Srv) -> bool { s.q.len() <= s.dr && fold(s.lc, s.q) == s.cur }
+pub open spec fn swf(s: Srv) -> bool {
+    s.q.len() <= s.dr && fold(s.lc, s.q) == s.cur && chain_ok(s.lc, s.q)
+}
 
 /// Messages for a queue: op i is sent with revision `rev` at absolute index g0 + i.
 pub open spec fn batch(q: Seq<int>, rev: nat, g0: nat) -> Seq<Msg>
@@ -187,23 +273,43 @@ pub open spec fn srv_edit(s: Srv, rev: nat, o: int) -> (Srv, Seq<Msg>) {
 }
 
 pub proof fn lemma_srv_edit_wf(s: Srv, rev: nat, o: int)
-    requires swf(s), confirmed(s) <= rev <= s.dr,
-    ensures swf(srv_edit(s, rev, o).0),
+    requires
+        swf(s),
+        confirmed(s) <= rev <= s.dr,
+        fits(o, fold(s.lc, s.q.subrange(0, (rev - confirmed(s)) as int))),
+    ensures
+        swf(srv_edit(s, rev, o).0),
+        fits(tt(o, s.q.subrange((rev - confirmed(s)) as int, s.q.len() as int)).0, s.cur),
 {
     let k = (rev - confirmed(s)) as int;
     lemma_fold_split(s.lc, s.q, k);
+    lemma_chain_split(s.lc, s.q, k);
     lemma_tt(fold(s.lc, s.q.subrange(0, k)), o, s.q.subrange(k, s.q.len() as int));
 }
 
 pub proof fn lemma_srv_crdt_wf(s: Srv, o: int)
-    requires swf(s),
+    requires swf(s), fits(o, s.cur),
     ensures swf(srv_crdt(s, o).0),
 {
     lemma_fold_snoc(s.lc, s.q, o);
+    lemma_chain_snoc(s.lc, s.q, o);
 }
 
 // ---------- the executable core (called by `OTServer` in ot.rs) ----------
 pub open spec fn ids<O: OtOp>(v: Seq<O>) -> Seq<int> { v.map_values(|o: O| o.id()) }
+
+/// Why a call was refused (the state is unchanged).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reject {
+    /// The editor's daemon revision is ahead of the daemon's.
+    Future,
+    /// The editor's daemon revision is older than what it already confirmed.
+    Stale,
+    /// A revision counter would overflow.
+    Overflow,
+    /// The op is longer than the text it is based on.
+    NoFit,
+}
 
 #[derive(Debug)]
 pub struct OtCore<O> {
@@ -243,21 +349,28 @@ impl<O: OtOp> OtCore<O> {
         r
     }
 
-    /// `apply_crdt_change`'s bookkeeping. Returns the editor revision to send the op with;
-    /// `None` (state unchanged) only if the daemon revision would overflow.
-    pub fn crdt_change(&mut self, o: O) -> (r: Option<usize>)
+    /// `apply_crdt_change`'s bookkeeping. Returns the editor revision to send the op with.
+    /// `Err` (state unchanged) if the op does not fit the current text, or if the daemon
+    /// revision would overflow.
+    pub fn crdt_change(&mut self, o: O) -> (r: Result<usize, Reject>)
         requires old(self).wf(),
         ensures
             final(self).wf(),
-            r is None <==> old(self).daemon_revision == usize::MAX,
-            r is None ==> *final(self) == *old(self),
-            r matches Some(rev) ==> ({
+            r is Err <==> (old(self).daemon_revision == usize::MAX
+                || !fits(o.id(), old(self).current_content@)),
+            r is Err ==> *final(self) == *old(self),
+            r matches Err(e) ==> (e == Reject::Overflow <==> old(self).daemon_revision == usize::MAX),
+            r matches Err(e) ==> (e == Reject::NoFit <==> old(self).daemon_revision != usize::MAX),
+            r matches Ok(rev) ==> ({
                 let (s2, m) = srv_crdt(old(self).view(), o.id());
                 final(self).view() == s2 && m == (Msg { rev: rev as nat, op: o.id(), g: old(self).daemon_revision as nat })
             }),
     {
         if self.daemon_revision == usize::MAX {
-            return None;
+            return Err(Reject::Overflow);
+        }
+        if !O::fits_in(&self.current_content, &o) {
+            return Err(Reject::NoFit);
         }
         proof { lemma_srv_crdt_wf(self.view(), o.id()); }
         let ghost q0 = self.editor_queue@;
@@ -265,36 +378,42 @@ impl<O: OtOp> OtCore<O> {
         self.editor_queue.push(o);
         assert(ids(self.editor_queue@) =~= ids(q0).push(o.id()));
         self.daemon_revision += 1;
-        Some(self.editor_revision)
+        Ok(self.editor_revision)
     }
 
     /// Validation half of `apply_editor_operation`, no mutation: the text the editor's edit
-    /// (based on daemon revision `rev`) applies to, or `None` if `rev` is impossible
-    /// (from the future, or older than what the editor already confirmed) or the editor
-    /// revision would overflow.
-    pub fn editor_base(&self, rev: usize) -> (r: Option<String>)
+    /// (based on daemon revision `rev`) applies to, or why `rev` is impossible (from the
+    /// future, older than what the editor already confirmed, or the editor revision would
+    /// overflow).
+    pub fn editor_base(&self, rev: usize) -> (r: Result<String, Reject>)
         requires self.wf(),
         ensures
-            r is None <==> !(confirmed(self.view()) <= rev <= self.daemon_revision
+            r is Err <==> !(confirmed(self.view()) <= rev <= self.daemon_revision
                 && self.editor_revision < usize::MAX),
-            r matches Some(d) ==> d@ == fold(self.view().lc,
+            r matches Err(e) ==> (e == Reject::Future <==> rev > self.daemon_revision),
+            r matches Err(e) ==> (e == Reject::Stale <==> rev <= self.daemon_revision
+                && rev < confirmed(self.view())),
+            r matches Err(e) ==> (e == Reject::Overflow <==> confirmed(self.view()) <= rev
+                <= self.daemon_revision && self.editor_revision == usize::MAX),
+            r matches Ok(d) ==> d@ == fold(self.view().lc,
                 self.view().q.subrange(0, rev - confirmed(self.view()))),
     {
         if rev > self.daemon_revision {
-            return None; // "Editor has seen a daemon revision from the future."
+            return Err(Reject::Future); // "Editor has seen a daemon revision from the future."
         }
         let to_transform = self.daemon_revision - rev;
         if self.editor_queue.len() < to_transform {
-            return None; // "We don't have enough operations cached. Was this already processed?"
+            return Err(Reject::Stale); // "We don't have enough operations cached. Was this already processed?"
         }
         if self.editor_revision == usize::MAX {
-            return None;
+            return Err(Reject::Overflow);
         }
         let seen = self.editor_queue.len() - to_transform;
         let mut d = copy_string(&self.last_confirmed_editor_content);
         let mut i: usize = 0;
         while i < seen
             invariant
+                self.wf(),
                 seen <= self.editor_queue@.len(),
                 i <= seen,
                 d@ == fold(self.view().lc, self.view().q.subrange(0, i as int)),
@@ -304,25 +423,34 @@ impl<O: OtOp> OtCore<O> {
                 let q = self.view().q;
                 assert(q.subrange(0, i + 1) =~= q.subrange(0, i as int).push(q[i as int]));
                 lemma_fold_snoc(self.view().lc, q.subrange(0, i as int), q[i as int]);
+                lemma_chain_fits(self.view().lc, q, i as int);
             }
             d = O::apply(&d, &self.editor_queue[i]);
             i += 1;
         }
-        Some(d)
+        Ok(d)
     }
 
     /// Mutation half of `apply_editor_operation`: confirms the ops the editor saw, transforms
     /// the editor's op `o` through the rest, and returns the transformed op for the CRDT.
-    /// `None` (state unchanged) exactly when `editor_base(rev)` is `None`.
-    #[expect(clippy::question_mark, clippy::manual_let_else, reason = "Verus subset: no `?` or let-else")]
-    pub fn editor_op(&mut self, rev: usize, o: &O) -> (r: Option<O>)
+    /// `Err` (state unchanged) exactly when `editor_base(rev)` is `Err` or `o` does not fit
+    /// the text it is based on.
+    #[expect(clippy::question_mark, reason = "Verus subset: no `?`")]
+    pub fn editor_op(&mut self, rev: usize, o: &O) -> (r: Result<O, Reject>)
         requires old(self).wf(),
         ensures
             final(self).wf(),
-            r is None <==> !(confirmed(old(self).view()) <= rev <= old(self).daemon_revision
-                && old(self).editor_revision < usize::MAX),
-            r is None ==> *final(self) == *old(self),
-            r matches Some(t) ==> ({
+            r is Err <==> !(confirmed(old(self).view()) <= rev <= old(self).daemon_revision
+                && old(self).editor_revision < usize::MAX
+                && fits(o.id(), fold(old(self).view().lc,
+                    old(self).view().q.subrange(0, rev - confirmed(old(self).view()))))),
+            r is Err ==> *final(self) == *old(self),
+            r matches Err(e) ==> (e == Reject::Future <==> rev > old(self).daemon_revision),
+            r matches Err(e) ==> (e == Reject::Stale <==> rev <= old(self).daemon_revision
+                && rev < confirmed(old(self).view())),
+            r matches Err(e) ==> (e == Reject::Overflow <==> confirmed(old(self).view()) <= rev
+                <= old(self).daemon_revision && old(self).editor_revision == usize::MAX),
+            r matches Ok(t) ==> ({
                 let s = old(self).view();
                 let k = (rev - confirmed(s)) as int;
                 final(self).view() == srv_edit(s, rev as nat, o.id()).0
@@ -330,12 +458,20 @@ impl<O: OtOp> OtCore<O> {
             }),
     {
         let base = match self.editor_base(rev) {
-            Some(b) => b,
-            None => return None,
+            Ok(b) => b,
+            Err(e) => return Err(e),
         };
+        if !O::fits_in(&base, o) {
+            return Err(Reject::NoFit);
+        }
         let ghost s = self.view();
         let seen = self.editor_queue.len() - (self.daemon_revision - rev);
         let ghost q1 = s.q.subrange(seen as int, s.q.len() as int);
+        proof {
+            lemma_chain_split(s.lc, s.q, seen as int);
+            lemma_fold_split(s.lc, s.q, seen as int);
+        }
+        let ghost lc1 = base@;
         let lc = O::apply(&base, o);
         let mut their = o.copy();
         let mut mine: Vec<O> = Vec::new();
@@ -344,14 +480,25 @@ impl<O: OtOp> OtCore<O> {
             invariant
                 seen <= i <= self.editor_queue@.len(),
                 s == self.view(),
+                swf(s),
+                lc1 == fold(s.lc, s.q.subrange(0, seen as int)),
+                chain_ok(lc1, q1),
+                fits(o.id(), lc1),
                 q1 == s.q.subrange(seen as int, s.q.len() as int),
                 their.id() == tt(o.id(), q1.subrange(0, i - seen)).0,
                 ids(mine@) == tt(o.id(), q1.subrange(0, i - seen)).1,
             decreases self.editor_queue@.len() - i,
         {
             proof {
-                assert(q1.subrange(0, i - seen + 1) =~= q1.subrange(0, i - seen).push(s.q[i as int]));
-                lemma_tt_snoc(o.id(), q1.subrange(0, i - seen), s.q[i as int]);
+                let j = (i - seen) as int;
+                assert(q1.subrange(0, j + 1) =~= q1.subrange(0, j).push(s.q[i as int]));
+                lemma_tt_snoc(o.id(), q1.subrange(0, j), s.q[i as int]);
+                lemma_chain_split(lc1, q1, j);
+                lemma_tt(lc1, o.id(), q1.subrange(0, j));
+                lemma_chain_fits(lc1, q1, j);
+                assert(q1[j] == s.q[i as int]);
+                let d = fold(lc1, q1.subrange(0, j));
+                assert(fits(self.editor_queue@[i as int].id(), d) && fits(their.id(), d));
             }
             let ghost mine0 = mine@;
             let (m2, t2) = O::transform(&self.editor_queue[i], &their);
@@ -361,39 +508,46 @@ impl<O: OtOp> OtCore<O> {
             i += 1;
         }
         assert(q1.subrange(0, q1.len() as int) =~= q1);
-        proof { lemma_srv_edit_wf(s, rev as nat, o.id()); }
+        proof {
+            lemma_srv_edit_wf(s, rev as nat, o.id());
+            lemma_tt(lc1, o.id(), q1);
+        }
         self.current_content = O::apply(&self.current_content, &their);
         self.editor_queue = mine;
         self.last_confirmed_editor_content = lc;
         self.editor_revision += 1;
-        Some(their)
+        Ok(their)
     }
 
     /// For `deltas_for_editor`: the text each queued op applies to, in order
-    /// (`r[i]` = last confirmed text with `q[..i]` applied).
+    /// (`r[i]` = last confirmed text with `q[..i]` applied), and the op fits it.
     pub fn queue_bases(&self) -> (r: Vec<String>)
         requires self.wf(),
         ensures
             r@.len() == self.editor_queue@.len(),
             forall|i: int| 0 <= i < r@.len() ==>
                 (#[trigger] r@[i])@ == fold(self.view().lc, self.view().q.subrange(0, i)),
+            forall|i: int| 0 <= i < r@.len() ==> fits(self.view().q[i], (#[trigger] r@[i])@),
     {
         let mut r: Vec<String> = Vec::new();
         let mut d = copy_string(&self.last_confirmed_editor_content);
         let mut i: usize = 0;
         while i < self.editor_queue.len()
             invariant
+                self.wf(),
                 i <= self.editor_queue@.len(),
                 r@.len() == i,
                 d@ == fold(self.view().lc, self.view().q.subrange(0, i as int)),
                 forall|j: int| 0 <= j < i ==>
                     (#[trigger] r@[j])@ == fold(self.view().lc, self.view().q.subrange(0, j)),
+                forall|j: int| 0 <= j < i ==> fits(self.view().q[j], (#[trigger] r@[j])@),
             decreases self.editor_queue@.len() - i,
         {
             proof {
                 let q = self.view().q;
                 assert(q.subrange(0, i + 1) =~= q.subrange(0, i as int).push(q[i as int]));
                 lemma_fold_snoc(self.view().lc, q.subrange(0, i as int), q[i as int]);
+                lemma_chain_fits(self.view().lc, q, i as int);
             }
             r.push(copy_string(&d));
             d = O::apply(&d, &self.editor_queue[i]);
@@ -430,6 +584,7 @@ pub open spec fn inv(w: W) -> bool {
     &&& c <= e.rd <= s.dr
     &&& forall|i: int| 0 <= i < w.up.len() ==> (#[trigger] w.up[i]).rev == e.rd
     &&& e.buf == fold(fold(s.lc, s.q.subrange(0, e.rd - c)), up_ops(w.up))
+    &&& chain_ok(fold(s.lc, s.q.subrange(0, e.rd - c)), up_ops(w.up))
     &&& forall|i: int| 0 <= i < w.down.len() ==> (#[trigger] w.down[i]).rev <= s.er
     &&& forall|i: int| 0 <= i < w.down.len() && (#[trigger] w.down[i]).rev == s.er ==>
             c <= w.down[i].g < s.dr && w.down[i].op == s.q[w.down[i].g - c]
@@ -530,7 +685,7 @@ pub proof fn lemma_covers_push(down: Seq<Msg>, er: nat, from: nat, to: nat, m: M
 }
 
 pub proof fn lemma_crdt_step(w: W, o: int)
-    requires inv(w),
+    requires inv(w), fits(o, w.srv.cur),
     ensures inv(crdt_step(w, o)),
 {
     let s = w.srv; let e = w.ed; let c = confirmed(s);
@@ -558,13 +713,14 @@ pub proof fn lemma_crdt_step(w: W, o: int)
 }
 
 pub proof fn lemma_ed_local(w: W, o: int)
-    requires inv(w),
+    requires inv(w), fits(o, w.ed.buf),
     ensures inv(ed_local(w, o)),
 {
     let w2 = ed_local(w, o);
     let s = w.srv; let e = w.ed; let c = confirmed(s);
     assert(up_ops(w2.up) =~= up_ops(w.up).push(o));
     lemma_fold_snoc(fold(s.lc, s.q.subrange(0, e.rd - c)), up_ops(w.up), o);
+    lemma_chain_snoc(fold(s.lc, s.q.subrange(0, e.rd - c)), up_ops(w.up), o);
     assert forall|i: int| 0 <= i < w2.up.len() implies (#[trigger] w2.up[i]).rev == e.rd by {
         if i < w.up.len() { assert(w2.up[i] == w.up[i]); }
     }
@@ -583,7 +739,9 @@ pub proof fn lemma_srv_recv(w: W)
     let k = (e.rd - c) as int;
     let lc1 = fold(s.lc, s.q.subrange(0, k));
     let q1 = s.q.subrange(k, s.q.len() as int);
+    assert(up_ops(w.up)[0] == u.op);
     lemma_srv_edit_wf(s, u.rev, u.op);
+    lemma_chain_split(s.lc, s.q, k);
     lemma_tt(lc1, u.op, q1);
     let q2 = tt(u.op, q1).1;
     assert(s2.q == q2);
@@ -675,7 +833,8 @@ pub proof fn theorem_real_steps_preserve_inv<O: OtOp>(w: W, before: OtCore<O>, a
     requires
         inv(w),
         w.srv == before.view(),
-        crdt ==> after.view() == srv_crdt(before.view(), o.id()).0,
+        crdt ==> fits(o.id(), before.view().cur)
+            && after.view() == srv_crdt(before.view(), o.id()).0,
         !crdt ==> w.up.len() > 0 && rev == w.up[0].rev && o.id() == w.up[0].op
             && after.view() == srv_edit(before.view(), rev, o.id()).0,
     ensures
