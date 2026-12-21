@@ -63,8 +63,6 @@ function M.connect(cmd, directory, dispatchers)
         connection = vim.lsp.rpc.start(cmd, dispatchers, extra_spawn_params)
     end
 
-    print("Connected to TeamTypeV daemon!")
-
     local result = { connection = connection }
     setmetatable(result, { __index = Connection })
     return result
