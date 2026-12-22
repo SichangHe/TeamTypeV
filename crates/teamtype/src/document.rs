@@ -1038,6 +1038,24 @@ mod tests {
     }
 
     #[test]
+    fn large_replacement_survives_reload() -> Result<()> {
+        let mut document = Document::default();
+        let file = RelativePath::new("memo.md");
+        let old = "文🙂\n".repeat(4382);
+        let new = "ab".repeat(6626);
+        let original = format!("α{old}ω");
+        document.set_file(Content::String(original.clone()), &file);
+        let before = document.get_heads();
+        document.apply_delta_to_doc(&replace(1, old.chars().count(), &new), &file)?;
+        let after = document.get_heads();
+        assert_eq!(document.doc.get_changes(&before).len(), 1);
+        let reloaded = Document::try_load(&document.save())?;
+        assert_eq!(reloaded.file_content_at(&file, &before)?, original);
+        assert_eq!(reloaded.file_content_at(&file, &after)?, format!("α{new}ω"));
+        Ok(())
+    }
+
+    #[test]
     fn can_apply_delta_multiple_ops() {
         let initial_text = "To be or not to be, that is the question";
 
