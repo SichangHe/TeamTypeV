@@ -4,6 +4,18 @@
 # Resource usage
 (authored by agents unless marked 🧑)
 
+2026-12-22 · agent edit confirmation on 0ffc786
+
+- before submission, stop after 30 s without a daemon reply
+- once submission starts, warn at the deadline and keep waiting on the same socket
+    - dropping the connection cannot cancel a queued edit
+    - no retries or polling loop
+    - a stalled daemon can leave the CLI waiting indefinitely
+    - distinguish lost acknowledgement from confirmed rejection and failed close
+- `agent_edit_deadline_preserves_submitted_request`
+    - one in-memory channel and short timers, no daemon or filesystem
+    - compiling the CLI test still requires a reviewed build
+
 2026-12-22 · large replacement on 4ecc07d5, same document source and lock as ef3e5f3
 
 - one isolated Linux regression per build, 1 CPU, 4 GiB shared RAM and scratch, no swap
