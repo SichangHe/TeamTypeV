@@ -56,7 +56,8 @@ async fn await_confirmation(
             exchange.await
         }
     };
-    match *delivery.borrow() {
+    let phase = *delivery.borrow();
+    match phase {
         Delivery::Unsent | Delivery::Rejected => result,
         Delivery::Pending => result.context(
             "Edit outcome unknown. It may still apply. Check the shared text before retrying.",
