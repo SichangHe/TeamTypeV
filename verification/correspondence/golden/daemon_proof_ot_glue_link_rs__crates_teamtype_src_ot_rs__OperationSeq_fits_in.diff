@@ -1,0 +1,10 @@
+--- repo
++++ proof
+-fn fits_in(d: &str, o: &Self) -> bool {
+-    o.base_len() <= d.chars().count()
++pub fn fits_in(d: &str, o: &OperationSeq) -> (r: bool)
++    requires o.wf(),
++    ensures r == fits_s(o.v(), d@),
++{
++    o.base_len <= num_chars(d)
+ }

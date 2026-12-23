@@ -19,3 +19,5 @@ echo "== pending_copy.rs (expect: 4 verified, 0 errors; its two negatives must e
 timeout 300 $V pending_copy.rs 2>&1 | grep "verification results"
 echo "== len_link.rs (expect: 3 verified, 0 errors; imports tp1_id.rs; negative/len_link_tr_swapped.rs must error)"
 timeout 900 $V len_link.rs --verify-root 2>&1 | grep "verification results"
+echo "== check_ot_glue.sh (expect: 7 verified, 0 errors; five mutants rejected)"
+VERUS=$V sh ./check_ot_glue.sh

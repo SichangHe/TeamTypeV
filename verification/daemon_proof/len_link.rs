@@ -5,7 +5,7 @@
 // (force_apply), pad(o, n) = x after `x.retain(n)`, (tr_my, tr_their) = `x.transform(y)`.
 // Not mechanical across files: conc.rs's `int` ops are not replaced by `OperationSeq`.
 use vstd::prelude::*;
-mod tp1_id;
+pub mod tp1_id;
 use tp1_id::*;
 
 verus! {

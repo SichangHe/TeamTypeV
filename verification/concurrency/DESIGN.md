@@ -20,7 +20,7 @@ File: [teamtype_concurrency.rs](teamtype_concurrency.rs). `./check.sh` reruns it
 ## Trusted base (every assumption)
 
 - Verus, Z3, rustc.
-- `axiom_tp1`: the real crate's `transform` satisfies TP1, unconditionally on text. Not proved for the real crate (`../ot/REPORT.md`: bounded checks only).
+- `axiom_tp1`: the real crate's `transform` satisfies TP1, unconditionally on text. The real crate satisfies it only for ops that fit the text, where it is proved (`../daemon_proof/DESIGN.md`, "TP1: what is proved, what is assumed"); the unconditional form assumed here is not.
 - `axiom_pad`: appending `retain(n)` does not change `force_apply`'s result.
 - External specs (not verified): `force_apply`/`apply` never panics; `transform` never fails; `try_from_delta(..).expect(..)` in `deltas_for_editor` never fails; `.into()` conversions between `OperationSeq`, `TextDelta`, `EditorTextDelta` preserve the denoted op (`ed_op`, `delta_op`); `drain`, `clone`, `retain`, `base_len`, `chars().count()` behave as specified.
 - Editor model: an editor follows the plugin rules above and sends only edits that fit its buffer (Ok path). Not modeled, found by the reviewer in `extension.ts`:

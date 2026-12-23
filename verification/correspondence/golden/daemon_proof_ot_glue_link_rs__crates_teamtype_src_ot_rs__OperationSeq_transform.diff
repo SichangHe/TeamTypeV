@@ -1,0 +1,63 @@
+--- repo
++++ proof
+-fn transform(my_op_seq: &Self, their_op_seq: &Self) -> (Self, Self) {
+-    let mut my_op_seq = my_op_seq.clone();
+-    let mut their_op_seq = their_op_seq.clone();
+-    if my_op_seq.base_len() < their_op_seq.base_len() {
+-        let diff = their_op_seq.base_len() - my_op_seq.base_len();
++pub fn transform(my_op_seq: &OperationSeq, their_op_seq: &OperationSeq, Ghost(d): Ghost<Seq<char>>) -> (r: (OperationSeq, OperationSeq))
++    requires
++        my_op_seq.wf(), their_op_seq.wf(),
++        fits_s(my_op_seq.v(), d), fits_s(their_op_seq.v(), d),
++        d.len() + my_op_seq.target_len + their_op_seq.target_len <= L,
++    ensures
++        r.0.wf(), r.1.wf(),
++        ap_s(ap_s(d, my_op_seq.v()), r.1.v()) == ap_s(ap_s(d, their_op_seq.v()), r.0.v()),
++        fits_s(r.1.v(), ap_s(d, my_op_seq.v())),
++        fits_s(r.0.v(), ap_s(d, their_op_seq.v())),
++        r.0.target_len == r.1.target_len,
++        r.0.target_len <= 2 * d.len() + my_op_seq.target_len + their_op_seq.target_len,
++{
++    let ghost m = my_op_seq.v();
++    let ghost t = their_op_seq.v();
++    let mut my_op_seq = my_op_seq.clone_seq();
++    let mut their_op_seq = their_op_seq.clone_seq();
++    let ghost c: nat = if cons(m) < cons(t) { cons(t) } else { cons(m) };
++    let ghost dc = d.take(c as int);
++    if my_op_seq.base_len < their_op_seq.base_len {
++        let diff = their_op_seq.base_len - my_op_seq.base_len;
+         my_op_seq.retain(diff as u64);
++        proof {
++            assert(dc.take(c as int) =~= dc);
++            assert(sem(dc, t) + dc.skip(c as int) =~= sem(dc, t));
++        }
+     } else {
+-        let diff = my_op_seq.base_len() - their_op_seq.base_len();
++        let diff = my_op_seq.base_len - their_op_seq.base_len;
+         their_op_seq.retain(diff as u64);
++        proof {
++            assert(dc.take(c as int) =~= dc);
++            assert(sem(dc, m) + dc.skip(c as int) =~= sem(dc, m));
++        }
+     }
+-    my_op_seq.transform(&their_op_seq).unwrap_or_else(|_| {
+-        panic!(
+-            "Could not transform operations {:?} on top of {:?}.",
+-            their_op_seq.ops(),
+-            my_op_seq.ops()
+-        )
+-    })
++    let ghost m2 = my_op_seq.v();
++    let ghost t2 = their_op_seq.v();
++    let r = match my_op_seq.transform(&their_op_seq, Ghost(dc)) { Ok(p) => p, Err(_) => unreachable_panic() };
++    proof {
++        let tail = d.skip(c as int);
++        lemma_ap_pad(d, m, m2, c);
++        lemma_ap_pad(d, t, t2, c);
++        lemma_len(dc, m2);
++        lemma_len(dc, t2);
++        lemma_ap_front(sem(dc, m2), tail, r.1.v());
++        lemma_ap_front(sem(dc, t2), tail, r.0.v());
++    }
++    r
+ }
