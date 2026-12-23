@@ -9,6 +9,8 @@
 - same 3 GitHub-hosted release builds and plugin packaging as normal
 - staging skips publication and keeps one copy in a draft
 - local review streams one archive at a time without compiling
+- ARM installer check uses one GitHub ARM Linux runner for up to 5 minutes
+    - one binary download, digest check, unpack and version check in a temporary home
 
 2026-12-23 · static review of agent edit confirmation on a7364ba
 

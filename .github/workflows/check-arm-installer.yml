@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: NONE
+# SPDX-License-Identifier: CC0-1.0
+
+name: Check Nightly installer on ARM Linux
+on:
+  workflow_dispatch:
+    inputs:
+      sha256:
+        description: Reviewed SHA-256 of the ARM Linux archive
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install in a clean home and verify the executable
+        env:
+          SHA256: ${{ inputs.sha256 }}
+        run: |
+          set -eu
+          test "$(uname -m)" = aarch64
+          [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]
+          export HOME="$(mktemp -d)"
+          mkdir "$HOME/bin"
+          cat > "$HOME/bin/curl" <<'EOF'
+          #!/bin/sh
+          set -eu
+          /usr/bin/curl "$@"
+          test "$3" = -o
+          printf '%s  %s\n' "$SHA256" "$4" | sha256sum -c -
+          EOF
+          chmod +x "$HOME/bin/curl"
+          PATH="$HOME/bin:$PATH" sh install.sh --no-editor
+          "$HOME/.local/bin/teamtypev" --version
