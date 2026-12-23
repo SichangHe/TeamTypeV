@@ -1237,7 +1237,7 @@ mod tests {
         let handle = DocumentActorHandle::new(&config, true, false, false);
         let (local, mut remote) = UnixStream::pair()?;
         let actor = tokio::spawn(
-            SyncActor::new(handle.clone(), Box::new(SlowConnection::new(local))).run(),
+            SyncActor::new(handle.clone(), Box::new(SlowConnection::new(local)), true).run(),
         );
         assert!(matches!(
             read_frame(&mut remote).await?,
@@ -1762,10 +1762,12 @@ mod tests {
         let (mut editor, uri) = test_editor(&host, "file", "initial").await?;
         start(host.clone())?;
         let (a, b) = UnixStream::pair()?;
-        let host_sync =
-            tokio::spawn(SyncActor::new(host.clone(), Box::new(SlowConnection::new(a))).run());
-        let join_sync =
-            tokio::spawn(SyncActor::new(join.clone(), Box::new(SlowConnection::new(b))).run());
+        let host_sync = tokio::spawn(
+            SyncActor::new(host.clone(), Box::new(SlowConnection::new(a)), false).run(),
+        );
+        let join_sync = tokio::spawn(
+            SyncActor::new(join.clone(), Box::new(SlowConnection::new(b)), true).run(),
+        );
         timeout(Duration::from_secs(3), async {
             while std::fs::read(join_root.path().join("file")).ok().as_deref() != Some(b"initial") {
                 tokio::time::sleep(Duration::from_millis(10)).await;

@@ -847,13 +847,14 @@ impl EndpointActor {
         auth: PeerAuth,
     ) -> (Outcome, Result<()>) {
         let mut handshake_done = false;
+        let dialed = matches!(auth, PeerAuth::YourPassphrase(_));
         let result = async {
             let timer = perf::timer("peer.handshake");
             let stream =
                 timeout(PEER_TIMEOUT, PeerMessageStream::new(conn.clone(), auth)).await??;
             timer.done(&[]);
             handshake_done = true;
-            let syncer = SyncActor::new(document_handle, Box::new(stream));
+            let syncer = SyncActor::new(document_handle, Box::new(stream), dialed);
             syncer.run().await
         }
         .await;

@@ -6,11 +6,13 @@
 
 use std::path::{self, Path, PathBuf};
 
+#[cfg(not(target_family = "wasm"))]
 use anyhow::Context;
 use anyhow::bail;
 use automerge::Prop;
 use derive_more::{AsRef, Deref, Display};
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_family = "wasm"))]
 use url::Url;
 
 #[cfg(not(target_family = "wasm"))]
