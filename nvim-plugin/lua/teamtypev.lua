@@ -353,7 +353,6 @@ local function activate_config_for_buffer(config_name, buf_nr, root_dir)
     end
 
     local lines = changetracker.get_all_lines_respecting_eol(buf_nr)
-    local content = table.concat(lines, "\n")
     -- A fresh object per `open` request: the answer to an older request (the buffer was closed and reopened
     -- meanwhile) must not start the current session, since the daemon's edits for the old session arrive
     -- before the answer to the new `open`, and only then are they dropped.
@@ -365,7 +364,11 @@ local function activate_config_for_buffer(config_name, buf_nr, root_dir)
     -- This resolves issue #92.
     if string.find(uri, "file://") == 1 and vim.fn.filereadable(filename) == 0 then
         vim.cmd("silent write")
+        if vim.fn.getfsize(filename) == 0 then
+            lines = { "" }
+        end
     end
+    local content = table.concat(lines, "\n")
 
     -- A disk write here would let the watcher import the same text that track_edits sends on open.
     session.autoread = vim.bo[buf_nr].autoread
