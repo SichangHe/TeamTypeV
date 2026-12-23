@@ -200,6 +200,12 @@ impl Document {
     /// (An empty set of changes makes no change.) Runs before anything reads the document's
     /// changes: saving, syncing, and asking for heads.
     fn seal(&mut self) {
+        // Automerge opens a transaction to commit nothing. For an actor without changes, as when
+        // someone only reads along, that adds the actor to the whole document and removes it again:
+        // about 100 ms for a book, several times per message.
+        if self.doc.pending_ops() == 0 {
+            return;
+        }
         let now = web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
