@@ -496,6 +496,18 @@ impl Document {
             if *actor != own || self.text_obj(path).is_ok_and(|now| now == *was) {
                 continue;
             }
+            // A deletion or sequential replacement removes the old object from the key.
+            // Only a concurrent creation leaves it among the conflicting values.
+            let Ok(files) = self.top_level_map_obj("files") else {
+                continue;
+            };
+            if !self
+                .doc
+                .get_all(files, path)
+                .is_ok_and(|values| values.len() > 1 && values.iter().any(|(_, id)| id == was))
+            {
+                continue;
+            }
             let Ok(text) = self.doc.text(was) else {
                 continue;
             };
@@ -1130,6 +1142,32 @@ mod tests {
             if let Some(m) = mb {
                 let _ = a.receive_sync_message_log_patches(m, &mut sa);
             }
+        }
+    }
+
+    #[test]
+    fn remote_removal_is_not_a_concurrent_creation() {
+        let file = RelativePath::new("mini.txt");
+        let (mut a, mut b) = (Document::default(), Document::default());
+        a.set_file(Content::String("keep".into()), &file);
+        sync(&mut a, &mut b);
+        b.remove_file(&file);
+        sync(&mut a, &mut b);
+        assert!(!a.file_exists(&file));
+        assert_eq!(a.take_conflict_copies(), Vec::<RelativePath>::new());
+
+        a.set_file(Content::String("first".into()), &file);
+        b.set_file(Content::String("second".into()), &file);
+        sync(&mut a, &mut b);
+        let mut copies = a.take_conflict_copies();
+        copies.extend(b.take_conflict_copies());
+        assert_eq!(copies.len(), 1);
+        for doc in [&a, &b] {
+            assert!(doc.file_exists(&copies[0]));
+            assert_ne!(
+                doc.current_file_content(&file),
+                doc.current_file_content(&copies[0])
+            );
         }
     }
 

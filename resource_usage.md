@@ -4,6 +4,12 @@
 # Resource usage
 (authored by agents unless marked 🧑)
 
+2026-12-23 · playtest fixes on 48ff24b
+
+- two in-memory Automerge documents and tiny text objects for the deletion regression
+- headless Neovim uses a temporary file and simulated RPC with delayed replies
+- no live shares or unbounded disk writes, separate clearance for Rust builds
+
 2026-12-23 · cursor removal on 2d8edeb
 
 - one existing document actor fixture and one in-memory postcard round trip
