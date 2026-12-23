@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # Installs the `teamtypev` command from this project's GitHub releases:
-#     curl -fsSL https://raw.githubusercontent.com/SichangHe/TeamTypeV/live-multi-editor/install.sh | sh
+#     curl -fsSL https://raw.githubusercontent.com/SichangHe/TeamTypeV/main/install.sh | sh
 # Options, after `sh -s --` when piped:
 #     --dir DIR      install into DIR instead of ~/.local/bin
 #     --release TAG  install release TAG instead of `nightly`

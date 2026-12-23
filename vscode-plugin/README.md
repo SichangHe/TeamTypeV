@@ -15,7 +15,7 @@ Install the [TeamTypeV executable](../README.md#installation) and this extension
 Install the executable and extension together:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/SichangHe/TeamTypeV/live-multi-editor/install.sh | sh -s -- --editor code
+curl -fsSL https://raw.githubusercontent.com/SichangHe/TeamTypeV/main/install.sh | sh -s -- --editor code
 ```
 
 For VSCodium, use `--editor codium`. The editor's `code` or `codium` shell command must be available. Restart the editor after installation.
