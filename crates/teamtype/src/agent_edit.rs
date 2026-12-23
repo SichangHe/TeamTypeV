@@ -7,7 +7,6 @@
 //! Going through the daemon instead of the file on disk matters because the daemon ignores disk
 //! changes to a file that an editor has open.
 
-use std::cell::Cell;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -20,6 +19,7 @@ use teamtypev::editor_protocol::{EditorProtocolMessageFromEditor, IncomingMessag
 use teamtypev::jsonrpc_forwarder::{JSONRPCForwarder, UnixJSONRPCForwarder};
 use teamtypev::path::AbsolutePath;
 use teamtypev::types::{EditorTextDelta, EditorTextOp, TextDelta};
+use tokio::sync::watch;
 
 use crate::agent_core::{self, Act, Exchange, Find, Msg};
 
@@ -39,14 +39,14 @@ enum Delivery {
 /// Dropping a submitted request cannot cancel the daemon's edit. Keep polling the
 /// same exchange after the warning so a late reply can still confirm the edit.
 async fn await_confirmation(
-    delivery: &Cell<Delivery>,
-    exchange: impl Future<Output = Result<()>>,
+    delivery: &watch::Receiver<Delivery>,
+    exchange: impl Future<Output = Result<()>> + Send,
     timeout: Duration,
 ) -> Result<()> {
     tokio::pin!(exchange);
     let result = match tokio::time::timeout(timeout, &mut exchange).await {
         Ok(result) => result,
-        Err(_) if matches!(delivery.get(), Delivery::Unsent) => {
+        Err(_) if matches!(*delivery.borrow(), Delivery::Unsent) => {
             bail!("Daemon did not answer in time. No edit was sent.")
         }
         Err(_) => {
@@ -56,7 +56,7 @@ async fn await_confirmation(
             exchange.await
         }
     };
-    match delivery.get() {
+    match *delivery.borrow() {
         Delivery::Unsent | Delivery::Rejected => result,
         Delivery::Pending => result.context(
             "Edit outcome unknown. It may still apply. Check the shared text before retrying.",
@@ -160,10 +160,10 @@ async fn run_replacing(
         return Ok(replacement);
     }
     let uri = AbsolutePath::try_from(path)?.to_file_uri().to_string();
-    let delivery = Cell::new(Delivery::Unsent);
+    let (updates, delivery) = watch::channel(Delivery::Unsent);
     await_confirmation(
         &delivery,
-        exchange(directory, uri, expected, old, new, &delivery),
+        exchange(directory, uri, expected, old, new, &updates),
         TIMEOUT,
     )
     .await?;
@@ -176,7 +176,7 @@ async fn exchange(
     disk: String,
     old: Option<&str>,
     new: &str,
-    delivery: &Cell<Delivery>,
+    delivery: &watch::Sender<Delivery>,
 ) -> Result<()> {
     let (mut from_daemon, mut to_daemon) = UnixJSONRPCForwarder {}
         .connect_stream(directory)
@@ -232,7 +232,7 @@ async fn exchange(
                 bail!("Daemon rejected closing the file: {error}");
             }
             if message["id"] == EDIT_ID {
-                delivery.set(Delivery::Rejected);
+                delivery.send_replace(Delivery::Rejected);
             }
             bail!("Agent edit rejected: {error}");
         }
@@ -273,7 +273,7 @@ async fn exchange(
                 })?;
                 let Some(op) = single_op(&daemon_text, &replacement)? else {
                     // The daemon's text already has the replacement.
-                    delivery.set(Delivery::Accepted);
+                    delivery.send_replace(Delivery::Accepted);
                     to_daemon.send(close(&uri, EDIT_ID + 1)?).await?;
                     continue;
                 };
@@ -286,11 +286,11 @@ async fn exchange(
                     },
                 };
                 let request = serde_json::to_string(&edit)?;
-                delivery.set(Delivery::Pending);
+                delivery.send_replace(Delivery::Pending);
                 to_daemon.send(request).await?;
             }
             Act::SendClose => {
-                delivery.set(Delivery::Accepted);
+                delivery.send_replace(Delivery::Accepted);
                 to_daemon.send(close(&uri, EDIT_ID + 1)?).await?;
             }
             // The daemon writes the file to disk when it handles the close.
@@ -509,7 +509,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_edit_deadline_preserves_submitted_request() -> Result<()> {
-        let delivery = Cell::new(Delivery::Unsent);
+        let (updates, delivery) = watch::channel(Delivery::Unsent);
         let err = await_confirmation(&delivery, std::future::pending(), Duration::ZERO)
             .await
             .expect_err("an unresponsive daemon must time out before submission");
@@ -517,9 +517,9 @@ mod tests {
 
         let (reply, confirmation) = tokio::sync::oneshot::channel();
         let submitted = async {
-            delivery.set(Delivery::Pending);
+            updates.send_replace(Delivery::Pending);
             confirmation.await?;
-            delivery.set(Delivery::Accepted);
+            updates.send_replace(Delivery::Accepted);
             Ok(())
         };
         let wait = await_confirmation(&delivery, submitted, Duration::ZERO);
@@ -537,7 +537,7 @@ mod tests {
             (Delivery::Accepted, "accepted the edit"),
             (Delivery::Rejected, "rejected"),
         ] {
-            delivery.set(phase);
+            updates.send_replace(phase);
             let error = await_confirmation(&delivery, async { bail!("rejected") }, TIMEOUT)
                 .await
                 .expect_err("the exchange returned an error");

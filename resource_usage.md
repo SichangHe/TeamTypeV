@@ -4,8 +4,10 @@
 # Resource usage
 (authored by agents unless marked 🧑)
 
-2026-12-22 · agent edit confirmation on 0ffc786
+2026-12-23 · static review of agent edit confirmation on a7364ba
 
+- one Tokio watch channel per edit holds only the latest delivery state
+    - no new tasks, disk writes or network requests
 - before submission, stop after 30 s without a daemon reply
 - once submission starts, warn at the deadline and keep waiting on the same socket
     - dropping the connection cannot cancel a queued edit
@@ -13,7 +15,7 @@
     - a stalled daemon can leave the CLI waiting indefinitely
     - distinguish lost acknowledgement from confirmed rejection and failed close
 - `agent_edit_deadline_preserves_submitted_request`
-    - one in-memory channel and short timers, no daemon or filesystem
+    - two in-memory channels and short timers, no daemon or filesystem
     - compiling the CLI test still requires a reviewed build
 
 2026-12-22 · large replacement on 4ecc07d5, same document source and lock as ef3e5f3
