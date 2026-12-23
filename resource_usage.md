@@ -4,6 +4,11 @@
 # Resource usage
 (authored by agents unless marked 🧑)
 
+2026-12-23 · cursor removal on 2d8edeb
+
+- one existing document actor fixture and one in-memory postcard round trip
+- no network or live shares, no polling, compilation requires a separate resource check
+
 2026-12-23 · Neovim 0.13 review on bd7251d
 
 - cursor conversion scans at most one line per endpoint

@@ -2469,14 +2469,15 @@ impl DocumentActor {
     }
 
     async fn maybe_delete_cursor_position(&mut self, cursor_id: &CursorId) {
+        let Some(previous) = self.ephemeral_states.get(cursor_id) else {
+            return;
+        };
         let message = ComponentMessage::Cursor {
             cursor_id: cursor_id.clone(),
             cursor_state: CursorState {
                 name: None,
-                // NOTE: The "cursor" message doesn't have a specific
-                // deletion mechanism. We get around this by setting it to an empty file path,
-                // which means it will disappear from any previous file path.
-                file_path: RelativePath::new(""),
+                // Empty ranges clear the cursor. Peers reject an empty path during decoding.
+                file_path: previous.cursor_state.file_path.clone(),
                 ranges: vec![],
             },
         };
@@ -3417,6 +3418,45 @@ mod tests {
                     .exists()
             );
             assert!(!Path::new("/tmp/tt-escape-abs").exists());
+        }
+
+        #[tokio::test]
+        async fn cursor_removal_round_trips_between_peers() -> Result<()> {
+            use crate::peer::sync::PeerMessage;
+            use crate::types::{Position, Range};
+
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let mut messages = actor.ephemeral_message_tx.subscribe();
+            let id = String::from("editor");
+            let path = RelativePath::new("file1");
+            actor.ephemeral_states.insert(
+                id.clone(),
+                EphemeralMessage {
+                    cursor_id: id.clone(),
+                    sequence_number: 7,
+                    cursor_state: CursorState {
+                        name: Some("Ann".into()),
+                        file_path: path.clone(),
+                        ranges: vec![Range {
+                            start: Position::default(),
+                            end: Position::default(),
+                        }],
+                    },
+                },
+            );
+            actor.maybe_delete_cursor_position(&id).await;
+            let bytes = postcard::to_allocvec(&PeerMessage::Ephemeral(messages.try_recv()?))?;
+            let PeerMessage::Ephemeral(clear) = postcard::from_bytes(&bytes)? else {
+                anyhow::bail!("Expected a cursor update");
+            };
+            assert_eq!(clear.cursor_id, id);
+            assert_eq!(clear.sequence_number, 8);
+            assert_eq!(clear.cursor_state.file_path, path);
+            assert!(clear.cursor_state.ranges.is_empty());
+            actor.maybe_delete_cursor_position(&id).await;
+            assert!(messages.is_empty());
+            Ok(())
         }
 
         /// A peer chooses the path of its cursor. Cursors at paths that name no shared file
