@@ -40,7 +40,7 @@
 +{
      match message {
          ComponentMessage::Edit { file_path, delta } => {
--            if let Some(ot_server) = self.ot_servers.get_mut(file_path) {
+-            if let Some(ot_server) = self.ot_servers.get_mut(file_path.as_bytes()) {
 -                debug!("Applying incoming CRDT patch for {file_path}");
 -                let rev_text_delta_for_editor = ot_server.apply_crdt_change(delta).expect("Failed to apply delta originating from another component to OT Server. Probably the delta is invalid.");
 -                let uri = AbsolutePath::from_parts(&self.app_config.base_dir, file_path)

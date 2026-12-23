@@ -1237,24 +1237,24 @@ impl EditorConnection {
         self.app_config.base_abs() && map_wf(self.ot_servers@)
     }
 
-    // corr: crates/teamtype/src/editor_connection.rs :: EditorConnection::new
+    // formerly corr (the real method is now thin glue over Sessions, verified in place in conn_core.rs): crates/teamtype/src/editor_connection.rs :: EditorConnection::new
     pub fn new(id: String, app_config: AppConfig) -> (r: Self)
         requires app_config.base_abs(),
         ensures r.inv(), r.ot_servers@ == Map::<int, Srv>::empty(), r.app_config == app_config,
     {
         Self { id, username: clone_username(&app_config), app_config, ot_servers: ServerMap::new() }
     }
-    // corr-end
+    // formerly corr-end
 
-    // corr: crates/teamtype/src/editor_connection.rs :: EditorConnection::owns
+    // formerly corr (the real method is now thin glue over Sessions, verified in place in conn_core.rs): crates/teamtype/src/editor_connection.rs :: EditorConnection::owns
     pub fn owns(&self, file_path: &RelativePath) -> (r: bool)
         ensures r == self.ot_servers@.contains_key(file_path@),
     {
         self.ot_servers.contains_key(file_path)
     }
-    // corr-end
+    // formerly corr-end
 
-    // corr: crates/teamtype/src/editor_connection.rs :: EditorConnection::invalidate_file
+    // formerly corr (the real method is now thin glue over Sessions, verified in place in conn_core.rs): crates/teamtype/src/editor_connection.rs :: EditorConnection::invalidate_file
     pub fn invalidate_file(&mut self, file_path: &RelativePath)
         requires old(self).inv(),
         ensures
@@ -1264,7 +1264,7 @@ impl EditorConnection {
     {
         self.ot_servers.remove(file_path);
     }
-    // corr-end
+    // formerly corr-end
 
     /// Daemon contract (not proved): an Edit for an open file fits that file's server text.
     pub open spec fn inside_ok(&self, m: &ComponentMessage) -> bool {

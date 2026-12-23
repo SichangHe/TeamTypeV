@@ -380,6 +380,61 @@ do
     vim.api.nvim_err_writeln = err_write
 end
 
+-- Disconnect, edit across a failed retry, then receive a concurrent insertion.
+do
+    local transport = require("teamtypev.connection")
+    local original, defer = transport.connect, vim.defer_fn
+    local handlers, retry
+    local requests = {}
+    vim.defer_fn = function(fn)
+        retry = fn
+    end
+    transport.connect = function(_, _, dispatchers)
+        handlers = dispatchers
+        return {
+            send_request = function(_, method, params, reply)
+                if method ~= "cursor" then
+                    table.insert(requests, { method, params, reply })
+                end
+            end,
+        }
+    end
+    plugin.config("offline", { cmd = {}, root_markers = {} })
+    local buf = new_buf("ab\n")
+    vim.api.nvim_buf_set_name(buf, vim.fn.tempname())
+    local uri = vim.uri_from_bufnr(buf)
+    local client = { name = "offline", files = {}, buffers = { buf }, sessions = {} }
+    plugin._internal.connect(client)
+    plugin._internal.track_edits(client, buf, uri, changetracker.get_all_lines_respecting_eol(buf))
+    local function drop()
+        retry = nil
+        handlers.on_exit(0)
+        assert(vim.wait(500, function() return retry ~= nil end))
+    end
+    drop()
+    vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { "x" })
+    check(vim.bo[buf].modified and #requests == 0, "offline edit stays unsaved")
+    retry()
+    drop()
+    retry()
+    requests[2][3]()
+    check(requests[3][1] == "open" and requests[3][2].content == "ab\n", "open from original base")
+    vim.api.nvim_buf_set_text(buf, 0, 3, 0, 3, { "y" })
+    requests[3][3]()
+    check(#requests == 5 and requests[4][2].delta[1].replacement == "x"
+        and requests[5][2].delta[1].replacement == "y", "replay offline edits in order")
+    requests[5][3]()
+    handlers.notification("edit", { uri = uri, revision = 2, delta = { edit(0, 2, 0, 2, "!") } })
+    check(logical(buf) == "xa!by\n" and not vim.bo[buf].modified, "merge without echo")
+    vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { "?" })
+    check(vim.bo[buf].modified, "protect edits before disconnect detection")
+    drop()
+    local copies = vim.api.nvim_list_bufs()
+    local copy = copies[#copies]
+    check(copy ~= buf and logical(copy) == "?xa!by\n" and vim.bo[copy].modified, "keep unconfirmed text")
+    transport.connect, vim.defer_fn = original, defer
+end
+
 if failures > 0 then
     print(failures .. " check(s) failed")
     vim.cmd("cquit 1")

@@ -47,6 +47,11 @@ path = "crates/teamtype"
 [profile.test]
 opt-level = 3
 
+# Hexane scans entire columns twice per splice in debug assertions.
+# Cargo's test profile inherits this override from dev.
+[profile.dev.package."hexane@0.2.1"]
+debug-assertions = false
+
 [workspace.lints.clippy]
 allow_attributes = "warn"
 # TODO: add 'expect' to the places where casts are happening and enable the lints

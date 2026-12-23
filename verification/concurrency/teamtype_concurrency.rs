@@ -534,7 +534,7 @@ fn force_apply(document: &str, op_seq: OperationSeq) -> (r: String)
 
 pub open spec fn ops(v: Seq<OperationSeq>) -> Seq<int> { v.map_values(|o: OperationSeq| o@) }
 
-// corr: crates/teamtype/src/ot.rs :: transform_through_operations
+// formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: transform_through_operations
 fn transform_through_operations(
     their_op_seq: OperationSeq,
     my_operations: &Vec<OperationSeq>,
@@ -596,7 +596,7 @@ fn transform_through_operations(
     }
     (their_op_seq, transformed_my_operations)
 }
-// corr-end
+// formerly corr-end
 
 pub struct OTServer {
     pub editor_revision: usize,
@@ -619,7 +619,7 @@ impl OTServer {
         }
     }
 
-    // corr: crates/teamtype/src/ot.rs :: OTServer::new
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::new
     pub fn new(initial_content: String) -> (r: Self)
         ensures wf(r@), r@.er == 0, r@.dr == 0, r@.cur == initial_content@, r@.lc == initial_content@, r@.q.len() == 0,
     {
@@ -630,10 +630,10 @@ impl OTServer {
             operations: Vec::new(), editor_queue: Vec::new(),
         }
     }
-    // corr-end
+    // formerly corr-end
 
     // ot.rs `apply_crdt_change`
-    // corr: crates/teamtype/src/ot.rs :: OTServer::apply_crdt_change
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::apply_crdt_change
     pub fn apply_crdt_change(&mut self, delta: &TextDelta) -> (r: Result<RevisionedEditorTextDelta>)
         requires wf(old(self)@), old(self).daemon_revision < usize::MAX,
         ensures
@@ -675,10 +675,10 @@ impl OTServer {
             delta: editor_delta,
         })
     }
-    // corr-end
+    // formerly corr-end
 
     // ot.rs `apply_editor_operation`
-    // corr: crates/teamtype/src/ot.rs :: OTServer::apply_editor_operation
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::apply_editor_operation
     pub fn apply_editor_operation(
         &mut self,
         rev_editor_delta: RevisionedEditorTextDelta,
@@ -793,10 +793,10 @@ impl OTServer {
 
         Ok((delta_from_op(op_seq), deltas_for_editor))
     }
-    // corr-end
+    // formerly corr-end
 
     // ot.rs `deltas_for_editor`
-    // corr: crates/teamtype/src/ot.rs :: OTServer::deltas_for_editor
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::deltas_for_editor
     fn deltas_for_editor(&self) -> (r: Vec<RevisionedEditorTextDelta>)
         ensures
             r@.len() == self.editor_queue@.len(),
@@ -825,7 +825,7 @@ impl OTServer {
             i += 1;
         }
         to_editor
-    // corr-end
+    // formerly corr-end
     }
 }
 

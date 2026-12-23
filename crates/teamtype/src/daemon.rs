@@ -31,6 +31,7 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::config::{self, AppConfig};
+use crate::conn_core;
 use crate::disk_core::{
     Base, DisplacedAction, MergePlan, PendingRecovery, RemovedAction, displaced_action,
     merge_marks_pending, merge_plan, pending_recovery, removed_action, same_opt,
@@ -45,6 +46,7 @@ use crate::editor_protocol::{
 use crate::git_forward;
 use crate::path::{AbsolutePath, FileUri, RelativePath};
 use crate::peer;
+use crate::pending_core;
 use crate::perf;
 use crate::sandbox;
 use crate::trash;
@@ -84,16 +86,11 @@ fn is_internal_entry(path: &RelativePath) -> bool {
 
 /// The entry for `path` that the daemon called `owner` keeps.
 fn base_marker(owner: &str, path: &RelativePath) -> RelativePath {
-    let hex = path
-        .display()
-        .to_string()
-        .bytes()
-        .fold(String::new(), |mut hex, byte| {
-            use std::fmt::Write;
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        });
-    RelativePath::new(&format!("{BASE_DIR}{owner}/{hex}"))
+    RelativePath::new(&format!("{}{}", base_marker_prefix(owner), hex(path)))
+}
+
+fn base_marker_prefix(owner: &str) -> String {
+    format!("{BASE_DIR}{owner}/")
 }
 
 /// Markers of older versions had no owner, so every daemon shared them.
@@ -243,15 +240,12 @@ type EphemeralMessageSender = broadcast::Sender<EphemeralMessage>;
 type EphemeralMessageReceiver = broadcast::Receiver<EphemeralMessage>;
 
 /// The files the shared document changed but the disk may not reflect yet (see
-/// `DocumentActor::mark_pending`). The daemon decides from `list`; the file
+/// `DocumentActor::mark_pending`). The daemon decides from the in-memory list; the file
 /// `.teamtypev/pending-writes` is its copy for the next run. A copy that kept a record of a
 /// finished write would give the next run a base older than what the document already merged,
-/// and the same outside change would be merged a second time.
-struct PendingWrites {
-    list: HashMap<RelativePath, Option<Vec<u8>>>,
-    /// The file does not hold `list`: writing it failed.
-    unsaved: bool,
-}
+/// and the same outside change would be merged a second time. The transitions are verified in
+/// `pending_core`.
+type PendingWrites = pending_core::Pending<RelativePath, Vec<u8>>;
 
 /// This Actor is responsible for applying changes to the document asynchronously.
 ///
@@ -334,10 +328,11 @@ impl DocumentActor {
         // If there is a persisted version in base_dir/.teamtypev/doc, load it.
         // TODO: Pull out ".teamtypev" string into a constant.
         let persistence_file = app_config.base_dir.join(".teamtypev/doc");
-        let persistence_file_exists = sandbox::exists(&app_config.base_dir, &persistence_file)
+        let mut persistence_file_exists = sandbox::exists(&app_config.base_dir, &persistence_file)
             .expect("Could not check for the existence of the persistence file");
 
         let load_crdt_doc = persistence_file_exists && !init && persist;
+        let mut document_loaded = false;
         let crdt_doc = if load_crdt_doc {
             debug!(
                 "Loading persisted CRDT document from '{}'.",
@@ -351,6 +346,7 @@ impl DocumentActor {
                 ("bytes", bytes.len() as u64),
                 ("ok", u64::from(loaded.is_ok())),
             ]);
+            document_loaded = loaded.is_ok();
             loaded.unwrap_or_else(|error| {
                 // Never crash-loop on a damaged save: keep it for inspection and start empty.
                 error!("Persisted document is unreadable ({error:#}); setting it aside.");
@@ -359,11 +355,15 @@ impl DocumentActor {
                     &persistence_file,
                     &app_config.base_dir.join(".teamtypev/doc.corrupt"),
                 );
+                // There is no saved document any more: the records beside it are void.
+                persistence_file_exists = false;
                 Document::default()
             })
         } else {
             Document::default()
         };
+        let (records_apply, records_void) =
+            pending_core::start_records(persist, init, document_loaded);
         debug!("Loading CRDT document completed.");
         let mut crdt_doc = crdt_doc;
         if let Some(username) = &app_config.username {
@@ -390,11 +390,10 @@ impl DocumentActor {
             persist,
             started: false,
             joining: false,
-            // A fresh start takes the files as they are: records of an earlier run are void.
-            pending: std::cell::RefCell::new(PendingWrites {
-                list: HashMap::new(),
-                unsaved: persist && init,
-            }),
+            // A fresh start takes the files as they are: records of an earlier run are void. So
+            // are records without a saved document to load them for; left in the file, the next
+            // save of the document would make them look like its records.
+            pending: std::cell::RefCell::new(PendingWrites::new(records_void)),
             marker_owner: std::cell::OnceCell::new(),
             files_open_in_editors: HashSet::default(),
             disk_content: HashMap::new(),
@@ -436,10 +435,10 @@ impl DocumentActor {
 
         s.joining = !is_host && s.starts_or_continues_first_join();
         if persistence_file_exists && persist {
-            if !init {
+            if records_apply {
                 s.check_files_left_open();
                 let pending_before = s.load_pending();
-                s.pending.borrow_mut().list.clone_from(&pending_before);
+                s.pending.borrow_mut().load(pending_before.clone());
                 s.restore_removed();
                 s.drop_staged_displaced();
                 s.apply_pending_writes();
@@ -465,10 +464,12 @@ impl DocumentActor {
     /// If any editor owns the file, it means that the daemon doesn't have ownership.
     #[must_use]
     fn owns(&self, file_path: &RelativePath) -> bool {
-        !self
+        let sessions: Vec<_> = self
             .editor_connections
             .values()
-            .any(|connection| connection.0.owns(file_path))
+            .map(|connection| connection.0.sessions())
+            .collect();
+        !conn_core::held_by_any(&sessions, file_path.as_bytes())
     }
 
     /// Whether the path of the shared directory no longer leads to the directory the daemon
@@ -885,12 +886,12 @@ impl DocumentActor {
             return;
         }
         let mut pending = self.pending.borrow_mut();
-        let before = pending.list.len();
+        let mut added = false;
         for path in paths {
             let base = || self.disk_content.get(&path).cloned();
-            pending.list.entry(path.clone()).or_insert_with(base);
+            added |= pending.mark(path.clone(), base);
         }
-        if pending.list.len() != before {
+        if added {
             self.save_pending(&mut pending);
         }
     }
@@ -901,14 +902,14 @@ impl DocumentActor {
             return;
         }
         let mut pending = self.pending.borrow_mut();
-        pending.list.insert(path.clone(), Some(base.to_vec()));
+        pending.rebase(path.clone(), Some(base.to_vec()));
         self.save_pending(&mut pending);
     }
 
     /// While a write is pending, saves the disk bytes just merged into the document together with
     /// the merge, so that after a kill the same bytes are not merged in a second time.
     fn record_merged_base(&mut self, path: &RelativePath, bytes: &[u8]) {
-        if self.persist && self.pending.borrow().list.contains_key(path) {
+        if self.persist && self.pending.borrow().contains(path) {
             self.crdt_doc.set_file(
                 document::Content::Bytes(bytes.to_vec()),
                 &self.base_marker(path),
@@ -936,11 +937,11 @@ impl DocumentActor {
         }
         let timer = perf::timer("pending.unmark_many");
         let mut pending = self.pending.borrow_mut();
-        let before = pending.list.len();
+        let mut removed = false;
         for path in paths {
-            pending.list.remove(path);
+            removed |= pending.unmark(path);
         }
-        if pending.list.len() != before {
+        if removed {
             self.save_pending(&mut pending);
         }
         timer.done(&[("files", paths.len() as u64)]);
@@ -951,7 +952,7 @@ impl DocumentActor {
     }
 
     fn read_pending(&self) -> HashMap<RelativePath, Option<Vec<u8>>> {
-        self.pending.borrow().list.clone()
+        self.pending.borrow().list().clone()
     }
 
     /// The records as the last run left them on disk.
@@ -969,7 +970,7 @@ impl DocumentActor {
     /// until the disk has the records.
     fn save_pending(&self, pending: &mut PendingWrites) {
         let entries: Vec<(String, Option<Vec<u8>>)> = pending
-            .list
+            .list()
             .iter()
             .map(|(path, base)| (path.display().to_string(), base.clone()))
             .collect();
@@ -981,16 +982,16 @@ impl DocumentActor {
         if let Err(error) = &result {
             error!("Could not record pending file writes: {error:#}");
         }
-        pending.unsaved = result.is_err();
+        pending.saved(result.is_ok());
     }
 
     /// Writes the records that could not be written before; whether the disk has them now.
     fn record_unrecorded(&self) -> bool {
         let mut pending = self.pending.borrow_mut();
-        if pending.unsaved {
+        if pending.unsaved() {
             self.save_pending(&mut pending);
         }
-        !pending.unsaved
+        pending.may_save_document()
     }
 
     /// After a restart, brings files the document is ahead on up to date, before the scan could
@@ -1850,23 +1851,18 @@ impl DocumentActor {
     /// is left from a run that died between clearing the record and saving the document
     /// without the marker; kept, it would be the base of the file's next pending write.
     fn drop_base_markers_without_record(&mut self) {
-        let prefix = self.base_marker(&RelativePath::new("x"));
-        let Some(prefix) = prefix
-            .display()
-            .to_string()
-            .strip_suffix("78")
-            .map(str::to_owned)
-        else {
-            return;
-        };
+        let owner = self
+            .marker_owner
+            .get_or_init(|| load_marker_owner(&self.app_config.base_dir));
+        let prefix = base_marker_prefix(owner);
         for marker in self.crdt_doc.files() {
-            let recorded = marker
-                .display()
-                .to_string()
-                .strip_prefix(&prefix)
-                .and_then(unhex)
-                .and_then(|path| RelativePath::try_new(&path).ok())
-                .map(|path| self.pending.borrow().list.contains_key(&path));
+            let recorded = pending_core::parse_hex_after(
+                prefix.as_bytes(),
+                marker.display().to_string().as_bytes(),
+            )
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|path| RelativePath::try_new(&path).ok())
+            .map(|path| self.pending.borrow().contains(&path));
             if recorded == Some(false) {
                 self.crdt_doc.remove_file(&marker);
             }
@@ -1884,11 +1880,8 @@ impl DocumentActor {
             let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            let Some(path) = name
-                .strip_prefix("removed-")
-                .and_then(|rest| rest.split('-').next())
-                .and_then(unhex)
-                .and_then(|path| RelativePath::try_new(&path).ok())
+            let Some(path) =
+                parse_kept("removed", name).and_then(|path| RelativePath::try_new(&path).ok())
             else {
                 continue;
             };
@@ -1927,11 +1920,7 @@ impl DocumentActor {
             {
                 continue;
             }
-            let Some(path) = name
-                .strip_prefix("displaced-")
-                .and_then(|rest| rest.split('-').next())
-                .and_then(unhex)
-            else {
+            let Some(path) = parse_kept("displaced", name) else {
                 continue;
             };
             let shared = RelativePath::try_new(&path)
@@ -1962,10 +1951,7 @@ impl DocumentActor {
             {
                 continue;
             }
-            let Some(rest) = name.strip_prefix("displaced-") else {
-                continue;
-            };
-            let Some(path) = rest.split('-').next().and_then(unhex) else {
+            let Some(path) = parse_kept("displaced", name) else {
                 continue;
             };
             let Ok(path) = RelativePath::try_new(&path) else {
@@ -2910,24 +2896,19 @@ fn displaced_prefix(path: &RelativePath) -> String {
 /// File name prefix in `.teamtypev` of bytes taken out of the place of `path`, for the reason
 /// `kind`.
 fn kept_prefix(kind: &str, path: &RelativePath) -> String {
-    use std::fmt::Write;
-    let hex = path
-        .display()
-        .to_string()
-        .bytes()
-        .fold(String::new(), |mut hex, byte| {
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        });
-    format!("{kind}-{hex}-")
+    let bytes = pending_core::kept_prefix(kind.as_bytes(), path.display().to_string().as_bytes());
+    // `kind` and hex digits: valid UTF-8.
+    String::from_utf8(bytes).unwrap_or_default()
 }
 
-fn unhex(hex: &str) -> Option<String> {
-    let bytes: Option<Vec<u8>> = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
-        .collect();
-    String::from_utf8(bytes?).ok()
+/// The path of a name made from `kept_prefix(kind, path)` (verified inverse, `pending_core`).
+fn parse_kept(kind: &str, name: &str) -> Option<String> {
+    String::from_utf8(pending_core::parse_kept(kind.as_bytes(), name.as_bytes())?).ok()
+}
+
+fn hex(path: &RelativePath) -> String {
+    // Hex digits only: valid UTF-8.
+    String::from_utf8(pending_core::hex(path.display().to_string().as_bytes())).unwrap_or_default()
 }
 
 fn spawn_persister(document_handle: DocumentActorHandle) {
@@ -3590,6 +3571,84 @@ mod tests {
                 actor.editor_connections[&2].0.server_text(&path),
                 Some(shared.as_str())
             );
+        }
+
+        /// `conn_core` per-editor sessions with three editors: two on one file, one on another.
+        #[tokio::test]
+        async fn three_editors_keep_their_own_sessions() {
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            let (a, b) = (RelativePath::new("file1"), RelativePath::new("file2"));
+            let uri = |path: &RelativePath| {
+                actor
+                    .absolute_path_for_file_path(path)
+                    .to_file_uri()
+                    .to_string()
+            };
+            let (uri_a, uri_b) = (uri(&a), uri(&b));
+            let mut readers = vec![];
+            for (id, uri, content) in [
+                (1, &uri_a, "content1"),
+                (2, &uri_a, "content1"),
+                (3, &uri_b, "content2"),
+            ] {
+                let (stream, reader) = tokio::net::UnixStream::pair().expect("editor socket");
+                let (_, writer) = tokio::io::split(stream);
+                readers.push(reader);
+                actor.editor_connections.insert(
+                    id,
+                    (
+                        EditorConnection::new("test".into(), actor.app_config.clone()),
+                        tokio_util::codec::FramedWrite::new(writer, editor::OutgoingProtocolCodec),
+                    ),
+                );
+                let open = EditorProtocolMessageFromEditor::Open {
+                    uri: uri.clone(),
+                    content: content.into(),
+                    saves_file: false,
+                    daemon_writes: true,
+                };
+                actor
+                    .react_to_message_from_editor(id, &open)
+                    .await
+                    .expect("open");
+            }
+            let owns = |actor: &DocumentActor, id: EditorId, path: &RelativePath| {
+                actor.editor_connections[&id].0.owns(path)
+            };
+            assert!(!actor.owns(&a) && !actor.owns(&b));
+            let edit = |revision, delta| EditorProtocolMessageFromEditor::Edit {
+                uri: uri_a.clone(),
+                revision,
+                delta,
+            };
+            // Editor 1's edit is out of range: only editor 1 forgets `file1`.
+            let bad = edit(
+                0,
+                crate::types::factories::ed_delta_single((5, 0), (5, 0), "x"),
+            );
+            assert!(actor.react_to_message_from_editor(1, &bad).await.is_err());
+            actor.release_files();
+            assert!(!owns(&actor, 1, &a) && owns(&actor, 2, &a) && owns(&actor, 3, &b));
+            assert!(!actor.owns(&a) && actor.files_open_in_editors.contains(&a));
+            // Editor 2's session still works.
+            let typed = edit(
+                0,
+                crate::types::factories::ed_delta_single((0, 0), (0, 0), "X"),
+            );
+            actor
+                .react_to_message_from_editor(2, &typed)
+                .await
+                .expect("edit");
+            // Editor 2's connection closes: `file1` is released and written, `file2` stays held.
+            actor.editor_connections.remove(&2);
+            actor.release_files();
+            assert!(actor.owns(&a) && !actor.files_open_in_editors.contains(&a));
+            let disk = std::fs::read_to_string(dir.path().join("file1")).expect("read");
+            assert_eq!(disk, "Xcontent1");
+            assert!(owns(&actor, 3, &b) && !actor.owns(&b));
+            assert!(actor.files_open_in_editors.contains(&b));
+            drop(readers);
         }
 
         /// The failure the queue leak caused: a peer's sync delta, relative to a text that includes

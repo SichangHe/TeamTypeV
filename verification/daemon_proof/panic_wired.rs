@@ -682,7 +682,7 @@ fn force_apply(document: &str, op_seq: OperationSeq) -> (r: String)
 
 pub open spec fn ops(v: Seq<OperationSeq>) -> Seq<int> { v.map_values(|o: OperationSeq| o@) }
 
-// corr: crates/teamtype/src/ot.rs :: transform_through_operations
+// formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: transform_through_operations
 fn transform_through_operations(
     their_op_seq: OperationSeq,
     my_operations: &Vec<OperationSeq>,
@@ -744,7 +744,7 @@ fn transform_through_operations(
     }
     (their_op_seq, transformed_my_operations)
 }
-// corr-end
+// formerly corr-end
 
 pub struct OTServer {
     pub editor_revision: usize,
@@ -767,7 +767,7 @@ impl OTServer {
         }
     }
 
-    // corr: crates/teamtype/src/ot.rs :: OTServer::new
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::new
     pub fn new(initial_content: String) -> (r: Self)
         ensures wf(r@), r@.er == 0, r@.dr == 0, r@.cur == initial_content@, r@.lc == initial_content@, r@.q.len() == 0,
     {
@@ -778,10 +778,10 @@ impl OTServer {
             operations: Vec::new(), editor_queue: Vec::new(),
         }
     }
-    // corr-end
+    // formerly corr-end
 
     // ot.rs `apply_crdt_change`
-    // corr: crates/teamtype/src/ot.rs :: OTServer::apply_crdt_change
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::apply_crdt_change
     pub fn apply_crdt_change(&mut self, delta: &TextDelta) -> (r: Result<RevisionedEditorTextDelta>)
         requires wf(old(self)@), old(self).daemon_revision < usize::MAX,
         ensures
@@ -825,10 +825,10 @@ impl OTServer {
             delta: editor_delta,
         })
     }
-    // corr-end
+    // formerly corr-end
 
     // ot.rs `apply_editor_operation`
-    // corr: crates/teamtype/src/ot.rs :: OTServer::apply_editor_operation
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::apply_editor_operation
     pub fn apply_editor_operation(
         &mut self,
         rev_editor_delta: RevisionedEditorTextDelta,
@@ -953,10 +953,10 @@ impl OTServer {
 
         Ok((delta_from_op(op_seq), deltas_for_editor))
     }
-    // corr-end
+    // formerly corr-end
 
     // ot.rs `deltas_for_editor`
-    // corr: crates/teamtype/src/ot.rs :: OTServer::deltas_for_editor
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::deltas_for_editor
     fn deltas_for_editor(&self) -> (r: Vec<RevisionedEditorTextDelta>)
         ensures
             r@.len() == self.editor_queue@.len(),
@@ -985,7 +985,7 @@ impl OTServer {
             i += 1;
         }
         to_editor
-    // corr-end
+    // formerly corr-end
     }
 }
 
@@ -1247,24 +1247,24 @@ impl EditorConnection {
         self.app_config.base_abs() && map_wf(self.ot_servers@)
     }
 
-    // corr: crates/teamtype/src/editor_connection.rs :: EditorConnection::new
+    // formerly corr (the real method is now thin glue over Sessions, verified in place in conn_core.rs): crates/teamtype/src/editor_connection.rs :: EditorConnection::new
     pub fn new(id: String, app_config: AppConfig) -> (r: Self)
         requires app_config.base_abs(),
         ensures r.inv(), r.ot_servers@ == Map::<int, Srv>::empty(), r.app_config == app_config,
     {
         Self { id, username: clone_username(&app_config), app_config, ot_servers: ServerMap::new() }
     }
-    // corr-end
+    // formerly corr-end
 
-    // corr: crates/teamtype/src/editor_connection.rs :: EditorConnection::owns
+    // formerly corr (the real method is now thin glue over Sessions, verified in place in conn_core.rs): crates/teamtype/src/editor_connection.rs :: EditorConnection::owns
     pub fn owns(&self, file_path: &RelativePath) -> (r: bool)
         ensures r == self.ot_servers@.contains_key(file_path@),
     {
         self.ot_servers.contains_key(file_path)
     }
-    // corr-end
+    // formerly corr-end
 
-    // corr: crates/teamtype/src/editor_connection.rs :: EditorConnection::invalidate_file
+    // formerly corr (the real method is now thin glue over Sessions, verified in place in conn_core.rs): crates/teamtype/src/editor_connection.rs :: EditorConnection::invalidate_file
     pub fn invalidate_file(&mut self, file_path: &RelativePath)
         requires old(self).inv(),
         ensures
@@ -1274,7 +1274,7 @@ impl EditorConnection {
     {
         self.ot_servers.remove(file_path);
     }
-    // corr-end
+    // formerly corr-end
 
     /// Daemon contract (not proved): an Edit for an open file fits that file's server text.
     pub open spec fn inside_ok(&self, m: &ComponentMessage) -> bool {

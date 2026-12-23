@@ -240,6 +240,9 @@ A file or image missing here? The sharer's ignore rules decide what is shared. R
     /// Make one call per change rather than replacing the whole file: a whole-file `--old` is
     /// rejected as soon as anyone edits anything.
     ///
+    /// After 30 seconds a submitted edit keeps waiting for confirmation. Interrupting the
+    /// command cannot cancel it. If the reply is lost, check the shared text before retrying.
+    ///
     /// Example:
     ///   teamtypev agent-edit --file notes.md --old 'teh cat' --new 'the cat'
     #[command(verbatim_doc_comment)]
