@@ -99,6 +99,8 @@ pub struct Document {
     conflict_copies: Vec<RelativePath>,
     /// Who the changes made here are recorded as (change message); the time is recorded too.
     label: Option<String>,
+    /// The heads when it was last saved, once known.
+    saved_heads: Option<Vec<ChangeHash>>,
 }
 
 /// One state of a file in the document's history: what a change (with everything before it)
@@ -169,6 +171,7 @@ impl Document {
             doc,
             conflict_copies: vec![],
             label: None,
+            saved_heads: None,
         };
         result.update_files();
         Ok(result)
@@ -182,6 +185,7 @@ impl Document {
             doc,
             conflict_copies: vec![],
             label: None,
+            saved_heads: None,
         };
         result.update_files();
         result
@@ -248,6 +252,7 @@ impl Document {
     #[must_use]
     pub fn save(&mut self) -> Vec<u8> {
         self.seal();
+        self.saved_heads = Some(self.doc.get_heads());
         self.doc.save()
     }
 
@@ -264,6 +269,13 @@ impl Document {
     #[must_use]
     pub fn save_incremental(&mut self) -> Vec<u8> {
         self.seal();
+        // Automerge reads through the whole document even to find nothing new, which takes tens of
+        // milliseconds for a book, and saving happens several times per keystroke.
+        let heads = Some(self.doc.get_heads());
+        if self.saved_heads == heads {
+            return vec![];
+        }
+        self.saved_heads = heads;
         self.doc.save_incremental()
     }
 
