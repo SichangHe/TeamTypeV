@@ -1286,6 +1286,26 @@ mod tests {
         assert_eq!(state.their_need, Some(asked));
     }
 
+    #[test]
+    fn incremental_saves_skip_nothing_but_hold_a_peer_edit() {
+        let file = RelativePath::new("f");
+        let (mut a, mut b) = (Document::default(), Document::default());
+        a.set_file(Content::String("one".into()), &file);
+        sync(&mut a, &mut b);
+        // `b` only reads along: its actor has no changes.
+        let mut saved = b.save();
+        assert_eq!(b.save_incremental(), Vec::<u8>::new());
+
+        a.set_file(Content::String("one two".into()), &file);
+        sync(&mut a, &mut b);
+        saved.extend(b.save_incremental());
+        assert_eq!(b.save_incremental(), Vec::<u8>::new());
+
+        let mut reloaded = Document::load(&saved);
+        reloaded.assert_file_content(&file, "one two");
+        assert_eq!(reloaded.get_heads(), a.get_heads());
+    }
+
     /// Automerge refuses a second, different change with the same actor and sequence number. A peer
     /// can send that; the daemon must ignore the message, not crash.
     #[test]
