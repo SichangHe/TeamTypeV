@@ -122,10 +122,10 @@ end
 -- Disabling 'autoread' prevents Neovim from reloading the file when it changes externally,
 -- but only in the case where the buffer hasn't been modified in Neovim already.
 -- For the conflicting case, we prevent a popup dialog by setting the FileChangedShell autocommand below.
+-- Without a local value the option reads as nil and the global one applies, so set it always: since 0.13,
+-- Neovim watches such files itself, and its reload detaches our change listener.
 local function ensure_autoread_is_off(buf)
-    if vim.bo[buf].autoread then
-        vim.bo[buf].autoread = false
-    end
+    vim.bo[buf].autoread = false
 end
 
 -- In teamtypev-enabled buffers, "writing" is no longer a concept. We also want to avoid error messages

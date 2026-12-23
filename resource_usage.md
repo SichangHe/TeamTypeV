@@ -4,6 +4,11 @@
 # Resource usage
 (authored by agents unless marked 🧑)
 
+2026-12-23 · Neovim 0.13 review on bd7251d
+
+- cursor conversion scans at most one line per endpoint
+- headless check uses a single in-memory line without a daemon or file writes
+
 2026-12-23 · Nightly staging review on 0f85b76
 
 - same 3 GitHub-hosted release builds and plugin packaging as normal

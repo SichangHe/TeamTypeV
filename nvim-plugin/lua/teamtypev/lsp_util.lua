@@ -11,11 +11,11 @@ local function nchars(s)
     return vim.fn.strchars(s)
 end
 
--- Byte index (0-based) of the 0-based character index `ci` in `s`. Requires ci <= nchars(s).
+-- Byte index (0-based) of character `ci`, clamped to the current line for stale cursors.
 -- Characters are Unicode scalar values, as the daemon counts them.
-local function byte_index(s, ci)
+function M.byte_index(s, ci)
     local n, i = 0, 1
-    while n < ci do
+    while n < ci and i <= #s do
         i = i + 1
         while i <= #s and s:byte(i) >= 0x80 and s:byte(i) < 0xC0 do
             i = i + 1
@@ -134,9 +134,9 @@ function M.apply_text_edits(text_edits, bufnr, offset_encoding)
             vim.api.nvim_buf_set_text(
                 bufnr,
                 e.start_line,
-                byte_index(start_text, e.start_char),
+                M.byte_index(start_text, e.start_char),
                 e.end_line,
-                byte_index(end_text, e.end_char),
+                M.byte_index(end_text, e.end_char),
                 vim.split(e.text, "\n", { plain = true })
             )
         end
