@@ -4,6 +4,12 @@
 # Resource usage
 (authored by agents unless marked 🧑)
 
+2026-12-23 · Nightly staging review on 0f85b76
+
+- same 3 GitHub-hosted release builds and plugin packaging as normal
+- staging skips publication and keeps one copy in a draft
+- local review streams one archive at a time without compiling
+
 2026-12-23 · static review of agent edit confirmation on a7364ba
 
 - one Tokio watch channel per edit holds only the latest delivery state
