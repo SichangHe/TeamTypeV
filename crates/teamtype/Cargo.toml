@@ -56,11 +56,27 @@ features = ["emit_and_set"]
 
 [dependencies]
 anyhow.workspace = true
-async-trait.workspace = true
 automerge = "0.10"
+dissimilar = "1"
+magic-wormhole = "0.8"
+operational-transform = "0.6"
+# `vstd`, `verus_builtin` and `verus_builtin_macros` let `src/position_core.rs` be both compiled by
+# cargo and verified by Verus (verification/inplace/README.md); the macro erases the specs.
+verus_builtin = "=0.0.0-2026-09-06-0133"
+verus_builtin_macros = "=0.0.0-2026-09-06-0133"
+vstd = "=0.0.0-2026-09-06-0133"
+tracing.workspace = true
+url = "2"
+web-time = "1"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+automerge = { version = "0.10", features = ["wasm"] }
+
+# A peer in a web browser (WASM) has no files, processes or sockets.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+async-trait.workspace = true
 constant_time_eq = "0.4"
 blake3 = "1"
-dissimilar = "1"
 docstr.workspace = true
 futures.workspace = true
 ignore = "0.4"
@@ -68,26 +84,17 @@ nix = { version = "0.29", features = ["signal", "process", "poll", "term", "fs"]
 portable-pty = "0.9"
 rustix = { version = "1", features = ["fs"] }
 iroh = "1"
-magic-wormhole = "0.8"
 microxdg = "0.2"
 netwatch = "0.19"
-operational-transform = "0.6"
 path-clean = "1"
-# `vstd`, `verus_builtin` and `verus_builtin_macros` let `src/position_core.rs` be both compiled by
-# cargo and verified by Verus (verification/inplace/README.md); the macro erases the specs.
-verus_builtin = "=0.0.0-2026-09-06-0133"
-verus_builtin_macros = "=0.0.0-2026-09-06-0133"
-vstd = "=0.0.0-2026-09-06-0133"
 rand = "0.10"
 rust-ini = "0.21"
 serde_json.workspace = true
 tempfile.workspace = true
-tracing.workspace = true
 data-encoding = "2.10.0"
-url = "2"
 similar = "2"
 
-[dependencies.clap]
+[target.'cfg(not(target_family = "wasm"))'.dependencies.clap]
 version = "4.5"
 features = ["derive", "env"]
 optional = true
@@ -96,16 +103,16 @@ optional = true
 version = "2"
 features = ["as_ref", "deref", "display"]
 
-[dependencies.git2]
+[target.'cfg(not(target_family = "wasm"))'.dependencies.git2]
 version = "0.21"
 default-features = false
 
-[dependencies.notify]
+[target.'cfg(not(target_family = "wasm"))'.dependencies.notify]
 version = "8"
 default-features = false
 features = ["macos_fsevent"]
 
-[dependencies.nu-ansi-term]
+[target.'cfg(not(target_family = "wasm"))'.dependencies.nu-ansi-term]
 version = "0.50"
 
 [dependencies.postcard]
@@ -116,19 +123,19 @@ features = ["alloc"]
 version = "1"
 features = ["derive"]
 
-[dependencies.time]
+[target.'cfg(not(target_family = "wasm"))'.dependencies.time]
 version = "0.3"
 features = ["formatting", "macros"]
 
-[dependencies.tokio]
+[target.'cfg(not(target_family = "wasm"))'.dependencies.tokio]
 version = "1"
 features = ["rt", "io-std", "io-util", "macros", "net", "time", "process", "signal"]
 
-[dependencies.tokio-util]
+[target.'cfg(not(target_family = "wasm"))'.dependencies.tokio-util]
 version = "0.7"
 features = ["codec"]
 
-[dependencies.tracing-subscriber]
+[target.'cfg(not(target_family = "wasm"))'.dependencies.tracing-subscriber]
 version = "0.3"
 default-features = false
 features = ["ansi", "fmt", "time", "env-filter"]

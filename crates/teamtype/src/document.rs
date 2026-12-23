@@ -29,9 +29,15 @@ use crate::{
 /// which file, and how much: see `Document::save_displaced_text`.
 pub const DISPLACED_PREFIX: &str = ".teamtype/displaced/";
 
+/// Identifies the sharer's history; set when the sharer starts a new one.
+/// This CRDT key is not a disk path; keeping it preserves existing fork histories.
+/// The entry holds the id after one byte that is not text.
+pub const HISTORY_ID: &str = ".teamtype/history";
+
 /// Whether `path` is an entry that TeamTypeV keeps for itself in the document, such as
 /// `.teamtype/history`, and not a user's file; users are not told about these.
-fn is_internal(path: &RelativePath) -> bool {
+#[must_use]
+pub fn is_internal(path: &RelativePath) -> bool {
     path.starts_with(".teamtype")
 }
 
@@ -190,8 +196,8 @@ impl Document {
     /// (An empty set of changes makes no change.) Runs before anything reads the document's
     /// changes: saving, syncing, and asking for heads.
     fn seal(&mut self) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
         #[cfg(test)]
         let now = test_clock::NOW.with(std::cell::Cell::get).unwrap_or(now);
@@ -695,6 +701,18 @@ impl Document {
             .insert(file_path.clone(), Content::String(new_text));
 
         Ok(())
+    }
+
+    /// Peers whose documents have different ids must not merge them.
+    #[must_use]
+    pub fn history_id(&self) -> Option<String> {
+        match self.current_file_content(&RelativePath::new(HISTORY_ID)) {
+            // A peer controls these bytes; an empty value is not an id.
+            Some(Content::Bytes(bytes)) => bytes
+                .get(1..)
+                .map(|id| String::from_utf8_lossy(id).into_owned()),
+            _ => None,
+        }
     }
 
     pub fn current_file_content(&self, file_path: &RelativePath) -> Option<&Content> {

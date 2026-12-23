@@ -13,6 +13,7 @@ use derive_more::{AsRef, Deref, Display};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+#[cfg(not(target_family = "wasm"))]
 use crate::sandbox;
 
 /// Paths like these are guaranteed to be absolute.
@@ -29,6 +30,7 @@ impl AbsolutePath {
         Self::try_from(base.join(RelativePath::checked(&relative_path.0)?))
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn to_file_uri(&self) -> FileUri {
         Url::from_file_path(&self.0)
             .map(|url| FileUri(url.to_string()))
@@ -86,6 +88,7 @@ impl RelativePath {
         Self::try_from(PathBuf::from(path))
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn try_from_absolute(base_dir: &Path, path: &AbsolutePath) -> Result<Self, anyhow::Error> {
         let shared_dir = path::absolute(base_dir).with_context(|| {
             format!(
@@ -132,6 +135,7 @@ impl RelativePath {
         Ok(Self(relative_path))
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn try_from_path(base_dir: &Path, path: &Path) -> Result<Self, anyhow::Error> {
         let absolute_path = AbsolutePath::try_from(path.to_path_buf())?;
         Self::try_from_absolute(base_dir, &absolute_path)
@@ -177,6 +181,7 @@ impl From<&RelativePath> for Prop {
 pub struct FileUri(String);
 
 impl FileUri {
+    #[cfg(not(target_family = "wasm"))]
     pub fn to_absolute_path(&self) -> AbsolutePath {
         let path_buf = Url::parse(self)
             .expect("Should be able to parse file:// URL as Url")
@@ -186,6 +191,7 @@ impl FileUri {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl TryFrom<String> for FileUri {
     type Error = anyhow::Error;
 

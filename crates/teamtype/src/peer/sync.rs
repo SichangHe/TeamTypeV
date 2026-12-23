@@ -9,34 +9,13 @@ use std::{collections::HashMap, mem};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use automerge::sync::{Message as AutomergeSyncMessage, State as AutomergeSyncState};
-use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast::error::RecvError, oneshot};
 use tracing::{debug, error};
 
 use crate::daemon::{DocMessage, DocumentActorHandle};
-use crate::git_forward::{Request, Response};
+use crate::git_forward::Response;
 use crate::perf;
-use crate::types::EphemeralMessage;
-
-#[derive(Deserialize, Serialize)]
-/// The `PeerMessage` is used for peer to peer data exchange.
-pub enum PeerMessage {
-    /// The Sync message contains the changes to the CRDT
-    Sync(Vec<u8>),
-    /// The Ephemeral message currently is used for cursor messages, but can later be used for
-    /// other things that should not be persisted.
-    Ephemeral(EphemeralMessage),
-    GitRequest(Request),
-    GitInput(u64, Vec<u8>),
-    GitInputAck(u64),
-    GitResponse(u64, Response),
-    GitCancel(u64),
-    GitAck(u64),
-    /// Sent first: the sender's history ID, or an empty string.
-    Hello(String),
-    /// Keeps the ordered sync stream active so stalled reads cause a reconnect.
-    Heartbeat,
-}
+pub use crate::wire::{PeerMessage, repeats};
 
 #[async_trait]
 pub trait Connection<T>: Send + Sync {
@@ -66,15 +45,6 @@ pub struct SyncActor {
     git_input_acks: HashMap<u64, tokio::sync::mpsc::Sender<()>>,
     git_uploads: HashMap<u64, tokio::task::AbortHandle>,
     git_tasks: tokio::task::JoinSet<()>,
-}
-
-/// Whether `message` equals the last one sent; records it as the last one otherwise.
-pub fn repeats(last: &mut Option<Vec<u8>>, message: &[u8]) -> bool {
-    if last.as_deref() == Some(message) {
-        return true;
-    }
-    *last = Some(message.to_vec());
-    false
 }
 
 /// The document's task has stopped, as while the daemon stops: the sync task ends quietly.
