@@ -12,34 +12,12 @@ use vstd::prelude::*;
 #[path = "len_link.rs"]
 mod len_link;
 use len_link::tp1_id::*;
-use len_link::ap_s;
+use len_link::{ap_s, lemma_ap_front, lemma_ap_pad};
 
 verus! {
 
 // ot_core.rs `fits`: the op's base length is at most the text's length
 pub open spec fn fits_s(p: Seq<SOp>, d: Seq<char>) -> bool { cons(p) <= d.len() }
-
-// an op padded to base length c (p2) acts on d like the op itself (p), tail kept
-pub proof fn lemma_ap_pad(d: Seq<char>, p: Seq<SOp>, p2: Seq<SOp>, c: nat)
-    requires
-        cons(p) <= c <= d.len(),
-        sem(d.take(c as int), p2) == sem(d.take(c as int).take(cons(p) as int), p) + d.take(c as int).skip(cons(p) as int),
-    ensures ap_s(d, p) == sem(d.take(c as int), p2) + d.skip(c as int),
-{
-    let cp = cons(p) as int;
-    assert(d.take(c as int).take(cp) =~= d.take(cp));
-    assert(d.take(c as int).skip(cp) + d.skip(c as int) =~= d.skip(cp));
-    assert(ap_s(d, p) =~= sem(d.take(c as int), p2) + d.skip(c as int));
-}
-
-// applying q to a text whose first cons(q) characters are x
-pub proof fn lemma_ap_front(x: Seq<char>, tail: Seq<char>, q: Seq<SOp>)
-    requires cons(q) == x.len(),
-    ensures ap_s(x + tail, q) == sem(x, q) + tail,
-{
-    assert((x + tail).take(x.len() as int) =~= x);
-    assert((x + tail).skip(x.len() as int) =~= tail);
-}
 
 // corr: crates/teamtype/src/ot.rs :: OperationSeq::fits_in
 pub fn fits_in(d: &str, o: &OperationSeq) -> (r: bool)

@@ -5,9 +5,10 @@ Scope (🧑 "do concurrency proofs first, then consider sync convergence"): race
 
 ## What is proved
 
-File: [teamtype_concurrency.rs](teamtype_concurrency.rs). `./check.sh` reruns it: 31 verified, 0 errors. Source verified against: `crates/teamtype/src/ot.rs` at commit 6146e00.
+File: [teamtype_concurrency.rs](teamtype_concurrency.rs). Verus: 34 verified, 0 errors. Source verified against: `crates/teamtype/src/ot.rs` at commit 6146e00.
 
-1. Protocol model (editor, `OTServer`, two FIFO channels). State: server revisions and queue, editor buffer and revision counters, edits in flight to the daemon (`up`), messages in flight to the editor (`down`). Transitions: a CRDT change arrives, the editor types, the daemon receives an editor edit, the editor receives a daemon message (applied iff its revision equals the editor's edit count, else ignored, as `vscode-plugin/src/extension.ts` does).
+1. Protocol model (editor, `OTServer`, two FIFO channels). State: server revisions and queue, editor buffer and revision counters, edits in flight to the daemon (`up`), messages in flight to the editor (`down`). Transitions: a CRDT change arrives whose op fits the daemon's text, the editor types an edit that fits its buffer, the daemon receives an editor edit, the editor receives a daemon message (applied iff its revision equals the editor's edit count, else ignored, as `vscode-plugin/src/extension.ts` does).
+   - `inv` includes that every queued or pending op fits the text it meets (`chain_fits`), which the conditional OT axioms need.
    - `inv` is inductive (`lemma_init`, `lemma_crdt_step`, `lemma_ed_local`, `lemma_srv_recv`, `lemma_ed_recv`) over every interleaving of those four transitions (and only those: no editor rejection, open/close, or several editors).
    - `theorem_quiescent_agreement`: if nothing is in flight, editor buffer equals the daemon's `current_content` and the editor has applied every daemon op.
    - `example_run` is a concrete overtaking run that ends quiescent: it shows `inv` and the transitions are reachable, not that the OT axioms are meaningful (the identity model `ap(d,o)=d` also satisfies them, so the OT axioms are consistent but weak evidence of fit).
@@ -20,9 +21,8 @@ File: [teamtype_concurrency.rs](teamtype_concurrency.rs). `./check.sh` reruns it
 ## Trusted base (every assumption)
 
 - Verus, Z3, rustc.
-- `axiom_tp1`: the real crate's `transform` satisfies TP1, unconditionally on text. The real crate satisfies it only for ops that fit the text, where it is proved (`../daemon_proof/DESIGN.md`, "TP1: what is proved, what is assumed"); the unconditional form assumed here is not.
-- `axiom_pad`: appending `retain(n)` does not change `force_apply`'s result.
-- External specs (not verified): `force_apply`/`apply` never panics; `transform` never fails; `try_from_delta(..).expect(..)` in `deltas_for_editor` never fails; `.into()` conversions between `OperationSeq`, `TextDelta`, `EditorTextDelta` preserve the denoted op (`ed_op`, `delta_op`); `drain`, `clone`, `retain`, `base_len`, `chars().count()` behave as specified.
+- `axiom_tp1`: the real crate's `transform` satisfies TP1 for two ops of equal base length within the text. `axiom_pad`: appending `retain(n)` within the text does not change `force_apply`'s result. `axiom_ap_len`, `axiom_pad_len`, `axiom_tr_len`: the base and target lengths of applied, padded and transformed ops. All five are proved for the crate copy, for well-formed ops up to 2^62 characters, and read against these `int` ops in `../daemon_proof/len_link.rs` (`../daemon_proof/DESIGN.md`, "TP1: what is proved, what is assumed").
+- External specs (not verified): `force_apply`/`apply` never panics; `transform` never fails; `try_from_delta(..).expect(..)` in `deltas_for_editor` never fails; `.into()` conversions between `OperationSeq`, `TextDelta`, `EditorTextDelta` preserve the denoted op (`ed_op`, `delta_op`); a successful `try_from_rev_ed_delta` yields an op within the content it converted against; `drain`, `clone`, `retain`, `base_len`, `chars().count()` behave as specified.
 - Editor model: an editor follows the plugin rules above and sends only edits that fit its buffer (Ok path). Not modeled, found by the reviewer in `extension.ts`:
   - the editor rejecting a daemon edit (`applyEdit` fails) and sending an empty delta with `editor += 1` (would need an identity op);
   - the "content unchanged" branch that bumps `daemon` without applying (same identity-op need);
@@ -30,7 +30,7 @@ File: [teamtype_concurrency.rs](teamtype_concurrency.rs). `./check.sh` reruns it
   - open failure, close, reopen, several editors per document, the nvim/emacs plugins, and liveness (that quiescence is ever reached).
   A daemon-rejected edit ("Invalid edit", `editor_connection.rs`) leaves the editor having applied what the daemon did not, so the world invariant is lost; only the server's `wf` is proved to survive.
 - `ed_op` ignores the buffer: the model assumes the conversion between editor (line/column) and text deltas means the same op whatever text it is given, which holds only if that text is the editor's buffer; nothing checks that.
-- `ap` is total; the real `apply` panics if `base_len` exceeds the text length, and `apply_crdt_change`'s length check is not related to `ap` in the model. `operations` (history log) is outside the model.
+- `ap` is total; the real `apply` panics if `base_len` exceeds the text length. `inv` keeps every queued or pending op within its text, given that arriving ops fit. `operations` (history log) is outside the model.
 - Nothing proves that a legitimate in-model editor edit returns Ok from `try_from_rev_ed_delta`; the model assumes success.
 - Only the VS Code plugin's rules were read; the nvim and emacs plugins are not modeled.
 - CRDT changes are arbitrary ops applied to `current_content`: the CRDT, its cache, and other peers are abstracted. That every peer's CRDT converges (Automerge) is assumed, not proved.

@@ -19,22 +19,60 @@ pub uninterp spec fn tr_their(m: int, t: int) -> int;
 pub uninterp spec fn pad(o: int, n: nat) -> int;
 pub uninterp spec fn base_len_of(o: int) -> nat;
 
-// TP1: m then t' == t then m'
+// TP1: m then t' == t then m', for ops of equal base length that fit the text;
+// `transform_through_operations` establishes equal base lengths by padding
 #[verifier::external_body]
 pub proof fn axiom_tp1(d: Seq<char>, m: int, t: int)
+    requires base_len_of(m) == base_len_of(t), base_len_of(m) <= d.len(),
     ensures ap(ap(d, m), tr_their(m, t)) == ap(ap(d, t), tr_my(m, t)),
 {}
 
-// trailing retain does not change the result of force_apply
+// a trailing retain within the text does not change the result of force_apply
 #[verifier::external_body]
 pub proof fn axiom_pad(d: Seq<char>, o: int, n: nat)
+    requires base_len_of(o) + n <= d.len(),
     ensures ap(d, pad(o, n)) == ap(d, o),
+{}
+
+// ---------- trusted length facts of the operational-transform crate (ASSUMED) ----------
+// They restate postconditions the round2/tp1 proof verifies for its source-derived copy of
+// operational-transform 0.6.1 (`transform`: a'.base_len == other.target_len, b'.base_len ==
+// self.target_len, a'.target_len == b'.target_len; `retain(n)`: base and target length grow by n;
+// `apply` of an op with base_len <= len keeps the unread tail). They are NOT proved here.
+pub uninterp spec fn tgt_len_of(o: int) -> nat;
+
+#[verifier::external_body]
+pub proof fn axiom_ap_len(d: Seq<char>, o: int)
+    requires base_len_of(o) <= d.len(),
+    ensures ap(d, o).len() == d.len() - base_len_of(o) + tgt_len_of(o),
+{}
+#[verifier::external_body]
+pub proof fn axiom_pad_len(o: int, n: nat)
+    ensures base_len_of(pad(o, n)) == base_len_of(o) + n, tgt_len_of(pad(o, n)) == tgt_len_of(o) + n,
+{}
+#[verifier::external_body]
+pub proof fn axiom_tr_len(m: int, t: int)
+    requires base_len_of(m) == base_len_of(t),
+    ensures
+        base_len_of(tr_my(m, t)) == tgt_len_of(t),
+        base_len_of(tr_their(m, t)) == tgt_len_of(m),
+        tgt_len_of(tr_my(m, t)) == tgt_len_of(tr_their(m, t)),
 {}
 
 pub open spec fn fold(d: Seq<char>, q: Seq<int>) -> Seq<char>
     decreases q.len(),
 {
     if q.len() == 0 { d } else { fold(ap(d, q[0]), q.drop_first()) }
+}
+
+// an op fits a text when its base length is within the text (apply/force_apply then cannot fail)
+pub open spec fn fits(d: Seq<char>, o: int) -> bool { base_len_of(o) <= d.len() }
+
+// the chain of ops q applied one after the other, each fitting the text it meets
+pub open spec fn chain_fits(d: Seq<char>, q: Seq<int>) -> bool
+    decreases q.len(),
+{
+    if q.len() == 0 { true } else { fits(d, q[0]) && chain_fits(ap(d, q[0]), q.drop_first()) }
 }
 
 proof fn lemma_fold_snoc(d: Seq<char>, q: Seq<int>, x: int)
@@ -68,6 +106,72 @@ proof fn lemma_fold_split(d: Seq<char>, q: Seq<int>, k: int)
         lemma_fold_split(d, q, k - 1);
         let r = q.subrange(k - 1, q.len() as int);
         assert(r.drop_first() =~= q.subrange(k, q.len() as int));
+    }
+}
+
+proof fn lemma_chain_push(d: Seq<char>, q: Seq<int>, x: int)
+    ensures chain_fits(d, q.push(x)) == (chain_fits(d, q) && fits(fold(d, q), x)),
+    decreases q.len(),
+{
+    if q.len() == 0 {
+        assert(q.push(x).drop_first() =~= Seq::<int>::empty());
+        assert(q.push(x)[0] == x);
+        assert(chain_fits(ap(d, x), Seq::<int>::empty()));
+        assert(fold(d, q) == d);
+    } else {
+        assert(q.push(x).drop_first() =~= q.drop_first().push(x));
+        assert(q.push(x)[0] == q[0]);
+        lemma_chain_push(ap(d, q[0]), q.drop_first(), x);
+        assert(fold(d, q) == fold(ap(d, q[0]), q.drop_first()));
+    }
+}
+
+// splitting a chain
+proof fn lemma_chain_split(d: Seq<char>, q: Seq<int>, k: int)
+    requires 0 <= k <= q.len(),
+    ensures
+        chain_fits(d, q) == (chain_fits(d, q.subrange(0, k))
+            && chain_fits(fold(d, q.subrange(0, k)), q.subrange(k, q.len() as int))),
+    decreases k,
+{
+    if k == 0 {
+        assert(q.subrange(0, 0) =~= Seq::<int>::empty());
+        assert(q.subrange(0, q.len() as int) =~= q);
+    } else {
+        assert(q.subrange(0, k) =~= q.subrange(0, k - 1).push(q[k - 1]));
+        lemma_chain_push(d, q.subrange(0, k - 1), q[k - 1]);
+        lemma_chain_split(d, q, k - 1);
+        lemma_fold_snoc(d, q.subrange(0, k - 1), q[k - 1]);
+        let r = q.subrange(k - 1, q.len() as int);
+        assert(r.drop_first() =~= q.subrange(k, q.len() as int));
+        assert(r[0] == q[k - 1]);
+        // chain_fits(x, r) == fits(x, r0) && chain_fits(ap(x, r0), r.drop_first())
+        let x = fold(d, q.subrange(0, k - 1));
+        assert(chain_fits(x, r) == (fits(x, q[k - 1]) && chain_fits(ap(x, q[k - 1]), q.subrange(k, q.len() as int))));
+    }
+}
+
+// the padding `transform_through_operations` does before each `transform`
+pub open spec fn fix_m(m: int, t: int) -> int {
+    if base_len_of(m) < base_len_of(t) { pad(m, (base_len_of(t) - base_len_of(m)) as nat) } else { m }
+}
+pub open spec fn fix_t(m: int, t: int) -> int {
+    if base_len_of(m) < base_len_of(t) { t } else { pad(t, (base_len_of(m) - base_len_of(t)) as nat) }
+}
+// padding keeps both ops fitting and makes their base lengths equal
+proof fn lemma_fix(d: Seq<char>, m: int, t: int)
+    requires fits(d, m), fits(d, t),
+    ensures
+        ap(d, fix_m(m, t)) == ap(d, m), ap(d, fix_t(m, t)) == ap(d, t),
+        base_len_of(fix_m(m, t)) == base_len_of(fix_t(m, t)),
+        fits(d, fix_m(m, t)), fits(d, fix_t(m, t)),
+{
+    if base_len_of(m) < base_len_of(t) {
+        axiom_pad(d, m, (base_len_of(t) - base_len_of(m)) as nat);
+        axiom_pad_len(m, (base_len_of(t) - base_len_of(m)) as nat);
+    } else {
+        axiom_pad(d, t, (base_len_of(m) - base_len_of(t)) as nat);
+        axiom_pad_len(t, (base_len_of(m) - base_len_of(t)) as nat);
     }
 }
 
@@ -117,6 +221,9 @@ pub struct RevisionedEditorTextDelta { pub revision: usize, pub delta: EditorTex
 pub struct RevisionedTextDelta { pub revision: usize, pub delta: TextDelta }
 #[verifier::external_body]
 pub fn try_from_rev_ed_delta(r: RevisionedEditorTextDelta, content: &str) -> (o: Result<RevisionedTextDelta>)
+    ensures o is Ok ==>
+        // ASSUMED: a successful conversion only reads positions inside the content (Position::try_from_offset)
+        base_len_of(delta_op(o->Ok_0.delta)) <= content@.len()
 { unimplemented!() }
 
 #[verifier::external_body]
@@ -160,6 +267,7 @@ impl OTServer {
     pub open spec fn wf(&self) -> bool {
         &&& self.editor_queue@.len() <= self.daemon_revision
         &&& fold(self.last_confirmed_editor_content@, ops(self.editor_queue@)) == self.current_content@
+        &&& chain_fits(self.last_confirmed_editor_content@, ops(self.editor_queue@))
     }
 
     // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::new
@@ -208,6 +316,7 @@ impl OTServer {
         proof {
             assert(ops(self.editor_queue@) =~= ops(old(self).editor_queue@).push(delta_op(*delta)));
             lemma_fold_snoc(self.last_confirmed_editor_content@, ops(old(self).editor_queue@), delta_op(*delta));
+            lemma_chain_push(self.last_confirmed_editor_content@, ops(old(self).editor_queue@), delta_op(*delta));
         }
 
         // We assume that the editor is up-to-date, and send the operation to it.
@@ -278,7 +387,10 @@ impl OTServer {
             );
             i += 1;
         }
-        proof { lemma_fold_split(l0, q0, seen_operations as int); }
+        proof {
+            lemma_fold_split(l0, q0, seen_operations as int);
+            lemma_chain_split(l0, q0, seen_operations as int);
+        }
         let rev_delta = match try_from_rev_ed_delta(
             rev_editor_delta,
             self.last_confirmed_editor_content.as_str(),
@@ -293,10 +405,10 @@ impl OTServer {
         self.last_confirmed_editor_content =
             force_apply(self.last_confirmed_editor_content.as_str(), op_seq.clone());
         let (op_seq2, q2) = transform_through_operations(op_seq, &self.editor_queue);
-        proof { transform_spec_inst(l1, e, ops(self.editor_queue@), op_seq2@, ops(q2@)); }
         proof {
             let u = ops(self.editor_queue@);
             assert(u =~= q0.subrange(seen_operations as int, q0.len() as int));
+            transform_spec_inst(l1, e, u, op_seq2@, ops(q2@));
             assert(self.current_content@ == fold(l1, u));
         }
         op_seq = op_seq2;
@@ -370,7 +482,10 @@ impl OTServer {
             );
             i += 1;
         }
-        proof { lemma_fold_split(l0, q0, seen_operations as int); }
+        proof {
+            lemma_fold_split(l0, q0, seen_operations as int);
+            lemma_chain_split(l0, q0, seen_operations as int);
+        }
         let rev_delta = match try_from_rev_ed_delta(
             rev_editor_delta,
             self.last_confirmed_editor_content.as_str(),
@@ -389,10 +504,10 @@ impl OTServer {
         self.last_confirmed_editor_content =
             force_apply(self.last_confirmed_editor_content.as_str(), op_seq.clone());
         let (op_seq2, q2) = transform_through_operations(op_seq, &self.editor_queue);
-        proof { transform_spec_inst(l1, e, ops(self.editor_queue@), op_seq2@, ops(q2@)); }
         proof {
             let u = ops(self.editor_queue@);
             assert(u =~= q0.subrange(seen_operations as int, q0.len() as int));
+            transform_spec_inst(l1, e, u, op_seq2@, ops(q2@));
             assert(self.current_content@ == fold(l1, u));
         }
         op_seq = op_seq2;
@@ -440,14 +555,19 @@ impl OTServer {
 }
 
 // what transform_through_operations guarantees, for any start text d
+// that the ops fit: same text either way, and the transformed ops still fit
 pub open spec fn transform_ok(t0: int, my: Seq<int>, t: int, out: Seq<int>) -> bool {
     &&& out.len() == my.len()
-    &&& forall|d: Seq<char>| #[trigger] ap(fold(d, my), t) == fold(ap(d, t0), out)
+    &&& forall|d: Seq<char>| fits(d, t0) && chain_fits(d, my) ==> {
+        &&& #[trigger] ap(fold(d, my), t) == fold(ap(d, t0), out)
+        &&& chain_fits(ap(d, t0), out)
+        &&& fits(fold(d, my), t)
+    }
 }
 
 proof fn transform_spec_inst(d: Seq<char>, t0: int, my: Seq<int>, t: int, out: Seq<int>)
-    requires transform_ok(t0, my, t, out),
-    ensures ap(fold(d, my), t) == fold(ap(d, t0), out),
+    requires transform_ok(t0, my, t, out), fits(d, t0), chain_fits(d, my),
+    ensures ap(fold(d, my), t) == fold(ap(d, t0), out), chain_fits(ap(d, t0), out), fits(fold(d, my), t),
 {}
 
 // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: transform_through_operations
@@ -465,8 +585,7 @@ fn transform_through_operations(
         invariant
             i <= my_operations@.len(),
             transformed_my_operations@.len() == i,
-            forall|d: Seq<char>| #[trigger] ap(fold(d, ops(my_operations@).subrange(0, i as int)), their_op_seq@)
-                == fold(ap(d, t0), ops(transformed_my_operations@)),
+            transform_ok(t0, ops(my_operations@).subrange(0, i as int), their_op_seq@, ops(transformed_my_operations@)),
         decreases my_operations@.len() - i,
     {
         let mut my_op_seq = my_operations[i].clone();
@@ -475,16 +594,14 @@ fn transform_through_operations(
         if my_op_seq.base_len() < their_op_seq.base_len() {
             let diff = their_op_seq.base_len() - my_op_seq.base_len();
             my_op_seq.retain(diff as u64);
-            proof { assert forall|d: Seq<char>| #[trigger] ap(d, my_op_seq@) == ap(d, m_orig) by { axiom_pad(d, m_orig, diff as nat); } }
         } else {
             let diff = my_op_seq.base_len() - their_op_seq.base_len();
             their_op_seq.retain(diff as u64);
-            proof { assert forall|d: Seq<char>| #[trigger] ap(d, their_op_seq@) == ap(d, t_orig) by { axiom_pad(d, t_orig, diff as nat); } }
         }
         let ghost m = my_op_seq@;
         let ghost t = their_op_seq@;
-        assert(forall|d: Seq<char>| #[trigger] ap(d, m) == ap(d, m_orig));
-        assert(forall|d: Seq<char>| #[trigger] ap(d, t) == ap(d, t_orig));
+        assert(m == fix_m(m_orig, t_orig));
+        assert(t == fix_t(m_orig, t_orig));
         let (my_prime, their_prime) = my_op_seq.transform_or_panic(&their_op_seq);
         let ghost prev = ops(transformed_my_operations@);
         transformed_my_operations.push(my_prime);
@@ -493,15 +610,23 @@ fn transform_through_operations(
             let my_s = ops(my_operations@);
             assert(my_s.subrange(0, i + 1) =~= my_s.subrange(0, i as int).push(m_orig));
             assert(ops(transformed_my_operations@) =~= prev.push(my_prime@));
-            assert forall|d: Seq<char>| #[trigger] ap(fold(d, my_s.subrange(0, i + 1)), their_op_seq@)
-                == fold(ap(d, t0), ops(transformed_my_operations@)) by {
+            assert forall|d: Seq<char>| fits(d, t0) && chain_fits(d, my_s.subrange(0, i + 1)) implies {
+                &&& #[trigger] ap(fold(d, my_s.subrange(0, i + 1)), their_op_seq@)
+                    == fold(ap(d, t0), ops(transformed_my_operations@))
+                &&& chain_fits(ap(d, t0), ops(transformed_my_operations@))
+                &&& fits(fold(d, my_s.subrange(0, i + 1)), their_op_seq@)
+            } by {
                 let x = fold(d, my_s.subrange(0, i as int));
                 lemma_fold_snoc(d, my_s.subrange(0, i as int), m_orig);
+                lemma_chain_push(d, my_s.subrange(0, i as int), m_orig);
                 lemma_fold_snoc(ap(d, t0), prev, my_prime@);
-                axiom_tp1(x, m, t);
-                assert(ap(x, m) == ap(x, m_orig));
-                assert(ap(x, t) == ap(x, t_orig));
+                lemma_chain_push(ap(d, t0), prev, my_prime@);
                 assert(ap(x, t_orig) == fold(ap(d, t0), prev));
+                lemma_fix(x, m_orig, t_orig);
+                axiom_tp1(x, m, t);
+                axiom_tr_len(m, t);
+                axiom_ap_len(x, m);
+                axiom_ap_len(x, t);
             }
         }
         i += 1;
