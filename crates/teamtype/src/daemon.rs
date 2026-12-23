@@ -36,7 +36,7 @@ use crate::disk_core::{
     Base, DisplacedAction, MergePlan, PendingRecovery, RemovedAction, displaced_action,
     merge_marks_pending, merge_plan, pending_recovery, removed_action, same_opt,
 };
-use crate::document::{self, Document};
+use crate::document::{self, Document, HISTORY_ID};
 use crate::editor::{self, EditorId, EditorWriter};
 use crate::editor_connection::EditorConnection;
 use crate::editor_protocol::{
@@ -61,9 +61,6 @@ use crate::wormhole::put_secret_address_into_wormhole;
 // 🧑 "make it work for three or more people reliably"
 /// One failed address lookup must not end a join: a live three-daemon trial lost a joiner that way.
 pub(crate) const INITIAL_CONNECT_ATTEMPTS: usize = 5;
-/// Identifies the sharer's history; set when the sharer starts a new one.
-/// This CRDT key is not a disk path; keeping it preserves existing fork histories.
-const HISTORY_ID: &str = ".teamtype/history";
 /// Document entries recording which displaced files were already merged into the document, so
 /// that saving the document and recording the merge are one atomic step.
 const MERGED_DIR: &str = ".teamtype/merged/";
@@ -576,13 +573,7 @@ impl DocumentActor {
                 let _ = response_tx.send(result);
             }
             DocMessage::HistoryId { response_tx } => {
-                let id = match self.current_file_content(&RelativePath::new(HISTORY_ID)) {
-                    // A peer controls these bytes; an empty value is not an id.
-                    Some(document::Content::Bytes(bytes)) => bytes
-                        .get(1..)
-                        .map(|id| String::from_utf8_lossy(id).into_owned()),
-                    _ => None,
-                };
+                let id = self.crdt_doc.history_id();
                 let has_files = self
                     .crdt_doc
                     .files()

@@ -3,18 +3,26 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::{borrow::Cow, str::FromStr, time::Duration};
+#[cfg(not(target_family = "wasm"))]
+use std::time::Duration;
+use std::{borrow::Cow, str::FromStr};
 
 use anyhow::Result;
+#[cfg(not(target_family = "wasm"))]
 use docstr::docstr;
 use magic_wormhole::{AppConfig, AppID, Code, MailboxConnection, Wormhole, transfer};
+#[cfg(not(target_family = "wasm"))]
 use tokio::time::sleep;
-use tracing::{info, warn};
+use tracing::info;
+#[cfg(not(target_family = "wasm"))]
+use tracing::warn;
 
 use crate::perf;
 
+#[cfg(not(target_family = "wasm"))]
 const NETWORK_RETRY: Duration = Duration::from_mins(5);
 
+#[cfg(not(target_family = "wasm"))]
 pub async fn put_secret_address_into_wormhole(address: &str, magic_wormhole_relay: Option<String>) {
     let payload: Vec<u8> = address.into();
     let config = build_magic_wormhole_config(magic_wormhole_relay);
@@ -77,7 +85,7 @@ pub async fn get_secret_address_from_wormhole(
     Ok(String::from_utf8(bytes)?)
 }
 
-fn build_magic_wormhole_config(
+pub fn build_magic_wormhole_config(
     magic_wormhole_relay: Option<String>,
 ) -> AppConfig<transfer::AppVersion> {
     let mut config = transfer::APP_CONFIG.id(AppID::new("teamtypev"));

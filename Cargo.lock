@@ -311,6 +311,7 @@ dependencies = [
  "hex",
  "hexane",
  "itertools",
+ "js-sys",
  "leb128",
  "rand 0.10.2",
  "rustc-hash",
@@ -321,6 +322,8 @@ dependencies = [
  "tinyvec",
  "tracing",
  "unicode-segmentation",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]
@@ -1763,6 +1766,7 @@ checksum = "8f4ecba0bb4e14df997df7cab6d1b584c6432d8865cf2adfced814706d715a7b"
 dependencies = [
  "leb128",
  "thiserror 2.0.18",
+ "web-sys",
 ]
 
 [[package]]
@@ -4593,6 +4597,7 @@ dependencies = [
  "verus_builtin",
  "verus_builtin_macros",
  "vstd",
+ "web-time",
 ]
 
 [[package]]
