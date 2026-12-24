@@ -20,6 +20,15 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 2. `npm run watch`
 3. Within VS Code, run "Developer: Install Extension from Location...", then select this directory.
 
+## How to test
+
+- `npm run compile`, then `node verification/NAME.cjs` for each harness there
+    - `real-daemon.cjs` needs `TEAMTYPEV_BIN`, a built `teamtypev`
+- `vscode-live.cjs`: the built plugin in a real VS Code, with the real daemon and a second person
+    - needs `TEAMTYPEV_BIN` and `VSCODE_BIN` (VS Code's `code` executable); runs headless without a display
+    - needs the network: the two daemons find each other through Iroh's servers
+    - not in CI, as it needs a VS Code download and that network
+
 ## How to release on the Visual Studio Marketplace and Open VSX
 
 1. Bump the version in `package.json` and `package-lock.json`
