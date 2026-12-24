@@ -703,9 +703,13 @@ function wellFormed(text: string): string {
     return text.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "\ufffd")
 }
 
-/** Only an error the daemon answers is a refusal; any other failure of a request is the connection. */
+/**
+ * Only an error the daemon answers is a refusal; any other failure of a request is the connection.
+ * `vscode-jsonrpc` reports a failed write and a disposed connection as `ResponseError`s too, with
+ * codes it reserves for itself.
+ */
 function isRefusal(error: unknown): boolean {
-    return error instanceof rpc.ResponseError
+    return error instanceof rpc.ResponseError && !(error.code >= -32099 && error.code <= -32096)
 }
 
 /**

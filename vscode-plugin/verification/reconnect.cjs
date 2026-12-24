@@ -530,6 +530,14 @@ function diffOp(before, after) {
     return op
 }
 
+/** As `vscode-jsonrpc`: the daemon's errors, and also the library's own for a failed write (code -32099). */
+class ResponseError extends Error {
+    constructor(error) {
+        super(error.message ?? error)
+        this.code = error.code ?? -1
+    }
+}
+
 /** `OTServer` of ot.rs for one file of one editor. */
 class OT {
     constructor(initial) {
@@ -657,13 +665,13 @@ class Connection {
     sendNotification() {}
     dispose() {
         this.closed = true
-        for (const {reject} of this.pending.values()) reject(new Error("Pending response rejected since connection got disposed"))
+        for (const {reject} of this.pending.values()) reject(new ResponseError({code: -32097, message: "Pending response rejected since connection got disposed"}))
         this.pending.clear()
     }
     sendRequest(type, params) {
         if (this.closed) throw new Error("Connection is closed")
         // The process ended, which its `exit` event has not told yet: the write to its pipe fails.
-        if (this.broken) return Promise.reject(new Error("Cannot call write after a stream was destroyed"))
+        if (this.broken) return Promise.reject(new ResponseError({code: -32099, message: "Cannot call write after a stream was destroyed"}))
         const method = typeof type === "string" ? type : type.method
         const id = this.nextId++
         const request = {id, method, params: JSON.parse(JSON.stringify(params))}
@@ -760,7 +768,7 @@ function makeWorld(seed, {interleave = true, eol = "\n"} = {}) {
                 this.method = method
             }
         },
-        ResponseError: class extends Error {},
+        ResponseError,
         NotificationType: class {
             constructor(method) {
                 this.method = method
@@ -933,7 +941,7 @@ function makeWorld(seed, {interleave = true, eol = "\n"} = {}) {
             if (message.response) {
                 const {resolve, reject, request} = connection.pending.get(message.id)
                 connection.pending.delete(message.id)
-                if (message.error) reject(new rpc.ResponseError(message.error))
+                if (message.error) reject(new ResponseError(message.error))
                 else {
                     if (request.method === "edit" && request.session === connection.session.get(request.params.uri))
                         learn(connection, request.params.uri, request.n)
