@@ -275,6 +275,7 @@ async function scenario(seed) {
         "syncAnswered",
         "keepBase",
         "COPY_FIRST",
+        "MAX_REJECTED",
         "syncDaemonEdit",
         "startSharedSession",
         "waitForClosedSession",
@@ -345,8 +346,7 @@ async function scenario(seed) {
             contentChanges: listed.map((c) => ({range: rangeOf(c.a, c.b, before), text: c.text})),
         })
     }
-    context.applyEdit = async (_client, doc, edit) => {
-        const edits = fns.teamtypevDeltasToVSCodeTextEdits(doc, edit.delta)
+    context.applyEdit = async (doc, edits) => {
         doc.text = fns.contentAfterEdits(doc, edits)
         doc.version += 1
         fns.processUserEdit({document: doc, contentChanges: edits.map((e) => ({range: e.range, text: e.newText}))})

@@ -20,7 +20,7 @@ function setup({applyEdit, convert = () => [], content = () => "new", withDocume
         ot_states: {[uri]: {revision: {daemon, editor}, content: ["base"], text: "base"}},
         connection: {sendRequest: (type, edit) => { sent.push(edit); return Promise.resolve() }},
     }
-    const {context, fns} = loadReal(["processEditFromDaemon", "wellFormed", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "keepBase", "syncDaemonEdit"], {
+    const {context, fns} = loadReal(["processEditFromDaemon", "wellFormed", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "keepBase", "MAX_REJECTED", "syncDaemonEdit"], {
         mutex: new Mutex(), pendingRemote: null, editType: "edit", debug() {}, keptBases: {get() {}, update() {}},
         documentForUri: () => (withDocument ? document : undefined),
         teamtypevDeltasToVSCodeTextEdits: convert, contentAfterEdits: content,
@@ -127,7 +127,7 @@ async function main() {
         }
         const mutex = new Mutex()
         const document = {uri: {scheme: "teamtypev"}, version: 1, getText: () => "base", save: async () => true}
-        const {fns} = loadReal(["processEditFromDaemon", "processUserClose", "waitForClosedSession", "closingKey", "closingDocuments", "unlessLost", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "keepBase", "syncDaemonEdit"], {
+        const {fns} = loadReal(["processEditFromDaemon", "processUserClose", "waitForClosedSession", "closingKey", "closingDocuments", "unlessLost", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "keepBase", "MAX_REJECTED", "syncDaemonEdit"], {
             mutex, pendingRemote: null, editType: "edit", closeType: "close", debug() {}, keptBases: {get() {}, update() {}},
             documentForUri: () => document, protocolUri: () => uri, clientsForDocument: () => [client],
             teamtypevDeltasToVSCodeTextEdits: () => [], contentAfterEdits: () => "OLD-SESSION-EDIT",
@@ -228,6 +228,39 @@ async function main() {
         assert.equal(kept.get(uri), "daemon has typed")
         fns.sendEdit(client, client.ot_states[uri], {uri, revision: 0, delta: []}, "daemon has typed more")
         assert.equal(kept.get(uri), "daemon has typed")
+    }
+    // The edits applied are the ones whose result was predicted (a position between CR and LF has none
+    // of its own in VS Code), and a daemon edit that VS Code cannot apply is not asked for for ever.
+    {
+        const applied = [], messages = [], sent = []
+        const predicted = [{predicted: true}]
+        const document = {uri, version: 1, getText: () => "base", isDirty: true}
+        const client = {
+            ot_states: {[uri]: {revision: {daemon: 0, editor: 0}, text: "base", sync: {acked: "base", sent: 0, unanswered: []}}},
+            connection: {sendRequest: (_type, p) => { sent.push(p); return new Promise(() => {}) }},
+        }
+        let closed = 0
+        const {fns} = loadReal(
+            ["processEditFromDaemon", "applyEdit", "sendEdit", "syncLocalEdit", "syncAnswered", "keepBase", "wellFormed",
+                "syncDaemonEdit", "COPY_FIRST", "MAX_REJECTED"],
+            {
+                mutex: new Mutex(), pendingRemote: null, editType: "edit", debug() {}, keptBases: {get() {}, update() {}},
+                documentForUri: () => document, processUserClose: () => closed++,
+                teamtypevDeltasToVSCodeTextEdits: () => predicted, contentAfterEdits: () => "new",
+                vscode: {
+                    WorkspaceEdit: class { set(_uri, edits) { this.edits = edits } },
+                    workspace: {applyEdit: async (edit) => { applied.push(edit.edits); return false }},
+                    window: {showErrorMessage: (m) => messages.push(m)},
+                },
+            },
+            file,
+        )
+        for (let i = 0; i < 20 && client.ot_states[uri]; i++) {
+            await fns.processEditFromDaemon(client, {uri, revision: client.ot_states[uri].revision.editor, delta: []})
+        }
+        assert.equal(applied[0], predicted)
+        assert.deepEqual([applied.length, sent.length, closed, messages.length], [6, 5, 1, 1])
+        assert.match(messages[0], /stopped sharing.*Copy any text/)
     }
     console.log("protocol regressions passed")
 }

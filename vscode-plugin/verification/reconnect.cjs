@@ -861,7 +861,7 @@ function makeWorld(seed, {interleave = true, eol = "\n"} = {}) {
         "Client", "fromDaemon", "Revision", "hasTabs", "dropClient", "RETRY_FIRST_MS", "RETRY_LAST_MS", "nextRetryDelayMs",
         "scheduleRetry", "retry", "retryNow", "reconnect", "reconnectTabs", "attachSession", "editsBetween",
         "changedStretches", "MAX_DIFF_COST", "MAX_DIFF_WORK", "keepLineBreaksWhole", "insideLineBreak", "insideLineBreakOf", "lineBreakSafeEdit", "MAX_EDITS", "handoffDelta", "unlessLost", "sendEdit", "syncStart", "syncLocalEdit",
-        "syncAnswered", "keepBase", "COPY_FIRST", "syncDaemonEdit", "startSharedSession", "waitForClosedSession", "closingKey",
+        "syncAnswered", "keepBase", "COPY_FIRST", "MAX_REJECTED", "syncDaemonEdit", "startSharedSession", "waitForClosedSession", "closingKey",
         "closingDocuments", "closeType", "editType", "processEditFromDaemon", "processUserEdit", "processLocalEdit",
         "processUserClose", "clientsForDocument", "clientTracksDocument", "editsOfChanges", "recover", "NOT_SHARED", "SharedFileSystem", "PROBE_TIMEOUT_MS",
         "isRefusal", "wellFormed", "connectionFailed", "attachWithoutDaemon", "findOrCreateClient", "activateConfigForTextDocument", "openSharedDocument", "hasLoneCarriageReturn",
@@ -927,9 +927,8 @@ function makeWorld(seed, {interleave = true, eol = "\n"} = {}) {
     }
     let landOnEnd = false
     // How a daemon edit reaches the tab: as one change event of its own, or after a keystroke at the end.
-    context.applyEdit = async (_client, doc, edit) => {
+    context.applyEdit = async (doc, edits) => {
         if (landOnEnd) world.tabChange(doc.text.length, doc.text.length, world.newToken(tabToken, world.typed))
-        const edits = fns.teamtypevDeltasToVSCodeTextEdits(doc, edit.delta)
         const content = fns.contentAfterEdits(doc, edits)
         doc.text = content
         doc.version += 1

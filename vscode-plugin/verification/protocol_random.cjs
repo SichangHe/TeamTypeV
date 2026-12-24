@@ -153,6 +153,7 @@ async function scenario(seed) {
         "syncAnswered",
         "keepBase",
         "COPY_FIRST",
+        "MAX_REJECTED",
         "syncDaemonEdit",
         "handoffDelta",
         "insideLineBreak",
@@ -191,8 +192,7 @@ async function scenario(seed) {
         const lines = document.text.split("\n")
         return new Position(lines.length - 1, lines.at(-1).length)
     }
-    context.applyEdit = async (c, d, edit) => {
-        const [e] = fns.teamtypevDeltasToVSCodeTextEdits(d, edit.delta)
+    context.applyEdit = async (d, [e]) => {
         if (interleave === 2) change(new Range(endPos(), endPos()), "y")
         if (interleave === 1) {
             const end = endPos()

@@ -82,6 +82,8 @@ interface DocumentOTState {
      * shared or reconnected, `"again"` for one opened again after the daemon refused an edit.
      */
     opening?: "first" | "again"
+    /** Daemon edits in a row that could not be applied although nothing was typed meanwhile. */
+    rejected?: number
 }
 
 /**
@@ -260,6 +262,8 @@ let pendingRemote: {
 
 const COPY_FIRST =
     "Copy any text of yours that the others lack, then close this tab without saving and reopen the file."
+/** Far more than a passing failure needs, few enough to end a loop within seconds. */
+const MAX_REJECTED = 5
 
 const closeType = new rpc.RequestType<{uri: string}, string, void>("close")
 const editType = new rpc.RequestType<Edit, string, void>("edit")
@@ -605,7 +609,7 @@ async function processEditFromDaemon(client: Client, edit: Edit) {
                 }
                 pending = {uri, content, version: document.version, changes: [] as PendingDocumentChange[]}
                 pendingRemote = pending
-                worked = await applyEdit(client, document, edit)
+                worked = await applyEdit(document, textEdits)
             } catch (e) {
                 vscode.window.showErrorMessage(`Error while processing edit from TeamTypeV daemon: ${e}`)
             } finally {
@@ -639,7 +643,15 @@ async function processEditFromDaemon(client: Client, edit: Edit) {
                     }
                 }
             }
-            if (!worked) {
+            // The daemon sends a rejected edit again; one that fails for good would do so for ever.
+            state.rejected = worked || pending?.changes.length ? 0 : (state.rejected ?? 0) + 1
+            if (state.rejected > MAX_REJECTED) {
+                if (document) processUserClose(document)
+                delete client.ot_states[uri]
+                vscode.window.showErrorMessage(
+                    `TeamTypeV stopped sharing ${decodeURI(uri)}: VS Code cannot apply what others changed. ${COPY_FIRST}`,
+                )
+            } else if (!worked) {
                 debug("rejected an applyEdit, sending empty delta")
 
                 const theEdit: Edit = {uri, revision: revision.daemon, delta: []}
@@ -678,19 +690,12 @@ async function processCursorFromDaemon(cursor: CursorFromDaemon) {
     }
 }
 
-async function applyEdit(client: Client, document: vscode.TextDocument, edit: Edit): Promise<boolean> {
-    let edits = []
-    for (const delta of edit.delta) {
-        const range = teamtypevRangeToVSCodeRange(document, delta.range)
-        let edit = new vscode.TextEdit(range, delta.replacement)
-        debug(`Edit applied to document ${decodeURI(document.uri.toString())}`)
-        edits.push(edit)
-    }
+/** Applies the very edits whose result was predicted, or the two could differ at a CRLF line break. */
+async function applyEdit(document: vscode.TextDocument, edits: vscode.TextEdit[]): Promise<boolean> {
+    debug(`Edit applied to document ${decodeURI(document.uri.toString())}`)
     let workspaceEdit = new vscode.WorkspaceEdit()
     workspaceEdit.set(document.uri, edits)
-    let worked = await vscode.workspace.applyEdit(workspaceEdit)
-
-    return worked
+    return await vscode.workspace.applyEdit(workspaceEdit)
 }
 
 /**

@@ -40,7 +40,7 @@ async function scenario(applied, events, expectedDaemonRevision, expectedSent) {
         clientsForDocument: () => [client],
         editsOfChanges: (_before, changes, after) => changes.map(change => ({delta: [{replacement: change.text}], text: after})),
         debug() {},
-        keptBases: {get() {}, update() {}},
+        keptBases: {get() {}, update() {}}, MAX_REJECTED: 5,
         editType: "edit",
         vscode: {window: {showErrorMessage(message) { throw new Error(message) }}},
         applyEdit: async () => {
