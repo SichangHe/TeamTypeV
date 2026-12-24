@@ -65,6 +65,17 @@ jobs:
         name: Run e2e fuzzer
         run: cargo test --locked --no-default-features -p e2e-tests --test fuzzer
 
+  build_for_browsers:
+    name: Build the library for web browsers
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: Set up Rust toolchain
+        run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p teamtypev --lib --no-default-features --target wasm32-unknown-unknown
+
   check_formatting:
     name: Check Rust formatting
     runs-on: ubuntu-latest
