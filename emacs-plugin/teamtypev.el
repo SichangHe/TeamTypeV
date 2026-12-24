@@ -423,6 +423,8 @@ the difference is sent instead, so that the daemon never has text other than the
   (cond
    ((string= method "edit")
     (teamtypev--handle-edit-notification params))
+   ;; Where the cursors of others are is not shown.
+   ((string= method "cursor"))
    (t
     (message "Unknown teamtypev notification: %s" method))))
 

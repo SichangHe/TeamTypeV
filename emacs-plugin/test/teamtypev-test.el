@@ -571,3 +571,9 @@ Return nil if it had nothing to do."
           (undo-in-region t))
       (should-error (primitive-undo 1 (list (cons 1 4))) :type 'user-error))
     (should (equal (buffer-string) "THEIRS ab\n"))))
+
+(ert-deftest teamtypev-cursor-notifications-are-silent ()
+  (let (messages)
+    (cl-letf (((symbol-function 'message) (lambda (&rest args) (push args messages))))
+      (teamtypev--handle-notification nil 'cursor '(:uri "file:///x" :ranges [])))
+    (should-not messages)))
