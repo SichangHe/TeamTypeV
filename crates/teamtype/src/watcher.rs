@@ -505,9 +505,15 @@ mod tests {
         let (event_tx, mut event_rx) = mpsc::channel(1);
         let (tx, rx) = mpsc::channel(1);
         let errors = tx.clone();
-        // Not watching yet, as if the event of the new folder was lost.
-        let inner =
+        let mut inner =
             notify::recommended_watcher(move |event| forward(&tx, event)).expect("a watcher");
+        // On Linux not watching yet, as if the event of the new folder was lost. Elsewhere, one
+        // watch includes new folders, and `spawn_look_again` does not repeat it.
+        if !cfg!(target_os = "linux") {
+            inner
+                .watch(&dir_path, RecursiveMode::Recursive)
+                .expect("watched");
+        }
         sandbox::create_dir_all(&dir_path, &dir_path.join("new")).expect("made");
         let mut watcher = Watcher::new(inner, rx, event_tx, app_config);
         let task = tokio::spawn(async move { watcher.run().await });
@@ -536,10 +542,11 @@ mod tests {
         }
         stop_tx.send(()).expect("stops");
         writer.join().expect("no panic");
+        std::fs::write(dir_path.join("new/last"), "hi").expect("written");
         loop {
             let event = tokio::time::timeout(next, event_rx.recv()).await;
             let event = event.expect("still watching").expect("still running");
-            if event.file_path.ends_with("new/file") {
+            if event.file_path.ends_with("new/last") {
                 break;
             }
         }
