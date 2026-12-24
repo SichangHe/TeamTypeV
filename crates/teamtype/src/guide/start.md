@@ -39,7 +39,7 @@ In VS Code, steps 2 and 3 work without a separate terminal: open the folder, pre
 
 Open a file from your own copy of the directory in your editor. The plugin connects by itself; there is nothing to click. Type: the others see your text, and your cursor with your name, without anyone saving. People can use different editors. To try it alone, share one directory and join from another on the same machine. Keep backups of important work.
 
-In Neovim, `u` can undo someone else's latest edit. That undo reaches everyone. To reverse just your own change, edit the affected text directly. If you accidentally undo a collaborator's change, press Ctrl-R immediately to redo it.
+In Neovim and VS Code, undo (`u`, Ctrl+Z) can take back someone else's latest edit. That undo reaches everyone. To reverse just your own change, edit the affected text directly. If you accidentally undo a collaborator's change, redo it at once: Ctrl-R in Neovim, Ctrl+Y in VS Code (Cmd+Shift+Z on a Mac). In Emacs, undo takes back only your own edits.
 
 If nothing shows up for the others:
 
