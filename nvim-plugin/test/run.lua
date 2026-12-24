@@ -469,7 +469,9 @@ do
     local function drop()
         retry = nil
         handlers.on_exit(0)
-        assert(vim.wait(500, function() return retry ~= nil end))
+        assert(vim.wait(500, function()
+            return retry ~= nil
+        end))
     end
     drop()
     vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { "x" })
@@ -481,8 +483,10 @@ do
     check(requests[3][1] == "open" and requests[3][2].content == "ab\n", "open from original base")
     vim.api.nvim_buf_set_text(buf, 0, 3, 0, 3, { "y" })
     requests[3][3]()
-    check(#requests == 5 and requests[4][2].delta[1].replacement == "x"
-        and requests[5][2].delta[1].replacement == "y", "replay offline edits in order")
+    check(
+        #requests == 5 and requests[4][2].delta[1].replacement == "x" and requests[5][2].delta[1].replacement == "y",
+        "replay offline edits in order"
+    )
     requests[5][3]()
     handlers.notification("edit", { uri = uri, revision = 2, delta = { edit(0, 2, 0, 2, "!") } })
     check(logical(buf) == "xa!by\n" and not vim.bo[buf].modified, "merge without echo")
@@ -511,7 +515,12 @@ do
         }
     end
     local path = vim.fn.tempname()
-    plugin.config("opening", { cmd = {}, root_dir = function(_, start) start(vim.fn.fnamemodify(path, ":h")) end })
+    plugin.config("opening", {
+        cmd = {},
+        root_dir = function(_, start)
+            start(vim.fn.fnamemodify(path, ":h"))
+        end,
+    })
     plugin.enable("opening")
     vim.cmd("edit! " .. vim.fn.fnameescape(path))
     vim.api.nvim_buf_set_lines(0, 0, -1, true, { "first", "second" })

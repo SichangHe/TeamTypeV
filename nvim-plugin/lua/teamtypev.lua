@@ -206,8 +206,10 @@ local function recover(client, bufnr, state, why)
         give_up(client, bufnr, state, why)
         return
     end
-    vim.notify(("TeamTypeV: the daemon rejected an edit of %s (%s). Reopening it."):format(state.uri, why),
-        vim.log.levels.WARN)
+    vim.notify(
+        ("TeamTypeV: the daemon rejected an edit of %s (%s). Reopening it."):format(state.uri, why),
+        vim.log.levels.WARN
+    )
     local lines = changetracker.get_all_lines_respecting_eol(bufnr)
     local delta = changetracker.delta_between(state.confirmed, lines)
     state.recovering = true
@@ -312,9 +314,10 @@ local function connect(client)
                     vim.api.nvim_buf_set_lines(copy, 0, -1, false, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
                     vim.bo[copy].eol = vim.bo[buf].eol
                     vim.bo[copy].modified = true
-                    vim.notify(("TeamTypeV lost the reply for %s. Compare your copy with :buffer %d"):format(
-                        state.uri, copy
-                    ), vim.log.levels.WARN)
+                    vim.notify(
+                        ("TeamTypeV lost the reply for %s. Compare your copy with :buffer %d"):format(state.uri, copy),
+                        vim.log.levels.WARN
+                    )
                 end
             end
         end
