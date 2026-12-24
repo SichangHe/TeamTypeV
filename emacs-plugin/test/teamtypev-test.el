@@ -439,14 +439,33 @@
   (list :line (cl-count ?\n text :end offset)
         :character (- offset (1+ (or (cl-position ?\n text :from-end t :end offset) -1)))))
 
-(defun teamtypev-test--remote-edit (start end replacement)
-  "Have another person replace the offsets START to END of the buffer with REPLACEMENT."
+(defun teamtypev-test--remote-edits (changes)
+  "Have another person make CHANGES, a list of (START END REPLACEMENT) in offsets of the buffer."
   (let ((text (teamtypev--buffer-content)))
     (teamtypev--handle-edit-notification
      (list :uri (teamtypev--path-to-uri teamtypev-test--path) :revision teamtypev--editor-revision
-           :delta (vector (list :range (list :start (teamtypev-test--local-position text start)
-                                             :end (teamtypev-test--local-position text end))
-                                :replacement replacement))))))
+           :delta (vconcat (mapcar (lambda (change)
+                                     (list :range (list :start (teamtypev-test--local-position text (car change))
+                                                        :end (teamtypev-test--local-position text (cadr change)))
+                                           :replacement (caddr change)))
+                                   changes))))))
+
+(defun teamtypev-test--remote-edit (start end replacement)
+  "Have another person replace the offsets START to END of the buffer with REPLACEMENT."
+  (teamtypev-test--remote-edits (list (list start end replacement))))
+
+(defun teamtypev-test--daemon-change (line)
+  "The change that indents LINE."
+  (list :range (list :start (list :line line :character 0) :end (list :line line :character 0))
+        :replacement "  "))
+
+(defun teamtypev-test--random-changes (size replacing)
+  "One to three changes in order in a text of SIZE characters, deleting some if REPLACING."
+  (let ((points (sort (cl-loop repeat (* 2 (1+ (random 3))) collect (random (1+ size))) #'<)))
+    (cl-loop for (start limit) on points by #'cddr
+             for end = (if replacing (min limit (+ start (random 4))) start)
+             collect (list start end (if (and replacing (zerop (random 2))) ""
+                                       (teamtypev-test--random-string "XYZ" 2))))))
 
 (defun teamtypev-test--replay (model)
   "Apply the recorded local edits to MODEL, the daemon's text, and forget them."
@@ -529,14 +548,13 @@ Return nil if it had nothing to do."
                           (set-mark (1+ (random (1+ (buffer-size)))))
                           (setq mark-active t)
                           (undo)))))
-                  (_ (let* ((start (random (1+ size)))
-                            (end (if (= kind 8) (min size (+ start (random 4))) start))
-                            (new (if (and (= kind 8) (zerop (random 2))) ""
-                                   (teamtypev-test--random-string "XYZ" 2))))
+                  (_ (let ((changes (teamtypev-test--random-changes size (= kind 8))))
                        (setq model (teamtypev-test--replay model))
-                       (setq gone (concat gone (teamtypev-test--filter "[α-ω]" (substring model start end))))
-                       (teamtypev-test--remote-edit start end new)
-                       (setq model (concat (substring model 0 start) new (substring model end))))))
+                       (teamtypev-test--remote-edits changes)
+                       (dolist (change (reverse changes))
+                         (pcase-let ((`(,start ,end ,new) change))
+                           (setq gone (concat gone (teamtypev-test--filter "[α-ω]" (substring model start end)))
+                                 model (concat (substring model 0 start) new (substring model end))))))))
                 (setq model (teamtypev-test--replay model))
                 (unless (and (equal model (buffer-string)) (equal teamtypev--shadow model))
                   (ert-fail (list :diverged case (reverse trace) model (buffer-string))))
@@ -577,3 +595,21 @@ Return nil if it had nothing to do."
     (cl-letf (((symbol-function 'message) (lambda (&rest args) (push args messages))))
       (teamtypev--handle-notification nil 'cursor '(:uri "file:///x" :ranges [])))
     (should-not messages)))
+
+(ert-deftest teamtypev-many-changes-in-one-edit-are-applied-quickly ()
+  ;; Another re-indents a large CRLF file after the user changed many of its lines.
+  (teamtypev-test--with-undo-buffer ""
+    (let ((teamtypev--ignore-changes t))
+      (dotimes (i 5000)
+        (insert (format "line %05d of some ordinary text\n" i)))
+      (set-buffer-file-coding-system 'utf-8-dos t)
+      (setq buffer-undo-list nil)
+      (dotimes (i 1000)
+        (teamtypev-test--command (lambda () (interactive) (goto-char (1+ (* 33 i 3))) (insert "x")))))
+    (setq teamtypev--shadow (teamtypev--buffer-content))
+    (let ((delta (vconcat (cl-loop for i below 5000 collect (teamtypev-test--daemon-change i))))
+          (start (float-time)))
+      (should (teamtypev--apply-delta delta))
+      (should (< (- (float-time) start) 20)))
+    (teamtypev-test--command #'undo)
+    (should (= (buffer-size) (+ (* 5000 35) 999)))))
