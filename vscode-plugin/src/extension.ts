@@ -312,6 +312,9 @@ function rememberNativeChange(event: vscode.TextDocumentChangeEvent) {
     }
 }
 
+// The plugin never saves a shared document by itself: a save runs the save participants (trimming
+// whitespace, formatting) on text people are still typing. The daemon writes the file, and closing
+// without saving takes nothing back, as `readFile` gives the tab its own text.
 // 🧑 "their save just tells teamtype to write"
 /** The daemon's answer to a save of a file it does not have open for this client. */
 const NOT_SHARED = "File is not shared by this editor"
@@ -631,11 +634,7 @@ async function processEditFromDaemon(client: Client, edit: Edit) {
                     }
                 }
             }
-            if (worked) {
-                // Attempt auto-save to avoid the situation where one user closes a modified
-                // document without saving, which will cause VS Code to undo the dirty changes.
-                document!.save()
-            } else {
+            if (!worked) {
                 debug("rejected an applyEdit, sending empty delta")
 
                 const theEdit: Edit = {uri, revision: revision.daemon, delta: []}
@@ -884,7 +883,7 @@ async function reconnectTabs(lost: Client): Promise<boolean> {
             delete lost.ot_states[uri]
             sessions.push(
                 settled.then(
-                    () => void document.save(),
+                    () => {},
                     (error) => {
                         // The new client failing is not the daemon's refusal: it keeps the tab and reconnects it.
                         if (!isRefusal(error)) return connectionFailed(fresh)
@@ -1017,7 +1016,6 @@ export async function openSharedDocument(name: string, document: vscode.TextDocu
         vscode.window.showTextDocument(document, {preview: false}),
     )
     debug("Successfully opened. Tracking changes.")
-    document.save()
 }
 
 /** Starts the session, sends `open` (and the handoff edit), and settles when the daemon answered both. */
@@ -1509,10 +1507,6 @@ function processLocalEdit(event: vscode.TextDocumentChangeEvent, lines: string[]
             // The challenge with that is that we need to compute how many lines are
             // left after the edit.
             client.ot_states[uri].content = lines
-
-            // Attempt auto-save to avoid the situation where one user closes a modified
-            // document without saving, which will cause VS Code to undo the dirty changes.
-            document.save()
         } catch (e) {
             vscode.window.showErrorMessage(`Error while sending edit to TeamTypeV daemon: ${e}`)
         }

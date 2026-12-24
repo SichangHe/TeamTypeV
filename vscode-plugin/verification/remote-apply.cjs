@@ -20,7 +20,9 @@ async function scenario(applied, events, expectedDaemonRevision, expectedSent) {
         version: 1,
         text: "base",
         getText() { return this.text },
-        save: async () => true,
+        // A save runs trim-whitespace and format-on-save on text people are typing.
+        nSaves: 0,
+        save: async () => ++document.nSaves > 0,
     }
     const client = {
         ot_states: {[uri]: {revision: {daemon: 0, editor: 0}, content: ["base"], text: "base"}},
@@ -53,6 +55,7 @@ async function scenario(applied, events, expectedDaemonRevision, expectedSent) {
     vm.runInContext(compiled, context)
     client.ot_states[uri].sync = context.syncStart("base")
     await context.processEditFromDaemon(client, {uri, revision: 0, delta: []})
+    assert.equal(document.nSaves, 0, "the plugin saved the document")
     assert.equal(client.ot_states[uri].revision.daemon, expectedDaemonRevision)
     assert.deepEqual(sent.filter(edit => edit.delta.length).map(edit => [edit.revision, edit.delta[0].replacement]), expectedSent)
     assert.deepEqual(client.ot_states[uri].content, [document.text])
