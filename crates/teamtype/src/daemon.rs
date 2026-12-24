@@ -93,7 +93,7 @@ fn base_marker_prefix(owner: &str) -> String {
 /// Whether a file that has a pending write was written before the daemon died, and `on_disk` is what
 /// another program made of the `shared` text since then, not of the `base` before the write.
 /// Taking it for a change of `base` would add what the write brought a second time. The daemon
-/// cannot tell the two for sure; it takes the text that is closer to `on_disk`.
+/// cannot tell the two for sure; it takes the text of which `on_disk` has more, or else the closer.
 fn was_written(base: Option<&[u8]>, shared: &str, on_disk: &[u8]) -> bool {
     let (Ok(base_text), Ok(on_disk)) = (
         std::str::from_utf8(base.unwrap_or_default()),
@@ -101,6 +101,15 @@ fn was_written(base: Option<&[u8]>, shared: &str, on_disk: &[u8]) -> bool {
     ) else {
         return false;
     };
+    // Text of only one of the two that the disk has says most: only the write brings what
+    // `shared` alone has, and it takes away what `base` alone has.
+    if base.is_some() {
+        let of_shared = own_text_on_disk(shared, base_text, on_disk);
+        let of_base = own_text_on_disk(base_text, shared, on_disk);
+        if of_shared != of_base {
+            return of_shared > of_base;
+        }
+    }
     // Bytes that turning `from` into the disk's text deletes and inserts.
     let changed = |from: &str| {
         crate::types::checked_diff(from, on_disk).iter().fold(
@@ -116,6 +125,27 @@ fn was_written(base: Option<&[u8]>, shared: &str, on_disk: &[u8]) -> bool {
     // Without a base, the other program may have made a file of its own with part of the text.
     since_write.0 + since_write.1 < since_base.0 + since_base.1
         && (base.is_some() || since_write.0 == 0)
+}
+
+/// The number of bytes of `text` that `other` lacks and the disk has.
+fn own_text_on_disk(text: &str, other: &str, on_disk: &str) -> usize {
+    // For each byte of `text`, whether `to` has it.
+    let kept_in = |to: &str| {
+        let mut kept = Vec::with_capacity(text.len());
+        for chunk in crate::types::checked_diff(text, to) {
+            match chunk {
+                dissimilar::Chunk::Equal(part) => kept.resize(kept.len() + part.len(), true),
+                dissimilar::Chunk::Delete(part) => kept.resize(kept.len() + part.len(), false),
+                dissimilar::Chunk::Insert(_) => {}
+            }
+        }
+        kept
+    };
+    kept_in(other)
+        .into_iter()
+        .zip(kept_in(on_disk))
+        .filter(|&(in_other, on_disk)| !in_other && on_disk)
+        .count()
 }
 
 /// Added to the error of a write of a shared file that stopped because the shared document could

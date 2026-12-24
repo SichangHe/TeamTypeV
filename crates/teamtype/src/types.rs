@@ -334,19 +334,39 @@ impl TextDelta {
         }
     }
 
-    /// The same change with each deletion before the insertion at the same place.
+    /// The same change of `content`, with each new text placed after the first character it
+    /// replaces. There it stays apart from what somebody else adds before or after the old text at
+    /// the same time: at an end of the old text, the two could swap places. A single character has
+    /// only ends: a new line start stays with its line, and elsewhere what is typed next comes
+    /// after.
     #[must_use]
-    pub fn deletions_first(self) -> Self {
-        let mut ops: Vec<TextOp> = vec![];
+    pub fn insertions_inside(self, content: &str) -> Self {
+        let mut inside = Self::default();
+        let mut position = 0;
         for op in self.0 {
-            let n = ops.len();
-            if matches!(op, TextOp::Delete(_)) && matches!(ops.last(), Some(TextOp::Insert(_))) {
-                ops.insert(n - 1, op);
-            } else {
-                ops.push(op);
+            position += match &op {
+                TextOp::Retain(n) | TextOp::Delete(n) => *n,
+                TextOp::Insert(_) => 0,
+            };
+            match (inside.0.pop(), op) {
+                (Some(TextOp::Insert(text)), TextOp::Delete(n))
+                | (Some(TextOp::Delete(n)), TextOp::Insert(text)) => {
+                    let n_before = if n > 1 || starts_line(content, position - n) {
+                        n.min(1)
+                    } else {
+                        0
+                    };
+                    inside.delete(n_before);
+                    inside.insert(&text);
+                    inside.delete(n - n_before);
+                }
+                (last, op) => {
+                    inside.0.extend(last);
+                    inside.0.push(op);
+                }
             }
         }
-        Self(ops)
+        inside
     }
 
     /// # Errors
@@ -644,12 +664,15 @@ impl TextDelta {
         if !keeps_words_or_line(&chunks, from == 0 || content[..from].ends_with('\n')) {
             return self;
         }
-        let mut delta = Self::default();
-        delta.retain(start);
-        for (n_kept, n_deleted, inserted) in pieces(&chunks, MAX_PIECES) {
-            delta.retain(n_kept);
-            delta.delete(n_deleted);
-            delta.insert(&inserted);
+        let around = |text| (!str::is_empty(text)).then_some(Chunk::Equal(text));
+        let mut delta: Self = around(&content[..from])
+            .into_iter()
+            .chain(chunks)
+            .chain(around(&content[to..]))
+            .collect::<Vec<_>>()
+            .into();
+        if let Some(TextOp::Retain(_)) = delta.0.last() {
+            delta.0.pop();
         }
         delta
     }
@@ -714,6 +737,11 @@ impl TextDelta {
     }
 }
 
+/// Whether the character number `position` of `content` is the first of its line.
+fn starts_line(content: &str, position: usize) -> bool {
+    position == 0 || content.chars().nth(position - 1) == Some('\n')
+}
+
 /// Whether a line stays in a change of several lines, or only its spaces change. Else it is one
 /// change: a line break that both texts have by chance could be deleted by somebody else, and what
 /// was typed would lose it.
@@ -747,10 +775,12 @@ fn keeps_words_or_line(chunks: &[Chunk<'_>], at_line_start: bool) -> bool {
     only_spaces && keeps_word
 }
 
-/// Most separate changes that one edit of an editor is split into. Each costs a look at the whole
-/// text, several times: thousands, as from a formatter in a big file, stopped the daemon for a
-/// minute.
+/// Most separate changes that one edit is split into, and most work for them: each costs time in
+/// proportion to the whole text, about 0.1 s for 750 KB. Thousands of changes, as from a formatter
+/// in a big file, stopped the daemon for minutes.
 const MAX_PIECES: usize = 500;
+/// Changes multiplied by the characters of the text: about 3 s.
+const MAX_PIECES_WORK: usize = 20_000_000;
 
 /// The script as at most `n_max` changes, each with the number of characters kept before it, the
 /// number deleted and the text inserted. The shortest texts between changes become part of them.
@@ -782,7 +812,7 @@ fn pieces(chunks: &[Chunk<'_>], n_max: usize) -> Vec<(usize, usize, String)> {
     for ((kept, n_deleted, inserted), is_apart) in all.into_iter().zip(is_apart) {
         let n_kept = kept.chars().count();
         match pieces.last_mut() {
-            Some(last) if !is_apart => {
+            Some(last) if !is_apart && (n_deleted > 0 || !inserted.is_empty()) => {
                 last.1 += n_kept + n_deleted;
                 last.2.push_str(&kept);
                 last.2.push_str(&inserted);
@@ -940,7 +970,10 @@ fn line_diff<'a>(a: &'a str, b: &'a str) -> Vec<Chunk<'a>> {
         chunks.extend(pair_lines(old_mid, new_mid));
     } else {
         // Much differs: equal lines first, and similar ones only between two equal ones.
-        let by_lines = similar::TextDiff::configure().diff_slices(old_mid, new_mid);
+        let by_lines = similar::TextDiff::configure()
+            .algorithm(similar::Algorithm::Patience)
+            .timeout(std::time::Duration::from_secs(1))
+            .diff_slices(old_mid, new_mid);
         for op in by_lines.ops() {
             let (old, new) = (&old_mid[op.old_range()], &new_mid[op.new_range()]);
             if op.tag() == similar::DiffTag::Equal {
@@ -1166,19 +1199,19 @@ pub fn checked_diff<'a>(a: &'a str, b: &'a str) -> Vec<Chunk<'a>> {
 
 impl From<Vec<Chunk<'_>>> for TextDelta {
     fn from(chunks: Vec<Chunk>) -> Self {
+        let n_chars: usize = chunks
+            .iter()
+            .map(|chunk| match chunk {
+                Chunk::Equal(text) | Chunk::Delete(text) => text.chars().count(),
+                Chunk::Insert(_) => 0,
+            })
+            .sum();
+        let n_max = (MAX_PIECES_WORK / n_chars.max(1)).clamp(1, MAX_PIECES);
         let mut delta = Self::default();
-        for chunk in chunks {
-            match chunk {
-                Chunk::Equal(s) => {
-                    delta.retain(s.chars().count());
-                }
-                Chunk::Delete(s) => {
-                    delta.delete(s.chars().count());
-                }
-                Chunk::Insert(s) => {
-                    delta.insert(s);
-                }
-            }
+        for (n_kept, n_deleted, inserted) in pieces(&chunks, n_max) {
+            delta.retain(n_kept);
+            delta.delete(n_deleted);
+            delta.insert(&inserted);
         }
         delta
     }
@@ -2167,8 +2200,8 @@ mod tests {
     #[test]
     fn a_replacement_of_a_big_text_has_a_limited_number_of_changes() {
         let line = |i: usize| format!("line {i} with some words of its own\n");
-        let old: String = (0..20_000).map(line).collect();
-        let new: String = (0..20_000)
+        let old: String = (0..3_000).map(line).collect();
+        let new: String = (0..3_000)
             .map(|i| {
                 if i % 10 == 0 {
                     line(i)
@@ -2184,7 +2217,10 @@ mod tests {
             .iter()
             .filter(|op| matches!(op, TextOp::Insert(_)))
             .count();
-        assert!((2..=MAX_PIECES + 1).contains(&n_changes), "{n_changes}");
+        assert!(
+            (2..=MAX_PIECES_WORK / old.len() + 1).contains(&n_changes),
+            "{n_changes}"
+        );
     }
 
     /// Two people change a line at the same time, one of them from outside or while away: both

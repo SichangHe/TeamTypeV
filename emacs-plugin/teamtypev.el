@@ -206,6 +206,8 @@ STARTS, if given, is `teamtypev--line-starts' of TEXT, to look up many positions
   "Protect the files of a shared buffer and track its changes again, after its major mode changed."
   (when teamtypev--client
     (teamtypev--protect-files)
+    ;; Changing the major mode clears it, and Emacs would then write the file itself.
+    (add-hook 'write-contents-functions #'teamtypev--save nil t)
     (teamtypev--track-changes)))
 
 (defun teamtypev--open-answered (filepath session)

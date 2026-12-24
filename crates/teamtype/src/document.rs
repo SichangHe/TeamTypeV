@@ -703,11 +703,11 @@ impl Document {
         let text = text.clone();
 
         // TODO: Can we avoid/handle this panic, same as the one below?
-        let ed_delta = EditorTextDelta::try_from_delta(delta.clone().deletions_first(), &text)?;
+        let ed_delta =
+            EditorTextDelta::try_from_delta(delta.clone().insertions_inside(&text), &text)?;
 
-        // From the end, so that a new text is inserted after the old text it replaces, which is
-        // deleted next. Before it, a line that somebody else added above at the same time could
-        // land between the new start of a line and its rest.
+        // From the end, so that a new text is inserted while the character before it is still
+        // there, which `insertions_inside` chose to hold it in place.
         for op in ed_delta.0.iter().rev() {
             // TODO: Can we avoid/handle this panic, e.g. by undoing previous deltas of this set?
             let (start, length) = op.range.as_relative(&text)?;
@@ -1233,6 +1233,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// One person replaces a word while another types right after it.
+    #[test]
+    fn text_added_right_after_a_replaced_word_stays_after_it() {
+        let file = RelativePath::new("file");
+        let mut wrong = vec![];
+        for i in 0..40 {
+            let (mut a, mut b) = (Document::default(), Document::default());
+            a.set_file(Content::String("x = foo\ny\n".into()), &file);
+            sync(&mut a, &mut b);
+            let mut replaced = TextDelta::default();
+            replaced.retain(4);
+            if i % 2 == 0 {
+                replaced.delete(3);
+                replaced.insert("bar");
+            } else {
+                replaced.insert("bar");
+                replaced.delete(3);
+            }
+            a.apply_delta_to_doc(&replaced, &file).unwrap();
+            let mut added = TextDelta::default();
+            added.retain(7);
+            added.insert("\nhello");
+            b.apply_delta_to_doc(&added, &file).unwrap();
+            sync(&mut a, &mut b);
+            let text = a.current_file_content(&file).unwrap().clone();
+            if text != Content::String("x = bar\nhello\ny\n".into()) {
+                wrong.push((i, format!("{text:?}")));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of 40 wrong: {:?}",
+            wrong.len(),
+            wrong.first()
+        );
     }
 
     #[test]
