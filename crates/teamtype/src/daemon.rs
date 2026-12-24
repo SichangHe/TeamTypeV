@@ -3444,7 +3444,7 @@ mod tests {
             assert_eq!(clear.cursor_id, id);
             assert_eq!(clear.sequence_number, 8);
             assert_eq!(clear.cursor_state.file_path, path);
-            assert!(clear.cursor_state.ranges.is_empty());
+            assert_eq!(clear.cursor_state.ranges, [] as [Range; 0]);
             actor.maybe_delete_cursor_position(&id).await;
             assert!(messages.is_empty());
             Ok(())

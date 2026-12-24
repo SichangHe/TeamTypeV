@@ -1,0 +1,10 @@
+--- repo
++++ proof
+-fn apply(d: &str, o: &Self) -> String {
+-    OTServer::force_apply(d, o.clone())
++pub fn apply(d: &str, o: &OperationSeq) -> (r: String)
++    requires o.wf(), fits_s(o.v(), d@), d@.len() + o.target_len <= MAXL,
++    ensures r@ == ap_s(d@, o.v()),
++{
++    force_apply(d, o.clone_seq())
+ }

@@ -435,6 +435,47 @@ do
     transport.connect, vim.defer_fn = original, defer
 end
 
+-- Delay both replies so a first save races the initial open even on a tiny file.
+do
+    local transport = require("teamtypev.connection")
+    local original = transport.connect
+    local requests = {}
+    transport.connect = function()
+        return {
+            send_notification = function() end,
+            send_request = function(_, method, params, reply, reject)
+                if method ~= "cursor" then
+                    table.insert(requests, { method, params, reply, reject })
+                end
+            end,
+        }
+    end
+    local path = vim.fn.tempname()
+    plugin.config("opening", { cmd = {}, root_dir = function(_, start) start(vim.fn.fnamemodify(path, ":h")) end })
+    plugin.enable("opening")
+    vim.cmd("edit! " .. vim.fn.fnameescape(path))
+    vim.api.nvim_buf_set_lines(0, 0, -1, true, { "first", "second" })
+    vim.cmd("silent write")
+    check(vim.fn.getfsize(path) == 0 and vim.bo.modified, "initial save waits for daemon ownership")
+    requests[1][3]()
+    check(requests[2][2].content == "", "new file opens with zero bytes")
+    requests[2][3]()
+    check(#requests == 3 and requests[3][1] == "edit", "send initial edits only once")
+    check(requests[3][2].delta[1].replacement == "first\nsecond\n", "send buffered text with final newline")
+    requests[3][3]()
+    check(not vim.bo.modified, "acknowledged first edit is clean")
+    vim.cmd("bwipeout!")
+    vim.cmd("edit! " .. vim.fn.fnameescape(path))
+    requests[4][4]()
+    vim.api.nvim_buf_set_lines(0, 0, -1, true, { "local" })
+    vim.cmd("silent write")
+    check(vim.fn.readfile(path)[1] == "local", "failed handshake restores local writes")
+    plugin.enable("opening", false)
+    vim.cmd("bwipeout!")
+    vim.fn.delete(path)
+    transport.connect = original
+end
+
 if failures > 0 then
     print(failures .. " check(s) failed")
     vim.cmd("cquit 1")

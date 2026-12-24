@@ -32,7 +32,6 @@ required-features = ["cli"]
 
 [lib]
 name = "teamtypev"
-crate-type = ["rlib", "cdylib"]
 
 [features]
 # This is unfortunate, but users of the crate as a library should use `default-features = false`.

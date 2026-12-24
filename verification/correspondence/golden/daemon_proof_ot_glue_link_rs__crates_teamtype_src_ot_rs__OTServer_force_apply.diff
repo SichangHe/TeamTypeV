@@ -1,0 +1,30 @@
+--- repo
++++ proof
+-#[must_use]
+-fn force_apply(document: &str, mut op_seq: OperationSeq) -> String {
+-    let doc_chars = document.chars().count();
+-    if op_seq.base_len() < doc_chars {
+-        op_seq.retain((doc_chars - op_seq.base_len()) as u64);
++pub fn force_apply(document: &str, mut op_seq: OperationSeq) -> (r: String)
++    requires
++        op_seq.wf(), fits_s(op_seq.v(), document@),
++        document@.len() + op_seq.target_len <= MAXL,
++    ensures r@ == ap_s(document@, op_seq.v()),
++{
++    let ghost p = op_seq.v();
++    let doc_chars = num_chars(document);
++    if op_seq.base_len < doc_chars {
++        op_seq.retain((doc_chars - op_seq.base_len) as u64);
+     }
+-    op_seq.apply(document).unwrap_or_else(|_| {
+-        panic!("Could not apply operation {op_seq:?} to string with length {doc_chars} ('{document:?}')")
+-    })
++    proof {
++        assert(document@.take(document@.len() as int) =~= document@);
++        if cons(p) == document@.len() {
++            assert(document@.skip(document@.len() as int) =~= Seq::<char>::empty());
++            assert(ap_s(document@, p) =~= sem(document@, p));
++        }
++    }
++    match op_seq.apply(document) { Ok(t) => t, Err(_) => unreachable_panic() }
+ }

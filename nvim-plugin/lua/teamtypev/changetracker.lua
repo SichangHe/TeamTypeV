@@ -330,6 +330,11 @@ function M.track_changes(buffer, initial_lines, callback)
 
     -- Step 2: Initially compare the current buffer contents to the `initial_lines`, and maybe send out a diff.
     local curr_lines = M.get_all_lines_respecting_eol(buffer)
+    -- A pristine new buffer has eol enabled but still writes zero bytes until the first edit.
+    if #prev_lines == 1 and prev_lines[1] == "" and not vim.bo[buffer].modified
+        and #curr_lines == 2 and curr_lines[1] == "" and curr_lines[2] == "" then
+        return
+    end
     line_change(0, #prev_lines, #curr_lines)
 end
 

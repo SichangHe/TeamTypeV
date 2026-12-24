@@ -1,5 +1,6 @@
 // (authored by agents) tv3 negative: swaps which target length the transformed op starts from
-// (authored by agents) tv3: discharges panic_proof.rs's trusted OT length facts (`axiom_ap_len`,
+// (authored by agents) tv3: discharges the trusted OT length facts of
+// ../concurrency/teamtype_concurrency.rs (`axiom_ap_len`,
 // `axiom_pad_len`, `axiom_tr_len`) from verified code of tp1_id.rs (source-derived copy of
 // operational-transform 0.6.1). Interpretation: an abstract op o is an `OperationSeq` x with
 // base_len_of(o) = x.base_len, tgt_len_of(o) = x.target_len, ap = `apply` keeping the unread tail

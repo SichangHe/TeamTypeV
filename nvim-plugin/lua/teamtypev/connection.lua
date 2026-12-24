@@ -26,8 +26,8 @@ function Connection:send_request(method, params, result_callback, err_callback)
             if err.data and err.data ~= "" then
                 error_msg = error_msg .. " (" .. err.data .. ")"
             end
-            vim.api.nvim_err_writeln(error_msg)
             err_callback(err)
+            vim.api.nvim_err_writeln(error_msg)
         end
         if result then
             result_callback(result)

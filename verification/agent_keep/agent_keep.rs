@@ -140,7 +140,6 @@ pub proof fn theorem_keep(d: Seq<char>, o: int, q: Seq<int>)
             }
     }),
 {
-    lemma_tt_fit(d, o, q);
     lemma_tt(d, o, q);
     lemma_tt_ins(o, q);
     let r = tt(o, q);
@@ -160,7 +159,7 @@ pub proof fn theorem_keep(d: Seq<char>, o: int, q: Seq<int>)
 pub fn agent_edit_keeps_both(srv: &mut OTServer, red: RevisionedEditorTextDelta)
     -> (r: Result<(TextDelta, Vec<RevisionedEditorTextDelta>)>)
     requires
-        wf2(old(srv)@), old(srv).editor_revision < usize::MAX,
+        wf(old(srv)@), old(srv).editor_revision < usize::MAX,
         // the agent's edit has at most one inserted run, and so does each daemon edit not yet confirmed
         insn_m(ed_op(red.delta)) <= 1,
         forall|i: int| 0 <= i < old(srv)@.q.len() ==> insn_m(#[trigger] old(srv)@.q[i]) <= 1,

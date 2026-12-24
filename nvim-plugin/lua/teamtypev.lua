@@ -131,7 +131,7 @@ end
 -- In teamtypev-enabled buffers, "writing" is no longer a concept. We also want to avoid error messages
 -- when the file has changed on disk, so make all writing operations a no-op.
 local function disable_writing(buf)
-    local autocmd_arg = {
+    return vim.api.nvim_create_autocmd({ "BufWriteCmd", "FileWriteCmd", "FileAppendCmd" }, {
         buffer = buf,
         callback = function()
             -- Trigger this autocommand so that plugins like autoformatters still work.
@@ -139,10 +139,7 @@ local function disable_writing(buf)
                 buffer = buf,
             })
         end,
-    }
-    vim.api.nvim_create_autocmd("BufWriteCmd", autocmd_arg)
-    vim.api.nvim_create_autocmd("FileWriteCmd", autocmd_arg)
-    vim.api.nvim_create_autocmd("FileAppendCmd", autocmd_arg)
+    })
 end
 
 local function track_edits(client, bufnr, uri, initial_lines)
@@ -225,6 +222,14 @@ local function remove_client(client)
     end
 end
 
+local function release_open_guard(buf, session)
+    if session and session.guard then
+        vim.api.nvim_del_autocmd(session.guard)
+        session.guard = nil
+        vim.bo[buf].autoread = session.autoread
+    end
+end
+
 local function connect(client)
     local rpc
     local function disconnected()
@@ -232,6 +237,9 @@ local function connect(client)
             return
         end
         client.connection = nil
+        for buf, session in pairs(client.sessions) do
+            release_open_guard(buf, session)
+        end
         client.sessions = {}
         for buf, state in pairs(client.files) do
             if not state.pending then
@@ -320,8 +328,6 @@ local function on_open_answer(client, buf_nr, uri, lines, session)
         return
     end
     debug("Tracking Edits")
-    ensure_autoread_is_off(buf_nr)
-    disable_writing(buf_nr)
     track_edits(client, buf_nr, uri, lines)
 end
 
@@ -347,7 +353,6 @@ local function activate_config_for_buffer(config_name, buf_nr, root_dir)
     end
 
     local lines = changetracker.get_all_lines_respecting_eol(buf_nr)
-    local content = table.concat(lines, "\n")
     -- A fresh object per `open` request: the answer to an older request (the buffer was closed and reopened
     -- meanwhile) must not start the current session, since the daemon's edits for the old session arrive
     -- before the answer to the new `open`, and only then are they dropped.
@@ -359,16 +364,28 @@ local function activate_config_for_buffer(config_name, buf_nr, root_dir)
     -- This resolves issue #92.
     if string.find(uri, "file://") == 1 and vim.fn.filereadable(filename) == 0 then
         vim.cmd("silent write")
+        if vim.fn.getfsize(filename) == 0 then
+            lines = { "" }
+        end
     end
+    local content = table.concat(lines, "\n")
 
+    -- A disk write here would let the watcher import the same text that track_edits sends on open.
+    session.autoread = vim.bo[buf_nr].autoread
+    ensure_autoread_is_off(buf_nr)
+    session.guard = disable_writing(buf_nr)
+    local function release()
+        release_open_guard(buf_nr, session)
+    end
     client.connection:send_request("daemonWriter", { check = true }, function()
         if client.sessions[buf_nr] ~= session then
             return
         end
         client.connection:send_request("open", { uri = uri, content = content, daemonWrites = true }, function()
+            session.guard = nil
             on_open_answer(client, buf_nr, uri, lines, session)
-        end)
-    end)
+        end, release)
+    end, release)
 end
 
 local function on_buffer_open()
@@ -422,6 +439,7 @@ local function on_buffer_close()
         for j, buffer in ipairs(client.buffers) do
             if buffer == buf_nr then
                 client.files[buf_nr] = nil
+                release_open_guard(buf_nr, client.sessions[buf_nr])
                 client.sessions[buf_nr] = nil
 
                 local uri = vim.uri_from_bufnr(buf_nr)
