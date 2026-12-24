@@ -325,6 +325,23 @@ vim.cmd("qa!")
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_emacs_files_say_their_binding(self) -> None:
+        home = self.root / "home"
+        self.assertEqual(self.run_install("--editor", "emacs").returncode, 0)
+        for name in (".emacs.d/init.el", ".local/share/teamtypev/emacs/setup.el"):
+            first = (home / name).read_text().splitlines()[0]
+            self.assertIn("-*- lexical-binding: t -*-", first, name)
+
+    def test_emacs_plugin_that_loses_text_is_refused(self) -> None:
+        _ = (self.root / "teamtypev.el").write_text(
+            ":success-fn `(lambda (_result) (teamtypev--open-answered ,filepath ,session))\n"
+        )
+        result = self.run_install("--editor", "emacs")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("loses text", result.stderr)
+        self.assertFalse((self.root / "home/.emacs.d").exists())
+        self.assertFalse((self.root / "home/.local/share/teamtypev/emacs").exists())
+
     def test_emacs_xdg_init(self) -> None:
         config = self.root / "config/emacs"
         config.mkdir(parents=True)

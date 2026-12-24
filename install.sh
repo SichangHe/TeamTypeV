@@ -135,6 +135,13 @@ nvim)
 emacs)
     plugin="$HOME/.local/share/teamtypev/emacs"
     download "$assets/teamtypev.el" "$work/teamtypev.el"
+    # The plugin of the Nightly of Dec 23, 2026 never shows what others type, and saving then
+    # deletes it for everyone.
+    # shellcheck disable=SC2016
+    if grep -Fq '(lambda (_result) (teamtypev--open-answered ,filepath ,session))' "$work/teamtypev.el"; then
+        echo "teamtypev install: the Emacs plugin of this release loses text, so it is not installed. See the Emacs section of https://github.com/SichangHe/TeamTypeV#installation" >&2
+        exit 1
+    fi
     mkdir -p "$plugin"
     mv -f "$work/teamtypev.el" "$plugin/teamtypev.el"
     init="$HOME/.emacs.d/init.el"
