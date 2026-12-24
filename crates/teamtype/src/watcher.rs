@@ -48,9 +48,11 @@ struct PendingEvent {
 /// Returns events among the files in `base_dir` that are not ignored.
 #[must_use]
 pub struct Watcher {
+    /// Before `_inner`, so that it is dropped first: on macOS, dropping `_inner` waits for its
+    /// thread, which may be waiting in `forward` for room in this channel.
+    notify_receiver: Receiver<NotifyResult<Event>>,
     _inner: RecommendedWatcher,
     app_config: AppConfig,
-    notify_receiver: Receiver<NotifyResult<Event>>,
     event_tx: Sender<WatcherEvent>,
     pending_events: HashMap<PathBuf, PendingEvent>,
 }
@@ -69,6 +71,15 @@ impl Watcher {
 
     /// Also returns the task that runs the watcher, which ends when nobody listens any more.
     fn start(app_config: AppConfig) -> (Receiver<WatcherEvent>, JoinHandle<()>) {
+        let (event_rx, mut watcher) = Self::new(app_config);
+        let task = tokio::spawn(async move {
+            watcher.run().await;
+        });
+        (event_rx, task)
+    }
+
+    /// Watches already, but sorts no events until it runs.
+    fn new(app_config: AppConfig) -> (Receiver<WatcherEvent>, Self) {
         let (event_tx, event_rx) = mpsc::channel(1);
 
         let (tx, rx) = mpsc::channel(1);
@@ -80,20 +91,15 @@ impl Watcher {
             .watch(&app_config.base_dir, RecursiveMode::Recursive)
             .expect("Failed to watch directory");
 
-        let mut watcher = Self {
+        let watcher = Self {
+            notify_receiver: rx,
             // Keep the watcher, so that it's not dropped.
             _inner: watcher,
             app_config,
-            notify_receiver: rx,
             event_tx,
             pending_events: HashMap::default(),
         };
-
-        let task = tokio::spawn(async move {
-            watcher.run().await;
-        });
-
-        (event_rx, task)
+        (event_rx, watcher)
     }
 
     async fn run(&mut self) {
@@ -334,6 +340,28 @@ mod tests {
             .await
             .expect("the watcher ends")
             .expect("without a panic");
+    }
+
+    /// Files change while the daemon stops, and nobody takes the events any more. On macOS the
+    /// daemon hung then, for good.
+    #[test]
+    fn stopping_does_not_wait_for_events_nobody_takes() {
+        let (_dir, dir_path, app_config) = create_temp_dir_and_app_config();
+        let (_events, watcher) = Watcher::new(app_config);
+        for number in 0..20 {
+            sandbox::write_file(&dir_path, &dir_path.join(number.to_string()), b"hi")
+                .expect("written");
+        }
+        // The operating system reports the changes, more than the channel holds.
+        std::thread::sleep(Duration::from_secs(2));
+        let (stopped_tx, stopped) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(watcher);
+            let _ = stopped_tx.send(());
+        });
+        stopped
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the watcher stops");
     }
 
     /// An event without a path, or with more paths than usual, does not stop the watching.

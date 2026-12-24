@@ -419,6 +419,14 @@ fn daemon_stops_cleanly_after_its_directory_was_removed() {
         .status()
         .expect("kill");
     assert!(stop.success());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().expect("daemon status").is_none() {
+        if Instant::now() > deadline {
+            child.kill().expect("end the daemon");
+            panic!("the daemon did not stop: {log}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     output
         .read_to_string(&mut log)
         .expect("the rest of the output");
