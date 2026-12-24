@@ -48,10 +48,13 @@ applied.  Local changes are computed against it.")
 (defvar-local teamtypev--ignore-changes nil
   "When non-nil, buffer changes are ignored and not sent to daemon.")
 
+(defvar-local teamtypev--failures 0
+  "Number of edits from the daemon that failed to apply in a row.")
+
 ;; A change of major mode kills the other local variables; the buffer stays shared.
 (dolist (variable '(teamtypev--editor-revision teamtypev--daemon-revision teamtypev--client
                     teamtypev--shared teamtypev--synced teamtypev--session teamtypev--shadow
-                    teamtypev--ignore-changes))
+                    teamtypev--ignore-changes teamtypev--failures))
   (put variable 'permanent-local t))
 
 ;;; Utility Functions
@@ -216,6 +219,7 @@ current session: the daemon's edits for the old session precede the answer to th
   (setq-local teamtypev--client client)
   (setq-local teamtypev--editor-revision 0)
   (setq-local teamtypev--daemon-revision 0)
+  (setq-local teamtypev--failures 0)
   (setq-local teamtypev--synced nil)
   (setq-local teamtypev--session (list 'session))
   (setq-local teamtypev--shadow (teamtypev--buffer-content))
@@ -250,6 +254,15 @@ current session: the daemon's edits for the old session precede the answer to th
       (setq-local teamtypev--synced nil)
       (setq-local teamtypev--session nil)
       (setq-local teamtypev--client nil))))
+
+(defun teamtypev--give-up (why)
+  "Stop sharing the current buffer because of WHY.
+Its text stays.  It becomes read-only and refuses to save, so that it cannot overwrite what others typed."
+  (teamtypev--close-file)
+  (setq-local teamtypev--shared t)
+  (setq buffer-read-only t)
+  (display-warning 'teamtypev (format "Stopped sharing %s: %s. Copy what you need, then close the buffer and open the file again."
+                                      buffer-file-name why)))
 
 ;;; Change Tracking
 
@@ -369,11 +382,17 @@ daemon will send a transformed one.  An edit that cannot be applied is answered 
         (when (and teamtypev--client teamtypev--synced (eql revision teamtypev--editor-revision))
           (if (teamtypev--apply-delta delta)
               (progn
+                (setq-local teamtypev--failures 0)
                 (setq-local teamtypev--daemon-revision (1+ teamtypev--daemon-revision))
                 ;; If something else changed the buffer while applying (hooks), tell the daemon.
                 (teamtypev--resync))
-            (message "TeamTypeV: could not apply an edit from the daemon, answering with an empty edit")
-            (teamtypev--send-edit nil nil nil)))))))
+            ;; The daemon sends the edit again after the empty one.
+            (setq-local teamtypev--failures (1+ teamtypev--failures))
+            (if (< teamtypev--failures 3)
+                (progn
+                  (message "TeamTypeV: could not apply an edit from the daemon, answering with an empty edit")
+                  (teamtypev--send-edit nil nil nil))
+              (teamtypev--give-up "an edit from the daemon keeps failing"))))))))
 
 (defun teamtypev--resolve-delta (text delta)
   "The list of (BEG END REPLACEMENT) in offsets of TEXT for DELTA, sorted by position, or nil.
@@ -447,7 +466,9 @@ The edits refer to the text before any of them, so they are applied from the end
   (setq-local teamtypev--ignore-changes t)
   ;; An error while applying must not leave local edits ignored for good.
   (unwind-protect
-      (let* ((text teamtypev--shadow)
+      ;; A buffer the user made read-only still shows the shared file.
+      (let* ((inhibit-read-only t)
+             (text teamtypev--shadow)
              (changes (catch 'teamtypev-invalid (teamtypev--resolve-delta text delta))))
         (when (and (listp changes) text)
           (let ((new (teamtypev--apply-changes text changes)))

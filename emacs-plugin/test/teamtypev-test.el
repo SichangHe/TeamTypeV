@@ -142,8 +142,8 @@
 
 (ert-deftest teamtypev-apply-error-does-not-ignore-later-edits ()
   (teamtypev-test--with-buffer "ab"
-    (setq buffer-read-only t)
-    (teamtypev-test--daemon-edit 0 0 0 0 0 "X")
+    (put-text-property 1 2 'modification-hooks (list (lambda (&rest _) (error "No"))))
+    (teamtypev-test--daemon-edit 0 0 0 0 1 "X")
     (should (equal (buffer-string) "ab"))
     (should (null teamtypev--ignore-changes))
     (should (equal teamtypev-test--sent '((0))))))
@@ -311,3 +311,18 @@
                    (lambda (_conn method &rest _) (when (eq method 'open) (setq opened t)))))
           (teamtypev--open-file (list :connection nil :process nil) teamtypev-test--path))
         (should (equal (list (car case) opened) (list (car case) (cdr case))))))))
+
+(ert-deftest teamtypev-read-only-buffer-follows-and-failing-edits-stop ()
+  (teamtypev-test--with-buffer "ab"
+    (setq buffer-read-only t)
+    (teamtypev-test--daemon-edit 0 0 0 0 0 "R")
+    (should (equal (buffer-string) "Rab"))
+    (should (null teamtypev-test--sent))
+    (let (closed)
+      (cl-letf (((symbol-function 'jsonrpc-notify) (lambda (_conn method _params) (push method closed))))
+        (dotimes (_ 6)
+          (teamtypev-test--daemon-edit teamtypev--editor-revision 9 0 9 0 "BAD")))
+      (should (equal teamtypev-test--sent '((1) (1))))
+      (should (equal closed '(close)))
+      (should buffer-read-only)
+      (should-error (teamtypev--save) :type 'user-error))))

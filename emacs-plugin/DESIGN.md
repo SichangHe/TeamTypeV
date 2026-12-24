@@ -15,5 +15,8 @@
 - the text Emacs shares is the file's text, not the buffer's
     - CRs of CRLF line ends and the byte order mark are added to what is sent and taken out of what is applied
     - remote text that such a buffer cannot hold (a bare LF, a change of the byte order mark) turns it `utf-8-unix`, with the CRs visible
+- a remote edit that cannot be applied is answered with an empty edit, and the daemon sends it again
+    - read-only buffers take remote edits
+    - the third failure in a row ends the sharing: the text stays, read-only, and saving refuses
 - integration tests use `TEAMTYPEV_BINARY` to select the daemon
   - VS Code tests use `TEAMTYPEV_EMACS_BINARY` for native Emacs instead of Docker
