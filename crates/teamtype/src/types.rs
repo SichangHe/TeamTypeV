@@ -588,6 +588,57 @@ impl TextDelta {
 }
 
 impl TextDelta {
+    /// The same change of `content`, but for a replacement of several lines by several lines without
+    /// what both have.
+    ///
+    /// Editors report one range from the first to the last change: when a formatter rewrites a file,
+    /// or two lines were typed before the daemon answered `open`. What others did to the lines
+    /// between at the same time would be undone.
+    #[must_use]
+    pub fn only_changed_lines(self, content: &str) -> Self {
+        let (start, n_deleted, inserted) = match &self.0[..] {
+            [TextOp::Delete(n), TextOp::Insert(text)]
+            | [TextOp::Insert(text), TextOp::Delete(n)] => (0, *n, text),
+            [
+                TextOp::Retain(start),
+                TextOp::Delete(n),
+                TextOp::Insert(text),
+            ]
+            | [
+                TextOp::Retain(start),
+                TextOp::Insert(text),
+                TextOp::Delete(n),
+            ] => (*start, *n, text),
+            _ => return self,
+        };
+        let byte_at = |n_chars: usize| {
+            content
+                .char_indices()
+                .map(|(at, _)| at)
+                .chain([content.len()])
+                .nth(n_chars)
+        };
+        let (Some(from), Some(to)) = (byte_at(start), byte_at(start + n_deleted)) else {
+            return self;
+        };
+        let deleted = &content[from..to];
+        if !deleted.contains('\n') || !inserted.contains('\n') {
+            return self;
+        }
+        let mut chunks = checked_diff(deleted, inserted);
+        // Without a line that stays, it is one change: a line break that both have by chance could
+        // be deleted by somebody else, and what was typed would lose it.
+        let keeps_line = chunks.iter().any(|chunk| {
+            matches!(chunk, Chunk::Equal(text) if text.split_inclusive('\n')
+                .any(|line| line.ends_with('\n') && !line.trim().is_empty()))
+        });
+        if !keeps_line {
+            return self;
+        }
+        chunks.insert(0, Chunk::Equal(&content[..from]));
+        Self::from(chunks)
+    }
+
     /// The same insertion or deletion as whole lines of `content`, if it can be described so; any
     /// other change as it is. Both give the same text.
     ///
@@ -710,31 +761,57 @@ fn exact_diff<'a>(a: &'a str, b: &'a str) -> Vec<Chunk<'a>> {
     }
 }
 
-/// The script between two texts that differ only in spaces and line breaks.
+/// The script between two texts that differ only in spaces and line breaks. It keeps as many line
+/// breaks as it can: what others type on an empty line at the same time must stay on that line.
 fn space_diff<'a>(a: &'a str, b: &'a str) -> Vec<Chunk<'a>> {
     let mut chunks = vec![];
     let (mut a, mut b) = (a, b);
     while !a.is_empty() || !b.is_empty() {
-        let n_equal: usize = a
+        let (a_word, b_word) = (a.trim_start(), b.trim_start());
+        let (a_spaces, b_spaces) = (&a[..a.len() - a_word.len()], &b[..b.len() - b_word.len()]);
+        diff_spaces(a_spaces, b_spaces, &mut chunks);
+        let n_equal: usize = a_word
             .chars()
-            .zip(b.chars())
+            .zip(b_word.chars())
+            .take_while(|(x, y)| x == y && !x.is_whitespace())
+            .map(|(x, _)| x.len_utf8())
+            .sum();
+        chunks.push(Chunk::Equal(&a_word[..n_equal]));
+        (a, b) = (&a_word[n_equal..], &b_word[n_equal..]);
+    }
+    chunks.retain(|chunk| {
+        !matches!(
+            chunk,
+            Chunk::Equal("") | Chunk::Delete("") | Chunk::Insert("")
+        )
+    });
+    chunks
+}
+
+/// The script between the spaces and line breaks before a word: line by line, and the lines that
+/// only one side has are deleted or inserted whole.
+fn diff_spaces<'a>(mut a: &'a str, mut b: &'a str, chunks: &mut Vec<Chunk<'a>>) {
+    let within_line = |x: &'a str, y: &'a str, chunks: &mut Vec<Chunk<'a>>| {
+        let n_equal: usize = x
+            .chars()
+            .zip(y.chars())
             .take_while(|(x, y)| x == y)
             .map(|(x, _)| x.len_utf8())
             .sum();
-        if n_equal > 0 {
-            chunks.push(Chunk::Equal(&a[..n_equal]));
-            (a, b) = (&a[n_equal..], &b[n_equal..]);
-        } else if let Some(space) = a.chars().next().filter(|c| c.is_whitespace()) {
-            let (deleted, rest) = a.split_at(space.len_utf8());
-            chunks.push(Chunk::Delete(deleted));
-            a = rest;
-        } else {
-            let (inserted, rest) = b.split_at(b.chars().next().map_or(0, char::len_utf8));
-            chunks.push(Chunk::Insert(inserted));
-            b = rest;
-        }
+        chunks.push(Chunk::Equal(&x[..n_equal]));
+        chunks.push(Chunk::Delete(&x[n_equal..]));
+        chunks.push(Chunk::Insert(&y[n_equal..]));
+    };
+    while let (Some(x), Some(y)) = (a.find('\n'), b.find('\n')) {
+        within_line(&a[..x], &b[..y], chunks);
+        chunks.push(Chunk::Equal(&a[x..=x]));
+        (a, b) = (&a[x + 1..], &b[y + 1..]);
     }
-    chunks
+    let last_line = |text: &str| text.rfind('\n').map_or(0, |at| at + 1);
+    let ((a_lines, a), (b_lines, b)) = (a.split_at(last_line(a)), b.split_at(last_line(b)));
+    chunks.push(Chunk::Delete(a_lines));
+    chunks.push(Chunk::Insert(b_lines));
+    within_line(a, b, chunks);
 }
 
 /// Whether two lists of lines are small enough for `pair_lines`.
@@ -803,13 +880,6 @@ fn pair_lines<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<Chunk<'a>> {
             return 0;
         }
         let chunks = refine(x, y);
-        // With another first character, the line is another one: a line inserted above it at the
-        // same time would land between its new first character and the rest.
-        let replaces_start = matches!(chunks[..], [Chunk::Delete(_), ..])
-            || matches!(chunks[..], [Chunk::Insert(_), Chunk::Delete(_), ..]);
-        if replaces_start && x.ends_with('\n') && y.ends_with('\n') {
-            return 0;
-        }
         let n_equal: usize = chunks
             .iter()
             .map(|chunk| match chunk {
@@ -817,11 +887,19 @@ fn pair_lines<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<Chunk<'a>> {
                 _ => 0,
             })
             .sum();
-        if only_pair || 2 * n_equal >= longer {
-            n_equal
+        // A line that somebody inserts above at the same time can land between a replaced start
+        // and the rest. So with another start, only a line that is nearly the same is the same.
+        let replaces_start = matches!(
+            chunks[..],
+            [Chunk::Delete(_), Chunk::Insert(_), ..] | [Chunk::Insert(_), Chunk::Delete(_), ..]
+        ) && x.ends_with('\n')
+            && y.ends_with('\n');
+        let is_similar = if replaces_start {
+            4 * n_equal >= 3 * longer
         } else {
-            0
-        }
+            only_pair || 2 * n_equal >= longer
+        };
+        if is_similar { n_equal } else { 0 }
     };
     let width = new.len() + 1;
     let weights: Vec<usize> = old
@@ -1879,6 +1957,24 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_of_lines_keeps_the_lines_that_stay() {
+        let text = "top\none\ntwo\nend\n";
+        // Two lines typed far apart, reported as one range.
+        let mut expected = TextDelta::default();
+        expected.retain(4);
+        expected.insert("new\n");
+        expected.retain(8);
+        expected.insert("more\n");
+        let changed = replace(4, 8, "new\none\ntwo\nmore\n").only_changed_lines(text);
+        // As an `OperationSeq`, equal neighbours are one.
+        assert_eq!(OperationSeq::from(changed), expected.into());
+        // Inside a line, and for one kind of change, everything stays as reported.
+        for delta in [replace(4, 3, "two"), insert(4, "a\nb\n"), delete(4, 8)] {
+            assert_eq!(delta.clone().only_changed_lines(text), delta);
+        }
+    }
+
+    #[test]
     fn whole_lines_do_not_change_the_result() {
         let mut n_moved = 0;
         for bits in 0..1usize << 8 {
@@ -1956,6 +2052,57 @@ mod tests {
         })
         .collect();
         assert_eq!(inserted.trim(), "", "only spaces and line breaks");
+    }
+
+    /// Two people change a line at the same time, one of them from outside or while away: both
+    /// changes end up in that line, as in the daemon's merge of a file.
+    #[test]
+    fn changes_of_one_line_merge() {
+        for (base, theirs, outside, expected) in [
+            (
+                "the cat\nnext\n",
+                "the cat sat\nnext\n",
+                "The cat\nnext\n",
+                "The cat sat\nnext\n",
+            ),
+            (
+                "// foo(a)\nnext\n",
+                "// foo(a, b)\nnext\n",
+                "foo(a)\nnext\n",
+                "foo(a, b)\nnext\n",
+            ),
+            (
+                "a\n    foo()\nz\n",
+                "a\n    foo(x)\nz\n",
+                "A\nfoo()\nz\n",
+                "A\nfoo(x)\nz\n",
+            ),
+            (
+                "1. one\n2. two\n",
+                "1. one more\n2. two\n",
+                "0. new\n2. one\n3. two\n",
+                "0. new\n2. one more\n3. two\n",
+            ),
+            // Typed on an empty line, while spaces change around it.
+            (
+                "foo\n\nbar\n",
+                "foo\nhello\nbar\n",
+                "foo \n\nbar\n",
+                "foo \nhello\nbar\n",
+            ),
+            (
+                "x\n\ny\n",
+                "x\nhello\ny\n",
+                "x\n    \ny\n",
+                "x\nhello    \ny\n",
+            ),
+            ("a\n\n\n  b\n", "a!\n\n\n  b\n", "a\n\n  b\n", "a!\n\n  b\n"),
+        ] {
+            let shared: OperationSeq = TextDelta::from(checked_diff(base, theirs)).into();
+            let outside: OperationSeq = TextDelta::from(checked_diff(base, outside)).into();
+            let (_, outside) = shared.transform(&outside).unwrap();
+            assert_eq!(TextDelta::from(outside).apply_to(theirs).unwrap(), expected);
+        }
     }
 
     /// Also when much changed. A limit on the size of the texts once led to a comparison by
