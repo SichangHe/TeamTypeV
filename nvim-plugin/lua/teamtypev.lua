@@ -82,6 +82,18 @@ local function find_file_state(client, uri)
     end
 end
 
+-- Stops sharing a buffer that cannot be kept in step with the daemon. Its text stays, and writing it
+-- stays a no-op, so that it cannot overwrite what others typed.
+local function give_up(client, bufnr, state, why)
+    state.pending, state.gave_up = {}, true
+    client.connection:send_notification("close", { uri = state.uri })
+    vim.bo[bufnr].modified = true
+    vim.notify(
+        ("TeamTypeV stopped sharing %s: %s. Copy what you need, then reload it with :edit!"):format(state.uri, why),
+        vim.log.levels.ERROR
+    )
+end
+
 -- Take an operation from the daemon and apply it to the editor.
 --
 -- Protocol: `daemon_revision` counts the daemon operations applied, `editor_revision` our own operations sent.
@@ -103,13 +115,20 @@ local function process_operation_for_editor(client, method, parameters)
             local applied, reason = changetracker.apply_delta(bufnr, parameters.delta)
             if applied then
                 state.daemon_revision = state.daemon_revision + 1
+                state.n_failures = 0
             else
                 vim.api.nvim_err_writeln("[teamtypev] Could not apply an edit from the daemon: " .. tostring(reason))
-                state.editor_revision = state.editor_revision + 1
-                client.connection:send_request(
-                    "edit",
-                    { uri = state.uri, delta = {}, revision = state.daemon_revision }
-                )
+                -- The daemon sends the edit again after the empty one.
+                state.n_failures = state.n_failures + 1
+                if state.n_failures < 3 then
+                    state.editor_revision = state.editor_revision + 1
+                    client.connection:send_request(
+                        "edit",
+                        { uri = state.uri, delta = {}, revision = state.daemon_revision }
+                    )
+                else
+                    give_up(client, bufnr, state, "an edit from the daemon keeps failing")
+                end
             end
         end
     elseif method == "cursor" then
@@ -164,6 +183,8 @@ local function track_edits(client, bufnr, uri, initial_lines)
         daemon_revision = 0,
         -- Number of operations we have made.
         editor_revision = 0,
+        -- Edits from the daemon that failed in a row.
+        n_failures = 0,
     }
     client.files[bufnr] = state
 
@@ -314,7 +335,9 @@ local function connect(client)
             if client.connection == rpc then
                 client.retry_ms = nil
                 for buf, state in pairs(client.files) do
-                    resume(client, buf, state, rpc)
+                    if not state.gave_up then
+                        resume(client, buf, state, rpc)
+                    end
                 end
             end
         end)

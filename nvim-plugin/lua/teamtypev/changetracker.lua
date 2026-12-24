@@ -338,10 +338,14 @@ end
 function M.apply_delta(buffer, delta)
     local text_edits = teamtypev_delta_to_lsp_text_edits(delta)
 
+    -- A buffer the user made `nomodifiable` still shows the shared file.
+    local modifiable = vim.bo[buffer].modifiable
+    vim.bo[buffer].modifiable = true
     ignore_edits = true
     -- pcall, so that an error cannot leave `ignore_edits` set, which would silence all further edits.
     local ok, applied, reason = pcall(lsp_util.apply_text_edits, text_edits, buffer, "utf-32")
     ignore_edits = false
+    vim.bo[buffer].modifiable = modifiable
     if not ok then
         return false, tostring(applied)
     end

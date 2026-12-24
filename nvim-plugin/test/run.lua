@@ -335,6 +335,7 @@ do
         buffers = {},
         sessions = {},
         connection = {
+            send_notification = function() end,
             send_request = function(_, method, params)
                 if method == "edit" then
                     table.insert(sent, params)
@@ -353,7 +354,7 @@ do
         local uri = vim.uri_from_bufnr(buf)
         client.files, client.sessions, client.buffers = {}, {}, { buf }
         sent = {}
-        local o = { live = false, dr = 0, er = 0, sent = 0 } -- oracle
+        local o = { live = false, dr = 0, er = 0, sent = 0, n_failures = 0 } -- oracle
         local tokens, pending = {}, nil
         local function snapshot()
             return changetracker.get_all_lines_respecting_eol(buf)
@@ -363,7 +364,7 @@ do
             client.sessions[buf] = tok
             tokens[#tokens + 1] = tok
             pending = tok
-            o.live = false
+            o.live, o.gave_up = false, false
             client.files[buf] = nil
         end
         local function close()
@@ -381,7 +382,7 @@ do
                 local tok = table.remove(tokens, ti) or {}
                 answer(client, buf, uri, snapshot(), tok)
                 if tok == pending and pending ~= nil then
-                    o = { live = true, dr = 0, er = 0, sent = #sent }
+                    o = { live = true, dr = 0, er = 0, sent = #sent, n_failures = 0 }
                     pending = nil
                 end
             elseif kind == 2 then
@@ -412,14 +413,17 @@ do
                 if o.live and rev == o.er then
                     if fits then
                         check(logical(buf) == "D" .. before and #sent == n, ctx .. " daemon edit applied")
-                        o.dr = o.dr + 1
+                        o.dr, o.n_failures = o.dr + 1, 0
+                    elseif o.n_failures == 2 then
+                        check(#sent == n, ctx .. " the third failure in a row ends the session")
+                        o.live, o.gave_up = false, true
                     else
                         check(logical(buf) == before, ctx .. " rejected edit changes nothing")
                         check(
                             #sent == n + 1 and #sent[#sent].delta == 0 and sent[#sent].revision == o.dr,
                             ctx .. " rejection answered with an empty delta at the daemon revision"
                         )
-                        o.er = o.er + 1
+                        o.er, o.n_failures = o.er + 1, o.n_failures + 1
                     end
                 else
                     check(logical(buf) == before and #sent == n, ctx .. " stale or sessionless edit ignored")
@@ -429,7 +433,7 @@ do
                 local st = client.files[buf]
                 check(st ~= nil and st.daemon_revision == o.dr and st.editor_revision == o.er, ctx .. " revisions")
             else
-                check(client.files[buf] == nil, ctx .. " no session state")
+                check(o.gave_up or client.files[buf] == nil, ctx .. " no session state")
             end
         end
     end
@@ -632,6 +636,42 @@ do
     local ok, err = pcall(cursor.set_cursor, uri, "bob", "Bob", ranges)
     check(ok, "cursor after bwipeout: " .. tostring(err))
     vim.fn.delete(path)
+end
+
+-- A buffer that cannot be modified still follows the shared file, and an edit that never applies
+-- does not start an endless exchange with the daemon.
+do
+    local sent = {}
+    local function record(_, method, params)
+        if method ~= "cursor" then
+            table.insert(sent, { method, params })
+        end
+    end
+    local client = { files = {}, buffers = {}, connection = { send_request = record, send_notification = record } }
+    local buf = new_buf("ab\n")
+    vim.api.nvim_buf_set_name(buf, vim.fn.tempname())
+    local uri = vim.uri_from_bufnr(buf)
+    plugin._internal.track_edits(client, buf, uri, changetracker.get_all_lines_respecting_eol(buf))
+    local state = client.files[buf]
+    local function remote(line, text)
+        plugin._internal.process_operation_for_editor(
+            client,
+            "edit",
+            { uri = uri, revision = state.editor_revision, delta = { edit(line, 0, line, 0, text) } }
+        )
+    end
+    vim.bo[buf].modifiable = false
+    remote(0, "R")
+    check(logical(buf) == "Rab\n" and not vim.bo[buf].modifiable, "nomodifiable buffer follows remote edits")
+    check(#sent == 0, "and sends nothing back")
+    vim.bo[buf].modifiable = true
+    for _ = 1, 6 do
+        remote(9, "BAD")
+    end
+    local methods = vim.tbl_map(function(s)
+        return s[1]
+    end, sent)
+    check(table.concat(methods, " ") == "edit edit close", "gives up: " .. table.concat(methods, " "))
 end
 
 if failures > 0 then

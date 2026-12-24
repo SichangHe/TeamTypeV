@@ -35,6 +35,13 @@ For example, this is a suitable configuration block for Lazy:
         - keep a separate modified buffer for manual recovery
         - resending could duplicate text
 
+## Edits that cannot be applied
+
+- a remote edit that cannot be applied is answered with an empty edit, and the daemon sends it again
+    - `nomodifiable` buffers are made modifiable while applying
+    - the third failure in a row ends the sharing of the buffer
+- ending the sharing keeps the text and leaves `:w` a no-op, so it cannot overwrite what others typed
+
 ## Writing and renaming
 
 - writing a shared buffer to its own path does nothing: the daemon writes that file
