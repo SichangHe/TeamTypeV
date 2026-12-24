@@ -30,7 +30,7 @@ BINARY = Path(os.environ.get("TEAMTYPEV_BINARY", ROOT / "target/debug/teamtypev"
 PLUGIN = Path(os.environ.get("TEAMTYPEV_NVIM_PLUGIN", ROOT / "nvim-plugin"))
 OPEN_FILES = ["open0.txt", "open1.txt"]
 CLOSED_FILES = ["closed0.txt", "closed1.txt"]
-MARKER = re.compile(r"^[a-h]-(?:nvim|agent|echo)-\d+$")
+MARKER = re.compile(r"^[a-h]-(?:nvim|agent|echo)-\d+-[a-z]{24}$")
 
 
 @final
@@ -130,7 +130,9 @@ class Chaos:
 
     def new_marker(self, person: str, kind: str) -> str:
         self.n_markers += 1
-        return f"{person}-{kind}-{self.n_markers}"
+        # Different lines of real text have little in common, so neither do these.
+        letters = random.Random(self.n_markers).choices("abcdefghijklmnopqrstuvwxyz", k=24)
+        return f"{person}-{kind}-{self.n_markers}-{''.join(letters)}"
 
     async def edit_in_nvim(self, person: str) -> None:
         name = self.rng.choice(OPEN_FILES)
@@ -241,7 +243,7 @@ class Chaos:
                 del self.present[marker]
                 self.uncertain.add(marker)
         for marker in list(self.deleted):
-            if marker.startswith(f"{person}-nvim-"):
+            if marker.startswith(f"{person}-"):
                 self.deleted.discard(marker)
                 self.uncertain.add(marker)
 
@@ -249,7 +251,9 @@ class Chaos:
         """Lines whose fate the person was told to check: a copy of the buffer has them (typed) or
         lacks them (deleted), while the shared file does not agree."""
         for person in self.people:
-            mine = {m for m in lost | back if m.startswith(f"{person}-nvim-")}
+            # People delete in Neovim also lines that they added with `agent-edit`.
+            mine = {m for m in lost if m.startswith(f"{person}-nvim-")}
+            mine |= {m for m in back if m.startswith(f"{person}-")}
             copies = mine and await self.lua(person, '''
                 local copies = {}
                 for _, b in ipairs(vim.api.nvim_list_bufs()) do
