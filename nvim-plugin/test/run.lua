@@ -674,6 +674,56 @@ do
     check(table.concat(methods, " ") == "edit edit close", "gives up: " .. table.concat(methods, " "))
 end
 
+-- The daemon answers an `edit` with an error and forgets the file: reopen it, keeping what was typed.
+do
+    local requests = {}
+    local client = {
+        files = {},
+        buffers = {},
+        connection = {
+            send_request = function(_, method, params, ok, err)
+                if method ~= "cursor" then
+                    table.insert(requests, { method = method, params = params, ok = ok, err = err })
+                end
+            end,
+            send_notification = function(_, method)
+                table.insert(requests, { method = method })
+            end,
+        },
+    }
+    local buf = new_buf("ab\n")
+    vim.api.nvim_buf_set_name(buf, vim.fn.tempname())
+    local uri = vim.uri_from_bufnr(buf)
+    plugin._internal.track_edits(client, buf, uri, changetracker.get_all_lines_respecting_eol(buf))
+    local function type_text(text)
+        vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { text })
+    end
+    local rejection = { message = "Invalid edit" }
+    type_text("1")
+    requests[1].ok()
+    type_text("2")
+    type_text("3")
+    requests[2].err(rejection)
+    requests[3].err(rejection)
+    check(#requests == 4 and requests[4].method == "open", "reopen once")
+    check(requests[4].params.content == "1ab\n", "from the last text the daemon acknowledged")
+    type_text("4")
+    check(#requests == 4, "typing during the reopen waits")
+    requests[4].ok()
+    local text = "1ab\n"
+    for i = 5, #requests do
+        check(requests[i].params.revision == 0, "replayed at daemon revision 0")
+        text = apply(text, requests[i].params.delta[1])
+    end
+    check(text == "4321ab\n" and logical(buf) == text, "no typed text lost: " .. text)
+    local n = #requests
+    requests[5].err(rejection)
+    requests[6].err(rejection)
+    type_text("5")
+    check(#requests == n + 1 and requests[n + 1].method == "close", "rejected again: stop sharing")
+    check(logical(buf) == "54321ab\n" and vim.bo[buf].modified, "the text stays, marked unsaved")
+end
+
 if failures > 0 then
     print(failures .. " check(s) failed")
     vim.cmd("cquit 1")

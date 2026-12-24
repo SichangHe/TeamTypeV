@@ -35,11 +35,14 @@ For example, this is a suitable configuration block for Lazy:
         - keep a separate modified buffer for manual recovery
         - resending could duplicate text
 
-## Edits that cannot be applied
+## Rejected edits
 
 - a remote edit that cannot be applied is answered with an empty edit, and the daemon sends it again
     - `nomodifiable` buffers are made modifiable while applying
     - the third failure in a row ends the sharing of the buffer
+- an `edit` the daemon answers with an error means it forgot the file
+    - reopen from the last acknowledged or received text and replay the difference, as after a lost daemon
+    - a second error before any acknowledgement ends the sharing
 - ending the sharing keeps the text and leaves `:w` a no-op, so it cannot overwrite what others typed
 
 ## Writing and renaming

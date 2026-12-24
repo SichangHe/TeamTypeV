@@ -233,10 +233,18 @@ local function full_diff(prev_lines, curr_lines)
     }
 end
 
+-- The delta turning the logical lines `prev_lines` into `curr_lines`, or nil if they are the same.
+function M.delta_between(prev_lines, curr_lines)
+    local diff = full_diff(prev_lines, curr_lines)
+    if not is_empty(diff) then
+        return lsp_diff_to_teamtypev_delta(diff)
+    end
+end
+
 -- Subscribes the callback to changes for a given buffer id and reports with a delta.
 --
 -- The delta can be expected to be in the format as specified in the daemon-editor protocol.
--- The listener detaches once `is_live` returns false.
+-- The callback also gets the logical lines the delta leads to. The listener detaches once `is_live` returns false.
 function M.track_changes(buffer, initial_lines, callback, is_live)
     -- Used to remember the previous content of the buffer, so that we can
     -- calculate the difference between the previous and the current content.
@@ -295,7 +303,7 @@ function M.track_changes(buffer, initial_lines, callback, is_live)
         end
 
         local delta = lsp_diff_to_teamtypev_delta(diff)
-        callback(delta)
+        callback(delta, curr_lines)
     end
 
     -- Step 1: Register a callback to catch all future buffer changes.

@@ -115,17 +115,14 @@ local function process_operation_for_editor(client, method, parameters)
             local applied, reason = changetracker.apply_delta(bufnr, parameters.delta)
             if applied then
                 state.daemon_revision = state.daemon_revision + 1
+                state.confirmed = changetracker.get_all_lines_respecting_eol(bufnr)
                 state.n_failures = 0
             else
                 vim.api.nvim_err_writeln("[teamtypev] Could not apply an edit from the daemon: " .. tostring(reason))
                 -- The daemon sends the edit again after the empty one.
                 state.n_failures = state.n_failures + 1
                 if state.n_failures < 3 then
-                    state.editor_revision = state.editor_revision + 1
-                    client.connection:send_request(
-                        "edit",
-                        { uri = state.uri, delta = {}, revision = state.daemon_revision }
-                    )
+                    state.send({}, changetracker.get_all_lines_respecting_eol(bufnr))
                 else
                     give_up(client, bufnr, state, "an edit from the daemon keeps failing")
                 end
@@ -176,6 +173,48 @@ local function disable_writing(buf)
     })
 end
 
+-- 🧑 "You should be able to merge them back. Once the edit is done and the connection is back."
+-- Opens the file again from `state.base`, a text the daemon knew, and replays what was typed since.
+local function resume(client, buf, state, rpc)
+    local params = { uri = state.uri, content = table.concat(state.base, "\n"), daemonWrites = true }
+    rpc:send_request("open", params, function()
+        if client.connection ~= rpc or client.files[buf] ~= state then
+            return
+        end
+        local pending = state.pending
+        state.confirmed = state.base
+        state.pending, state.base = nil, nil
+        state.editor_revision, state.daemon_revision = 0, 0
+        state.recovering = state.recovering and #pending > 0
+        for _, change in ipairs(pending) do
+            state.send(change.delta, change.lines)
+        end
+    end, function(err)
+        if err.message == "Git is running; retry opening when the command finishes" then
+            vim.defer_fn(function()
+                if client.connection == rpc and client.files[buf] == state and state.pending then
+                    resume(client, buf, state, rpc)
+                end
+            end, 2000)
+        end
+    end)
+end
+
+-- The daemon rejected an edit and forgot the file: open it again from the last text it acknowledged.
+local function recover(client, bufnr, state, why)
+    if state.recovering then
+        give_up(client, bufnr, state, why)
+        return
+    end
+    vim.notify(("TeamTypeV: the daemon rejected an edit of %s (%s). Reopening it."):format(state.uri, why),
+        vim.log.levels.WARN)
+    local lines = changetracker.get_all_lines_respecting_eol(bufnr)
+    local delta = changetracker.delta_between(state.confirmed, lines)
+    state.recovering = true
+    state.base, state.pending = state.confirmed, delta and { { delta = delta, lines = lines } } or {}
+    resume(client, bufnr, state, client.connection)
+end
+
 local function track_edits(client, bufnr, uri, initial_lines)
     local state = {
         uri = uri,
@@ -183,31 +222,42 @@ local function track_edits(client, bufnr, uri, initial_lines)
         daemon_revision = 0,
         -- Number of operations we have made.
         editor_revision = 0,
+        -- The logical lines of the last text the daemon is known to know.
+        confirmed = initial_lines,
         -- Edits from the daemon that failed in a row.
         n_failures = 0,
     }
     client.files[bufnr] = state
 
-    function state.send(delta)
+    function state.send(delta, lines)
         state.editor_revision = state.editor_revision + 1
         local rpc, revision = client.connection, state.editor_revision
         state.unconfirmed = revision
         vim.bo[bufnr].modified = true
         local params = { uri = uri, delta = delta, revision = state.daemon_revision }
         rpc:send_request("edit", params, function()
-            if client.connection == rpc and client.files[bufnr] == state and revision == state.unconfirmed then
+            if client.connection == rpc and client.files[bufnr] == state and not state.pending then
+                state.confirmed, state.recovering = lines, false
+                if revision == state.unconfirmed then
+                    state.unconfirmed = nil
+                    vim.bo[bufnr].modified = false
+                end
+            end
+        end, function(err)
+            -- Later edits of a rejected one fail too, while `pending` is set.
+            if client.connection == rpc and client.files[bufnr] == state and not state.pending then
                 state.unconfirmed = nil
-                vim.bo[bufnr].modified = false
+                recover(client, bufnr, state, err.message)
             end
         end)
     end
 
-    changetracker.track_changes(bufnr, initial_lines, function(delta)
+    changetracker.track_changes(bufnr, initial_lines, function(delta, lines)
         if state.pending then
-            table.insert(state.pending, delta)
+            table.insert(state.pending, { delta = delta, lines = lines })
             vim.bo[bufnr].modified = true
         else
-            state.send(delta)
+            state.send(delta, lines)
         end
     end, function()
         -- False once the file was closed (and maybe reopened): not part of this session anymore.
@@ -221,30 +271,6 @@ local function track_edits(client, bufnr, uri, initial_lines)
         -- Even though it's not "needed" we're sending requests in this case
         -- to ensure we're processing/seeing potential errors.
         client.connection:send_request("cursor", params)
-    end)
-end
-
--- 🧑 "You should be able to merge them back. Once the edit is done and the connection is back."
-local function resume(client, buf, state, rpc)
-    local params = { uri = state.uri, content = state.base, daemonWrites = true }
-    rpc:send_request("open", params, function()
-        if client.connection ~= rpc or client.files[buf] ~= state then
-            return
-        end
-        local pending = state.pending
-        state.pending, state.base = nil, nil
-        state.editor_revision, state.daemon_revision = 0, 0
-        for _, delta in ipairs(pending) do
-            state.send(delta)
-        end
-    end, function(err)
-        if err.message == "Git is running; retry opening when the command finishes" then
-            vim.defer_fn(function()
-                if client.connection == rpc and client.files[buf] == state and state.pending then
-                    resume(client, buf, state, rpc)
-                end
-            end, 2000)
-        end
     end)
 end
 
@@ -278,7 +304,7 @@ local function connect(client)
         client.sessions = {}
         for buf, state in pairs(client.files) do
             if not state.pending then
-                state.base = table.concat(changetracker.get_all_lines_respecting_eol(buf), "\n")
+                state.base = changetracker.get_all_lines_respecting_eol(buf)
                 state.pending = {}
                 if state.unconfirmed then
                     state.unconfirmed = nil
