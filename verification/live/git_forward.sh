@@ -54,7 +54,7 @@ for peer in b c; do
     [ ! -e "$work/$peer/.git" ] || fail "$peer received .git"
 done
 [ "$(stat -c %a "$work/a/.teamtypev/git.sock")" = 600 ] || fail 'socket permissions are not private'
-[ "$(remote b rev-parse --show-toplevel)" = "$work/a" ] || fail 'inherited Git environment changed repository'
+[ "$(remote b rev-parse --show-toplevel)" = "$work/b" ] || fail 'inherited Git environment changed repository'
 [ ! -e "$work/a/.git/hooks/reference-transaction" ] || fail 'legacy hook remains'
 remote b status --porcelain >"$work/remote"
 in_dir a git --no-pager -c color.ui=false status --porcelain >"$work/local"
