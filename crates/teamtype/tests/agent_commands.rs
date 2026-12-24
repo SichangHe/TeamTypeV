@@ -419,9 +419,21 @@ fn daemon_stops_cleanly_after_its_directory_was_removed() {
         .status()
         .expect("kill");
     assert!(stop.success());
+    // On macOS the daemon could hang here; it then fails the test instead of the whole CI run.
+    let (stopped_tx, stopped_rx) = std::sync::mpsc::channel::<()>();
+    let pid = child.id().to_string();
+    let deadline = std::thread::spawn(move || {
+        if stopped_rx.recv_timeout(Duration::from_secs(30))
+            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            let _ = Command::new("kill").args(["-9", &pid]).status();
+        }
+    });
     output
         .read_to_string(&mut log)
         .expect("the rest of the output");
+    drop(stopped_tx);
+    deadline.join().expect("deadline");
     let rest = child.wait_with_output().expect("daemon output");
     let log = log + &String::from_utf8_lossy(&rest.stderr);
     assert!(log.contains("shutting down"), "{log}");
