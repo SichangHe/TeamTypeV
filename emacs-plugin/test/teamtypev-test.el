@@ -248,6 +248,7 @@
     (insert "x")
     (should (= 1 (length teamtypev-test--sent)))
     (should teamtypev--synced)
+    (should (memq #'teamtypev--save write-contents-functions))
     (should-not create-lockfiles)))
 
 (defun teamtypev-test--use-coding (coding)
