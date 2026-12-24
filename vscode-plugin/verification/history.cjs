@@ -61,6 +61,26 @@ function step(history, kind) {
     step(history, "undo")
     assert.equal(history.text, "T\na")
 }
+// Typing a bracket over the one VS Code had closed changes nothing, so it is no step.
+{
+    const history = new History("()")
+    history.local([{start: 1, end: 1, text: "x"}], "(x)")
+    history.local([{start: 2, end: 3, text: ")"}], "(x)")
+    step(history, "undo")
+    assert.equal(history.text, "()")
+}
+// Several cursors type one word together. An emoji is replaced whole.
+{
+    const history = new History("a\nb\n")
+    history.local([{start: 1, end: 1, text: "x"}, {start: 3, end: 3, text: "x"}], "ax\nbx\n", 0)
+    history.remote([{start: 0, end: 0, text: "T"}], "Tax\nbx\n")
+    history.local([{start: 6, end: 6, text: "y"}, {start: 3, end: 3, text: "y"}], "Taxy\nbxy\n", 0)
+    step(history, "undo")
+    assert.equal(history.text, "Ta\nb\n")
+    const emoji = new History("😀")
+    emoji.local([{start: 0, end: 2, text: "😁"}], "😁")
+    assert.deepEqual(emoji.next("undo").changes, [{start: 0, end: 2, text: "😀"}])
+}
 for (let run = 0; run < 20000; run++) {
     // The edits themselves: undoing, joining and reordering.
     const text = word("abcdef") + word("abcdef")

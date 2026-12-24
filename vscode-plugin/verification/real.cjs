@@ -7,7 +7,7 @@ const ts = require("typescript")
 
 function loadReal(names, globals = {}, file = path.join(__dirname, "../src/extension.ts")) {
     // The undo history has its own checks, in `history.cjs`.
-    const history = {rememberLocal() {}, rememberRemote() {}, histories: new WeakMap(), pendingStep: null}
+    const history = {rememberLocal() {}, rememberRemote() {}, startHistory() {}, histories: new WeakMap(), pendingStep: null}
     for (const name in history) if (!(name in globals)) globals[name] = history[name]
     const source = fs.readFileSync(file, "utf8")
     const parsed = ts.createSourceFile("extension.ts", source, ts.ScriptTarget.Latest, true)

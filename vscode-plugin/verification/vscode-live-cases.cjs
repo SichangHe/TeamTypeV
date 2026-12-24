@@ -114,6 +114,39 @@ const cases = {
             await until("they have it again", () => theirs(FILE) === both)
             await inSync(FILE, "after-undo")
         },
+        "undo in a CRLF file, after line breaks of the other kind, with brackets and two cursors": async () => {
+            fs.writeFileSync(path.join(root, "a", "crlf.txt"), "one\r\ntwo\r\n")
+            await until("they have the file", () => fs.existsSync(path.join(root, "b", "crlf.txt")))
+            const editor = await open("link", "crlf.txt")
+            const text = () => editor.document.getText()
+            const type = async (word) => {
+                for (const char of word) await vscode.commands.executeCommand("type", {text: char})
+                await sleep(300)
+            }
+            const undo = () => vscode.commands.executeCommand("teamtypev.undo")
+            editor.selection = new vscode.Selection(0, 0, 0, 0)
+            await type("me")
+            theyAdd("crlf.txt", "theirs")
+            await until("their line arrives", () => text() === "meone\r\ntwo\r\ntheirs\r\n")
+            await sleep(1000)
+            await undo()
+            assert.equal(text(), "one\r\ntwo\r\ntheirs\r\n")
+            editor.selection = new vscode.Selection(2, 6, 2, 6)
+            await type("(x)")
+            assert.ok(text().endsWith("theirs(x)\r\n"))
+            for (let i = 0; i < 3 && text().includes("("); i++) {
+                const before = text()
+                await undo()
+                assert.notEqual(text(), before, "each undo changes something")
+            }
+            assert.equal(text(), "one\r\ntwo\r\ntheirs\r\n")
+            editor.selections = [new vscode.Selection(0, 3, 0, 3), new vscode.Selection(1, 3, 1, 3)]
+            await type("hello")
+            assert.equal(text(), "onehello\r\ntwohello\r\ntheirs\r\n")
+            await undo()
+            assert.equal(text(), "one\r\ntwo\r\ntheirs\r\n")
+            assert.equal(editor.selections.length, 2)
+        },
         "5: an explicit save works after others' edits": async () => {
             const editor = await open("link", FILE)
             await inSync(FILE, "save")

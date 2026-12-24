@@ -257,7 +257,7 @@ interface PendingDocumentChange {
 /** What the user did in each shared tab, for undo and redo. */
 const histories = new WeakMap<vscode.TextDocument, History>()
 /** The undo or redo being applied. */
-let pendingStep: {document: vscode.TextDocument; kind: "undo" | "redo"; content: string} | null = null
+let pendingStep: {document: vscode.TextDocument; kind: "undo" | "redo"; content: string; done: boolean} | null = null
 
 let pendingRemote: {
     uri: string
@@ -1026,6 +1026,8 @@ export async function openSharedDocument(name: string, document: vscode.TextDocu
             if (!(await vscode.workspace.applyEdit(transfer))) {
                 throw new Error("Could not copy the native edits; the original remains open and read-only")
             }
+            // The copy is nothing to take back.
+            startHistory(document)
         }
         if (original.version !== transferredVersion) {
             vscode.window.showErrorMessage(
@@ -1503,9 +1505,9 @@ function processUserEdit(event: vscode.TextDocumentChangeEvent) {
         return
     }
     const content = event.document.getText()
-    if (pendingStep?.document === event.document && pendingStep.content === content) {
+    if (pendingStep?.document === event.document && !pendingStep.done && pendingStep.content === content) {
         histories.get(event.document)?.done(pendingStep.kind)
-        pendingStep = null
+        pendingStep.done = true
     } else rememberLocal(event.document, content, event)
     processLocalEdit(event, content)
 }
@@ -1519,13 +1521,13 @@ function changesOfEvent(event?: vscode.TextDocumentChangeEvent): Change[] {
 }
 
 function rememberLocal(document: vscode.TextDocument, content: string, event?: vscode.TextDocumentChangeEvent) {
-    // The unsaved text of the unshared tab is copied into the shared one: nothing to take back here.
-    if (opening.has(document.uri.toString())) histories.set(document, new History(content))
-    else histories.get(document)?.local(changesOfEvent(event), content)
+    histories.get(document)?.local(changesOfEvent(event), content)
 }
 
 function rememberRemote(document: vscode.TextDocument, content: string, event?: vscode.TextDocumentChangeEvent) {
-    histories.get(document)?.remote(changesOfEvent(event), content)
+    // Without an event, `content` is what was asked for: VS Code gives its line breaks the file's kind.
+    const crlf = !event && document.eol === vscode.EndOfLine.CRLF
+    histories.get(document)?.remote(changesOfEvent(event), crlf ? content.replace(/\r?\n/g, "\r\n") : content)
 }
 
 function startHistory(document: vscode.TextDocument) {
@@ -1543,10 +1545,10 @@ async function stepHistory(kind: "undo" | "redo") {
     const document = editor.document
     // No edit of others is applied meanwhile. A key typed meanwhile makes VS Code refuse the edit.
     await mutex.runExclusive(async () => {
-        for (let attempt = 0; attempt < 3; attempt++) {
+        for (let refused = 0; refused < 3;) {
             const next = history.next(kind)
             if (!next) return
-            const length = history.text.length
+            const version = document.version
             let edits = next.changes.map((change) =>
                 vscode.TextEdit.replace(
                     new vscode.Range(document.positionAt(change.start), document.positionAt(change.end)),
@@ -1557,13 +1559,26 @@ async function stepHistory(kind: "undo" | "redo") {
                 // A change in the middle of a CRLF, which has no position in VS Code.
                 edits = [lineBreakSafeEdit(document, handoffDelta(document.getText(), next.text))]
             }
-            pendingStep = {document, kind, content: next.text}
+            const step = (pendingStep = {document, kind, content: next.text, done: false})
             const worked = await applyEdit(document, edits)
             pendingStep = null
-            if (!worked) continue
-            // The end of the last change.
-            const at = document.positionAt(next.changes[next.changes.length - 1].end + next.text.length - length)
-            editor.selection = new vscode.Selection(at, at)
+            if (!step.done) {
+                if (!worked) {
+                    refused++
+                    continue
+                }
+                // VS Code made something else of it, or nothing, as with line breaks: it never works.
+                history.drop(kind)
+                if (document.version === version) continue
+                return
+            }
+            // A cursor at the end of each change.
+            let moved = 0
+            editor.selections = next.changes.map(({start, end, text}) => {
+                const at = document.positionAt(start + text.length + moved)
+                moved += text.length - (end - start)
+                return new vscode.Selection(at, at)
+            })
             editor.revealRange(editor.selection)
             return
         }

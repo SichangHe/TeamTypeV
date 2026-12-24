@@ -50,7 +50,7 @@ async function scenario(knownBaseline, cleanReload = false) {
         Revision: class {daemon = 0; editor = 0},
         editType: "edit",
         debug() {},
-        showStatus() {},
+        showStatus() {}, startHistory() {},
         opening: new Set(),
         keptBases: {get() {}, update() {}},
         waitForClosedSession: async () => {},

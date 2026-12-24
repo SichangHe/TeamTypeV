@@ -152,13 +152,15 @@ export function transform(mine: Op, theirs: Op): [Op, Op] {
     }
 }
 
-/** The edit that turns `before` into `after` by replacing one stretch. */
-function replacement(before: string, after: string): Op {
-    let start = 0
-    while (start < before.length && start < after.length && before[start] === after[start]) start++
-    let [end, newEnd] = [before.length, after.length]
-    while (end > start && newEnd > start && before[end - 1] === after[newEnd - 1]) (end--, newEnd--)
-    return opOf([{start, end, text: after.slice(start, newEnd)}], before.length)
+/** `change` of `before` without what stays the same at its start and end. */
+function trimmed(before: string, {start, end, text}: Change): Change {
+    let [from, to] = [0, text.length]
+    while (start < end && from < to && before[start] === text[from]) (start++, from++)
+    // VS Code has no position inside a surrogate pair.
+    if (from > 0 && /[\ud800-\udbff]/.test(text[from - 1])) (start--, from--)
+    while (end > start && to > from && before[end - 1] === text[to - 1]) (end--, to--)
+    if (to < text.length && /[\udc00-\udfff]/.test(text[to])) (end++, to++)
+    return {start, end, text: text.slice(from, to)}
 }
 
 const MAX_STEPS = 1000
@@ -174,8 +176,8 @@ const PAUSE_MS = 2000
 export class History {
     private undoSteps: Op[] = []
     private redoSteps: Op[] = []
-    /** The stretch that the last step typed or, if empty, deleted at, while typing may continue it. */
-    private typing: {from: number; to: number; deleting: boolean; time: number} | undefined
+    /** The stretches (one per cursor) that the last step typed or deleted at, while typing may continue it. */
+    private typing: {stretches: {from: number; to: number}[]; deleting: boolean; time: number} | undefined
 
     constructor(public text: string) {}
 
@@ -183,18 +185,23 @@ export class History {
     local(changes: readonly Change[], after: string, now = Date.now()) {
         const op = this.edit(changes, after)
         const inverse = invert(this.text, op)
-        const [change, ...more] = changesOf(op)
-        if (!change) return
-        const continued = more.length === 0 && this.continues(change, now)
+        const made = changesOf(op)
+        if (!made.length) return
+        const continued = this.continues(made, now)
         const last = this.undoSteps[this.undoSteps.length - 1]
         if (continued && last) this.undoSteps[this.undoSteps.length - 1] = compose(inverse, last)
         else this.undoSteps.push(inverse)
         if (this.undoSteps.length > MAX_STEPS) this.undoSteps.shift()
         this.redoSteps = []
-        const to = change.start + change.text.length
-        const from = continued ? Math.min(this.typing!.from, change.start) : change.start
-        this.typing =
-            more.length || /[\r\n]/.test(change.text) ? undefined : {from, to, deleting: !change.text, time: now}
+        let moved = 0
+        const stretches = made.map(({start, end, text}, i) => {
+            const from = (continued ? Math.min(this.typing!.stretches[i].from, start) : start) + moved
+            const to = start + text.length + moved
+            moved += text.length - (end - start)
+            return {from, to}
+        })
+        const newLine = made.some((change) => /[\r\n]/.test(change.text))
+        this.typing = newLine ? undefined : {stretches, deleting: !made[0].text, time: now}
         this.text = after
     }
 
@@ -209,7 +216,8 @@ export class History {
                     (to, c) => (c.start >= at ? to : to + c.text.length - (Math.min(c.end, at) - c.start)),
                     at,
                 )
-            this.typing = {...this.typing, from: move(this.typing.from), to: move(this.typing.to)}
+            const stretches = this.typing.stretches.map(({from, to}) => ({from: move(from), to: move(to)}))
+            this.typing = {...this.typing, stretches}
         }
         this.text = after
     }
@@ -231,19 +239,32 @@ export class History {
         this.typing = undefined
     }
 
-    private edit(changes: readonly Change[], after: string): Op {
-        const op = opOf(changes, this.text.length)
-        return apply(this.text, op) === after ? op : replacement(this.text, after)
+    /** Forgets the change that `next` returned: the tab cannot make it. */
+    drop(kind: "undo" | "redo") {
+        const steps = kind === "undo" ? this.undoSteps : this.redoSteps
+        steps.pop()
+        this.typing = undefined
     }
 
-    /** Whether `change` goes on with the typing or deleting of the last step, word by word. */
-    private continues({start, end, text}: Change, now: number): boolean {
+    private edit(changes: readonly Change[], after: string): Op {
+        const trim = (change: Change) => trimmed(this.text, change)
+        const op = opOf(changes.map(trim), this.text.length)
+        if (apply(this.text, op) === after) return op
+        return opOf([trim({start: 0, end: this.text.length, text: after})], this.text.length)
+    }
+
+    /** Whether `changes` go on with the typing or deleting of the last step, word by word. */
+    private continues(changes: readonly Change[], now: number): boolean {
         const last = this.typing
-        if (!last || now - last.time > PAUSE_MS || last.deleting !== !text) return false
-        if (!text) return end === last.to || start === last.to
-        const startsSpace = /^\s/.test(text) && /\S/.test(this.text[start - 1] ?? " ")
-        // An input method replaces what it just typed.
-        return end === last.to && start >= last.from && !startsSpace
+        if (!last || now - last.time > PAUSE_MS || changes.length !== last.stretches.length) return false
+        return changes.every(({start, end, text}, i) => {
+            const {from, to} = last.stretches[i]
+            if (last.deleting !== !text) return false
+            if (!text) return end === to || start === to
+            const startsSpace = /^\s/.test(text) && /\S/.test(this.text[start - 1] ?? " ")
+            // An input method replaces what it just typed.
+            return end === to && start >= from && !startsSpace
+        })
     }
 }
 
