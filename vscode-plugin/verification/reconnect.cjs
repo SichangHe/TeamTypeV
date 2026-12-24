@@ -704,6 +704,7 @@ function makeWorld(seed, {interleave = true, eol = "\n"} = {}) {
         conns: [],
         timers: new Map(),
         errors: [],
+        warnings: [],
         violations: [],
         delays: [],
         typed: new Set(), // characters typed on the tab
@@ -836,6 +837,9 @@ function makeWorld(seed, {interleave = true, eol = "\n"} = {}) {
             Range,
             TextEdit,
             window: {
+                showWarningMessage(message) {
+                    world.warnings.push(String(message))
+                },
                 showErrorMessage(message) {
                     world.errors.push(String(message))
                 },
@@ -1328,7 +1332,7 @@ async function cases() {
         check(w, "retry now")
     }
     // The daemon refuses an edit: the tab is opened again from what the daemon is known to have, on
-    // the same client; the refused text arrives once, nobody is told.
+    // the same client; the refused text arrives once, and the person is told once.
     {
         const w = makeWorld(11)
         const client = await openTab(w)
@@ -1344,6 +1348,8 @@ async function cases() {
         assert.equal(w.conns.length, 1, "on the same connection")
         assert.equal(w.context.clients[0], client)
         check(w, "refused edit")
+        assert.equal(w.warnings.length, 1, w.warnings.join("|"))
+        assert.match(w.warnings[0], /refused an edit.*your text is kept/)
         assert.equal(w.text, w.tabText())
     }
     // A refusal right after the new open stops, with one message; it does not open again and again.

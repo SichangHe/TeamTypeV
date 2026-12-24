@@ -735,6 +735,9 @@ function recover(client: Client, uri: string, refused: DocumentOTState, error: u
                 )
                 return
             }
+            vscode.window.showWarningMessage(
+                `TeamTypeV: the daemon refused an edit to ${decodeURI(uri)} (${error}). Sharing it again; your text is kept.`,
+            )
             const lines = getLines(document)
             const {state: again, settled} = attachSession(
                 client,

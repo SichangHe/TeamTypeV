@@ -237,6 +237,7 @@ async function scenario(seed) {
             Range,
             TextEdit,
             window: {
+                showWarningMessage() {},
                 showErrorMessage(message) {
                     world.errors.push(String(message))
                 },
