@@ -26,6 +26,6 @@ mut transform_wo_padding_theirs ot_glue_link.rs 's/their_op_seq.retain(diff as u
 mut transform_result_swapped ot_glue_link.rs 's/^    r$/    (r.1, r.0)/'
 mut apply_wo_padding ot_glue_link.rs 's/op_seq.retain((doc_chars - op_seq.base_len) as u64);/op_seq.retain(0);/'
 # TP1 alone accepts this one: only the ensures about typed text reject it
-mut merge_deletes_all ot_glue_link.rs '/src: `my_op_seq.transform/r negative/ot_glue_deletes_all.txt
+mut merge_deletes_all ot_glue_link.rs '/src: `my_op_seq.transform/r negative/ot_glue_deletes_all.rs.txt
 /src: `my_op_seq.transform/,/^\/\/ corr-end/d'
 mut fits_reversed ot_glue_link.rs 's/o.base_len <= num_chars(d)/o.base_len >= num_chars(d)/'
