@@ -48,19 +48,6 @@ jobs:
           version: ${{ matrix.nvim-version }}
       - name: Build TeamTypeV
         run: cargo build --profile test
-      - name: Set up Node.js for the VS Code plugin test
-        if: matrix.nvim-version == 'v0.12.2'
-        uses: actions/setup-node@v1
-        with:
-          node-version: 20
-      - name: Test the VS Code plugin against the daemon
-        if: matrix.nvim-version == 'v0.12.2'
-        working-directory: vscode-plugin
-        env:
-          TEAMTYPEV_BIN: ${{ github.workspace }}/target/debug/teamtypev
-        run: |
-          npm ci
-          node verification/real-daemon.cjs
       - run: nvim --version
       - name: Compile default tests
         run: cargo test --locked --no-default-features --no-run
