@@ -11,6 +11,7 @@ import * as fs from "fs"
 var Mutex = require("async-mutex").Mutex
 
 import {setCursor, getCursorInfo, drawCursors} from "./cursor"
+import {fileKey} from "./fileKey"
 import {disposeStatus, join, offerRestart, resolveLocalCommand, restart, share, showStatus} from "./start"
 
 function findMarkerDirectory(dir: string, marker: string) {
@@ -196,8 +197,10 @@ class Client {
             new rpc.StreamMessageWriter(this.process.stdin),
         )
 
-        this.connection.onNotification("edit", (edit) => processEditFromDaemon(this, edit))
-        this.connection.onNotification("cursor", (cursor) => mutex.runExclusive(() => processCursorFromDaemon(cursor)))
+        this.connection.onNotification("edit", (edit: Edit) => processEditFromDaemon(this, fromDaemon(edit)))
+        this.connection.onNotification("cursor", (cursor: CursorFromDaemon) =>
+            mutex.runExclusive(() => processCursorFromDaemon(fromDaemon(cursor))),
+        )
 
         // Start the connection
         this.connection.listen()
@@ -262,7 +265,12 @@ const editType = new rpc.RequestType<Edit, string, void>("edit")
 const cursorType = new rpc.NotificationType<Cursor>("cursor")
 
 function protocolUri(document: vscode.TextDocument): string {
-    return document.uri.with({scheme: "file"}).toString()
+    return fileKey(document.uri.with({scheme: "file"}).toString())
+}
+
+/** A message of the daemon with its URI spelled as `protocolUri` spells it. */
+function fromDaemon<T extends {uri: string}>(message: T): T {
+    return {...message, uri: fileKey(message.uri)}
 }
 
 const sharedContents = new Map<string, Uint8Array>()

@@ -798,6 +798,7 @@ function makeWorld(seed, {interleave = true, eol = "\n"} = {}) {
         pendingRemote: null,
         debug() {},
         rpc,
+        fileKey: (u) => u,
         cp,
         resolveLocalCommand: (cmd) => cmd,
         die(text) {
@@ -855,7 +856,7 @@ function makeWorld(seed, {interleave = true, eol = "\n"} = {}) {
         },
     }
     const names = [
-        "Client", "Revision", "hasTabs", "dropClient", "RETRY_FIRST_MS", "RETRY_LAST_MS", "nextRetryDelayMs",
+        "Client", "fromDaemon", "Revision", "hasTabs", "dropClient", "RETRY_FIRST_MS", "RETRY_LAST_MS", "nextRetryDelayMs",
         "scheduleRetry", "retry", "retryNow", "reconnect", "reconnectTabs", "attachSession", "editsBetween",
         "changedStretches", "MAX_DIFF_COST", "MAX_DIFF_WORK", "keepLineBreaksWhole", "insideLineBreak", "insideLineBreakOf", "lineBreakSafeEdit", "MAX_EDITS", "handoffDelta", "unlessLost", "sendEdit", "syncStart", "syncLocalEdit",
         "syncAnswered", "syncDaemonEdit", "startSharedSession", "waitForClosedSession", "closingKey",

@@ -211,6 +211,7 @@ async function scenario(seed) {
         pendingRemote: null,
         debug() {},
         rpc,
+        fileKey: (u) => u,
         cp: require("node:child_process"),
         resolveLocalCommand: (cmd) => [bin, ...cmd.slice(1)],
         die(text) {
@@ -245,7 +246,7 @@ async function scenario(seed) {
         },
     }
     const names = [
-        "Client",
+        "Client", "fromDaemon",
         "Revision",
         "hasTabs",
         "dropClient",
