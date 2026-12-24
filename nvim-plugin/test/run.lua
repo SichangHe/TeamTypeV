@@ -523,7 +523,7 @@ do
     vim.cmd("bwipeout!")
     vim.cmd("edit! " .. vim.fn.fnameescape(path))
     requests[4][4]()
-    vim.api.nvim_buf_set_lines(0, 0, -1, true, { "local" })
+    vim.cmd("normal! ilocal")
     vim.cmd("silent write")
     check(vim.fn.readfile(path)[1] == "local", "failed handshake restores local writes")
     plugin.enable("opening", false)
