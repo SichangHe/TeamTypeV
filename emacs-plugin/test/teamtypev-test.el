@@ -249,3 +249,53 @@
     (should (= 1 (length teamtypev-test--sent)))
     (should teamtypev--synced)
     (should-not create-lockfiles)))
+
+(defun teamtypev-test--use-coding (coding)
+  "Give the tracked buffer the file coding system CODING, as if its file had been read with it."
+  (setq-local buffer-file-coding-system coding)
+  (setq teamtypev--shadow (teamtypev--buffer-content)))
+
+(defun teamtypev-test--position (text offset)
+  (let ((lines (split-string (substring text 0 offset) "\n")))
+    (list :line (1- (length lines)) :character (length (car (last lines))))))
+
+(ert-deftest teamtypev-crlf-and-bom-are-part-of-the-shared-text ()
+  (teamtypev-test--with-buffer "a\nb\n"
+    (teamtypev-test--use-coding 'utf-8-with-signature-dos)
+    (should (equal teamtypev--shadow "\ufeffa\r\nb\r\n"))
+    (goto-char 3)
+    (insert "new\n")
+    (should (equal (teamtypev-test--only-edit) '(1 0 1 0 "new\r\n")))
+    ;; The daemon's diffs start and end between a CR and its LF.
+    (teamtypev-test--daemon-edit 1 0 3 1 4 "")
+    (should (equal (buffer-string) "a\nb\n"))
+    (should (equal teamtypev--shadow "\ufeffa\r\nb\r\n"))
+    (should (eq buffer-file-coding-system 'utf-8-with-signature-dos))
+    ;; A bare LF cannot be shown in such a buffer: the CRs become visible.
+    (teamtypev-test--daemon-edit 1 1 0 1 0 "lf\n")
+    (should (equal (buffer-string) "\ufeffa\r\nlf\nb\r\n"))
+    (should (equal (teamtypev--buffer-content) teamtypev--shadow))
+    (should (= 1 (length teamtypev-test--sent)))))
+
+(ert-deftest teamtypev-random-daemon-edits-of-crlf-buffers ()
+  (random "crlf")
+  (let ((atoms ["a" "é" "\r" "\n" "\r\n" "\r\n" "\ufeff"]))
+    (dotimes (case 1500)
+      (teamtypev-test--with-buffer (nth (random 4) '("" "x\ny" "xx\n\n" "x\n"))
+        (teamtypev-test--use-coding (if (zerop (random 2)) 'utf-8-dos 'utf-8-with-signature-dos))
+        (let* ((text teamtypev--shadow)
+               (from (random (1+ (length text))))
+               (to (+ from (random (1+ (- (length text) from)))))
+               (new (mapconcat (lambda (_) (aref atoms (random (length atoms)))) (make-list (random 4) nil) ""))
+               (expected (concat (substring text 0 from) new (substring text to))))
+          ;; As the daemon sends a replacement: an insertion and a deletion at one place.
+          (teamtypev--handle-edit-notification
+           (list :uri (teamtypev--path-to-uri teamtypev-test--path) :revision 0
+                 :delta (vector (list :range (list :start (teamtypev-test--position text from)
+                                                   :end (teamtypev-test--position text from))
+                                      :replacement new)
+                                (list :range (list :start (teamtypev-test--position text from)
+                                                   :end (teamtypev-test--position text to))
+                                      :replacement ""))))
+          (unless (and (equal (teamtypev--buffer-content) expected) (null teamtypev-test--sent))
+            (ert-fail (list case text from to new (teamtypev--buffer-content)))))))))

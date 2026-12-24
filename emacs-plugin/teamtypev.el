@@ -60,20 +60,38 @@ applied.  Local changes are computed against it.")
   "Find the root directory containing .teamtypev for FILE."
   (locate-dominating-file file ".teamtypev"))
 
-(defun teamtypev--line-col-to-pos (line col)
-  "Buffer position of zero-based LINE and character COL in the whole buffer, or nil.
+(defun teamtypev--line-col-to-offset (text line col)
+  "Offset in TEXT of zero-based LINE and character COL, or nil.
 Like the daemon: lines end at newline characters, COL may be at most the line length, and a
-final empty line exists only after a final newline.  Ignores narrowing."
-  (save-excursion
-    (save-restriction
-      (widen)
-      (goto-char (point-min))
-      (when (and (integerp line) (integerp col) (>= line 0) (>= col 0)
-                 (= 0 (forward-line line))
-                 (bolp))
-        (let ((bol (point)))
-          (when (<= col (- (line-end-position) bol))
-            (+ bol col)))))))
+final empty line exists only after a final newline."
+  (when (and (integerp line) (integerp col) (>= line 0) (>= col 0))
+    (let ((bol 0))
+      (while (and bol (> line 0))
+        (let ((newline (cl-position ?\n text :start bol)))
+          (setq bol (and newline (1+ newline))
+                line (1- line))))
+      (when (and bol (<= col (- (or (cl-position ?\n text :start bol) (length text)) bol)))
+        (+ bol col)))))
+
+;; The daemon shares the file's text. Emacs takes the CR of CRLF line ends and the byte order mark
+;; out of the buffer, so these convert between the two.
+(defun teamtypev--crlf-p ()
+  "Whether the buffer's file has CRLF line ends."
+  (eql (coding-system-eol-type buffer-file-coding-system) 1))
+
+(defun teamtypev--bom ()
+  "The byte order mark that the buffer's file starts with."
+  (if (eq (coding-system-get buffer-file-coding-system :bom) t) "\ufeff" ""))
+
+(defun teamtypev--to-shared (text)
+  "The shared text of the buffer text TEXT."
+  (concat (teamtypev--bom)
+          (if (teamtypev--crlf-p) (replace-regexp-in-string "\n" "\r\n" text t t) text)))
+
+(defun teamtypev--from-shared (text)
+  "The buffer text of the shared text TEXT."
+  (let ((text (string-remove-prefix (teamtypev--bom) text)))
+    (if (teamtypev--crlf-p) (replace-regexp-in-string "\r\n" "\n" text t t) text)))
 
 (defun teamtypev--advance (line col text)
   "Zero-based (LINE . CHARACTER) reached by starting at LINE and COL and passing over TEXT."
@@ -88,10 +106,10 @@ final empty line exists only after a final newline.  Ignores narrowing."
   (teamtypev--advance 0 0 (substring text 0 offset)))
 
 (defun teamtypev--buffer-content ()
-  "Get the entire buffer content as a string."
+  "The shared text of the whole buffer."
   (save-restriction
     (widen)
-    (buffer-substring-no-properties (point-min) (point-max))))
+    (teamtypev--to-shared (buffer-substring-no-properties (point-min) (point-max)))))
 
 ;; `url-encode-url' keeps `#', `?' and `%' raw, which the daemon reads as fragment, query and escape.
 (defun teamtypev--uri-to-path (uri)
@@ -354,8 +372,8 @@ daemon will send a transformed one.  An edit that cannot be applied is answered 
             (message "TeamTypeV: could not apply an edit from the daemon, answering with an empty edit")
             (teamtypev--send-edit nil nil nil)))))))
 
-(defun teamtypev--resolve-delta (delta)
-  "The list of (BEG END REPLACEMENT) in buffer positions for DELTA, sorted by position, or nil.
+(defun teamtypev--resolve-delta (text delta)
+  "The list of (BEG END REPLACEMENT) in offsets of TEXT for DELTA, sorted by position, or nil.
 Returns the symbol `invalid' if a position does not exist or edits overlap."
   (let ((changes
          (mapcar (lambda (change)
@@ -363,8 +381,8 @@ Returns the symbol `invalid' if a position does not exist or edits overlap."
                           (start (plist-get range :start))
                           (end (plist-get range :end))
                           (replacement (plist-get change :replacement))
-                          (beg (teamtypev--line-col-to-pos (plist-get start :line) (plist-get start :character)))
-                          (fin (teamtypev--line-col-to-pos (plist-get end :line) (plist-get end :character))))
+                          (beg (teamtypev--line-col-to-offset text (plist-get start :line) (plist-get start :character)))
+                          (fin (teamtypev--line-col-to-offset text (plist-get end :line) (plist-get end :character))))
                      (if (and beg fin (stringp replacement))
                          (list (min beg fin) (max beg fin) replacement)
                        (throw 'teamtypev-invalid 'invalid))))
@@ -376,37 +394,80 @@ Returns the symbol `invalid' if a position does not exist or edits overlap."
              do (throw 'teamtypev-invalid 'invalid))
     changes))
 
+(defun teamtypev--apply-changes (text changes)
+  "TEXT with the sorted CHANGES of `teamtypev--resolve-delta' made."
+  (dolist (change (reverse changes) text)
+    (setq text (concat (substring text 0 (car change)) (caddr change) (substring text (cadr change))))))
+
+(defun teamtypev--buffer-changes (text changes)
+  "CHANGES of the shared TEXT as changes of buffer positions.
+Touching changes are joined, and none starts or ends between a CR and its LF."
+  (let ((in-line-end (lambda (offset)
+                       (and (teamtypev--crlf-p) (< 0 offset (length text))
+                            (eq (aref text (1- offset)) ?\r) (eq (aref text offset) ?\n))))
+        (position (lambda (offset) (1+ (length (teamtypev--from-shared (substring text 0 offset))))))
+        joined)
+    (dolist (change changes)
+      (if (and joined (= (cadr (car joined)) (car change)))
+          (setcar joined (list (car (car joined)) (cadr change) (concat (caddr (car joined)) (caddr change))))
+        (push change joined)))
+    (mapcar (lambda (change)
+              (cl-destructuring-bind (beg end replacement) change
+                (when (funcall in-line-end beg)
+                  (setq beg (1- beg) replacement (concat "\r" replacement)))
+                (when (funcall in-line-end end)
+                  (setq end (1+ end) replacement (concat replacement "\n")))
+                (list (funcall position beg) (funcall position end)
+                      (if (teamtypev--crlf-p)
+                          (replace-regexp-in-string "\r\n" "\n" replacement t t)
+                        replacement))))
+            (nreverse joined))))
+
+(defun teamtypev--show-shared-text ()
+  "Make the buffer hold the shared text as it is, with CRs and byte order mark as characters."
+  (let ((bom (teamtypev--bom))
+        (crlf (teamtypev--crlf-p)))
+    (set-buffer-file-coding-system 'utf-8-unix t)
+    (when crlf
+      (goto-char (point-min))
+      (while (search-forward "\n" nil t)
+        (backward-char)
+        (insert "\r")
+        (forward-char)))
+    (goto-char (point-min))
+    (insert bom)))
+
 (defun teamtypev--apply-delta (delta)
   "Apply DELTA to the current buffer.  Return non-nil if it was applied.
 If it cannot be applied (a position does not exist, the buffer is read-only, ...) the buffer is unchanged.
-The edits refer to the buffer before any of them, so they are applied from the end."
+The edits refer to the text before any of them, so they are applied from the end."
   (setq-local teamtypev--ignore-changes t)
   ;; An error while applying must not leave local edits ignored for good.
   (unwind-protect
-      (let ((changes (catch 'teamtypev-invalid
-                       (save-restriction (widen) (teamtypev--resolve-delta delta)))))
-        (when (and (listp changes) teamtypev--shadow
-                   (condition-case nil
-                       (progn
-                         (save-excursion
-                           ;; The daemon's positions refer to the whole buffer, whatever is narrowed.
-                           (save-restriction
-                             (widen)
-                             (atomic-change-group
-                               (dolist (change (reverse changes))
-                                 (delete-region (car change) (cadr change))
-                                 (goto-char (car change))
-                                 (insert (caddr change))))))
-                         t)
-                     (error nil)))
-          ;; What the daemon expects the buffer to be now.
-          (let ((expected teamtypev--shadow))
-            (dolist (change (reverse changes))
-              (setq expected (concat (substring expected 0 (1- (car change)))
-                                     (caddr change)
-                                     (substring expected (1- (cadr change))))))
-            (setq-local teamtypev--shadow expected)
-            t)))
+      (let* ((text teamtypev--shadow)
+             (changes (catch 'teamtypev-invalid (teamtypev--resolve-delta text delta))))
+        (when (and (listp changes) text)
+          (let ((new (teamtypev--apply-changes text changes)))
+            (condition-case nil
+                (progn
+                  (save-excursion
+                    ;; The daemon's positions refer to the whole buffer, whatever is narrowed.
+                    (save-restriction
+                      (widen)
+                      (atomic-change-group
+                        ;; A bare LF among CRLF line ends, or a change of the byte order mark.
+                        (unless (and (equal (teamtypev--to-shared (teamtypev--from-shared new)) new)
+                                     (or (equal (teamtypev--bom) "")
+                                         (not (and changes (zerop (car (car changes)))))))
+                          (teamtypev--show-shared-text))
+                        (dolist (change (reverse (teamtypev--buffer-changes text changes)))
+                          (delete-region (car change) (cadr change))
+                          (goto-char (car change))
+                          (insert (caddr change))))))
+                  ;; What the daemon expects the buffer to be now.
+                  (setq-local teamtypev--shadow new)
+                  t)
+              (error nil)))))
     (setq-local teamtypev--ignore-changes nil)))
 
 ;;; User Interface Modifications

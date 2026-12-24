@@ -12,5 +12,8 @@
     - a cursor can reference a new line whose preceding edit is still being applied asynchronously
 - a shared Emacs buffer stays shared when its major mode changes
     - its sharing variables are permanent; lock files and change tracking are set up again
+- the text Emacs shares is the file's text, not the buffer's
+    - CRs of CRLF line ends and the byte order mark are added to what is sent and taken out of what is applied
+    - remote text that such a buffer cannot hold (a bare LF, a change of the byte order mark) turns it `utf-8-unix`, with the CRs visible
 - integration tests use `TEAMTYPEV_BINARY` to select the daemon
   - VS Code tests use `TEAMTYPEV_EMACS_BINARY` for native Emacs instead of Docker
