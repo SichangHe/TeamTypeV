@@ -131,6 +131,9 @@ thread_local! {
     static KILL_BEFORE_SWAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 pub(crate) const INITIAL_CONNECT_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Attempts go on for at least this long. A sharer that has just started has no published address
+/// for some seconds, and until then every attempt fails at once.
+const INITIAL_CONNECT_PATIENCE: Duration = Duration::from_secs(30);
 
 pub const TEST_FILE_PATH: &str = "text";
 
@@ -2758,6 +2761,7 @@ impl Daemon {
         }
         if let Some(config::Peer::SecretAddress(ref secret_address)) = app_config.peer {
             let mut n_attempts_left = INITIAL_CONNECT_ATTEMPTS;
+            let started = Instant::now();
             let mut attempt = 0u64;
             loop {
                 attempt += 1;
@@ -2765,8 +2769,8 @@ impl Daemon {
                 let result = connection_manager.connect(secret_address.clone()).await;
                 timer.done(&[("attempt", attempt), ("ok", u64::from(result.is_ok()))]);
                 let Err(err) = result else { break };
-                n_attempts_left -= 1;
-                if n_attempts_left == 0 {
+                n_attempts_left = n_attempts_left.saturating_sub(1);
+                if n_attempts_left == 0 && started.elapsed() >= INITIAL_CONNECT_PATIENCE {
                     return Err(err.context("Failed to connect to specified peer"));
                 }
                 if format!("{err:#}").contains("known protocol") {

@@ -20,7 +20,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures::{StreamExt, stream::FuturesUnordered};
 use iroh::address_lookup::DnsAddressLookup;
-use iroh::address_lookup::pkarr::PkarrPublisher;
+use iroh::address_lookup::pkarr::{PkarrPublisher, PkarrResolver};
 use iroh::endpoint::{
     Connection as IrohEndpointConnection, ConnectionError, RecvStream, RelayMode, RelayStatus,
     SendStream, TransportAddrInfo, presets,
@@ -215,14 +215,20 @@ impl ConnectionManager {
         );
         builder = builder.address_lookup(iroh_dns_lookup);
 
-        let iroh_pkarr_lookup = match &app_config.iroh_pkarr_relay {
+        // Peers are also looked up at the server itself, over HTTPS. A joiner who asks the DNS
+        // before the sharer's address is published (about 4 s after its start) gets "no such
+        // name", which the network's DNS server then repeats for minutes: the join failed.
+        let (publisher, resolver) = match &app_config.iroh_pkarr_relay {
             Some(iroh_pkarr_relay) => {
-                let iroh_pkarr_relay_url = Url::parse(iroh_pkarr_relay)?;
-                PkarrPublisher::builder(iroh_pkarr_relay_url)
+                let url = Url::parse(iroh_pkarr_relay)?;
+                (
+                    PkarrPublisher::builder(url.clone()),
+                    PkarrResolver::builder(url),
+                )
             }
-            _ => PkarrPublisher::n0_dns(),
+            _ => (PkarrPublisher::n0_dns(), PkarrResolver::n0_dns()),
         };
-        builder = builder.address_lookup(iroh_pkarr_lookup);
+        builder = builder.address_lookup(publisher).address_lookup(resolver);
 
         Ok(builder.bind().await?)
     }
