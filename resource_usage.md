@@ -4,6 +4,15 @@
 # Resource usage
 (authored by agents unless marked 🧑)
 
+2026-12-24 · hardening on 4f8345a, unoptimized build
+
+- comparing two texts: 64 MB of table at most, longer texts in parts
+    - 20,000 lines indented anew: 3 ms, before 26 s
+- one waiting thread more per daemon, for watching folders anew after the system dropped events
+- a joiner whose sharer's address was taken by another daemon binds a new endpoint per attempt, 1 per second at most
+- 5,000 changes in one edit of a 200 KB file: Emacs 0.1 s, before 95 s; Neovim 0.2 s, before 1.5 s
+- `verification/live/chaos.py`, 4 people: about 4 busy cores, 75 MB per daemon, 5 MB of disk, public relays and address server
+
 2026-12-23 · playtest fixes on 48ff24b
 
 - two in-memory Automerge documents and tiny text objects for the deletion regression
