@@ -90,6 +90,20 @@ fn base_marker_prefix(owner: &str) -> String {
     format!("{BASE_DIR}{owner}/")
 }
 
+/// Added to the error of a write of a shared file that stopped because the shared document could
+/// not be saved first: the file itself is not at fault, and the cause follows it in the message.
+#[derive(Debug)]
+struct DocumentNotSaved;
+
+impl fmt::Display for DocumentNotSaved {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "not written, because the shared document could not be saved first (it is tried again)"
+        )
+    }
+}
+
 /// Markers of older versions had no owner, so every daemon shared them.
 fn is_ownerless_base_marker(path: &RelativePath) -> bool {
     path.display().to_string().starts_with(BASE_DIR) && path.components().count() == 3
@@ -104,18 +118,31 @@ fn load_marker_owner(base_dir: &Path) -> String {
         .unwrap_or_else(|_| base_dir.to_path_buf())
         .display()
         .to_string();
-    if let Ok(bytes) = sandbox::read_file(base_dir, &file)
-        && let Ok(text) = String::from_utf8(bytes)
-        && let Some((id, dir)) = text.split_once('\n')
-        && dir == here
-        && id.len() == 16
-        && id.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return id.to_owned();
+    let random_id = || -> String {
+        repeat_with(|| format!("{:02x}", rand::rng().random::<u8>()))
+            .take(8)
+            .collect()
+    };
+    match sandbox::read_file(base_dir, &file) {
+        Ok(bytes) => {
+            if let Ok(text) = String::from_utf8(bytes)
+                && let Some((id, dir)) = text.split_once('\n')
+                && dir == here
+                && id.len() == 16
+                && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return id.to_owned();
+            }
+        }
+        Err(error) if sandbox::is_not_found(&error) => {}
+        Err(error) => {
+            // The file may hold the id that this daemon's saved changes carry: a new id saved
+            // over it would make the next start another author than the one of its changes.
+            warn!("Could not read the marker id, using another for now: {error:#}");
+            return random_id();
+        }
     }
-    let id: String = repeat_with(|| format!("{:02x}", rand::rng().random::<u8>()))
-        .take(8)
-        .collect();
+    let id = random_id();
     if let Err(error) = sandbox::write_file(base_dir, &file, format!("{id}\n{here}").as_bytes()) {
         warn!("Could not save the marker id: {error:#}");
     }
@@ -369,11 +396,14 @@ impl DocumentActor {
         if let Some(username) = &app_config.username {
             crdt_doc.set_label(username);
         }
+        let marker_owner = std::cell::OnceCell::new();
         if persist {
+            // Read once: a file that is deleted later must not make another id.
+            let owner = marker_owner.get_or_init(|| load_marker_owner(&app_config.base_dir));
             // The same actor across restarts: the daemon knows which text objects it made, and
             // never makes two different changes under one actor and sequence number (it saves a
             // change before sending it).
-            crdt_doc.set_actor_from_hex(&load_marker_owner(&app_config.base_dir));
+            crdt_doc.set_actor_from_hex(owner);
         }
 
         let mut s = Self {
@@ -394,7 +424,7 @@ impl DocumentActor {
             // are records without a saved document to load them for; left in the file, the next
             // save of the document would make them look like its records.
             pending: std::cell::RefCell::new(PendingWrites::new(records_void)),
-            marker_owner: std::cell::OnceCell::new(),
+            marker_owner,
             files_open_in_editors: HashSet::default(),
             disk_content: HashMap::new(),
             disk_edits: Vec::new(),
@@ -849,6 +879,11 @@ impl DocumentActor {
         timer.done(&[("bytes", saved_bytes), ("full", full)]);
         // Saving advances Automerge's incremental cursor even when disk I/O fails.
         self.save_fully = result.is_err();
+        if result.is_err() {
+            // The directory may be gone, and with it the copy of the pending records, which must
+            // be on disk before the next save of the document.
+            self.pending.borrow_mut().saved(false);
+        }
         if result.is_ok() {
             // The document now holds what the displaced files held.
             #[cfg(test)]
@@ -1697,7 +1732,11 @@ impl DocumentActor {
             return;
         }
         if let Err(error) = self.try_write_file(file_path) {
-            error!("Could not write shared file {file_path}: {error:#}");
+            if error.is::<DocumentNotSaved>() {
+                error!("Shared file {file_path}: {error:#}");
+            } else {
+                error!("Could not write shared file {file_path}: {error:#}");
+            }
         }
     }
 
@@ -1767,7 +1806,7 @@ impl DocumentActor {
                     // The record is cleared next; a restart must find the document at least as
                     // new as this file.
                     if self.persist {
-                        self.persist()?;
+                        self.persist().context(DocumentNotSaved)?;
                     }
                     return Ok(());
                 }
@@ -1779,7 +1818,7 @@ impl DocumentActor {
         }
 
         if self.persist {
-            self.persist()?;
+            self.persist().context(DocumentNotSaved)?;
         }
         #[cfg(test)]
         if KILL_BEFORE_SWAP.with(std::cell::Cell::get) {
@@ -1793,7 +1832,10 @@ impl DocumentActor {
             &abs_path,
             bytes,
             prefix.as_deref(),
-            self.disk_content.get(file_path).map(Vec::as_slice),
+            // Without a record the displaced bytes merge from the empty base (below); stored so,
+            // a restart after a kill merges them the same way, not from the base that the pending
+            // record has by then (our own bytes).
+            Some(self.disk_content.get(file_path).map_or(&[], Vec::as_slice)),
         )
         .with_context(|| format!("Failed to write to file {abs_path}"))?;
         if let Some(displaced) = displaced {
@@ -2953,6 +2995,7 @@ mod tests {
 
     mod document_actor {
         include!("daemon_save_tests.rs");
+        include!("daemon_repair_tests.rs");
         use tempfile::{TempDir, tempdir};
 
         use super::*;

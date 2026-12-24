@@ -251,21 +251,15 @@ pub fn replace_file_keeping(
     let parent = path.parent().context("File has no parent")?;
     create_dir_all(absolute_base_dir, parent)?;
     // Kept until removed below: a process that dies half-way leaves what it had staged.
-    let (meta, file, staged) =
-        create_in_metadata_dir(absolute_base_dir, keep_prefix.unwrap_or(".tmp"))?;
-    let sidecar = keep_prefix
-        .and(base)
-        .map(|base| (sidecar_of(&staged), base));
+    let (meta, file, mut staged) = create_in_metadata_dir(absolute_base_dir, ".tmp")?;
     let mut holds = Staged::New;
     let result = exchange(
         absolute_base_dir,
         &path,
         content,
         file,
-        (&meta, &staged),
-        sidecar
-            .as_ref()
-            .map(|(sidecar, base)| (sidecar.as_os_str(), *base)),
+        (&meta, &mut staged),
+        keep_prefix.map(|prefix| (prefix, base)),
         &mut holds,
     );
     // Displaced bytes the caller asked to keep stay also when they could not be read back: they
@@ -330,26 +324,47 @@ fn sidecar_of(staged: &OsStr) -> OsString {
 }
 
 /// Fills the staged file and exchanges it with the file at `path`; the bytes that were there.
+///
+/// With `keep` (the prefix of the name the displaced file keeps, and the base to store next to
+/// it), the staged file gets that name once it holds all its bytes: a process that dies between
+/// creating and filling it leaves a neutral `.tmp` file, not an empty file that a restart takes
+/// for the displaced text of a user.
 fn exchange(
     absolute_base_dir: &Path,
     path: &Path,
     content: &[u8],
     mut file: File,
-    (meta, staged): (&OwnedFd, &OsStr),
-    sidecar: Option<(&OsStr, &[u8])>,
+    (meta, staged): (&OwnedFd, &mut OsString),
+    keep: Option<(&str, Option<&[u8]>)>,
     holds: &mut Staged,
 ) -> Result<Option<Vec<u8>>> {
     file.write_all(content)?;
-    if let Some((sidecar, base)) = sidecar {
+    if let Some((prefix, base)) = keep {
+        let unique = staged
+            .to_str()
+            .and_then(|name| name.strip_prefix(".tmp"))
+            .context("A staged file with an unexpected name")?;
+        let named = OsString::from(format!("{prefix}{unique}"));
         mid_point(absolute_base_dir)?;
-        let fd = rustix::fs::openat(
-            meta,
-            sidecar,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        )?;
-        File::from(fd).write_all(base)?;
+        // The random part is unique enough that no other file has this name.
+        rustix::fs::renameat(meta, &*staged, meta, &named)?;
+        *staged = named;
+        if let Some(base) = base {
+            mid_point(absolute_base_dir)?;
+            let fd = rustix::fs::openat(
+                meta,
+                sidecar_of(staged),
+                OFlags::WRONLY
+                    | OFlags::CREATE
+                    | OFlags::TRUNC
+                    | OFlags::NOFOLLOW
+                    | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )?;
+            File::from(fd).write_all(base)?;
+        }
     }
+    let staged = &*staged;
     let (dir, name) = open_parent_beneath(absolute_base_dir, path)?;
     if let Ok(stat) = rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
         // `st_mode` is `u16` on macOS and `u32` elsewhere.
@@ -1488,6 +1503,45 @@ mod walk_contract_tests {
 
     /// The trusted contract of the `ignore` walk used by the proof: it yields only paths below
     /// the base directory, built from directory entry names, and never descends into a symlink.
+    /// A process that dies after creating the staged file of a replacement and before filling it
+    /// leaves no file that a restart could take for the displaced text of a user: a restart reads
+    /// every file named for displaced bytes as an outside edit, and an empty one deletes the
+    /// shared text.
+    #[test]
+    fn a_death_before_the_staged_file_is_filled_leaves_nothing_named_displaced() {
+        for after in 0..8 {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().to_path_buf();
+            fs::write(base.join("a"), b"old").unwrap();
+            fault::arm(&base, after, true);
+            let _ = replace_file_keeping(
+                &base,
+                &base.join("a"),
+                b"new",
+                Some("displaced-"),
+                Some(b"old"),
+            );
+            fault::disarm();
+            let on_disk = fs::read(base.join("a")).unwrap();
+            let Ok(entries) = fs::read_dir(base.join(".teamtypev")) else {
+                continue;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if name.starts_with("displaced-") && !name.ends_with("base") {
+                    // Only a file with all its bytes: the new text (killed before the swap) or
+                    // the old (displaced by it).
+                    let bytes = fs::read(&path).unwrap();
+                    assert!(
+                        bytes == b"new" || bytes == b"old",
+                        "death at change {after}: {name} holds {bytes:?}, the file {on_disk:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn walk_does_not_follow_symlinks() {
         let dir = tempfile::tempdir().unwrap();
