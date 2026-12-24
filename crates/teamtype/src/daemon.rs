@@ -1324,6 +1324,8 @@ impl DocumentActor {
                         self.write_file(&relative_file_path);
                     }
                 }
+                // Handled where the events arrive (`spawn_file_watcher`): a rescan follows.
+                WatcherEventType::Lost => {}
                 WatcherEventType::Removed => {
                     let absolute = self.absolute_path_for_file_path(&relative_file_path);
                     if sandbox::exists(&self.app_config.base_dir, &absolute).unwrap_or(false) {
@@ -2728,7 +2730,7 @@ impl Daemon {
         git_forward::start(document_handle.clone())?;
 
         // Start file watcher.
-        spawn_file_watcher(&app_config, document_handle.clone());
+        spawn_file_watcher(&app_config, document_handle.clone())?;
 
         if persist {
             // Start persister.
@@ -2740,7 +2742,7 @@ impl Daemon {
         let connection_manager =
             peer::ConnectionManager::new(&app_config, document_handle.clone(), base_dir)
                 .await
-                .expect("Failed to start connection manager");
+                .context("Could not start the connection to other people")?;
         timer.done(&[]);
         let address = connection_manager.secret_address();
 
@@ -2809,8 +2811,8 @@ impl Drop for Daemon {
 // Spawn a file watcher and feed its events to the document_handle.
 // In addition, a short timeout after the last event, do a full re-scan, so that we don't miss any
 // file changes - the watcher isn't necessarily exhaustive.
-fn spawn_file_watcher(app_config: &AppConfig, document_handle: DocumentActorHandle) {
-    let mut event_rx = Watcher::spawn(app_config.clone());
+fn spawn_file_watcher(app_config: &AppConfig, document_handle: DocumentActorHandle) -> Result<()> {
+    let mut event_rx = Watcher::spawn(app_config.clone())?;
 
     tokio::spawn(async move {
         let debounce_duration = Duration::from_millis(100);
@@ -2826,6 +2828,12 @@ fn spawn_file_watcher(app_config: &AppConfig, document_handle: DocumentActorHand
             tokio::select! {
                 maybe_event = event_rx.recv() => {
                     if let Some(watcher_event) = maybe_event {
+                        if watcher_event.event_type == WatcherEventType::Lost {
+                            // Not about one file: only the look at all files follows.
+                            debounce_timer.as_mut().reset(Instant::now() + debounce_duration);
+                            rescan_required = true;
+                            continue;
+                        }
                         if watcher_event.file_path.strip_prefix(document_handle.base_dir())
                             .is_ok_and(git_forward::excluded) {
                             continue;
@@ -2851,6 +2859,7 @@ fn spawn_file_watcher(app_config: &AppConfig, document_handle: DocumentActorHand
             }
         }
     });
+    Ok(())
 }
 
 /// What a peer's removal of a file does (`PatchEffect::FileRemoval` in `ReceiveSyncMessage`).
