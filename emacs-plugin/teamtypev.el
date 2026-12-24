@@ -421,6 +421,8 @@ the difference is sent instead, so that the daemon never has text other than the
     ;; `basic-save-buffer' gives the buffer this coding system, here that of the daemon's answer, and
     ;; so would drop its CRLF line ends.
     (setq last-coding-system-used buffer-file-coding-system)
+    ;; Emacs leaves this to a hook that did the saving; the buffer would stay modified.
+    (set-buffer-modified-p nil)
     t))
 
 ;;; Protocol Message Handlers
