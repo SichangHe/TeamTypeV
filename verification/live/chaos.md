@@ -18,5 +18,7 @@
 
 found with it, Dec 2026
 - joining right after `share` failed for minutes: DNS servers remember that a name does not exist
-- a line typed before the daemon answered `open` re-inserted the rest of the file
-- lines typed while the daemon was away landed inside other lines: the catch-up matched single characters
+- a line typed before the daemon answered `open` re-inserted the rest of the file; two such lines undid what others did between them
+- lines typed while the daemon was away landed inside other lines: the catch-up matched single characters, in long sessions also after the first fix
+- a daemon killed right after writing a file added its own change again, if another program then changed the file
+- a joiner did not come back: another daemon had got the port of the sharer

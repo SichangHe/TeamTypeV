@@ -12,6 +12,7 @@ commands
 - `python3 verification/test_nightly.py`
   - execute the workflow's release-creation shell against local release state twice
 - `verification/live/people.sh` and `verification/live/history.sh`
+- `verification/live/chaos.py`: random interruptions, see `verification/live/chaos.md`
 
 coverage
 - peer and sync tests use loopback Iroh endpoints without discovery or relays

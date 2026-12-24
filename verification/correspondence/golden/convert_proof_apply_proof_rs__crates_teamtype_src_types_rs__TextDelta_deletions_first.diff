@@ -1,0 +1,49 @@
+--- repo
++++ proof
+-#[must_use]
+-pub fn deletions_first(self) -> Self {
+-    let mut ops: Vec<TextOp> = vec![];
+-    for op in self.0 {
++pub fn deletions_first(self) -> (r: Self)
++    ensures same(self.v(), r.v()),
++{
++    let mut ops: Vec<TextOp> = Vec::new();
++    let mut i: usize = 0;
++    proof { assert(tvops(self.0@.take(0)) =~= tvops(ops@)); }
++    while i < self.0.len()
++        invariant i <= self.0@.len(), same(tvops(self.0@.take(i as int)), tvops(ops@)),
++        decreases self.0@.len() - i,
++    {
++        let op = clone_text_op(&self.0[i]);
+         let n = ops.len();
+-        if matches!(op, TextOp::Delete(_)) && matches!(ops.last(), Some(TextOp::Insert(_))) {
++        let ghost before = ops@;
++        let ghost done = tvops(self.0@.take(i as int));
++        let ghost o = tvop(op);
++        proof {
++            assert(tvops(self.0@.take(i + 1)) =~= done.push(o));
++            lemma_same_push(done, tvops(before), o);
++        }
++        if matches!(op, TextOp::Delete(_)) && n > 0 && matches!(ops[n - 1], TextOp::Insert(_)) {
+             ops.insert(n - 1, op);
++            proof {
++                let q = tvops(before.drop_last());
++                let last = tvop(before.last());
++                assert(tvops(before) =~= q.push(last));
++                assert(tvops(ops@) =~= q.push(o).push(last));
++                match (last, o) { (SOp::I(x), SOp::D(k)) => {
++                    lemma_swap(q, x, k);
++                    lemma_push_unfold(blank(0), q, last);
++                    lemma_push_unfold(blank(0), q.push(last), o);
++                }, _ => { assert(false); } }
++            }
+         } else {
+             ops.push(op);
++            proof { assert(tvops(ops@) =~= tvops(before).push(o)); }
+         }
++        i += 1;
+     }
+-    Self(ops)
++    proof { assert(self.0@.take(i as int) =~= self.0@); }
++    TextDelta(ops)
+ }

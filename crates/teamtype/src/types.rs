@@ -334,6 +334,21 @@ impl TextDelta {
         }
     }
 
+    /// The same change with each deletion before the insertion at the same place.
+    #[must_use]
+    pub fn deletions_first(self) -> Self {
+        let mut ops: Vec<TextOp> = vec![];
+        for op in self.0 {
+            let n = ops.len();
+            if matches!(op, TextOp::Delete(_)) && matches!(ops.last(), Some(TextOp::Insert(_))) {
+                ops.insert(n - 1, op);
+            } else {
+                ops.push(op);
+            }
+        }
+        Self(ops)
+    }
+
     /// # Errors
     ///
     /// Will return an error if the composition of the deltas fails.
@@ -625,18 +640,18 @@ impl TextDelta {
         if !deleted.contains('\n') || !inserted.contains('\n') {
             return self;
         }
-        let mut chunks = checked_diff(deleted, inserted);
-        // Without a line that stays, it is one change: a line break that both have by chance could
-        // be deleted by somebody else, and what was typed would lose it.
-        let keeps_line = chunks.iter().any(|chunk| {
-            matches!(chunk, Chunk::Equal(text) if text.split_inclusive('\n')
-                .any(|line| line.ends_with('\n') && !line.trim().is_empty()))
-        });
-        if !keeps_line {
+        let chunks = checked_diff(deleted, inserted);
+        if !keeps_words_or_line(&chunks, from == 0 || content[..from].ends_with('\n')) {
             return self;
         }
-        chunks.insert(0, Chunk::Equal(&content[..from]));
-        Self::from(chunks)
+        let mut delta = Self::default();
+        delta.retain(start);
+        for (n_kept, n_deleted, inserted) in pieces(&chunks, MAX_PIECES) {
+            delta.retain(n_kept);
+            delta.delete(n_deleted);
+            delta.insert(&inserted);
+        }
+        delta
     }
 
     /// The same insertion or deletion as whole lines of `content`, if it can be described so; any
@@ -697,6 +712,85 @@ impl TextDelta {
         }
         moved
     }
+}
+
+/// Whether a line stays in a change of several lines, or only its spaces change. Else it is one
+/// change: a line break that both texts have by chance could be deleted by somebody else, and what
+/// was typed would lose it.
+fn keeps_words_or_line(chunks: &[Chunk<'_>], at_line_start: bool) -> bool {
+    let (mut old_at_start, mut new_at_start) = (at_line_start, at_line_start);
+    let mut only_spaces = true;
+    let mut keeps_word = false;
+    for chunk in chunks {
+        match chunk {
+            Chunk::Equal(text) => {
+                for line in text.split_inclusive('\n') {
+                    let is_blank = line.trim().is_empty();
+                    if old_at_start && new_at_start && line.ends_with('\n') && !is_blank {
+                        return true;
+                    }
+                    keeps_word |= !is_blank;
+                    old_at_start = line.ends_with('\n');
+                    new_at_start = old_at_start;
+                }
+            }
+            Chunk::Delete(text) => {
+                only_spaces &= text.trim().is_empty();
+                old_at_start = text.ends_with('\n');
+            }
+            Chunk::Insert(text) => {
+                only_spaces &= text.trim().is_empty();
+                new_at_start = text.ends_with('\n');
+            }
+        }
+    }
+    only_spaces && keeps_word
+}
+
+/// Most separate changes that one edit of an editor is split into. Each costs a look at the whole
+/// text, several times: thousands, as from a formatter in a big file, stopped the daemon for a
+/// minute.
+const MAX_PIECES: usize = 500;
+
+/// The script as at most `n_max` changes, each with the number of characters kept before it, the
+/// number deleted and the text inserted. The shortest texts between changes become part of them.
+fn pieces(chunks: &[Chunk<'_>], n_max: usize) -> Vec<(usize, usize, String)> {
+    let mut all: Vec<(String, usize, String)> = vec![];
+    for chunk in chunks {
+        let starts_piece = all
+            .last()
+            .is_none_or(|(_, n_deleted, inserted)| *n_deleted > 0 || !inserted.is_empty());
+        if matches!(chunk, Chunk::Equal(_)) && starts_piece || all.is_empty() {
+            all.push((String::new(), 0, String::new()));
+        }
+        let Some((kept, n_deleted, inserted)) = all.last_mut() else {
+            continue;
+        };
+        match chunk {
+            Chunk::Equal(text) => kept.push_str(text),
+            Chunk::Delete(text) => *n_deleted += text.chars().count(),
+            Chunk::Insert(text) => inserted.push_str(text),
+        }
+    }
+    let mut longest_kept: Vec<usize> = (0..all.len()).collect();
+    longest_kept.sort_by_key(|&i| std::cmp::Reverse(all[i].0.chars().count()));
+    let mut is_apart = vec![false; all.len()];
+    for &i in longest_kept.iter().take(n_max) {
+        is_apart[i] = true;
+    }
+    let mut pieces: Vec<(usize, usize, String)> = vec![];
+    for ((kept, n_deleted, inserted), is_apart) in all.into_iter().zip(is_apart) {
+        let n_kept = kept.chars().count();
+        match pieces.last_mut() {
+            Some(last) if !is_apart => {
+                last.1 += n_kept + n_deleted;
+                last.2.push_str(&kept);
+                last.2.push_str(&inserted);
+            }
+            _ => pieces.push((n_kept, n_deleted, inserted)),
+        }
+    }
+    pieces
 }
 
 /// Whether `chunks` is an edit script from `a` to `b`: equal and deleted chunks read `a` in order,
@@ -2052,6 +2146,45 @@ mod tests {
         })
         .collect();
         assert_eq!(inserted.trim(), "", "only spaces and line breaks");
+    }
+
+    /// A changed line whose end stays is not a line that stays.
+    #[test]
+    fn a_replacement_without_a_line_that_stays_is_one_change() {
+        let text = "top\nx = old;\nnext\n";
+        let whole = replace(4, 9, "x = new;\n");
+        assert_eq!(whole.clone().only_changed_lines(text), whole);
+        // New spaces keep the words.
+        let indented = replace(4, 14, "  x = old;\n  next\n").only_changed_lines(text);
+        assert_eq!(
+            indented.apply_to(text).unwrap(),
+            "top\n  x = old;\n  next\n"
+        );
+        assert!(!indented.0.iter().any(|op| matches!(op, TextOp::Delete(_))));
+    }
+
+    /// A formatter changes most lines of a big file, in one edit.
+    #[test]
+    fn a_replacement_of_a_big_text_has_a_limited_number_of_changes() {
+        let line = |i: usize| format!("line {i} with some words of its own\n");
+        let old: String = (0..20_000).map(line).collect();
+        let new: String = (0..20_000)
+            .map(|i| {
+                if i % 10 == 0 {
+                    line(i)
+                } else {
+                    line(i).replace("its own", "the others")
+                }
+            })
+            .collect();
+        let delta = replace(0, old.chars().count(), &new).only_changed_lines(&old);
+        assert_eq!(delta.apply_to(&old).unwrap(), new);
+        let n_changes = delta
+            .0
+            .iter()
+            .filter(|op| matches!(op, TextOp::Insert(_)))
+            .count();
+        assert!((2..=MAX_PIECES + 1).contains(&n_changes), "{n_changes}");
     }
 
     /// Two people change a line at the same time, one of them from outside or while away: both
