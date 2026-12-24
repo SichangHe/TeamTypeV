@@ -173,8 +173,12 @@ def main():
 # Verus proves nothing about termination under the first, and does not see code under the others,
 # although cargo compiles it.
 ESCAPE = re.compile(r'exec_allows_no_decreases_clause|verus_keep_ghost|verus_only')
-# In a file that cargo compiles too, any condition but `test` can hide code from Verus.
-CFG = re.compile(r'\bcfg(_attr)?\s*!?\s*\(\s*(?!test\s*\))')
+# In a file that cargo compiles too: any condition but `test` can hide code from Verus or from the
+# release build, as can a macro or another file, and an assumption stands where a proof should.
+HIDES = re.compile(r'\bcfg(?!\s*\(\s*test\s*\))\w*|\b(debug_assert\w*|include\w*|macro_rules|assume\w*|admit|verus_builtin)\b')
+# What Verus believes without a proof: `axiom_tp1`, and that `copy_string` copies.
+EXTERNAL = re.compile(r'\bexternal\w*')
+EXTERNAL_ALLOWED = {'crates/teamtype/src/ot_core.rs': 2}
 # The loop of `send_disk_edits` ends only when no send queues new edits; no proof claims that it does.
 ESCAPES_ALLOWED = {'daemon_proof/panic_wired.rs': 1, 'editor_conn_proof/editor_connection_proof.rs': 1}
 
@@ -195,9 +199,14 @@ def escape_check(repo):
         bad += 1; print(f'FAIL escapes from Verus in proofs: {seen}, reviewed: {ESCAPES_ALLOWED}')
     for f in rust_files(os.path.join(repo, 'crates')):
         m = mask(open(f, encoding='utf-8').read())
-        if not re.search(r'\bverus!', m): continue
-        for h in [*ESCAPE.finditer(m), *CFG.finditer(m)]:
-            bad += 1; print(f'FAIL {f}:{m.count(chr(10), 0, h.start()) + 1}: {h.group(0)} can hide code from Verus')
+        rel = os.path.relpath(f, repo)
+        # `ot.rs` has no proof of its own, but the merge lines that a proof copies.
+        if not re.search(r'\bverus!', m) and rel != 'crates/teamtype/src/ot.rs': continue
+        for h in [*ESCAPE.finditer(m), *HIDES.finditer(m)]:
+            bad += 1; print(f'FAIL {f}:{m.count(chr(10), 0, h.start()) + 1}: {h.group(0)} can hide code from Verus, or is an assumption')
+        n = len(EXTERNAL.findall(m))
+        if n != EXTERNAL_ALLOWED.get(rel, 0):
+            bad += 1; print(f'FAIL {f}: {n} functions that Verus does not check, reviewed: {EXTERNAL_ALLOWED.get(rel, 0)}')
     return bad
 
 

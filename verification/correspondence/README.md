@@ -21,7 +21,7 @@ Rules
 - Copy the repo body, not a paraphrase; keep rewrites minimal so diffs stay reviewable.
 - Do not mark items you rewrote heavily or wrote from scratch (models, specs); those are trusted and belong in your trusted-base list.
 - Unmarked code is NOT checked. Coverage = marked items. A file with markers must be in `proofs.txt`; `check` fails otherwise.
-- `check` also refuses what lets Verus accept a wrong program silently: `exec_allows_no_decreases_clause` (an endless loop satisfies every postcondition) and code that only cargo compiles (`verus_keep_ghost`, `verus_only`; in files of `crates/` that Verus reads, any `cfg` but `cfg(test)`). Reviewed exceptions: `ESCAPES_ALLOWED` in `corr.py`.
+- `check` also refuses what lets Verus accept a wrong program silently: `exec_allows_no_decreases_clause` (an endless loop satisfies every postcondition) and code that only cargo compiles (`verus_keep_ghost`, `verus_only`; in files of `crates/` that Verus reads, any `cfg` but `cfg(test)`). There it also refuses what can be missing in the release build (`debug_assert!`, `include!`, `macro_rules!`) and what stands in for a proof (`assume`, `admit`, a new `external_body`). Reviewed exceptions: `ESCAPES_ALLOWED` and `EXTERNAL_ALLOWED` in `corr.py`. It is a list of words: it cannot find a trick that uses none of them.
 - Re-run `update` after any intended repo change, and re-review the golden diff in the commit.
 
 Commands
