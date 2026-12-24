@@ -23,6 +23,6 @@ found with it, Dec 2026
 - a daemon killed right after writing a file added its own change again, if another program then changed the file
 - a joiner did not come back: another daemon had got the port of the sharer
 
-last long run, Dec 24 2026: 6 groups of 4 people, 45 rounds each: 546 interruptions, 39,385 lines, no failure
+last long run, Dec 24 2026: 6 groups of 4 people, 45 rounds each: 543 interruptions, 40,372 lines, no failure
 - 28% of the lines not judged, for the reasons above
-- slowest agreement after edits stopped: 52 s
+- slowest agreement after edits stopped: 56 s
