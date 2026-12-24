@@ -8,6 +8,7 @@ use std::future::pending;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -21,7 +22,7 @@ use tokio::{
     task::JoinHandle,
     time::sleep,
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::{config::AppConfig, sandbox};
 
@@ -51,12 +52,14 @@ struct PendingEvent {
 /// Returns events among the files in `base_dir` that are not ignored.
 #[must_use]
 pub struct Watcher {
-    /// Before `inner`, since Rust drops fields in this order. On macOS, dropping `inner` waits for
+    /// Before `_inner`, since Rust drops fields in this order. On macOS, dropping that waits for
     /// its thread, which may itself wait in `forward` for room in this channel. With the receiver
     /// still there, both waited forever and Ctrl+C did not stop the daemon.
     notify_receiver: Receiver<NotifyResult<Event>>,
     /// Kept, so that the watching goes on.
-    inner: RecommendedWatcher,
+    _inner: Arc<Mutex<RecommendedWatcher>>,
+    /// Asks the thread of `spawn_look_again` to work.
+    look_again: std::sync::mpsc::Sender<()>,
     app_config: AppConfig,
     event_tx: Sender<WatcherEvent>,
     pending_events: HashMap<PathBuf, PendingEvent>,
@@ -67,6 +70,40 @@ fn forward(tx: &Sender<NotifyResult<Event>>, event: NotifyResult<Event>) {
     // A failure means the task is gone, as it is while the daemon stops: files may still change
     // then, and there is nobody left to tell.
     let _ = executor::block_on(tx.send(event));
+}
+
+/// A thread that, when asked, watches the folders made while the system dropped events, then tells
+/// the daemon to look at every file. It ends with the `Watcher`.
+///
+/// Not in the `Watcher`'s task: `watch` waits for the thread that forwards events, which waits for
+/// that task when many files change. Both waited forever, and the daemon did not stop.
+fn spawn_look_again(
+    inner: Weak<Mutex<RecommendedWatcher>>,
+    base_dir: PathBuf,
+    event_tx: Sender<WatcherEvent>,
+) -> std::sync::mpsc::Sender<()> {
+    let (look_again, requests) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while requests.recv().is_ok() {
+            while requests.try_recv().is_ok() {}
+            // On Linux each folder is watched on its own; elsewhere new ones are included.
+            if cfg!(target_os = "linux")
+                && let Some(inner) = inner.upgrade()
+                && let Ok(mut inner) = inner.lock()
+                && let Err(error) = inner.watch(&base_dir, RecursiveMode::Recursive)
+            {
+                warn!("Cannot watch all folders anew: {error}");
+            }
+            let lost = WatcherEvent {
+                file_path: base_dir.clone(),
+                event_type: WatcherEventType::Lost,
+            };
+            if executor::block_on(event_tx.send(lost)).is_err() {
+                return;
+            }
+        }
+    });
+    look_again
 }
 
 /// Why the shared directory cannot be watched, and what helps where that is known.
@@ -108,19 +145,35 @@ impl Watcher {
             .watch(&app_config.base_dir, RecursiveMode::Recursive)
             .map_err(failure)?;
 
-        let mut watcher = Self {
-            notify_receiver: rx,
-            inner: watcher,
-            app_config,
-            event_tx,
-            pending_events: HashMap::default(),
-        };
+        let mut watcher = Self::new(watcher, rx, event_tx, app_config);
 
         let task = tokio::spawn(async move {
             watcher.run().await;
         });
 
         Ok((event_rx, task))
+    }
+
+    fn new(
+        inner: RecommendedWatcher,
+        notify_receiver: Receiver<NotifyResult<Event>>,
+        event_tx: Sender<WatcherEvent>,
+        app_config: AppConfig,
+    ) -> Self {
+        let inner = Arc::new(Mutex::new(inner));
+        let look_again = spawn_look_again(
+            Arc::downgrade(&inner),
+            app_config.base_dir.clone(),
+            event_tx.clone(),
+        );
+        Self {
+            notify_receiver,
+            _inner: inner,
+            look_again,
+            app_config,
+            event_tx,
+            pending_events: HashMap::default(),
+        }
     }
 
     async fn run(&mut self) {
@@ -145,20 +198,7 @@ impl Watcher {
                         // an error. That must not end the daemon; but which files changed is
                         // unknown now, and no later event may come: the daemon looks at all.
                         _ => {
-                            // On Linux each folder is watched on its own, and one made meanwhile
-                            // is not watched yet.
-                            #[cfg(target_os = "linux")]
-                            if let Err(error) = self
-                                .inner
-                                .watch(&self.app_config.base_dir, RecursiveMode::Recursive)
-                            {
-                                tracing::warn!("Cannot watch all folders anew: {error}");
-                            }
-                            let lost = WatcherEvent {
-                                file_path: self.app_config.base_dir.clone(),
-                                event_type: WatcherEventType::Lost,
-                            };
-                            if self.event_tx.send(lost).await.is_err() {
+                            if self.look_again.send(()).is_err() {
                                 return;
                             }
                         }
@@ -434,13 +474,12 @@ mod tests {
         let (_dir, dir_path, app_config) = create_temp_dir_and_app_config();
         let (event_tx, mut event_rx) = mpsc::channel(1);
         let (tx, rx) = mpsc::channel(1);
-        let mut watcher = Watcher {
-            inner: notify::recommended_watcher(|_: NotifyResult<Event>| {}).expect("a watcher"),
-            app_config,
-            notify_receiver: rx,
+        let mut watcher = Watcher::new(
+            notify::recommended_watcher(|_: NotifyResult<Event>| {}).expect("a watcher"),
+            rx,
             event_tx,
-            pending_events: HashMap::default(),
-        };
+            app_config,
+        );
         let task = tokio::spawn(async move { watcher.run().await });
         let lost = || {
             Some(WatcherEvent {
@@ -458,19 +497,67 @@ mod tests {
         task.abort();
     }
 
+    /// The same with a real watcher while many files change, and a folder made while events were
+    /// lost is watched afterwards.
+    #[tokio::test]
+    async fn lost_events_while_files_change_do_not_stop_the_watching() {
+        let (_dir, dir_path, app_config) = create_temp_dir_and_app_config();
+        let (event_tx, mut event_rx) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(1);
+        let errors = tx.clone();
+        // Not watching yet, as if the event of the new folder was lost.
+        let inner =
+            notify::recommended_watcher(move |event| forward(&tx, event)).expect("a watcher");
+        sandbox::create_dir_all(&dir_path, &dir_path.join("new")).expect("made");
+        let mut watcher = Watcher::new(inner, rx, event_tx, app_config);
+        let task = tokio::spawn(async move { watcher.run().await });
+
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let file = dir_path.join("new/file");
+        let writer = std::thread::spawn(move || {
+            while stop_rx.try_recv().is_err() {
+                std::fs::write(&file, "hi").expect("written");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let next = Duration::from_secs(20);
+        for _ in 0..30 {
+            errors
+                .send(Err(notify::Error::generic("failed")))
+                .await
+                .expect("sent");
+            loop {
+                let event = tokio::time::timeout(next, event_rx.recv()).await;
+                let event = event.expect("still watching").expect("still running");
+                if event.event_type == WatcherEventType::Lost {
+                    break;
+                }
+            }
+        }
+        stop_tx.send(()).expect("stops");
+        writer.join().expect("no panic");
+        loop {
+            let event = tokio::time::timeout(next, event_rx.recv()).await;
+            let event = event.expect("still watching").expect("still running");
+            if event.file_path.ends_with("new/file") {
+                break;
+            }
+        }
+        task.abort();
+    }
+
     /// An event without a path, or with more paths than usual, does not stop the watching.
     #[test]
     fn an_event_with_an_unusual_number_of_paths_is_taken_path_by_path() {
         let (_dir, dir_path, app_config) = create_temp_dir_and_app_config();
         let (event_tx, _event_rx) = mpsc::channel(1);
         let (_tx, rx) = mpsc::channel(1);
-        let mut watcher = Watcher {
-            inner: notify::recommended_watcher(|_: NotifyResult<Event>| {}).expect("a watcher"),
-            app_config,
-            notify_receiver: rx,
+        let mut watcher = Watcher::new(
+            notify::recommended_watcher(|_: NotifyResult<Event>| {}).expect("a watcher"),
+            rx,
             event_tx,
-            pending_events: HashMap::default(),
-        };
+            app_config,
+        );
         let kinds = [
             EventKind::Create(CreateKind::File),
             EventKind::Remove(RemoveKind::File),
