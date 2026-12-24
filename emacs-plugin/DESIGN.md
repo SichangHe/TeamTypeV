@@ -25,3 +25,8 @@
     - a new name outside every shared directory ends the sharing
 - integration tests use `TEAMTYPEV_BINARY` to select the daemon
   - VS Code tests use `TEAMTYPEV_EMACS_BINARY` for native Emacs instead of Docker
+- Undo takes back the user's own changes only.
+    - Edits from others are applied outside `buffer-undo-list`, and the recorded positions move with them.
+    - Where an edit from others touches recorded text, or lands where text was deleted, that undo group and all older ones are dropped.
+    - An undo in a region that would change what others typed is refused: Emacs picks its changes by guesswork.
+    - A switch of line ends or byte order mark drops the whole history.

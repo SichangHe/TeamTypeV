@@ -426,3 +426,148 @@
           (should (equal teamtypev--shadow "mine\n"))
           (set-buffer-modified-p nil))))
     (delete-directory dir t)))
+
+(defun teamtypev-test--filter (regexp text)
+  "The characters of TEXT that match REGEXP, in order."
+  (let ((case-fold-search nil))
+    (mapconcat (lambda (c) (if (string-match-p regexp (string c)) (string c) "")) text "")))
+
+(defun teamtypev-test--random-string (alphabet max)
+  (mapconcat (lambda (_) (string (aref alphabet (random (length alphabet))))) (make-list (1+ (random max)) nil) ""))
+
+(defun teamtypev-test--local-position (text offset)
+  (list :line (cl-count ?\n text :end offset)
+        :character (- offset (1+ (or (cl-position ?\n text :from-end t :end offset) -1)))))
+
+(defun teamtypev-test--remote-edit (start end replacement)
+  "Have another person replace the offsets START to END of the buffer with REPLACEMENT."
+  (let ((text (teamtypev--buffer-content)))
+    (teamtypev--handle-edit-notification
+     (list :uri (teamtypev--path-to-uri teamtypev-test--path) :revision teamtypev--editor-revision
+           :delta (vector (list :range (list :start (teamtypev-test--local-position text start)
+                                             :end (teamtypev-test--local-position text end))
+                                :replacement replacement))))))
+
+(defun teamtypev-test--replay (model)
+  "Apply the recorded local edits to MODEL, the daemon's text, and forget them."
+  (dolist (sent (reverse teamtypev-test--sent) (progn (setq teamtypev-test--sent nil) model))
+    (dolist (edit (cdr sent))
+      (pcase-let* ((`(,sl ,sc ,el ,ec ,text) (teamtypev-test--range edit))
+                   (beg (teamtypev--line-col-to-offset model sl sc))
+                   (end (teamtypev--line-col-to-offset model el ec)))
+        (setq model (concat (substring model 0 beg) text (substring model end)))))))
+
+(defvar teamtypev-test--last-command nil)
+
+(defun teamtypev-test--command (function)
+  "Run FUNCTION as the command loop would, one undo group per command.
+Return nil if it had nothing to do."
+  (setq last-command teamtypev-test--last-command this-command function)
+  (let ((done (condition-case nil
+                  (progn (funcall function) t)
+                (user-error (setq this-command nil)))))
+    (setq teamtypev-test--last-command this-command)
+    (undo-boundary)
+    done))
+
+(defmacro teamtypev-test--with-undo-buffer (content &rest body)
+  (declare (indent 1))
+  `(teamtypev-test--with-buffer ""
+     (save-window-excursion
+       (switch-to-buffer (current-buffer))
+       (let ((teamtypev--ignore-changes t))
+         (insert ,content))
+       (setq teamtypev--shadow (teamtypev--buffer-content))
+       (buffer-enable-undo)
+       (setq teamtypev-test--last-command nil)
+       ,@body)))
+
+(ert-deftest teamtypev-undo-keeps-the-text-of-others ()
+  (teamtypev-test--with-undo-buffer "ab\n"
+    (teamtypev-test--command (lambda () (interactive) (goto-char 2) (insert "mine")))
+    (teamtypev-test--remote-edit 0 0 "THEIRS ")
+    (teamtypev-test--command #'undo)
+    (should (equal (buffer-string) "THEIRS ab\n"))
+    (teamtypev-test--command #'ignore)
+    (teamtypev-test--command #'undo-redo)
+    (should (equal (buffer-string) "THEIRS amineb\n"))))
+
+(ert-deftest teamtypev-random-undo-with-remote-edits ()
+  ;; Others type upper case, the user lower case, and Greek letters were there before: the upper
+  ;; case text never changes by what the user does, and undoing all leaves only the others' edits.
+  (random "undo")
+  (let ((n-full 0) (n-cut 0) (initial "αβγδ\nεζηθ\n"))
+    (dotimes (case 600)
+      (teamtypev-test--with-undo-buffer initial
+        (let ((model initial) (gone nil) (cut nil) (trace nil))
+          (cl-letf* ((rebase (symbol-function 'teamtypev--rebase-history))
+                     ((symbol-function 'teamtypev--rebase-history)
+                      (lambda (&rest args) (let ((ok (apply rebase args))) (unless ok (setq cut t)) ok))))
+            (dotimes (step 25)
+              (let ((others (teamtypev-test--filter "[A-Z]" (buffer-string)))
+                    (kind (random 9))
+                    (size (buffer-size)))
+                (push kind trace)
+                (pcase kind
+                  ((or 0 1) (teamtypev-test--command
+                             (lambda () (interactive)
+                               (goto-char (1+ (random (1+ (buffer-size)))))
+                               (insert (teamtypev-test--random-string "abc\n" 3)))))
+                  (2 (teamtypev-test--command
+                      (lambda () (interactive)
+                        ;; Delete some text that is not another's.
+                        (goto-char (1+ (random (1+ (buffer-size)))))
+                        (let ((start (point)))
+                          (skip-chars-forward "^A-Z" (+ start 1 (random 4)))
+                          (delete-region start (point))))))
+                  (3 (teamtypev-test--command #'undo))
+                  (4 (teamtypev-test--command #'undo-redo))
+                  (5 (teamtypev-test--command
+                      (lambda () (interactive)
+                        (let ((transient-mark-mode t))
+                          (goto-char (1+ (random (1+ (buffer-size)))))
+                          (set-mark (1+ (random (1+ (buffer-size)))))
+                          (setq mark-active t)
+                          (undo)))))
+                  (_ (let* ((start (random (1+ size)))
+                            (end (if (= kind 8) (min size (+ start (random 4))) start))
+                            (new (if (and (= kind 8) (zerop (random 2))) ""
+                                   (teamtypev-test--random-string "XYZ" 2))))
+                       (setq model (teamtypev-test--replay model))
+                       (setq gone (concat gone (teamtypev-test--filter "[α-ω]" (substring model start end))))
+                       (teamtypev-test--remote-edit start end new)
+                       (setq model (concat (substring model 0 start) new (substring model end))))))
+                (setq model (teamtypev-test--replay model))
+                (unless (and (equal model (buffer-string)) (equal teamtypev--shadow model))
+                  (ert-fail (list :diverged case (reverse trace) model (buffer-string))))
+                (when (< kind 6)
+                  (unless (equal others (teamtypev-test--filter "[A-Z]" (buffer-string)))
+                    (ert-fail (list :others case (reverse trace) others (buffer-string)))))))
+            (let ((others (teamtypev-test--filter "[A-Z]" (buffer-string))))
+              (teamtypev-test--command #'ignore)
+              (let ((n 0))
+                (while (teamtypev-test--command #'undo)
+                  (should (< (cl-incf n) 1000))))
+              (setq model (teamtypev-test--replay model))
+              (unless (and (equal model (buffer-string))
+                           (equal others (teamtypev-test--filter "[A-Z]" model)))
+                (ert-fail (list :undo-all case (reverse trace) others model)))
+              (if cut
+                  (cl-incf n-cut)
+                (cl-incf n-full)
+                (let ((expected (cl-remove-if (lambda (c) (cl-position c gone))
+                                              (teamtypev-test--filter "[α-ω]" initial))))
+                  (unless (and (equal (teamtypev-test--filter "[^A-Z\n]" model) expected))
+                    (ert-fail (list :not-only-others case (reverse trace) model gone))))))))))
+    ;; Both kinds of history must have been exercised.
+    (should (> n-full 50))
+    (should (> n-cut 100))))
+
+(ert-deftest teamtypev-undo-in-region-spares-the-text-of-others ()
+  (teamtypev-test--with-undo-buffer "ab\n"
+    (teamtypev-test--remote-edit 0 0 "THEIRS ")
+    ;; Emacs's own choice of changes within a region can cover text that was never in them.
+    (let ((undo-in-progress t)
+          (undo-in-region t))
+      (should-error (primitive-undo 1 (list (cons 1 4))) :type 'user-error))
+    (should (equal (buffer-string) "THEIRS ab\n"))))

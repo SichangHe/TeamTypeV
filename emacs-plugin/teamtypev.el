@@ -527,6 +527,77 @@ Touching changes are joined, and none starts or ends between a CR and its LF."
     (goto-char (point-min))
     (insert bom)))
 
+(defun teamtypev--forget-history (cells)
+  "Empty every cons of the undo history CELLS, which other references may share."
+  (while (consp cells)
+    (let ((next (cdr cells)))
+      (setcar cells nil)
+      (setcdr cells nil)
+      (setq cells next))))
+
+(defun teamtypev--rebase-history (start end length)
+  "Move the undo history over another's replacement of START to END by LENGTH characters.
+Positions are those before the replacement.  The history is cut before the first group that
+touches the replaced text; return nil then, and non-nil if all of it was kept."
+  ;; The conses of the list stay, so `pending-undo-list' and `undo-equiv-table' stay valid.  The
+  ;; entries are replaced, never changed, as an undo in a region may hold them too.
+  (let ((cell buffer-undo-list)
+        (boundary nil)
+        (kept t))
+    (while (and kept (consp cell))
+      (let* ((entry (car cell))
+             (delta (- length (- end start)))
+             (shift (lambda (position)
+                      (cond ((>= position end) (+ position delta))
+                            ((> position start) start)
+                            (t position)))))
+        (pcase entry
+          ('nil (setq boundary cell))
+          ((pred integerp) (setcar cell (funcall shift entry)))
+          (`(t . ,_) nil)
+          (`(,(pred markerp) . ,_) nil)
+          (`(,(and (pred integerp) from) . ,(and (pred integerp) to))
+           (cond ((<= end from) (setcar cell (cons (+ from delta) (+ to delta))))
+                 ((>= start to) (setq start (- start (- to from))
+                                      end (- end (- to from))))
+                 (t (setq kept nil))))
+          (`(,(and (pred stringp) string) . ,position)
+           (let ((at (abs position)))
+             ;; Others' insertion at the very place of the deletion could go on either side of
+             ;; the deleted text; after an undo, a wrong guess removes theirs.
+             (cond ((= start end at) (setq kept nil))
+                   ((<= end at) (setcar cell (cons string (if (< position 0) (- (+ at delta)) (+ at delta)))))
+                   ((>= start at) (setq start (+ start (length string))
+                                        end (+ end (length string))))
+                   (t (setq kept nil)))))
+          (`(nil ,property ,value ,from . ,to)
+           (setcar cell `(nil ,property ,value ,(funcall shift from) . ,(funcall shift to))))
+          (_ (setq kept nil))))
+      (setq cell (cdr cell)))
+    (unless kept
+      (if boundary
+          (progn (teamtypev--forget-history (cdr boundary))
+                 (setcdr boundary nil))
+        (teamtypev--forget-history buffer-undo-list)
+        (setq buffer-undo-list nil)))
+    kept))
+
+(defun teamtypev--keep-others-text (&rest _)
+  "Refuse to let an undo in a region change what others typed.
+Emacs picks the changes within a region by guesswork, which can hit their text."
+  (when (and undo-in-progress undo-in-region)
+    (user-error "This undo in region would remove what others typed")))
+
+(defun teamtypev--end-stale-undo ()
+  "Stop an ongoing undo whose remaining history is no longer part of the buffer's."
+  (when (and (consp pending-undo-list)
+             (eq (current-buffer) (window-buffer (selected-window))))
+    (let ((cell buffer-undo-list))
+      (while (and (consp cell) (not (eq cell pending-undo-list)))
+        (setq cell (cdr cell)))
+      (unless (consp cell)
+        (setq pending-undo-list nil)))))
+
 (defun teamtypev--apply-delta (delta)
   "Apply DELTA to the current buffer.  Return non-nil if it was applied.
 If it cannot be applied (a position does not exist, the buffer is read-only, ...) the buffer is unchanged.
@@ -539,23 +610,38 @@ The edits refer to the text before any of them, so they are applied from the end
              (text teamtypev--shadow)
              (changes (catch 'teamtypev-invalid (teamtypev--resolve-delta text delta))))
         (when (and (listp changes) text)
-          (let ((new (teamtypev--apply-changes text changes)))
+          (let ((new (teamtypev--apply-changes text changes))
+                (applied nil)
+                (reshown nil))
             (condition-case nil
                 (progn
                   (save-excursion
                     ;; The daemon's positions refer to the whole buffer, whatever is narrowed.
                     (save-restriction
                       (widen)
-                      (atomic-change-group
+                      ;; The user's undo must not take back what others typed.
+                      (let ((buffer-undo-list t))
+                       (atomic-change-group
                         ;; A bare LF among CRLF line ends, or a change of the byte order mark.
                         (unless (and (equal (teamtypev--to-shared (teamtypev--from-shared new)) new)
                                      (or (equal (teamtypev--bom) "")
                                          (not (and changes (zerop (car (car changes)))))))
-                          (teamtypev--show-shared-text))
+                          (teamtypev--show-shared-text)
+                          (setq reshown t))
                         (dolist (change (reverse (teamtypev--buffer-changes text changes)))
                           (delete-region (car change) (cadr change))
                           (goto-char (car change))
-                          (insert (caddr change))))))
+                          (insert (propertize (caddr change) 'modification-hooks
+                                              (list #'teamtypev--keep-others-text)))
+                          (push (list (car change) (cadr change) (length (caddr change)))
+                                applied))))
+                      (when (consp buffer-undo-list)
+                        (if reshown
+                            (progn (teamtypev--forget-history buffer-undo-list)
+                                   (setq buffer-undo-list nil))
+                          (dolist (change (nreverse applied))
+                            (apply #'teamtypev--rebase-history change)))
+                        (teamtypev--end-stale-undo))))
                   ;; What the daemon expects the buffer to be now.
                   (setq-local teamtypev--shadow new)
                   t)
