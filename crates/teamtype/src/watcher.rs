@@ -56,7 +56,7 @@ pub struct Watcher {
     /// still there, both waited forever and Ctrl+C did not stop the daemon.
     notify_receiver: Receiver<NotifyResult<Event>>,
     /// Kept, so that the watching goes on.
-    _inner: RecommendedWatcher,
+    inner: RecommendedWatcher,
     app_config: AppConfig,
     event_tx: Sender<WatcherEvent>,
     pending_events: HashMap<PathBuf, PendingEvent>,
@@ -110,7 +110,7 @@ impl Watcher {
 
         let mut watcher = Self {
             notify_receiver: rx,
-            _inner: watcher,
+            inner: watcher,
             app_config,
             event_tx,
             pending_events: HashMap::default(),
@@ -145,6 +145,15 @@ impl Watcher {
                         // an error. That must not end the daemon; but which files changed is
                         // unknown now, and no later event may come: the daemon looks at all.
                         _ => {
+                            // On Linux each folder is watched on its own, and one made meanwhile
+                            // is not watched yet.
+                            #[cfg(target_os = "linux")]
+                            if let Err(error) = self
+                                .inner
+                                .watch(&self.app_config.base_dir, RecursiveMode::Recursive)
+                            {
+                                tracing::warn!("Cannot watch all folders anew: {error}");
+                            }
                             let lost = WatcherEvent {
                                 file_path: self.app_config.base_dir.clone(),
                                 event_type: WatcherEventType::Lost,
@@ -426,7 +435,7 @@ mod tests {
         let (event_tx, mut event_rx) = mpsc::channel(1);
         let (tx, rx) = mpsc::channel(1);
         let mut watcher = Watcher {
-            _inner: notify::recommended_watcher(|_: NotifyResult<Event>| {}).expect("a watcher"),
+            inner: notify::recommended_watcher(|_: NotifyResult<Event>| {}).expect("a watcher"),
             app_config,
             notify_receiver: rx,
             event_tx,
@@ -456,7 +465,7 @@ mod tests {
         let (event_tx, _event_rx) = mpsc::channel(1);
         let (_tx, rx) = mpsc::channel(1);
         let mut watcher = Watcher {
-            _inner: notify::recommended_watcher(|_: NotifyResult<Event>| {}).expect("a watcher"),
+            inner: notify::recommended_watcher(|_: NotifyResult<Event>| {}).expect("a watcher"),
             app_config,
             notify_receiver: rx,
             event_tx,
