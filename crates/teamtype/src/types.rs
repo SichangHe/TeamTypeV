@@ -680,36 +680,75 @@ pub fn chunks_reconstruct(chunks: &[Chunk<'_>], old: &str, new: &str) -> bool {
     rest_a.is_empty() && rest_b.is_empty()
 }
 
-/// Largest table, in characters of the middle of both texts multiplied, for which `exact_diff`
-/// runs: 16 MiB of table.
 /// Characters of a text with their byte offsets.
 type Indexed = Vec<(usize, char)>;
 
+/// Largest table for which `char_diff` and `pair_lines` run, in characters or lines of both texts
+/// multiplied: 16 or 64 MiB.
 const EXACT_DIFF_CELLS: usize = 4_000_000;
+/// Most work that `pair_lines` does to find similar lines, in characters of both texts multiplied:
+/// a fraction of a second.
+const SIMILAR_LINES_CELLS: usize = 64_000_000;
 
-/// The script by whole lines (`line_diff`), or by characters (`char_diff`) if only spaces and line
-/// breaks differ, as in a paragraph that was wrapped anew. `None` if the texts differ too much.
+/// The script by whole lines (`line_diff`), or by characters if only spaces and line breaks differ,
+/// as in a paragraph that was wrapped anew.
 ///
 /// Characters alone match letters of unrelated lines: the change from one set of lines to another
 /// becomes cuts in the middle of lines. Lines that a person typed at the same time (say before
 /// the daemon was back) then landed inside other lines.
-fn exact_diff<'a>(a: &'a str, b: &'a str) -> Option<Vec<Chunk<'a>>> {
-    let by_chars = char_diff(a, b)?;
-    let only_wrapped = by_chars.iter().all(|chunk| match chunk {
-        Chunk::Equal(_) => true,
-        Chunk::Delete(text) | Chunk::Insert(text) => text.chars().all(char::is_whitespace),
-    });
-    if only_wrapped {
-        Some(by_chars)
+fn exact_diff<'a>(a: &'a str, b: &'a str) -> Vec<Chunk<'a>> {
+    let mut words = b.chars().filter(|c| !c.is_whitespace());
+    let same_words = a
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .all(|c| words.next() == Some(c))
+        && words.next().is_none();
+    if same_words {
+        space_diff(a, b)
     } else {
         line_diff(a, b)
     }
 }
 
+/// The script between two texts that differ only in spaces and line breaks.
+fn space_diff<'a>(a: &'a str, b: &'a str) -> Vec<Chunk<'a>> {
+    let mut chunks = vec![];
+    let (mut a, mut b) = (a, b);
+    while !a.is_empty() || !b.is_empty() {
+        let n_equal: usize = a
+            .chars()
+            .zip(b.chars())
+            .take_while(|(x, y)| x == y)
+            .map(|(x, _)| x.len_utf8())
+            .sum();
+        if n_equal > 0 {
+            chunks.push(Chunk::Equal(&a[..n_equal]));
+            (a, b) = (&a[n_equal..], &b[n_equal..]);
+        } else if let Some(space) = a.chars().next().filter(|c| c.is_whitespace()) {
+            let (deleted, rest) = a.split_at(space.len_utf8());
+            chunks.push(Chunk::Delete(deleted));
+            a = rest;
+        } else {
+            let (inserted, rest) = b.split_at(b.chars().next().map_or(0, char::len_utf8));
+            chunks.push(Chunk::Insert(inserted));
+            b = rest;
+        }
+    }
+    chunks
+}
+
+/// Whether two lists of lines are small enough for `pair_lines`.
+fn can_pair(old: &[&str], new: &[&str]) -> bool {
+    let n_bytes = |lines: &[&str]| lines.iter().map(|line| line.len()).sum::<usize>();
+    let single = old.len() == 1 && new.len() == 1;
+    single
+        || (old.len().saturating_mul(new.len() + 1) <= EXACT_DIFF_CELLS
+            && n_bytes(old).saturating_mul(n_bytes(new)) <= SIMILAR_LINES_CELLS)
+}
+
 /// The script that keeps equal lines, changes similar lines by `char_diff`, and deletes and
-/// inserts the others whole. Of all ways to pair the lines in order it takes one that keeps most
-/// characters. `None` if there are too many lines for the table.
-fn line_diff<'a>(a: &'a str, b: &'a str) -> Option<Vec<Chunk<'a>>> {
+/// inserts the others whole.
+fn line_diff<'a>(a: &'a str, b: &'a str) -> Vec<Chunk<'a>> {
     let (old, new): (Vec<&str>, Vec<&str>) = (
         a.split_inclusive('\n').collect(),
         b.split_inclusive('\n').collect(),
@@ -725,14 +764,36 @@ fn line_diff<'a>(a: &'a str, b: &'a str) -> Option<Vec<Chunk<'a>>> {
         &old[n_start..old.len() - n_end],
         &new[n_start..new.len() - n_end],
     );
-    let width = new_mid.len() + 1;
-    if old_mid.len().saturating_mul(width) > EXACT_DIFF_CELLS {
-        return None;
+    let mut chunks: Vec<Chunk> = old[..n_start].iter().map(|x| Chunk::Equal(x)).collect();
+    if can_pair(old_mid, new_mid) {
+        chunks.extend(pair_lines(old_mid, new_mid));
+    } else {
+        // Much differs: equal lines first, and similar ones only between two equal ones.
+        let by_lines = similar::TextDiff::configure().diff_slices(old_mid, new_mid);
+        for op in by_lines.ops() {
+            let (old, new) = (&old_mid[op.old_range()], &new_mid[op.new_range()]);
+            if op.tag() == similar::DiffTag::Equal {
+                chunks.extend(old.iter().map(|x| Chunk::Equal(x)));
+            } else if can_pair(old, new) {
+                chunks.extend(pair_lines(old, new));
+            } else {
+                chunks.extend(old.iter().map(|x| Chunk::Delete(x)));
+                chunks.extend(new.iter().map(|x| Chunk::Insert(x)));
+            }
+        }
     }
-    let only_pair = old_mid.len() == 1 && new_mid.len() == 1;
+    chunks.extend(old[old.len() - n_end..].iter().map(|x| Chunk::Equal(x)));
+    chunks
+}
+
+/// The script between two lists of lines that, of all ways to pair the lines in order, takes one
+/// that keeps most characters.
+fn pair_lines<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<Chunk<'a>> {
+    let refine = |x: &'a str, y: &'a str| char_diff(x, y).unwrap_or_else(|| dissimilar::diff(x, y));
+    let only_pair = old.len() == 1 && new.len() == 1;
     // Characters kept by a pair, 0 for lines that are not similar. Equal lines count more, so
     // that no two pairs of similar lines replace one of equal lines.
-    let kept = |x: &str, y: &str| -> usize {
+    let kept = |x: &'a str, y: &'a str| -> usize {
         let (n_old, n_new) = (x.chars().count(), y.chars().count());
         if x == y {
             return 2 * n_old + 1;
@@ -741,9 +802,7 @@ fn line_diff<'a>(a: &'a str, b: &'a str) -> Option<Vec<Chunk<'a>>> {
         if !only_pair && 2 * n_old.min(n_new) < longer {
             return 0;
         }
-        let Some(chunks) = char_diff(x, y) else {
-            return 0;
-        };
+        let chunks = refine(x, y);
         // With another first character, the line is another one: a line inserted above it at the
         // same time would land between its new first character and the rest.
         let replaces_start = matches!(chunks[..], [Chunk::Delete(_), ..])
@@ -764,14 +823,15 @@ fn line_diff<'a>(a: &'a str, b: &'a str) -> Option<Vec<Chunk<'a>>> {
             0
         }
     };
-    let weights: Vec<usize> = old_mid
+    let width = new.len() + 1;
+    let weights: Vec<usize> = old
         .iter()
-        .flat_map(|x| new_mid.iter().map(|y| kept(x, y)))
+        .flat_map(|x| new.iter().map(|y| kept(x, y)))
         .collect();
-    let weight = |i: usize, j: usize| weights[i * new_mid.len() + j];
-    let mut table = vec![0; (old_mid.len() + 1) * width];
-    for i in (0..old_mid.len()).rev() {
-        for j in (0..new_mid.len()).rev() {
+    let weight = |i: usize, j: usize| weights[i * new.len() + j];
+    let mut table = vec![0; (old.len() + 1) * width];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
             let paired = match weight(i, j) {
                 0 => 0,
                 kept => kept + table[(i + 1) * width + j + 1],
@@ -781,32 +841,31 @@ fn line_diff<'a>(a: &'a str, b: &'a str) -> Option<Vec<Chunk<'a>>> {
                 .max(table[i * width + j + 1]);
         }
     }
-    let mut chunks: Vec<Chunk> = old[..n_start].iter().map(|x| Chunk::Equal(x)).collect();
+    let mut chunks = vec![];
     let (mut i, mut j) = (0, 0);
-    while i < old_mid.len() || j < new_mid.len() {
+    while i < old.len() || j < new.len() {
         let best = table[i * width + j];
-        if i < old_mid.len()
-            && j < new_mid.len()
+        if i < old.len()
+            && j < new.len()
             && weight(i, j) > 0
             && best == weight(i, j) + table[(i + 1) * width + j + 1]
         {
-            if old_mid[i] == new_mid[j] {
-                chunks.push(Chunk::Equal(old_mid[i]));
+            if old[i] == new[j] {
+                chunks.push(Chunk::Equal(old[i]));
             } else {
-                chunks.extend(char_diff(old_mid[i], new_mid[j])?);
+                chunks.extend(refine(old[i], new[j]));
             }
             i += 1;
             j += 1;
-        } else if i < old_mid.len() && (j == new_mid.len() || best == table[(i + 1) * width + j]) {
-            chunks.push(Chunk::Delete(old_mid[i]));
+        } else if i < old.len() && (j == new.len() || best == table[(i + 1) * width + j]) {
+            chunks.push(Chunk::Delete(old[i]));
             i += 1;
         } else {
-            chunks.push(Chunk::Insert(new_mid[j]));
+            chunks.push(Chunk::Insert(new[j]));
             j += 1;
         }
     }
-    chunks.extend(old[old.len() - n_end..].iter().map(|x| Chunk::Equal(x)));
-    Some(chunks)
+    chunks
 }
 
 /// The script that keeps a longest common subsequence of characters: it inserts exactly the
@@ -907,7 +966,7 @@ fn char_diff<'a>(a: &'a str, b: &'a str) -> Option<Vec<Chunk<'a>>> {
     Some(chunks)
 }
 
-/// The exact script (`exact_diff`) for texts that differ little, else `dissimilar::diff`, with its result checked: equal texts give no edit (a lone `Equal` chunk), and
+/// The script of `exact_diff` with its result checked: equal texts give no edit (a lone `Equal` chunk), and
 /// a script that does not turn `a` into `b` is replaced by delete-all then insert-all. Callers
 /// apply the script with `expect`; this makes a faulty diff cost a larger edit instead of a crash or a
 /// corrupted shared text.
@@ -920,7 +979,7 @@ pub fn checked_diff<'a>(a: &'a str, b: &'a str) -> Vec<Chunk<'a>> {
             vec![Chunk::Equal(a)]
         };
     }
-    let chunks = exact_diff(a, b).unwrap_or_else(|| dissimilar::diff(a, b));
+    let chunks = exact_diff(a, b);
     if chunks_reconstruct(&chunks, a, b) {
         return chunks;
     }
@@ -1897,6 +1956,50 @@ mod tests {
         })
         .collect();
         assert_eq!(inserted.trim(), "", "only spaces and line breaks");
+    }
+
+    /// Also when much changed. A limit on the size of the texts once led to a comparison by
+    /// characters, which ran lines of different people together in long sessions.
+    #[test]
+    fn a_diff_of_many_lines_does_not_cut_unrelated_lines() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(3);
+        for n_lines in [50, 500, 3000] {
+            let mut line = |i: usize| {
+                let person = ["a", "b", "c", "d"][rng.random_range(0..4)];
+                format!("{person}-nvim-{i}\n")
+            };
+            let old: Vec<String> = (0..n_lines).map(&mut line).collect();
+            let mut new: Vec<String> = vec![];
+            for (i, kept) in old.iter().enumerate() {
+                if i % 3 != 0 {
+                    new.push(kept.clone());
+                }
+                if i % 2 == 0 {
+                    new.push(line(n_lines + i));
+                }
+            }
+            let (old_text, new_text) = (old.concat(), new.concat());
+            let chunks = checked_diff(&old_text, &new_text);
+            let n_kept = chunks
+                .iter()
+                .filter(|chunk| matches!(chunk, Chunk::Equal(text) if text.ends_with('\n') && text.len() > 5))
+                .count();
+            assert!(n_kept >= old.len() * 2 / 3, "{n_kept} of {n_lines}");
+            for chunk in chunks {
+                if let Chunk::Delete(text) = chunk {
+                    // A line of the same person may have changed its number; the line break stays.
+                    assert!(
+                        old.iter().any(|line| line == text) || !text.contains('\n'),
+                        "{text:?}"
+                    );
+                }
+            }
+        }
+        // One line that is longer than the table for characters.
+        let long = "words of a long line ".repeat(200);
+        let (old, new) = (format!("{long}\n"), format!("My {long}, changed\n"));
+        assert!(!checked_diff(&old, &new).contains(&Chunk::Delete(&old)));
     }
 
     /// With every character different, the characters a script inserts are exactly those of the
