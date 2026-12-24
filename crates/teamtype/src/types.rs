@@ -587,6 +587,67 @@ impl TextDelta {
     }
 }
 
+impl TextDelta {
+    /// The same insertion or deletion as whole lines of `content`, if it can be described so; any
+    /// other change as it is. Both give the same text.
+    ///
+    /// For a change found by comparing two texts, which skips what both start with: without the
+    /// first of the lines `\item A` and `\item B`, that finds a deletion of `A⏎\item `. A line
+    /// that somebody else adds between the two at the same time would end up inside the second.
+    /// Not for a change that an editor reports: that names the characters the person changed.
+    #[must_use]
+    pub fn whole_lines(self, content: &str) -> Self {
+        let (start, change) = match &self.0[..] {
+            [change] => (0, change),
+            [TextOp::Retain(start), change] => (*start, change),
+            _ => return self,
+        };
+        let chars: Vec<char> = content.chars().collect();
+        // What the block can move over to the right starts at `after`.
+        let (block, after): (Vec<char>, usize) = match change {
+            TextOp::Insert(text) => (text.chars().collect(), start),
+            TextOp::Delete(n) if start + n <= chars.len() => {
+                (chars[start..start + n].to_vec(), start + n)
+            }
+            _ => return self,
+        };
+        if start > chars.len() || !block.contains(&'\n') {
+            return self;
+        }
+        // Moving left over a character is possible if it is also the last one of the block, which
+        // then becomes its first; moving right the other way round.
+        let n_left = (0..block.len())
+            .take_while(|n| *n == 0 || (*n <= start && chars[start - n] == block[block.len() - n]))
+            .find(|n| {
+                block[block.len() - 1 - n] == '\n' && (*n == start || chars[start - n - 1] == '\n')
+            });
+        let n_right = || {
+            (1..=block.len())
+                .take_while(|n| chars.get(after + n - 1) == Some(&block[n - 1]))
+                .find(|n| block[n - 1] == '\n')
+        };
+        let (start, n_rotated) = match n_left {
+            Some(0) => return self,
+            Some(n) => (start - n, block.len() - n),
+            // Not for a deletion: if the line break it moves over is deleted by somebody else at
+            // the same time, that would delete one more.
+            None => match n_right().filter(|_| matches!(change, TextOp::Insert(_))) {
+                Some(n) => (start + n, n),
+                None => return self,
+            },
+        };
+        let mut moved = Self::default();
+        moved.retain(start);
+        if let TextOp::Delete(n) = change {
+            moved.delete(*n);
+        } else {
+            let (first, last) = block.split_at(n_rotated);
+            moved.insert(&last.iter().chain(first).collect::<String>());
+        }
+        moved
+    }
+}
+
 /// Whether `chunks` is an edit script from `a` to `b`: equal and deleted chunks read `a` in order,
 /// equal and inserted chunks read `b` in order, and both are consumed completely. With it, applying
 /// the script to `a` gives exactly `b` (proved in `daemon_proof/diff_proof.rs`).
@@ -626,6 +687,128 @@ type Indexed = Vec<(usize, char)>;
 
 const EXACT_DIFF_CELLS: usize = 4_000_000;
 
+/// The script by whole lines (`line_diff`), or by characters (`char_diff`) if only spaces and line
+/// breaks differ, as in a paragraph that was wrapped anew. `None` if the texts differ too much.
+///
+/// Characters alone match letters of unrelated lines: the change from one set of lines to another
+/// becomes cuts in the middle of lines. Lines that a person typed at the same time (say before
+/// the daemon was back) then landed inside other lines.
+fn exact_diff<'a>(a: &'a str, b: &'a str) -> Option<Vec<Chunk<'a>>> {
+    let by_chars = char_diff(a, b)?;
+    let only_wrapped = by_chars.iter().all(|chunk| match chunk {
+        Chunk::Equal(_) => true,
+        Chunk::Delete(text) | Chunk::Insert(text) => text.chars().all(char::is_whitespace),
+    });
+    if only_wrapped {
+        Some(by_chars)
+    } else {
+        line_diff(a, b)
+    }
+}
+
+/// The script that keeps equal lines, changes similar lines by `char_diff`, and deletes and
+/// inserts the others whole. Of all ways to pair the lines in order it takes one that keeps most
+/// characters. `None` if there are too many lines for the table.
+fn line_diff<'a>(a: &'a str, b: &'a str) -> Option<Vec<Chunk<'a>>> {
+    let (old, new): (Vec<&str>, Vec<&str>) = (
+        a.split_inclusive('\n').collect(),
+        b.split_inclusive('\n').collect(),
+    );
+    let n_start = old.iter().zip(&new).take_while(|(x, y)| x == y).count();
+    let n_end = old[n_start..]
+        .iter()
+        .rev()
+        .zip(new[n_start..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (old_mid, new_mid) = (
+        &old[n_start..old.len() - n_end],
+        &new[n_start..new.len() - n_end],
+    );
+    let width = new_mid.len() + 1;
+    if old_mid.len().saturating_mul(width) > EXACT_DIFF_CELLS {
+        return None;
+    }
+    let only_pair = old_mid.len() == 1 && new_mid.len() == 1;
+    // Characters kept by a pair, 0 for lines that are not similar. Equal lines count more, so
+    // that no two pairs of similar lines replace one of equal lines.
+    let kept = |x: &str, y: &str| -> usize {
+        let (n_old, n_new) = (x.chars().count(), y.chars().count());
+        if x == y {
+            return 2 * n_old + 1;
+        }
+        let longer = n_old.max(n_new);
+        if !only_pair && 2 * n_old.min(n_new) < longer {
+            return 0;
+        }
+        let Some(chunks) = char_diff(x, y) else {
+            return 0;
+        };
+        // With another first character, the line is another one: a line inserted above it at the
+        // same time would land between its new first character and the rest.
+        let replaces_start = matches!(chunks[..], [Chunk::Delete(_), ..])
+            || matches!(chunks[..], [Chunk::Insert(_), Chunk::Delete(_), ..]);
+        if replaces_start && x.ends_with('\n') && y.ends_with('\n') {
+            return 0;
+        }
+        let n_equal: usize = chunks
+            .iter()
+            .map(|chunk| match chunk {
+                Chunk::Equal(text) => text.chars().count(),
+                _ => 0,
+            })
+            .sum();
+        if only_pair || 2 * n_equal >= longer {
+            n_equal
+        } else {
+            0
+        }
+    };
+    let weights: Vec<usize> = old_mid
+        .iter()
+        .flat_map(|x| new_mid.iter().map(|y| kept(x, y)))
+        .collect();
+    let weight = |i: usize, j: usize| weights[i * new_mid.len() + j];
+    let mut table = vec![0; (old_mid.len() + 1) * width];
+    for i in (0..old_mid.len()).rev() {
+        for j in (0..new_mid.len()).rev() {
+            let paired = match weight(i, j) {
+                0 => 0,
+                kept => kept + table[(i + 1) * width + j + 1],
+            };
+            table[i * width + j] = paired
+                .max(table[(i + 1) * width + j])
+                .max(table[i * width + j + 1]);
+        }
+    }
+    let mut chunks: Vec<Chunk> = old[..n_start].iter().map(|x| Chunk::Equal(x)).collect();
+    let (mut i, mut j) = (0, 0);
+    while i < old_mid.len() || j < new_mid.len() {
+        let best = table[i * width + j];
+        if i < old_mid.len()
+            && j < new_mid.len()
+            && weight(i, j) > 0
+            && best == weight(i, j) + table[(i + 1) * width + j + 1]
+        {
+            if old_mid[i] == new_mid[j] {
+                chunks.push(Chunk::Equal(old_mid[i]));
+            } else {
+                chunks.extend(char_diff(old_mid[i], new_mid[j])?);
+            }
+            i += 1;
+            j += 1;
+        } else if i < old_mid.len() && (j == new_mid.len() || best == table[(i + 1) * width + j]) {
+            chunks.push(Chunk::Delete(old_mid[i]));
+            i += 1;
+        } else {
+            chunks.push(Chunk::Insert(new_mid[j]));
+            j += 1;
+        }
+    }
+    chunks.extend(old[old.len() - n_end..].iter().map(|x| Chunk::Equal(x)));
+    Some(chunks)
+}
+
 /// The script that keeps a longest common subsequence of characters: it inserts exactly the
 /// characters of `b` that `a` lacks, and deletes exactly those of `a` that `b` lacks.
 /// `dissimilar::diff` replaces a stretch with another to read well, repeating characters that
@@ -633,7 +816,7 @@ const EXACT_DIFF_CELLS: usize = 4_000_000;
 /// start and end are cut off first, so an edit in a long text costs only the size of the edit.
 /// `None` if the texts differ too much in the middle for the table.
 #[expect(clippy::many_single_char_names)]
-fn exact_diff<'a>(a: &'a str, b: &'a str) -> Option<Vec<Chunk<'a>>> {
+fn char_diff<'a>(a: &'a str, b: &'a str) -> Option<Vec<Chunk<'a>>> {
     let start = a
         .chars()
         .zip(b.chars())
@@ -1602,6 +1785,118 @@ mod tests {
             let delta = TextDelta::from(chunks);
             assert_eq!(delta.apply_to(&a).unwrap(), b);
         }
+    }
+
+    #[test]
+    fn insertions_and_deletions_are_whole_lines_where_possible() {
+        let items = "\\item A\n\\item B\n";
+        for (text, delta, expected) in [
+            // The first of two items is deleted, or one is inserted before the second.
+            (items, delete(6, 8), delete(0, 8)),
+            (
+                "x\n\\item B\n",
+                insert(8, "A\n\\item "),
+                insert(2, "\\item A\n"),
+            ),
+            // The last line is added with the line break before it.
+            ("a\nb\n", insert(3, "\nc"), insert(4, "c\n")),
+            ("a\nb\n", delete(1, 2), delete(1, 2)),
+            ("é\né🙂\n", delete(1, 2), delete(0, 2)),
+            // Already whole lines, or none.
+            ("a\nb\n", delete(2, 2), delete(2, 2)),
+            ("a\nb\n", insert(2, "x\n"), insert(2, "x\n")),
+            ("aaa", delete(2, 1), delete(2, 1)),
+            ("ab\ncd\n", delete(1, 3), delete(1, 3)),
+            ("a\nb", delete(1, 2), delete(1, 2)),
+            // A replacement stays as it is.
+            (items, replace(6, 8, "C"), replace(6, 8, "C")),
+        ] {
+            assert_eq!(
+                delta.clone().whole_lines(text),
+                expected,
+                "{text:?} {delta}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_lines_do_not_change_the_result() {
+        let mut n_moved = 0;
+        for bits in 0..1usize << 8 {
+            let text: String = (0..8)
+                .map(|at| if bits >> at & 1 == 1 { 'a' } else { '\n' })
+                .collect();
+            for start in 0..=8 {
+                for length in 1..=8 {
+                    let block: String = text.chars().rev().take(length).collect();
+                    let mut deltas = vec![insert(start, &block)];
+                    if start + length <= 8 {
+                        deltas.push(delete(start, length));
+                    }
+                    for delta in deltas {
+                        let moved = delta.clone().whole_lines(&text);
+                        assert_eq!(
+                            moved.apply_to(&text).expect("fits"),
+                            delta.apply_to(&text).expect("fits"),
+                            "{text:?} {delta} {moved}"
+                        );
+                        n_moved += usize::from(moved != delta);
+                    }
+                }
+            }
+        }
+        assert!(n_moved > 1000, "{n_moved}");
+    }
+
+    /// Lines that others added, removed or changed are described as such, not as cuts inside
+    /// other lines that happen to share letters.
+    #[test]
+    fn a_diff_of_lines_does_not_cut_unrelated_lines() {
+        use Chunk::{Delete, Equal, Insert};
+        // `b-nvim-204` was deleted and two lines were added in its place.
+        assert_eq!(
+            checked_diff("top\nb-nvim-204\nend\n", "top\na-agent-26\nc-item-9\nend\n"),
+            vec![
+                Equal("top\n"),
+                Delete("b-nvim-204\n"),
+                Insert("a-agent-26\n"),
+                Insert("c-item-9\n"),
+                Equal("end\n"),
+            ]
+        );
+        // One of two items was deleted: the whole line, not `A⏎\item `.
+        assert_eq!(
+            checked_diff("\\item A\n\\item B\n", "\\item B\n"),
+            vec![Delete("\\item A\n"), Equal("\\item B\n")]
+        );
+        // Lines that differ from their first character on are different lines.
+        assert_eq!(
+            checked_diff("b-nvim-8\n", "d-nvim-113\n"),
+            vec![Delete("b-nvim-8\n"), Insert("d-nvim-113\n")]
+        );
+        // A changed word stays a changed word.
+        assert_eq!(
+            checked_diff("one\nthe big cat\n", "one\nnew\nthe cat\n"),
+            vec![
+                Equal("one\n"),
+                Insert("new\n"),
+                Equal("the "),
+                Delete("big "),
+                Equal("cat\n"),
+            ]
+        );
+        // A paragraph with new line breaks keeps its words.
+        let inserted: String = checked_diff(
+            "It is a truth universally\nacknowledged, that a man\n",
+            "It is a truth\nuniversally acknowledged,\nthat a man\n",
+        )
+        .into_iter()
+        .filter_map(|chunk| match chunk {
+            Insert(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(inserted.trim(), "", "only spaces and line breaks");
     }
 
     /// With every character different, the characters a script inserts are exactly those of the
