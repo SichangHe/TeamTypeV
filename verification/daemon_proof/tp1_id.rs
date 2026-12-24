@@ -681,6 +681,8 @@ impl OperationSeq {
                 &&& b_prime.base_len == self.target_len
                 &&& a_prime.target_len == b_prime.target_len
                 &&& a_prime.target_len <= self.target_len + other.target_len
+                // the transformed ops delete no more than the original ones
+                &&& self.target_len + other.target_len <= a_prime.target_len + self.base_len
                 &&& ins(a_prime.v()) == ins(self.v())
                 &&& ins(b_prime.v()) == ins(other.v())
                 // NEW (agent_keep): the inserted text is kept, and Insert elements are not split
@@ -752,6 +754,7 @@ impl OperationSeq {
                 a_prime.base_len == tb.len(), b_prime.base_len == ta.len(),
                 a_prime.target_len == b_prime.target_len,
                 a_prime.target_len <= ta.len() + tb.len(),
+                ta.len() + tb.len() <= a_prime.target_len + k,
                 sem(tb, a_prime.v()) == sem(ta, b_prime.v()),
                 allr(self.ops@) ==> (maybe_op1 is None || maybe_op1->Some_0 is Retain),
                 allr(self.ops@) ==> a_prime.target_len == a_prime.base_len,
@@ -761,6 +764,7 @@ impl OperationSeq {
                 a_prime.base_len == tb.len(), b_prime.base_len == ta.len(),
                 a_prime.target_len == b_prime.target_len,
                 a_prime.target_len <= ta.len() + tb.len(),
+                ta.len() + tb.len() <= a_prime.target_len + n,
                 sem(tb, a_prime.v()) == sem(ta, b_prime.v()),
                 sem(doc, self.v()) == ta, sem(doc, other.v()) == tb,
                 self.target_len == ta.len(), other.target_len == tb.len(),

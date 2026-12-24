@@ -75,7 +75,8 @@ pub struct OTServer {
     operations: Vec<OperationSeq>,
 }
 
-/// Trusted glue: these must meet the `OtOp` ensures in `ot_core.rs` (apply = the op's effect,
+/// These must meet the `OtOp` ensures in `ot_core.rs`; proved for copies of them that CI compares, in
+/// `verification/daemon_proof/ot_glue_link.rs` (apply = the op's effect,
 /// transform = TP1-satisfying transform including the base-length padding, copy = clone).
 impl OtOp for OperationSeq {
     fn fits_in(d: &str, o: &Self) -> bool {

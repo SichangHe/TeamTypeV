@@ -1,0 +1,27 @@
+    // A merge that deletes both edits: the sides agree, so TP1 holds, but what was typed is lost.
+    let mut x = OperationSeq::default();
+    x.delete(their_op_seq.target_len as u64);
+    let mut y = OperationSeq::default();
+    y.delete(my_op_seq.target_len as u64);
+    proof {
+        let tail = d.skip(c as int);
+        lemma_ap_pad(d, m, m2, c);
+        lemma_ap_pad(d, t, t2, c);
+        lemma_len(dc, m2);
+        lemma_len(dc, t2);
+        let a = sem(dc, m2) + tail;
+        let b = sem(dc, t2) + tail;
+        assert(a.take(sem(dc, m2).len() as int) =~= sem(dc, m2));
+        assert(b.take(sem(dc, t2).len() as int) =~= sem(dc, t2));
+        assert(a.skip(sem(dc, m2).len() as int) =~= tail);
+        assert(b.skip(sem(dc, t2).len() as int) =~= tail);
+        assert(sem(sem(dc, m2), y.v()) =~= sem(sem(dc, m2).take(0), Seq::<SOp>::empty()));
+        assert(sem(sem(dc, t2), x.v()) =~= sem(sem(dc, t2).take(0), Seq::<SOp>::empty()));
+        lemma_ap_front(sem(dc, m2), tail, y.v());
+        lemma_ap_front(sem(dc, t2), tail, x.v());
+        assert(sem(sem(dc, m2), y.v()) =~= Seq::<char>::empty());
+        assert(sem(sem(dc, t2), x.v()) =~= Seq::<char>::empty());
+    }
+    (x, y)
+}
+// corr-end

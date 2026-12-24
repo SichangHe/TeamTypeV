@@ -165,8 +165,49 @@ def main():
             for g in sorted(os.listdir(a.golden)):
                 if g.endswith('.diff') and g not in seen: print('FAIL orphan golden', g); bad += 1
         bad += verbatim_check()
+        if not a.proofs: bad += unlisted_check(files) + escape_check(a.repo)
         print(f'corr: {n} regions, {bad} failures'); sys.exit(1 if bad else 0)
 
+
+
+# Verus proves nothing about termination under the first, and does not see code under the others,
+# although cargo compiles it.
+ESCAPE = re.compile(r'exec_allows_no_decreases_clause|verus_keep_ghost|verus_only')
+# In a file that cargo compiles too, any condition but `test` can hide code from Verus.
+CFG = re.compile(r'\bcfg(_attr)?\s*!?\s*\(\s*(?!test\s*\))')
+# The loop of `send_disk_edits` ends only when no send queues new edits; no proof claims that it does.
+ESCAPES_ALLOWED = {'daemon_proof/panic_wired.rs': 1, 'editor_conn_proof/editor_connection_proof.rs': 1}
+
+
+def rust_files(top):
+    for d, dirs, names in os.walk(top):
+        dirs[:] = [x for x in dirs if x not in ('target', 'negative', 'vendored_crates')]
+        yield from (os.path.join(d, x) for x in sorted(names) if x.endswith('.rs'))
+
+
+def escape_check(repo):
+    """Refuses what would let Verus accept a wrong program without an error."""
+    bad = 0; top = os.path.join(HERE, '..'); seen = {}
+    for f in rust_files(top):
+        n = len(ESCAPE.findall(mask(open(f, encoding='utf-8').read())))
+        if n: seen[os.path.relpath(f, top)] = n
+    if seen != ESCAPES_ALLOWED:
+        bad += 1; print(f'FAIL escapes from Verus in proofs: {seen}, reviewed: {ESCAPES_ALLOWED}')
+    for f in rust_files(os.path.join(repo, 'crates')):
+        m = mask(open(f, encoding='utf-8').read())
+        if not re.search(r'\bverus!', m): continue
+        for h in [*ESCAPE.finditer(m), *CFG.finditer(m)]:
+            bad += 1; print(f'FAIL {f}:{m.count(chr(10), 0, h.start()) + 1}: {h.group(0)} can hide code from Verus')
+    return bad
+
+
+def unlisted_check(files):
+    """A marker in a file that proofs.txt does not list looks checked, but is not."""
+    listed = {os.path.realpath(f) for f in files}; bad = 0
+    for f in rust_files(os.path.join(HERE, '..')):
+        if os.path.realpath(f) not in listed and regions(f):
+            bad += 1; print(f'FAIL {f}: has corr markers but is not in proofs.txt')
+    return bad
 
 
 def verbatim_check():

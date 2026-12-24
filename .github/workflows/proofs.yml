@@ -36,6 +36,7 @@ jobs:
           - replace_proof
           - path_proof
           - automerge_proof
+          - agent_keep
           - inplace     # position_core.rs, disk_core.rs, agent_core.rs verified in place + mutants
     env:
       VERUS_VERSION: 0.2026.11.02.8bf68ee

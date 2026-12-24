@@ -7,17 +7,74 @@
 // fits(o, d) = `fits_s(x.v(), d)`, ap(d, o) = `ap_s(d, x.v())`, (tr_my, tr_their) = `transform`.
 // Not mechanical across files: ot_core.rs's `int` ops are not replaced by `OperationSeq`, and
 // that `transform`'s result is the same for every ghost text `d` rests on ghost erasure.
-// `.clone()` (also all of `OtOp::copy`) is `clone_seq` of tp1_id.rs, not corr-checked.
+// `.clone()` is `clone_seq` of tp1_id.rs, not corr-checked.
+// TP1 alone allows a merge that deletes everything, as both sides then agree. So `transform` and
+// `tp1_glue` also state that what either side typed is kept.
 use vstd::prelude::*;
 #[path = "len_link.rs"]
 mod len_link;
 use len_link::tp1_id::*;
-use len_link::{ap_s, lemma_ap_front, lemma_ap_pad};
+use len_link::{ap_s, lemma_ap_front, lemma_ap_len, lemma_ap_pad};
 
 verus! {
 
 // ot_core.rs `fits`: the op's base length is at most the text's length
 pub open spec fn fits_s(p: Seq<SOp>, d: Seq<char>) -> bool { cons(p) <= d.len() }
+
+// `a` is part of `b`, its characters in the same order (others may stand between them)
+pub open spec fn is_in(a: Seq<char>, b: Seq<char>) -> bool
+    decreases b.len(),
+{
+    a.len() == 0 || (b.len() > 0 && (is_in(a, b.drop_last())
+        || (a.last() == b.last() && is_in(a.drop_last(), b.drop_last()))))
+}
+
+proof fn lemma_is_in_more(a: Seq<char>, b: Seq<char>, c: Seq<char>)
+    requires is_in(a, b),
+    ensures is_in(a, b + c), is_in(a + c, b + c),
+    decreases c.len(),
+{
+    if c.len() == 0 {
+        assert(b + c =~= b);
+        assert(a + c =~= a);
+    } else {
+        lemma_is_in_more(a, b, c.drop_last());
+        assert((b + c).drop_last() =~= b + c.drop_last());
+        assert((a + c).drop_last() =~= a + c.drop_last());
+        assert((a + c).last() == (b + c).last());
+    }
+}
+
+// what an op inserts is in its result
+proof fn lemma_typed_is_in(t: Seq<char>, p: Seq<SOp>)
+    ensures is_in(itx(p), sem(t, p)),
+    decreases p.len(),
+{
+    if p.len() > 0 {
+        let c = cons(p.drop_last()) as int;
+        let (a, b, x) = (itx(p.drop_last()), sem(t.take(c), p.drop_last()), sem1(t.skip(c), p.last()));
+        lemma_typed_is_in(t.take(c), p.drop_last());
+        lemma_is_in_more(a, b, x);
+        if !(p.last() is I) { assert(a + itx_of(p.last()) =~= a); }
+    }
+}
+
+proof fn lemma_typed_is_in_ap(d: Seq<char>, p: Seq<SOp>)
+    ensures is_in(itx(p), ap_s(d, p)),
+{
+    let c = cons(p) as int;
+    lemma_typed_is_in(d.take(c), p);
+    lemma_is_in_more(itx(p), sem(d.take(c), p), d.skip(c));
+}
+
+// corr: crates/teamtype/src/ot.rs :: OperationSeq::copy
+pub fn copy(o: &OperationSeq) -> (r: OperationSeq)
+    ensures r.v() == o.v(), r.base_len == o.base_len, r.target_len == o.target_len,
+{
+    // src: `self.clone()`
+    o.clone_seq()
+}
+// corr-end
 
 // corr: crates/teamtype/src/ot.rs :: OperationSeq::fits_in
 pub fn fits_in(d: &str, o: &OperationSeq) -> (r: bool)
@@ -80,6 +137,12 @@ pub fn transform(my_op_seq: &OperationSeq, their_op_seq: &OperationSeq, Ghost(d)
         fits_s(r.0.v(), ap_s(d, their_op_seq.v())),
         r.0.target_len == r.1.target_len,
         r.0.target_len <= 2 * d.len() + my_op_seq.target_len + their_op_seq.target_len,
+        // the transformed ops insert what the original ones did ...
+        itx(r.0.v()) == itx(my_op_seq.v()),
+        itx(r.1.v()) == itx(their_op_seq.v()),
+        // ... and delete no more than they did
+        ap_s(d, my_op_seq.v()).len() + ap_s(d, their_op_seq.v()).len()
+            <= ap_s(ap_s(d, my_op_seq.v()), r.1.v()).len() + d.len(),
 {
     let ghost m = my_op_seq.v();
     let ghost t = their_op_seq.v();
@@ -116,6 +179,7 @@ pub fn transform(my_op_seq: &OperationSeq, their_op_seq: &OperationSeq, Ghost(d)
         lemma_len(dc, t2);
         lemma_ap_front(sem(dc, m2), tail, r.1.v());
         lemma_ap_front(sem(dc, t2), tail, r.0.v());
+        lemma_len(sem(dc, m2), r.1.v());
     }
     r
 }
@@ -124,14 +188,26 @@ pub fn transform(my_op_seq: &OperationSeq, their_op_seq: &OperationSeq, Ghost(d)
 /// The equality the test `tp1_axiom_holds_for_fitting_ops` of ot.rs asserts, for all well-formed
 /// fitting ops within the length bound: both sides of TP1 run through the glue without a panic
 /// and give equal texts. (The test's fit assertions are `transform`'s ensures.)
+/// Nothing typed is lost: all that `m` inserts is in the result, in order, and so is all that `t`
+/// inserts. The length bound says that adjusting made neither edit delete more: without it, one
+/// copy could stand for the same word typed by both.
 pub fn tp1_glue(m: &OperationSeq, t: &OperationSeq, doc: &str) -> (r: (String, String))
     requires
         m.wf(), t.wf(), fits_s(m.v(), doc@), fits_s(t.v(), doc@),
         doc@.len() + m.target_len + t.target_len <= L,
-    ensures r.0@ == r.1@,
+    ensures
+        r.0@ == r.1@,
+        is_in(itx(m.v()), r.0@),
+        is_in(itx(t.v()), r.0@),
+        ap_s(doc@, m.v()).len() + ap_s(doc@, t.v()).len() <= r.0@.len() + doc@.len(),
 {
     let (m2, t2) = transform(m, t, Ghost(doc@));
-    proof { len_link::lemma_ap_len(doc@, m.v()); len_link::lemma_ap_len(doc@, t.v()); }
+    proof {
+        lemma_ap_len(doc@, m.v());
+        lemma_ap_len(doc@, t.v());
+        lemma_typed_is_in_ap(ap_s(doc@, m.v()), t2.v());
+        lemma_typed_is_in_ap(ap_s(doc@, t.v()), m2.v());
+    }
     let after_m = apply(doc, m);
     let after_t = apply(doc, t);
     (apply(after_m.as_str(), &t2), apply(after_t.as_str(), &m2))

@@ -6,7 +6,7 @@
 //! operations the editor has not confirmed, the last confirmed editor text and the current text.
 //!
 //! Written in the Verus subset: this very file compiles with plain `cargo` (the `verus!` macro
-//! erases the specs) and is verified by `verus`; see `verification/inplace/README_ot.md`.
+//! erases the specs) and is verified by `verus`; see `verification/inplace/check_ot.sh`.
 //! The operation type is generic (`OtOp`); its `apply`/`transform` are trusted, specified by
 //! uninterpreted functions `ap`/`tr_my`/`tr_their` and the TP1 axiom (`axiom_tp1`).
 //! Safety properties proved here, for the real transitions:
@@ -41,7 +41,8 @@ pub uninterp spec fn tr_their(m: int, t: int) -> int;
 /// `transform` pad a shorter op with a final retain; a longer one makes them fail).
 pub uninterp spec fn fits(o: int, d: Seq<char>) -> bool;
 
-/// TP1: `m` then `t'` equals `t` then `m'` (ASSUMED; bounded checks only, see DESIGN.md), for
+/// TP1: `m` then `t'` equals `t` then `m'` (ASSUMED here; proved for the glue of `ot.rs` in
+/// `verification/daemon_proof/ot_glue_link.rs`, see "TP1" in the DESIGN.md there), for
 /// two ops that both fit `d`; and the transformed ops fit the texts they are applied to.
 #[verifier::external_body]
 pub proof fn axiom_tp1(d: Seq<char>, m: int, t: int)

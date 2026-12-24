@@ -1,0 +1,9 @@
+--- repo
++++ proof
+-fn copy(&self) -> Self {
+-    self.clone()
++pub fn copy(o: &OperationSeq) -> (r: OperationSeq)
++    ensures r.v() == o.v(), r.base_len == o.base_len, r.target_len == o.target_len,
++{
++    o.clone_seq()
+ }

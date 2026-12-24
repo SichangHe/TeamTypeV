@@ -17,6 +17,10 @@
 +        fits_s(r.0.v(), ap_s(d, their_op_seq.v())),
 +        r.0.target_len == r.1.target_len,
 +        r.0.target_len <= 2 * d.len() + my_op_seq.target_len + their_op_seq.target_len,
++        itx(r.0.v()) == itx(my_op_seq.v()),
++        itx(r.1.v()) == itx(their_op_seq.v()),
++        ap_s(d, my_op_seq.v()).len() + ap_s(d, their_op_seq.v()).len()
++            <= ap_s(ap_s(d, my_op_seq.v()), r.1.v()).len() + d.len(),
 +{
 +    let ghost m = my_op_seq.v();
 +    let ghost t = their_op_seq.v();
@@ -58,6 +62,7 @@
 +        lemma_len(dc, t2);
 +        lemma_ap_front(sem(dc, m2), tail, r.1.v());
 +        lemma_ap_front(sem(dc, t2), tail, r.0.v());
++        lemma_len(sem(dc, m2), r.1.v());
 +    }
 +    r
  }
