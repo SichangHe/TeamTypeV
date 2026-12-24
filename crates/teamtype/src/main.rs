@@ -106,10 +106,7 @@ async fn main() -> Result<()> {
         _ => {}
     }
 
-    if matches!(
-        cli.command,
-        Commands::Share { .. } | Commands::Join { .. }
-    ) {
+    if matches!(cli.command, Commands::Share { .. } | Commands::Join { .. }) {
         // Before the join code, which works once, is used.
         sandbox::check_can_exchange(&directory)?;
     }
