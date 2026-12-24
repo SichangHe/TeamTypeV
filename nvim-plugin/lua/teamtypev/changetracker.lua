@@ -64,10 +64,14 @@ local function shrink_to_modified_line_range(prev_lines, curr_lines, first_line,
         first_line = first_line + 1
     end
 
+    -- Also when the number of lines changed: else a line typed before the daemon answered `open`, or a formatter,
+    -- would delete and re-insert all lines up to the end, and with them what others do there at the same time.
+    -- A line stays in both ranges if the number is the same, as the lines then differ inside.
+    local n_min = last_line == new_last_line and 1 or 0
     while
-        last_line == new_last_line
-        and last_line > first_line + 1
-        and prev_lines[last_line] == curr_lines[last_line]
+        last_line > first_line + n_min
+        and new_last_line > first_line + n_min
+        and prev_lines[last_line] == curr_lines[new_last_line]
     do
         last_line = last_line - 1
         new_last_line = new_last_line - 1

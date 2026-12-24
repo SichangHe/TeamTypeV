@@ -118,6 +118,29 @@ do
     check(#emitted == 1 and emitted[1][1].replacement == "z", "local edit after failed apply must be reported")
 end
 
+-- A changed line is reported alone, also when the whole buffer is compared or rewritten: re-inserting the other
+-- lines would delete what others typed there at the same time.
+do
+    local buf = new_buf("a\nb\nc\nd\n")
+    local at_open = changetracker.get_all_lines_respecting_eol(buf)
+    vim.api.nvim_buf_set_lines(buf, 1, 1, true, { "typed before the answer to open" })
+    local emitted = {}
+    changetracker.track_changes(buf, at_open, function(delta)
+        table.insert(emitted, delta[1])
+    end)
+    check(
+        #emitted == 1 and vim.deep_equal(emitted[1], edit(1, 0, 1, 0, "typed before the answer to open\n")),
+        "early line: " .. vim.inspect(emitted)
+    )
+    vim.api.nvim_buf_set_lines(buf, 0, -1, true, { "a", "b", "new", "c", "d" })
+    check(#emitted == 2 and emitted[2].range["end"].line <= 3, "rewritten buffer: " .. vim.inspect(emitted[2]))
+    vim.api.nvim_buf_set_lines(buf, 0, -1, true, { "a", "b", "c", "d" })
+    check(
+        #emitted == 3 and vim.deep_equal(emitted[3], edit(2, 0, 3, 0, "")),
+        "line removed by a rewrite: " .. vim.inspect(emitted[3])
+    )
+end
+
 -- 3. Random local edits: emitted deltas folded over the initial text equal the buffer.
 do
     local pieces = { "a", "b", " ", "\u{e9}", "\u{65e5}", "\u{1F600}", "e\u{301}", "\n", "\n" }
