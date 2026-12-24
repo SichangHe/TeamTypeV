@@ -7,7 +7,8 @@ const ts = require("typescript")
 
 const source = fs.readFileSync(process.argv[2] ?? path.join(__dirname, "../src/extension.ts"), "utf8")
 const parsed = ts.createSourceFile("extension.ts", source, ts.ScriptTarget.Latest, true)
-const names = new Set(["openSharedDocument", "handoffDelta", "rememberNativeCleanContent", "rememberNativeChange"])
+const names = new Set(["openSharedDocument", "handoffDelta", "rememberNativeCleanContent", "rememberNativeChange", "hasLoneCarriageReturn", "startSharedSession", "attachSession", "unlessLost", "sendEdit", "editsBetween",
+    "changedStretches", "keepLineBreaksWhole", "insideLineBreak", "syncStart", "syncLocalEdit", "syncAnswered", "wellFormed"])
 const functions = parsed.statements.filter(node => ts.isFunctionDeclaration(node) && names.has(node.name.text))
 const compiled = ts.transpileModule(functions.map(node => node.getText(parsed).replace(/^export /, "")).join("\n"), {
     compilerOptions: {target: ts.ScriptTarget.ES2022},
@@ -25,7 +26,7 @@ async function scenario(knownBaseline, cleanReload = false) {
     let readonly = false
     let copiedText = ""
     const shared = {uri, lineCount: 3, getText: () => copiedText, save() {}}
-    const client = {ot_states: {}, connection: {sendRequest: async (method, params) => sent.push([method, params])}}
+    const client = {ot_states: {}, lostCallbacks: new Set(), connection: {sendRequest: async (method, params) => sent.push([method, params])}}
     const context = vm.createContext({
         nativeCleanContents,
         pendingNativeCleanContents: new WeakMap(),
@@ -49,6 +50,11 @@ async function scenario(knownBaseline, cleanReload = false) {
         Revision: class {daemon = 0; editor = 0},
         editType: "edit",
         debug() {},
+        showStatus() {},
+        keptBases: {get() {}, update() {}},
+        waitForClosedSession: async () => {},
+        clients: [client],
+        MAX_DIFF_COST: 3000, MAX_DIFF_WORK: 20_000_000, MAX_EDITS: 32,
         vscode: {
             Range: class {},
             WorkspaceEdit: class {replace(_uri, _range, text) {this.text = text}},

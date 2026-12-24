@@ -90,7 +90,8 @@
     },
     "icon": "images/teamtype-logo.png",
     "activationEvents": [
-        "onFileSystem:file"
+        "onFileSystem:file",
+        "onFileSystem:teamtypev"
     ],
     "main": "./out/extension.js",
     "scripts": {

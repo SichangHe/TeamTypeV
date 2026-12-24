@@ -7,7 +7,7 @@ const ts = require("typescript")
 
 const source = fs.readFileSync(process.argv[2] ?? path.join(__dirname, "../src/extension.ts"), "utf8")
 const parsed = ts.createSourceFile("extension.ts", source, ts.ScriptTarget.Latest, true)
-const names = new Set(["processEditFromDaemon", "processUserEdit", "processLocalEdit"])
+const names = new Set(["wellFormed", "recover", "processEditFromDaemon", "processUserEdit", "processLocalEdit", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "syncDaemonEdit"])
 const functions = parsed.statements.filter(node => ts.isFunctionDeclaration(node) && names.has(node.name.text))
 const compiled = ts.transpileModule(functions.map(node => node.getText(parsed)).join("\n"), {
     compilerOptions: {target: ts.ScriptTarget.ES2022},
@@ -20,10 +20,12 @@ async function scenario(applied, events, expectedDaemonRevision, expectedSent) {
         version: 1,
         text: "base",
         getText() { return this.text },
-        save: async () => true,
+        // A save runs trim-whitespace and format-on-save on text people are typing.
+        nSaves: 0,
+        save: async () => ++document.nSaves > 0,
     }
     const client = {
-        ot_states: {[uri]: {revision: {daemon: 0, editor: 0}, content: ["base"]}},
+        ot_states: {[uri]: {revision: {daemon: 0, editor: 0}, text: "base"}},
         connection: {sendRequest: (_type, edit) => { sent.push(edit); return Promise.resolve() }},
     }
     const context = vm.createContext({
@@ -36,11 +38,7 @@ async function scenario(applied, events, expectedDaemonRevision, expectedSent) {
         teamtypevDeltasToVSCodeTextEdits: () => [],
         contentAfterEdits: () => "xbase",
         clientsForDocument: () => [client],
-        updateContents: () => { client.ot_states[uri].content = document.text.split("\n") },
-        vsCodeChangeEventToTeamtypevEdits: (_client, event) => [{
-            uri, revision: client.ot_states[uri].revision.daemon,
-            delta: event.contentChanges.map(change => ({replacement: change.text})),
-        }],
+        editsOfChanges: (_before, changes, after) => changes.map(change => ({delta: [{replacement: change.text}], text: after})),
         debug() {},
         editType: "edit",
         vscode: {window: {showErrorMessage(message) { throw new Error(message) }}},
@@ -54,10 +52,12 @@ async function scenario(applied, events, expectedDaemonRevision, expectedSent) {
         },
     })
     vm.runInContext(compiled, context)
+    client.ot_states[uri].sync = context.syncStart("base")
     await context.processEditFromDaemon(client, {uri, revision: 0, delta: []})
+    assert.equal(document.nSaves, 0, "the plugin saved the document")
     assert.equal(client.ot_states[uri].revision.daemon, expectedDaemonRevision)
     assert.deepEqual(sent.filter(edit => edit.delta.length).map(edit => [edit.revision, edit.delta[0].replacement]), expectedSent)
-    assert.deepEqual(client.ot_states[uri].content, [document.text])
+    assert.equal(client.ot_states[uri].text, document.text)
 }
 
 async function main() {

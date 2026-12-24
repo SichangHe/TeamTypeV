@@ -132,20 +132,19 @@ export function restart(directory: string) {
     runInTerminal(directory, restartArguments(fs.existsSync(path.join(directory, ".teamtypev", "joined"))))
 }
 
-/** Tells the person that TeamTypeV does not run in `directory`, and offers to start it. */
-export async function offerRestart(directory: string) {
+/**
+ * Tells the person that TeamTypeV does not run in `directory`, and offers to start it.
+ * Returns whether the person chose to start it.
+ */
+export async function offerRestart(directory: string): Promise<boolean> {
     const start = "Start in Terminal"
-    const reload = "Reload Window"
     const choice = await vscode.window.showErrorMessage(
-        `TeamTypeV is not running in '${directory}', so files there are not shared now. Start it there with "teamtypev share", or "teamtypev join" in a folder that joined. Then reopen the files; if they stay unconnected, reload the window.`,
+        `TeamTypeV is not running in '${directory}', so files there are not shared now. Start it there with "teamtypev share", or "teamtypev join" in a folder that joined. The open shared tabs then reconnect by themselves, and keep what you type meanwhile.`,
         start,
-        reload,
     )
-    if (choice === start) {
-        restart(directory)
-    } else if (choice === reload) {
-        await vscode.commands.executeCommand("workbench.action.reloadWindow")
-    }
+    if (choice !== start) return false
+    restart(directory)
+    return true
 }
 
 let status: vscode.StatusBarItem | undefined

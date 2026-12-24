@@ -17,10 +17,10 @@ function setup({applyEdit, convert = () => [], content = () => "new", withDocume
     const document = {version: 1, text: "base", getText() { return this.text }, save: async () => true}
     const client = {
         name: "c", directory: "/d",
-        ot_states: {[uri]: {revision: {daemon, editor}, content: ["base"]}},
+        ot_states: {[uri]: {revision: {daemon, editor}, content: ["base"], text: "base"}},
         connection: {sendRequest: (type, edit) => { sent.push(edit); return Promise.resolve() }},
     }
-    const {context, fns} = loadReal(["processEditFromDaemon"], {
+    const {context, fns} = loadReal(["processEditFromDaemon", "wellFormed", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "syncDaemonEdit"], {
         mutex: new Mutex(), pendingRemote: null, editType: "edit", debug() {},
         documentForUri: () => (withDocument ? document : undefined),
         teamtypevDeltasToVSCodeTextEdits: convert, contentAfterEdits: content,
@@ -28,6 +28,7 @@ function setup({applyEdit, convert = () => [], content = () => "new", withDocume
         processLocalEdit() {}, 
         vscode: {window: {showErrorMessage(m) { errors.push(String(m)) }}},
     }, file)
+    client.ot_states[uri].sync = fns.syncStart("base")
     return {client, sent, errors, run: edit => fns.processEditFromDaemon(client, edit)}
 }
 const rev = c => [c.ot_states[uri].revision.daemon, c.ot_states[uri].revision.editor]
@@ -91,7 +92,7 @@ async function main() {
 
     // handoffDelta: applying the delta to `before` (daemon positions: LF-only lines, char columns) gives `after`
     {
-        const {fns} = loadReal(["handoffDelta"], {})
+        const {fns} = loadReal(["handoffDelta", "insideLineBreak"], {})
         const atoms = ["a", "b", "\n", "\r\n", "\r", "🥕", " ", "é", "字", "\u0085"]
         let seed = 12345
         const rnd = n => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n }
@@ -121,18 +122,19 @@ async function main() {
         let answerClose
         const closeAnswer = new Promise(r => { answerClose = r })
         const client = {
-            name: "c", directory: "/d", ot_states: {[uri]: {revision: {daemon: 0, editor: 0}, content: []}},
+            name: "c", directory: "/d", lostCallbacks: new Set(), ot_states: {[uri]: {revision: {daemon: 0, editor: 0}, content: []}},
             connection: {sendRequest: (type, p) => (type === "close" ? closeAnswer : Promise.resolve(sent.push(p)))},
         }
         const mutex = new Mutex()
         const document = {uri: {scheme: "teamtypev"}, version: 1, getText: () => "base", save: async () => true}
-        const {fns} = loadReal(["processEditFromDaemon", "processUserClose", "waitForClosedSession", "closingKey", "closingDocuments"], {
+        const {fns} = loadReal(["processEditFromDaemon", "processUserClose", "waitForClosedSession", "closingKey", "closingDocuments", "unlessLost", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "syncDaemonEdit"], {
             mutex, pendingRemote: null, editType: "edit", closeType: "close", debug() {},
             documentForUri: () => document, protocolUri: () => uri, clientsForDocument: () => [client],
             teamtypevDeltasToVSCodeTextEdits: () => [], contentAfterEdits: () => "OLD-SESSION-EDIT",
             applyEdit: async () => { client.applied = (client.applied ?? 0) + 1; return false },
             processLocalEdit() {}, vscode: {window: {showErrorMessage() {}}},
         }, file)
+        client.ot_states[uri].sync = fns.syncStart("base")
         const release = await mutex.acquire() // the mutex is busy, so the old message queues
         const old = fns.processEditFromDaemon(client, {uri, revision: 0, delta: [{}]})
         fns.processUserClose(document)
@@ -156,6 +158,50 @@ async function main() {
         assert.equal(fns.hasLoneCarriageReturn("a\r"), true)
         assert.equal(fns.hasLoneCarriageReturn("a\r\nb\n"), false)
         assert.equal(fns.hasLoneCarriageReturn("a\u2028b\u0085"), false)
+    }
+    // A shared tab that VS Code opens by itself (restored by a reload, reopened, another language
+    // mode) is joined. The base is the tab's own text, so that others' changes come in; only a dirty
+    // tab that lost its daemon joins from the text the daemon had, so that what was typed since goes out.
+    for (const [isDirty, kept, base] of [
+        [false, undefined, "tab"],
+        [false, "daemon had", "tab"],
+        [true, undefined, "tab"],
+        [true, "daemon had", "daemon had"],
+    ]) {
+        const joined = []
+        const document = {uri: {scheme: "teamtypev", fsPath: "/d/note.txt", toString: () => "teamtypev:/d/note.txt"}, fileName: "/d/note.txt", isDirty, getText: () => "tab"}
+        const {fns} = loadReal(["processUserOpen", "activateConfigForTextDocument", "joinSharedDocument"], {
+            opening: new Set(), rememberNativeCleanContent() {}, path: require("node:path"),
+            configurations: {t: {rootMarkers: [".m"]}}, findMarkerDirectory: () => "/d",
+            findOrCreateClient: () => ({}), clientTracksDocument: () => false, waitForClosedSession: async () => {},
+            startSharedSession: async (_client, at, from, content) => joined.push([at, from, content]),
+            protocolUri: () => uri, getLines: () => ["tab"], showStatus() {}, keptBases: {get: () => kept},
+            vscode: {window: {showErrorMessage(m) { throw new Error(m) }}},
+        }, file)
+        await fns.processUserOpen(document)
+        await new Promise((r) => setImmediate(r))
+        assert.deepEqual(joined, [[uri, base, "tab"]], `dirty ${isDirty}, kept ${kept}`)
+    }
+    // A remote edit moves the cursor while it is being applied, before the state has its new text.
+    {
+        const sent = []
+        const client = {
+            ot_states: {[uri]: {content: ["ab"]}},
+            connection: {sendNotification: (_type, p) => sent.push(p)},
+        }
+        const lines = ["new first line", "a🥕b"]
+        const document = {lineCount: lines.length, lineAt: (n) => ({text: lines[n]})}
+        const {fns} = loadReal(
+            ["processSelection", "getLines", "vsCodeRangeToTeamtypevRange", "vsCodePositionToTeamtypevPosition", "UTF16CodeUnitOffsetToCharOffset"],
+            {
+                clientsForDocument: () => [client], protocolUri: () => uri, cursorType: "cursor",
+                vscode: {window: {showErrorMessage(m) { assert.fail(m) }}},
+            },
+            file,
+        )
+        const position = {line: 1, character: 4}
+        fns.processSelection({textEditor: {document}, selections: [{start: position, end: position}]})
+        assert.deepEqual(JSON.parse(JSON.stringify(sent[0].ranges[0].end)), {line: 1, character: 3})
     }
     console.log("protocol regressions passed")
 }

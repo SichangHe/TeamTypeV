@@ -56,11 +56,16 @@ VS Code
     - the person answers the CLI's questions there; closing the panel stops TeamTypeV
   - join code is checked to be digits, letters, dashes before it enters the shell command
 - program lookup: PATH, else `~/.local/bin/teamtypev` (installer default)
-- status bar: `TeamTypeV` when a file connected; `TeamTypeV: not running` after the daemon is lost
+- status bar: `TeamTypeV` when a file connected (again after a reconnect); `TeamTypeV: not running` after the daemon is lost
   - click on the latter restarts in a terminal: `join` if `.teamtypev/joined` exists, else `share`
 - a client whose process ended wo open files is dropped, so the next opened file reconnects
-  - a client that had open files stays until they close, bc its tabs' edits must keep failing visibly
-    - opening another file meanwhile says: start TeamTypeV again, reload the window
+  - a client that had open files stays until they close, bc its tabs still hold text
+    - the tabs reconnect without a reload once the daemon runs again
+      - retries on a timer (1 s, doubling, up to 30 s), at once when the person picks the offer to start it, or opens another file there
+      - failed tries show nothing; typing meanwhile is kept and merged with what the daemon has
+      - a try that gets no answer within 10 s fails and its process is killed, as is a live one when VS Code shuts the extension down
+    - an edit or save the daemon refuses (it forgot the file) opens the tab again on the same connection, once, from the text the daemon had; a second refusal while that is answered says: close the tab and reopen the file
+    - opening another file meanwhile first tries to reconnect; if the daemon is not up, it says: start TeamTypeV again, then reopen the file
 - one status item for all folders; the latest event wins
 
 tests

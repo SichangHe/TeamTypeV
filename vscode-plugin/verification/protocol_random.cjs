@@ -80,12 +80,14 @@ async function scenario(seed) {
         t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
         return ((t ^ (t >>> 14)) >>> 0) % n
     }
+    class ResponseError extends Error {}
     const sent = []
     const opens = [] // pending open requests: {resolve, reject, token}
     const document = makeDocument("abc\ndef\n")
     const client = {
         name: "c",
         directory: "/d",
+        lostCallbacks: new Set(),
         ot_states: {},
         connection: {
             sendRequest(type, p) {
@@ -110,6 +112,7 @@ async function scenario(seed) {
     }
     const globals = {
         mutex: new Mutex(),
+        keptBases: {get() {}, update() {}},
         pendingRemote: null,
         editType: {method: "edit"},
         closeType: {method: "close"},
@@ -118,6 +121,9 @@ async function scenario(seed) {
             editor = 0
         },
         debug() {},
+        rpc: {ResponseError},
+        clients: [],
+        scheduleRetry() {},
         closingDocuments: new Map(),
         documentForUri: () => document,
         protocolUri: () => uri,
@@ -130,14 +136,31 @@ async function scenario(seed) {
         "waitForClosedSession",
         "closingKey",
         "startSharedSession",
+        "attachSession",
+        "editsBetween",
+        "changedStretches", "MAX_DIFF_COST", "MAX_DIFF_WORK", "keepLineBreaksWhole", "insideLineBreak", "insideLineBreakOf", "lineBreakSafeEdit",
+        "MAX_EDITS",
+        "unlessLost",
+        "isRefusal",
+        "connectionFailed",
+        "attachWithoutDaemon",
+        "sendEdit",
+        "wellFormed",
+        "isHighSurrogate",
+        "isLowSurrogate",
+        "syncStart",
+        "syncLocalEdit",
+        "syncAnswered",
+        "syncDaemonEdit",
         "handoffDelta",
+        "insideLineBreak",
         "processUserEdit",
         "processLocalEdit",
         "rememberNativeChange",
         "clientsForDocument",
         "clientTracksDocument",
-        "vsCodeChangeEventToTeamtypevEdits",
-        "vsCodeChangeToTeamtypevDelta",
+        "editsOfChanges",
+        "recover",
         "vsCodeRangeToTeamtypevRange",
         "vsCodePositionToTeamtypevPosition",
         "UTF16CodeUnitOffsetToCharOffset",
@@ -204,7 +227,6 @@ async function scenario(seed) {
         const started = fns.startSharedSession(
             client,
             uri,
-            document.getText().split("\n"),
             document.getText(),
             handoff ? "H" + document.getText() : document.getText(),
             async () => {},
@@ -230,7 +252,7 @@ async function scenario(seed) {
             req.answered = true
             const ok = rnd(2) === 0
             if (ok) req.resolve("ok")
-            else req.reject(new Error("open failed"))
+            else req.reject(new ResponseError("open failed"))
             await flush()
             if (req === current && !ok) o.live = false
         } else if (kind === 1) {

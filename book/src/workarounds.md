@@ -15,7 +15,7 @@ Let us show you how to work around them!
 
 A file opened before the daemon (`teamtypev share` or `join`) was started is not connected: close and reopen it once the daemon runs (in Neovim, `:e`).
 
-When the daemon stops while files are connected, the editors say so and stop sharing those files. Start the daemon again, then restart Neovim, run **Developer: Reload Window** in VS Code, or reopen the files in Emacs.
+When the daemon stops while files are connected, the editors say so and stop sharing those files. Start the daemon again, then restart Neovim or reopen the files in Emacs. VS Code reconnects its shared tabs by itself, keeping what you typed meanwhile; no reload is needed.
 
 ## Can't work on files from multiple projects in one editor session
 
