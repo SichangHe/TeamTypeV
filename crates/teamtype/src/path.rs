@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use std::path::{self, Path, PathBuf};
+use std::str::FromStr;
 
 #[cfg(not(target_family = "wasm"))]
 use anyhow::Context;
@@ -56,11 +57,11 @@ impl TryFrom<PathBuf> for AbsolutePath {
     }
 }
 
-impl TryFrom<&str> for AbsolutePath {
-    type Error = anyhow::Error;
+impl FromStr for AbsolutePath {
+    type Err = anyhow::Error;
 
-    fn try_from(path: &str) -> Result<Self, Self::Error> {
-        Path::new(&path).to_path_buf().try_into()
+    fn from_str(path: &str) -> Result<Self, Self::Err> {
+        PathBuf::from(path).try_into()
     }
 }
 
@@ -246,13 +247,13 @@ mod test {
 
     #[test]
     fn test_file_path_for_uri_fails_not_absolute() {
-        assert!(AbsolutePath::try_from("this/is/absolutely/not/absolute").is_err());
+        assert!(AbsolutePath::from_str("this/is/absolutely/not/absolute").is_err());
     }
 
     #[test]
     fn test_file_path_for_uri_fails_not_within_base_dir() {
         let base_dir = Path::new("/an/absolute/path");
-        let path = AbsolutePath::try_from("/a/very/different/path").unwrap();
+        let path = AbsolutePath::from_str("/a/very/different/path").unwrap();
 
         assert!(RelativePath::try_from_absolute(base_dir, &path,).is_err());
     }
@@ -260,7 +261,7 @@ mod test {
     #[test]
     fn test_file_path_for_uri_fails_not_within_base_dir_suffix() {
         let base_dir = Path::new("/an/absolute/path");
-        let path = AbsolutePath::try_from("/an/absolute/path2/file").unwrap();
+        let path = AbsolutePath::from_str("/an/absolute/path2/file").unwrap();
 
         assert!(RelativePath::try_from_absolute(base_dir, &path,).is_err());
     }
@@ -268,15 +269,15 @@ mod test {
     #[test]
     fn test_relative_path_rejects_dotdot() {
         let base_dir = Path::new("/an/absolute/path");
-        assert!(AbsolutePath::try_from("/an/absolute/path/../escape").is_err());
-        let path = AbsolutePath::try_from("/an/absolute/path/x").unwrap();
+        assert!(AbsolutePath::from_str("/an/absolute/path/../escape").is_err());
+        let path = AbsolutePath::from_str("/an/absolute/path/x").unwrap();
         assert!(RelativePath::try_from_absolute(base_dir, &path).is_ok());
     }
 
     #[test]
     fn test_file_path_for_uri_fails_only_base_dir() {
         let base_dir = Path::new("/an/absolute/path");
-        let path = AbsolutePath::try_from("/an/absolute/path").unwrap();
+        let path = AbsolutePath::from_str("/an/absolute/path").unwrap();
 
         assert!(RelativePath::try_from_absolute(base_dir, &path,).is_err());
     }
@@ -313,7 +314,7 @@ mod test {
     #[test]
     fn test_uri_roundtrip_keeps_reserved_characters() {
         for path in ["/a#b", "/a?b", "/a%20b", "/a b"] {
-            let path = AbsolutePath::try_from(path).unwrap();
+            let path = AbsolutePath::from_str(path).unwrap();
             assert_eq!(path.to_file_uri().to_absolute_path(), path);
         }
     }
@@ -327,7 +328,7 @@ mod test {
     #[test]
     fn test_uri_decoding_works_with_spaces() {
         let uri = FileUri::try_from("file:///a/b/file with spaces".to_string()).unwrap();
-        let absolute_path = AbsolutePath::try_from("/a/b/file with spaces").unwrap();
+        let absolute_path = AbsolutePath::from_str("/a/b/file with spaces").unwrap();
         assert_eq!(absolute_path, uri.to_absolute_path());
     }
 
@@ -405,7 +406,7 @@ mod test {
         let ok = RelativePath::try_new("a/b c#?").unwrap();
         assert_eq!(
             AbsolutePath::from_parts(Path::new("/shared"), &ok).unwrap(),
-            AbsolutePath::try_from("/shared/a/b c#?").unwrap()
+            AbsolutePath::from_str("/shared/a/b c#?").unwrap()
         );
     }
 
@@ -419,7 +420,7 @@ mod test {
     #[test]
     fn test_dotdot_paths_are_rejected_not_rewritten() {
         for path in ["/a/../b", "/a/b/..", "/.."] {
-            assert!(AbsolutePath::try_from(path).is_err(), "{path}");
+            assert!(AbsolutePath::from_str(path).is_err(), "{path}");
         }
     }
 
