@@ -48,9 +48,13 @@ struct PendingEvent {
 /// Returns events among the files in `base_dir` that are not ignored.
 #[must_use]
 pub struct Watcher {
+    /// Before `inner`, since Rust drops fields in this order. On macOS, dropping `inner` waits for
+    /// its thread, which may itself wait in `forward` for room in this channel. With the receiver
+    /// still there, both waited forever and Ctrl+C did not stop the daemon.
+    notify_receiver: Receiver<NotifyResult<Event>>,
+    /// Kept, so that the watching goes on.
     _inner: RecommendedWatcher,
     app_config: AppConfig,
-    notify_receiver: Receiver<NotifyResult<Event>>,
     event_tx: Sender<WatcherEvent>,
     pending_events: HashMap<PathBuf, PendingEvent>,
 }
@@ -81,10 +85,9 @@ impl Watcher {
             .expect("Failed to watch directory");
 
         let mut watcher = Self {
-            // Keep the watcher, so that it's not dropped.
+            notify_receiver: rx,
             _inner: watcher,
             app_config,
-            notify_receiver: rx,
             event_tx,
             pending_events: HashMap::default(),
         };
@@ -334,6 +337,33 @@ mod tests {
             .await
             .expect("the watcher ends")
             .expect("without a panic");
+    }
+
+    /// Files change faster than the daemon handles them while it stops. On macOS the drop of the
+    /// watcher waited forever for its thread.
+    #[test]
+    fn stopping_during_many_file_changes_ends() {
+        let (_dir, dir_path, app_config) = create_temp_dir_and_app_config();
+        // One thread, which never gets to run the watcher's task: no event is taken.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        let events = runtime.block_on(async { Watcher::spawn(app_config) });
+        for number in 0..20 {
+            let path = dir_path.join(format!("file{number}"));
+            sandbox::write_file(&dir_path, &path, b"hi").expect("written");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(runtime);
+            done_tx.send(())
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the watcher stops");
+        drop(events);
     }
 
     /// An event without a path, or with more paths than usual, does not stop the watching.
