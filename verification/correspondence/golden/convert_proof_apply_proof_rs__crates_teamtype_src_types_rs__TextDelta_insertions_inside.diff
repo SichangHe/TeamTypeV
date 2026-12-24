@@ -1,0 +1,78 @@
+--- repo
++++ proof
+-#[must_use]
+-pub fn insertions_inside(self, content: &str) -> Self {
++pub fn insertions_inside(self, content: &str) -> (r: Self)
++    requires cons(self.v()) <= MAXL,
++    ensures same(self.v(), r.v()),
++{
+     let mut inside = Self::default();
+-    let mut position = 0;
+-    for op in self.0 {
++    let mut position: usize = 0;
++    let mut i: usize = 0;
++    proof { assert(tvops(self.0@.take(0)) =~= inside.v()); }
++    while i < self.0.len()
++        invariant
++            i <= self.0@.len(), same(tvops(self.0@.take(i as int)), inside.v()),
++            position == cons(inside.v()), cons(self.v()) <= MAXL,
++        decreases self.0@.len() - i,
++    {
++        let op = clone_text_op(&self.0[i]);
++        let ghost before = inside.v();
++        let ghost done = tvops(self.0@.take(i as int));
++        let ghost o = tvop(op);
++        proof {
++            assert(tvops(self.0@.take(i + 1)) =~= done.push(o));
++            lemma_same_push(done, before, o);
++            lemma_push_unfold(blank(0), before, o);
++            assert(tvops(self.0@.take(i + 1)) =~= self.v().take(i + 1));
++            lemma_cons_prefix(self.v(), i + 1);
++        }
+         position += match &op {
+             TextOp::Retain(n) | TextOp::Delete(n) => *n,
+             TextOp::Insert(_) => 0,
+         };
+-        match (inside.0.pop(), op) {
++        let ghost whole = inside.0@;
++        let last = inside.0.pop();
++        let ghost q = inside.v();
++        proof {
++            if last is Some {
++                assert(before =~= q.push(tvop(last->0)));
++                lemma_push_unfold(blank(0), q, tvop(last->0));
++            } else {
++                assert(before =~= q);
++            }
++        }
++        match (last, op) {
+             (Some(TextOp::Insert(text)), TextOp::Delete(n))
+             | (Some(TextOp::Delete(n)), TextOp::Insert(text)) => {
+                 let n_before = if n > 1 || starts_line(content, position - n) {
+-                    n.min(1)
++                    if n < 1 { n } else { 1 }
+                 } else {
+                     0
+                 };
+                 inside.delete(n_before);
+-                inside.insert(&text);
++                inside.insert(text.as_str());
+                 inside.delete(n - n_before);
++                proof {
++                    assert(inside.v() =~= around(q, text@, n_before as nat, (n - n_before) as nat));
++                    lemma_pair(q, tvop(last->0), o, text@, n as nat, n_before as nat, (n - n_before) as nat);
++                    lemma_same_trans(done.push(o), before.push(o), inside.v());
++                }
+             }
+             (last, op) => {
+-                inside.0.extend(last);
++                if let Some(last) = last { inside.0.push(last); }
+                 inside.0.push(op);
++                proof { assert(inside.v() =~= before.push(o)); }
+             }
+         }
++        i += 1;
+     }
++    proof { assert(self.0@.take(i as int) =~= self.0@); }
+     inside
+ }

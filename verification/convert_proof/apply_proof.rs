@@ -927,34 +927,6 @@ pub fn try_from_delta(delta: TextDelta, content: &str) -> (r: Result<EditorTextD
 }
 // corr-end
 
-// swapping an insertion and the deletion after it changes nothing
-proof fn lemma_swap(q: Seq<SOp>, x: Seq<char>, k: nat)
-    ensures
-        cons(q.push(SOp::D(k)).push(SOp::I(x))) == cons(q.push(SOp::I(x)).push(SOp::D(k))),
-        ins(q.push(SOp::D(k)).push(SOp::I(x))) == ins(q.push(SOp::I(x)).push(SOp::D(k))),
-        forall|t: Seq<char>| t.len() == cons(q) + k ==>
-            #[trigger] sem(t, q.push(SOp::D(k)).push(SOp::I(x))) == sem(t, q.push(SOp::I(x)).push(SOp::D(k))),
-{
-    let d = SOp::D(k);
-    let i = SOp::I(x);
-    lemma_push_unfold(blank(0), q, d);
-    lemma_push_unfold(blank(0), q.push(d), i);
-    lemma_push_unfold(blank(0), q, i);
-    lemma_push_unfold(blank(0), q.push(i), d);
-    assert forall|t: Seq<char>| t.len() == cons(q) + k implies
-        #[trigger] sem(t, q.push(d).push(i)) == sem(t, q.push(i).push(d)) by {
-        let c = cons(q) as int;
-        lemma_push_unfold(t, q.push(d), i);
-        lemma_push_unfold(t.take(c + k), q, d);
-        lemma_push_unfold(t, q.push(i), d);
-        lemma_push_unfold(t.take(c), q, i);
-        assert(t.take(c + k) =~= t);
-        assert(t.take(c).take(c) =~= t.take(c));
-        assert(sem(t, q.push(d).push(i)) =~= sem(t.take(c), q) + x);
-        assert(sem(t, q.push(i).push(d)) =~= sem(t.take(c), q) + x);
-    }
-}
-
 // the same meaning on every text
 pub open spec fn same(p: Seq<SOp>, q: Seq<SOp>) -> bool {
     &&& cons(p) == cons(q)
@@ -976,49 +948,148 @@ proof fn lemma_same_push(p: Seq<SOp>, q: Seq<SOp>, o: SOp)
     }
 }
 
+// what one insertion and deletions around it do: a deletion of `a`, the insertion, a deletion of `b`
+spec fn around(q: Seq<SOp>, x: Seq<char>, a: nat, b: nat) -> Seq<SOp> {
+    let p = if a > 0 { q.push(SOp::D(a)) } else { q };
+    let p = if x.len() > 0 { p.push(SOp::I(x)) } else { p };
+    if b > 0 { p.push(SOp::D(b)) } else { p }
+}
+
+proof fn lemma_around(q: Seq<SOp>, x: Seq<char>, a: nat, b: nat)
+    ensures
+        cons(around(q, x, a, b)) == cons(q) + a + b,
+        ins(around(q, x, a, b)) == ins(q) + x.len(),
+        forall|t: Seq<char>| t.len() == cons(q) + a + b ==>
+            #[trigger] sem(t, around(q, x, a, b)) == sem(t.take(cons(q) as int), q) + x,
+{
+    let c = cons(q) as int;
+    let p1 = if a > 0 { q.push(SOp::D(a)) } else { q };
+    let p2 = if x.len() > 0 { p1.push(SOp::I(x)) } else { p1 };
+    lemma_push_unfold(blank(0), q, SOp::D(a));
+    lemma_push_unfold(blank(0), p1, SOp::I(x));
+    lemma_push_unfold(blank(0), p2, SOp::D(b));
+    assert forall|t: Seq<char>| t.len() == c + a + b implies
+        #[trigger] sem(t, around(q, x, a, b)) == sem(t.take(c), q) + x by {
+        let t2 = t.take(c + a);
+        lemma_push_unfold(t2, q, SOp::D(a));
+        lemma_push_unfold(t2, p1, SOp::I(x));
+        lemma_push_unfold(t, p2, SOp::D(b));
+        assert(t2.take(c + a) =~= t2);
+        assert(t2.take(c) =~= t.take(c));
+        assert(sem(t2, p1) =~= sem(t.take(c), q));
+        assert(sem(t2, p2) =~= sem(t.take(c), q) + x);
+        if b == 0 { assert(t2 =~= t); }
+        assert(sem(t, around(q, x, a, b)) =~= sem(t.take(c), q) + x);
+    }
+}
+
+// one insertion and one deletion, in either order, are `around` with the deletion anywhere
+proof fn lemma_pair(q: Seq<SOp>, last: SOp, o: SOp, x: Seq<char>, n: nat, a: nat, b: nat)
+    requires
+        (last == SOp::I(x) && o == SOp::D(n)) || (last == SOp::D(n) && o == SOp::I(x)),
+        a + b == n,
+    ensures same(q.push(last).push(o), around(q, x, a, b)),
+{
+    let two = q.push(last).push(o);
+    let c = cons(q) as int;
+    lemma_around(q, x, a, b);
+    lemma_push_unfold(blank(0), q, last);
+    lemma_push_unfold(blank(0), q.push(last), o);
+    assert forall|t: Seq<char>| t.len() == cons(two) implies
+        #[trigger] sem(t, two) == sem(t, around(q, x, a, b)) by {
+        let m = cons(q.push(last)) as int;
+        lemma_push_unfold(t, q.push(last), o);
+        lemma_push_unfold(t.take(m), q, last);
+        assert(t.take(m).take(c) =~= t.take(c));
+        assert(sem(t, two) =~= sem(t.take(c), q) + x);
+    }
+}
+
+proof fn lemma_same_trans(p: Seq<SOp>, q: Seq<SOp>, r: Seq<SOp>)
+    requires same(p, q), same(q, r),
+    ensures same(p, r),
+{
+    assert forall|t: Seq<char>| t.len() == cons(p) implies #[trigger] sem(t, p) == sem(t, r) by {
+        assert(sem(t, p) == sem(t, q));
+    }
+}
+
+// src: types.rs `starts_line`; which side it picks does not matter for the resulting text
+#[verifier::external_body]
+fn starts_line(content: &str, position: usize) -> bool
+{ position == 0 || content.chars().nth(position - 1) == Some('\n') }
+
 impl TextDelta {
-    // corr: crates/teamtype/src/types.rs :: TextDelta::deletions_first
-    pub fn deletions_first(self) -> (r: Self)
+    // corr: crates/teamtype/src/types.rs :: TextDelta::insertions_inside
+    pub fn insertions_inside(self, content: &str) -> (r: Self)
+        requires cons(self.v()) <= MAXL,
         ensures same(self.v(), r.v()),
     {
-        let mut ops: Vec<TextOp> = Vec::new();
+        let mut inside = Self::default();
+        let mut position: usize = 0;
         // src: `for op in self.0`
         let mut i: usize = 0;
-        proof { assert(tvops(self.0@.take(0)) =~= tvops(ops@)); }
+        proof { assert(tvops(self.0@.take(0)) =~= inside.v()); }
         while i < self.0.len()
-            invariant i <= self.0@.len(), same(tvops(self.0@.take(i as int)), tvops(ops@)),
+            invariant
+                i <= self.0@.len(), same(tvops(self.0@.take(i as int)), inside.v()),
+                position == cons(inside.v()), cons(self.v()) <= MAXL,
             decreases self.0@.len() - i,
         {
             let op = clone_text_op(&self.0[i]);
-            let n = ops.len();
-            let ghost before = ops@;
+            let ghost before = inside.v();
             let ghost done = tvops(self.0@.take(i as int));
             let ghost o = tvop(op);
             proof {
                 assert(tvops(self.0@.take(i + 1)) =~= done.push(o));
-                lemma_same_push(done, tvops(before), o);
+                lemma_same_push(done, before, o);
+                lemma_push_unfold(blank(0), before, o);
+                assert(tvops(self.0@.take(i + 1)) =~= self.v().take(i + 1));
+                lemma_cons_prefix(self.v(), i + 1);
             }
-            if matches!(op, TextOp::Delete(_)) && n > 0 && matches!(ops[n - 1], TextOp::Insert(_)) {
-                ops.insert(n - 1, op);
-                proof {
-                    let q = tvops(before.drop_last());
-                    let last = tvop(before.last());
-                    assert(tvops(before) =~= q.push(last));
-                    assert(tvops(ops@) =~= q.push(o).push(last));
-                    match (last, o) { (SOp::I(x), SOp::D(k)) => {
-                        lemma_swap(q, x, k);
-                        lemma_push_unfold(blank(0), q, last);
-                        lemma_push_unfold(blank(0), q.push(last), o);
-                    }, _ => { assert(false); } }
+            position += match &op {
+                TextOp::Retain(n) | TextOp::Delete(n) => *n,
+                TextOp::Insert(_) => 0,
+            };
+            let ghost whole = inside.0@;
+            let last = inside.0.pop();
+            let ghost q = inside.v();
+            proof {
+                if last is Some {
+                    assert(before =~= q.push(tvop(last->0)));
+                    lemma_push_unfold(blank(0), q, tvop(last->0));
+                } else {
+                    assert(before =~= q);
                 }
-            } else {
-                ops.push(op);
-                proof { assert(tvops(ops@) =~= tvops(before).push(o)); }
+            }
+            match (last, op) {
+                (Some(TextOp::Insert(text)), TextOp::Delete(n))
+                | (Some(TextOp::Delete(n)), TextOp::Insert(text)) => {
+                    let n_before = if n > 1 || starts_line(content, position - n) {
+                        if n < 1 { n } else { 1 }
+                    } else {
+                        0
+                    };
+                    inside.delete(n_before);
+                    inside.insert(text.as_str());
+                    inside.delete(n - n_before);
+                    proof {
+                        assert(inside.v() =~= around(q, text@, n_before as nat, (n - n_before) as nat));
+                        lemma_pair(q, tvop(last->0), o, text@, n as nat, n_before as nat, (n - n_before) as nat);
+                        lemma_same_trans(done.push(o), before.push(o), inside.v());
+                    }
+                }
+                (last, op) => {
+                    // src: `inside.0.extend(last)`
+                    if let Some(last) = last { inside.0.push(last); }
+                    inside.0.push(op);
+                    proof { assert(inside.v() =~= before.push(o)); }
+                }
             }
             i += 1;
         }
         proof { assert(self.0@.take(i as int) =~= self.0@); }
-        TextDelta(ops)
+        inside
     }
     // corr-end
 }
@@ -1096,7 +1167,7 @@ pub fn apply_delta_to_doc(delta: &TextDelta, text: &str) -> (r: Result<String, E
         cons(delta.v()) <= text@.len() ==> (r matches Ok(s) && s@ == fsem(text@, delta.v())),
 {
     // src: `let text = text.clone();` / `EditorTextDelta::try_from_delta(..)?`
-    let swapped = delta.clone_delta().deletions_first();
+    let swapped = delta.clone_delta().insertions_inside(text);
     let ghost p = swapped.v();
     let ed_delta = match try_from_delta(swapped, text) { Ok(d) => d, Err(e) => return Err(e) };
     let mut doc: Vec<char> = chars_of(text);

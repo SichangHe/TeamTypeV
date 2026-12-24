@@ -12,7 +12,8 @@
 -        bail!("File {file_path} not initialized before applying delta");
 -    };
 -    let text = text.clone();
--    let ed_delta = EditorTextDelta::try_from_delta(delta.clone().deletions_first(), &text)?;
+-    let ed_delta =
+-        EditorTextDelta::try_from_delta(delta.clone().insertions_inside(&text), &text)?;
 -    for op in ed_delta.0.iter().rev() {
 -        let (start, length) = op.range.as_relative(&text)?;
 -        self.doc
@@ -26,7 +27,7 @@
 +    ensures
 +        cons(delta.v()) <= text@.len() ==> (r matches Ok(s) && s@ == fsem(text@, delta.v())),
 +{
-+    let swapped = delta.clone_delta().deletions_first();
++    let swapped = delta.clone_delta().insertions_inside(text);
 +    let ghost p = swapped.v();
 +    let ed_delta = match try_from_delta(swapped, text) { Ok(d) => d, Err(e) => return Err(e) };
 +    let mut doc: Vec<char> = chars_of(text);
