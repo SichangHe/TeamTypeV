@@ -179,6 +179,62 @@ do
     check(failed == nil, failed or "")
 end
 
+-- CRLF buffers ('fileformat' dos): the daemon's text keeps the CR of every line end.
+do
+    local buf = new_buf("a\nb\n")
+    vim.bo[buf].fileformat = "dos"
+    check(logical(buf) == "a\r\nb\r\n", "CRLF buffer content keeps the CRs")
+    local emitted = track(buf)
+    vim.api.nvim_buf_set_lines(buf, 1, 1, true, { "new" })
+    check(#emitted == 1 and apply("a\r\nb\r\n", emitted[1][1]) == "a\r\nnew\r\nb\r\n", "typed line ends in CRLF")
+    -- The daemon's diffs start and end between a CR and its LF.
+    check(changetracker.apply_delta(buf, { edit(0, 2, 1, 4, "") }), "apply a deletion splitting CRLF")
+    check(logical(buf) == "a\r\nb\r\n" and vim.bo[buf].fileformat == "dos", "deleted line, still CRLF")
+    check(changetracker.apply_delta(buf, { edit(1, 0, 1, 0, "c\r\n") }), "apply a CRLF insertion")
+    check(logical(buf) == "a\r\nc\r\nb\r\n" and vim.api.nvim_buf_line_count(buf) == 3, "one line per CRLF")
+    -- A bare LF cannot be shown in a dos buffer.
+    check(changetracker.apply_delta(buf, { edit(1, 0, 1, 0, "lf\n") }), "apply a bare LF")
+    check(logical(buf) == "a\r\nlf\nc\r\nb\r\n" and vim.bo[buf].fileformat == "unix", "mixed line ends stay exact")
+
+    math.randomseed(7)
+    local atoms = { "a", "é", "\r", "\n", "\r\n", "\r\n" }
+    local function random_text(max)
+        local parts = {}
+        for _ = 1, math.random(0, max) do
+            parts[#parts + 1] = atoms[math.random(#atoms)]
+        end
+        return table.concat(parts)
+    end
+    local function position(text, off)
+        local lines = vim.split(sub_chars(text, 0, off), "\n", { plain = true })
+        return { line = #lines - 1, character = chars(lines[#lines]) }
+    end
+    for case = 1, 3000 do
+        local lines = {}
+        for i = 1, math.random(1, 4) do
+            lines[i] = string.rep("x", math.random(0, 2))
+        end
+        local b = new_buf(table.concat(lines, "\n") .. (case % 2 == 0 and "\n" or ""))
+        vim.bo[b].fileformat = "dos"
+        local text = logical(b)
+        local from = math.random(0, chars(text))
+        local to = math.random(from, chars(text))
+        local new = random_text(3)
+        -- As the daemon sends a replacement: an insertion and a deletion at one place.
+        local delta = {
+            { range = { start = position(text, from), ["end"] = position(text, from) }, replacement = new },
+            { range = { start = position(text, from), ["end"] = position(text, to) }, replacement = "" },
+        }
+        local expected = sub_chars(text, 0, from) .. new .. sub_chars(text, to, chars(text))
+        local ok, reason = changetracker.apply_delta(b, delta)
+        if not ok or logical(b) ~= expected then
+            check(false, ("CRLF case %d: %q -> %q, got %q %s"):format(case, text, expected, logical(b), reason or ""))
+            break
+        end
+        vim.api.nvim_buf_delete(b, { force = true })
+    end
+end
+
 -- 4. process_operation_for_editor (revision rules, rejection, closed files).
 do
     local sent = {}

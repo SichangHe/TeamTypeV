@@ -12,17 +12,7 @@ local M = {}
 -- We use this variable when we make changes to buffers ourselves.
 local ignore_edits = false
 
--- Get the "logical" buffer content, including the optional last newline.
-function M.get_all_lines_respecting_eol(buffer)
-    local lines = vim.api.nvim_buf_get_lines(buffer, 0, -1, true)
-
-    -- If eol is on, that's like a virtual empty line after the current lines.
-    if vim.bo[buffer].eol then
-        table.insert(lines, "")
-    end
-
-    return lines
-end
+M.get_all_lines_respecting_eol = lsp_util.get_all_lines_respecting_eol
 
 -- Checks whether an TextDocumentContentChangeEvent has no effect.
 local function is_empty(diff)
