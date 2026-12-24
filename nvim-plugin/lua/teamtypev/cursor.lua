@@ -74,7 +74,7 @@ function M.set_cursor(uri, user_id, name, ranges)
 
     if user_cursors[user_id] then
         for _, user_cursor in ipairs(user_cursors[user_id].cursors) do
-            if user_cursor.extmark then
+            if user_cursor.extmark and vim.api.nvim_buf_is_valid(user_cursor.extmark.bufnr) then
                 local old_id = user_cursor.extmark.id
                 local old_bufnr = user_cursor.extmark.bufnr
                 vim.api.nvim_buf_del_extmark(old_bufnr, cursor_namespace, old_id)
@@ -136,7 +136,9 @@ function M.set_cursor(uri, user_id, name, ranges)
                     virt_text = virt_text,
                 })
                 vim.defer_fn(function()
-                    vim.api.nvim_buf_del_extmark(bufnr, cursor_namespace, extmark_id)
+                    if vim.api.nvim_buf_is_valid(bufnr) then
+                        vim.api.nvim_buf_del_extmark(bufnr, cursor_namespace, extmark_id)
+                    end
                     for _, user_cursor in ipairs(user_cursors[user_id].cursors) do
                         if user_cursor.extmark ~= nil and user_cursor.extmark.id == extmark_id then
                             -- If we find our own extmark_id, we can remove all ranges,

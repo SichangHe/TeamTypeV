@@ -200,7 +200,7 @@ impl OTServer {
             .context(
                 "The edit received from the editor has a range that doesn't fit the current content",
             )?;
-        let op_seq: OperationSeq = rev_delta.delta.into();
+        let op_seq: OperationSeq = rev_delta.delta.only_changed_lines(&base).into();
         // Verified: this fails only if the op does not fit `base` (`editor_base` just passed).
         let op_seq = self
             .core
@@ -292,6 +292,27 @@ mod tests {
                     .is_err()
             );
             assert_eq!(format!("{:?}", ot_server.core), before);
+        }
+
+        /// An editor reports two typed lines and everything between them as one replacement, while
+        /// the daemon has already deleted a line between them. That line stays deleted.
+        #[test]
+        fn a_reported_range_does_not_undo_what_others_did_inside_it() {
+            let text = "top\ngone\nstays\nend\n";
+            let mut ot_server: OTServer = OTServer::new(text.into());
+            ot_server.apply_crdt_change(&delete(4, 5)).unwrap();
+            let (to_crdt, _) = ot_server
+                .apply_editor_operation(rev_ed_delta_single(
+                    0,
+                    (1, 0),
+                    (3, 0),
+                    "first\ngone\nstays\nsecond\n",
+                ))
+                .unwrap();
+            assert_eq!(
+                to_crdt.apply_to("top\nstays\nend\n").unwrap(),
+                "top\nfirst\nstays\nsecond\nend\n"
+            );
         }
 
         #[traced_test]

@@ -118,6 +118,29 @@ do
     check(#emitted == 1 and emitted[1][1].replacement == "z", "local edit after failed apply must be reported")
 end
 
+-- A changed line is reported alone, also when the whole buffer is compared or rewritten: re-inserting the other
+-- lines would delete what others typed there at the same time.
+do
+    local buf = new_buf("a\nb\nc\nd\n")
+    local at_open = changetracker.get_all_lines_respecting_eol(buf)
+    vim.api.nvim_buf_set_lines(buf, 1, 1, true, { "typed before the answer to open" })
+    local emitted = {}
+    changetracker.track_changes(buf, at_open, function(delta)
+        table.insert(emitted, delta[1])
+    end)
+    check(
+        #emitted == 1 and vim.deep_equal(emitted[1], edit(1, 0, 1, 0, "typed before the answer to open\n")),
+        "early line: " .. vim.inspect(emitted)
+    )
+    vim.api.nvim_buf_set_lines(buf, 0, -1, true, { "a", "b", "new", "c", "d" })
+    check(#emitted == 2 and emitted[2].range["end"].line <= 3, "rewritten buffer: " .. vim.inspect(emitted[2]))
+    vim.api.nvim_buf_set_lines(buf, 0, -1, true, { "a", "b", "c", "d" })
+    check(
+        #emitted == 3 and vim.deep_equal(emitted[3], edit(2, 0, 3, 0, "")),
+        "line removed by a rewrite: " .. vim.inspect(emitted[3])
+    )
+end
+
 -- 3. Random local edits: emitted deltas folded over the initial text equal the buffer.
 do
     local pieces = { "a", "b", " ", "\u{e9}", "\u{65e5}", "\u{1F600}", "e\u{301}", "\n", "\n" }
@@ -177,6 +200,62 @@ do
         end
     end
     check(failed == nil, failed or "")
+end
+
+-- CRLF buffers ('fileformat' dos): the daemon's text keeps the CR of every line end.
+do
+    local buf = new_buf("a\nb\n")
+    vim.bo[buf].fileformat = "dos"
+    check(logical(buf) == "a\r\nb\r\n", "CRLF buffer content keeps the CRs")
+    local emitted = track(buf)
+    vim.api.nvim_buf_set_lines(buf, 1, 1, true, { "new" })
+    check(#emitted == 1 and apply("a\r\nb\r\n", emitted[1][1]) == "a\r\nnew\r\nb\r\n", "typed line ends in CRLF")
+    -- The daemon's diffs start and end between a CR and its LF.
+    check(changetracker.apply_delta(buf, { edit(0, 2, 1, 4, "") }), "apply a deletion splitting CRLF")
+    check(logical(buf) == "a\r\nb\r\n" and vim.bo[buf].fileformat == "dos", "deleted line, still CRLF")
+    check(changetracker.apply_delta(buf, { edit(1, 0, 1, 0, "c\r\n") }), "apply a CRLF insertion")
+    check(logical(buf) == "a\r\nc\r\nb\r\n" and vim.api.nvim_buf_line_count(buf) == 3, "one line per CRLF")
+    -- A bare LF cannot be shown in a dos buffer.
+    check(changetracker.apply_delta(buf, { edit(1, 0, 1, 0, "lf\n") }), "apply a bare LF")
+    check(logical(buf) == "a\r\nlf\nc\r\nb\r\n" and vim.bo[buf].fileformat == "unix", "mixed line ends stay exact")
+
+    math.randomseed(7)
+    local atoms = { "a", "é", "\r", "\n", "\r\n", "\r\n" }
+    local function random_text(max)
+        local parts = {}
+        for _ = 1, math.random(0, max) do
+            parts[#parts + 1] = atoms[math.random(#atoms)]
+        end
+        return table.concat(parts)
+    end
+    local function position(text, off)
+        local lines = vim.split(sub_chars(text, 0, off), "\n", { plain = true })
+        return { line = #lines - 1, character = chars(lines[#lines]) }
+    end
+    for case = 1, 3000 do
+        local lines = {}
+        for i = 1, math.random(1, 4) do
+            lines[i] = string.rep("x", math.random(0, 2))
+        end
+        local b = new_buf(table.concat(lines, "\n") .. (case % 2 == 0 and "\n" or ""))
+        vim.bo[b].fileformat = "dos"
+        local text = logical(b)
+        local from = math.random(0, chars(text))
+        local to = math.random(from, chars(text))
+        local new = random_text(3)
+        -- As the daemon sends a replacement: an insertion and a deletion at one place.
+        local delta = {
+            { range = { start = position(text, from), ["end"] = position(text, from) }, replacement = new },
+            { range = { start = position(text, from), ["end"] = position(text, to) }, replacement = "" },
+        }
+        local expected = sub_chars(text, 0, from) .. new .. sub_chars(text, to, chars(text))
+        local ok, reason = changetracker.apply_delta(b, delta)
+        if not ok or logical(b) ~= expected then
+            check(false, ("CRLF case %d: %q -> %q, got %q %s"):format(case, text, expected, logical(b), reason or ""))
+            break
+        end
+        vim.api.nvim_buf_delete(b, { force = true })
+    end
 end
 
 -- 4. process_operation_for_editor (revision rules, rejection, closed files).
@@ -279,6 +358,7 @@ do
         buffers = {},
         sessions = {},
         connection = {
+            send_notification = function() end,
             send_request = function(_, method, params)
                 if method == "edit" then
                     table.insert(sent, params)
@@ -297,7 +377,7 @@ do
         local uri = vim.uri_from_bufnr(buf)
         client.files, client.sessions, client.buffers = {}, {}, { buf }
         sent = {}
-        local o = { live = false, dr = 0, er = 0, sent = 0 } -- oracle
+        local o = { live = false, dr = 0, er = 0, sent = 0, n_failures = 0 } -- oracle
         local tokens, pending = {}, nil
         local function snapshot()
             return changetracker.get_all_lines_respecting_eol(buf)
@@ -307,7 +387,7 @@ do
             client.sessions[buf] = tok
             tokens[#tokens + 1] = tok
             pending = tok
-            o.live = false
+            o.live, o.gave_up = false, false
             client.files[buf] = nil
         end
         local function close()
@@ -325,7 +405,7 @@ do
                 local tok = table.remove(tokens, ti) or {}
                 answer(client, buf, uri, snapshot(), tok)
                 if tok == pending and pending ~= nil then
-                    o = { live = true, dr = 0, er = 0, sent = #sent }
+                    o = { live = true, dr = 0, er = 0, sent = #sent, n_failures = 0 }
                     pending = nil
                 end
             elseif kind == 2 then
@@ -356,14 +436,17 @@ do
                 if o.live and rev == o.er then
                     if fits then
                         check(logical(buf) == "D" .. before and #sent == n, ctx .. " daemon edit applied")
-                        o.dr = o.dr + 1
+                        o.dr, o.n_failures = o.dr + 1, 0
+                    elseif o.n_failures == 2 then
+                        check(#sent == n, ctx .. " the third failure in a row ends the session")
+                        o.live, o.gave_up = false, true
                     else
                         check(logical(buf) == before, ctx .. " rejected edit changes nothing")
                         check(
                             #sent == n + 1 and #sent[#sent].delta == 0 and sent[#sent].revision == o.dr,
                             ctx .. " rejection answered with an empty delta at the daemon revision"
                         )
-                        o.er = o.er + 1
+                        o.er, o.n_failures = o.er + 1, o.n_failures + 1
                     end
                 else
                     check(logical(buf) == before and #sent == n, ctx .. " stale or sessionless edit ignored")
@@ -373,7 +456,7 @@ do
                 local st = client.files[buf]
                 check(st ~= nil and st.daemon_revision == o.dr and st.editor_revision == o.er, ctx .. " revisions")
             else
-                check(client.files[buf] == nil, ctx .. " no session state")
+                check(o.gave_up or client.files[buf] == nil, ctx .. " no session state")
             end
         end
     end
@@ -409,7 +492,9 @@ do
     local function drop()
         retry = nil
         handlers.on_exit(0)
-        assert(vim.wait(500, function() return retry ~= nil end))
+        assert(vim.wait(500, function()
+            return retry ~= nil
+        end))
     end
     drop()
     vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { "x" })
@@ -421,8 +506,10 @@ do
     check(requests[3][1] == "open" and requests[3][2].content == "ab\n", "open from original base")
     vim.api.nvim_buf_set_text(buf, 0, 3, 0, 3, { "y" })
     requests[3][3]()
-    check(#requests == 5 and requests[4][2].delta[1].replacement == "x"
-        and requests[5][2].delta[1].replacement == "y", "replay offline edits in order")
+    check(
+        #requests == 5 and requests[4][2].delta[1].replacement == "x" and requests[5][2].delta[1].replacement == "y",
+        "replay offline edits in order"
+    )
     requests[5][3]()
     handlers.notification("edit", { uri = uri, revision = 2, delta = { edit(0, 2, 0, 2, "!") } })
     check(logical(buf) == "xa!by\n" and not vim.bo[buf].modified, "merge without echo")
@@ -451,7 +538,12 @@ do
         }
     end
     local path = vim.fn.tempname()
-    plugin.config("opening", { cmd = {}, root_dir = function(_, start) start(vim.fn.fnamemodify(path, ":h")) end })
+    plugin.config("opening", {
+        cmd = {},
+        root_dir = function(_, start)
+            start(vim.fn.fnamemodify(path, ":h"))
+        end,
+    })
     plugin.enable("opening")
     vim.cmd("edit! " .. vim.fn.fnameescape(path))
     vim.api.nvim_buf_set_lines(0, 0, -1, true, { "first", "second" })
@@ -467,13 +559,244 @@ do
     vim.cmd("bwipeout!")
     vim.cmd("edit! " .. vim.fn.fnameescape(path))
     requests[4][4]()
-    vim.api.nvim_buf_set_lines(0, 0, -1, true, { "local" })
+    vim.cmd("normal! ilocal")
     vim.cmd("silent write")
     check(vim.fn.readfile(path)[1] == "local", "failed handshake restores local writes")
     plugin.enable("opening", false)
     vim.cmd("bwipeout!")
     vim.fn.delete(path)
     transport.connect = original
+end
+
+-- Writing a shared buffer to another path, and renaming it.
+do
+    local transport = require("teamtypev.connection")
+    local original = transport.connect
+    local sent = {}
+    local function record(_, method, params, reply)
+        if method ~= "cursor" then
+            table.insert(sent, { method = method, params = params })
+        end
+        if reply then
+            reply("success")
+        end
+    end
+    transport.connect = function()
+        return { send_notification = record, send_request = record }
+    end
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir, "p")
+    local function path(name)
+        return dir .. "/" .. name
+    end
+    local function read(name)
+        return vim.fn.filereadable(path(name)) == 1 and table.concat(vim.fn.readfile(path(name)), "|")
+    end
+    local function last(method)
+        for i = #sent, 1, -1 do
+            if sent[i].method == method then
+                return sent[i].params
+            end
+        end
+    end
+    local function opened(name)
+        return vim.wait(500, function()
+            return last("open") ~= nil and last("open").uri == vim.uri_from_fname(path(name))
+        end)
+    end
+    vim.fn.writefile({ "one", "two" }, path("a.txt"))
+    plugin.config("rename", {
+        cmd = {},
+        root_dir = function(_, start)
+            start(dir)
+        end,
+    })
+    plugin.enable("rename")
+    vim.cmd("edit " .. vim.fn.fnameescape(path("a.txt")))
+    vim.cmd("silent write " .. path("copy.txt"))
+    check(read("copy.txt") == "one|two", "write to another path writes it")
+    vim.cmd("silent 2write! " .. path("copy.txt"))
+    check(read("copy.txt") == "two", "write a range to another path")
+    vim.cmd("silent write >> " .. path("copy.txt"))
+    check(read("copy.txt") == "two|one|two", "append to another path")
+    check(not pcall(vim.cmd, "silent write " .. path("copy.txt")), "no overwrite without !")
+
+    local ok, err = pcall(vim.cmd, "silent saveas " .. path("b.txt"))
+    check(ok and read("b.txt") == "one|two", "saveas creates the new file: " .. tostring(err))
+    check(opened("b.txt"), "saveas opens the new file")
+    check(last("close").uri == vim.uri_from_fname(path("a.txt")), "saveas closes the old file")
+    local n = #sent
+    vim.api.nvim_buf_set_text(0, 0, 0, 0, 0, { "x" })
+    local function on_change_on_disk(buf)
+        vim.v.fcs_choice = ""
+        vim.api.nvim_exec_autocmds("FileChangedShell", { buffer = buf })
+        return vim.v.fcs_choice
+    end
+    check(on_change_on_disk(vim.api.nvim_get_current_buf()) == "", "a shared file changing on disk is silent")
+    local other = vim.fn.bufadd(path("unshared"))
+    check(on_change_on_disk(other) == "ask", "other files keep Neovim's change warning")
+    vim.api.nvim_buf_delete(other, { force = true })
+    check(#sent == n + 1 and last("edit").uri == vim.uri_from_fname(path("b.txt")), "typing edits the new file, once")
+
+    vim.cmd("file " .. vim.fn.fnameescape(path("c.txt")))
+    check(opened("c.txt") and read("c.txt") == "xone|two", "a renamed buffer is shared under its new name")
+
+    local outside = vim.fn.tempname()
+    plugin.enable("rename", false)
+    vim.cmd("file " .. vim.fn.fnameescape(outside))
+    vim.wait(50)
+    check(vim.api.nvim_get_option_value("autoread", { scope = "local" }) == nil, "autoread is as before")
+    vim.cmd("silent write")
+    check(vim.fn.readfile(outside)[1] == "xone", "a buffer renamed out of sharing writes normally")
+    vim.fn.delete(outside)
+
+    vim.cmd("bwipeout!")
+    vim.fn.delete(dir, "rf")
+    transport.connect = original
+end
+
+-- A wiped buffer that showed someone's cursor does not break their later cursors.
+do
+    local cursor = require("teamtypev.cursor")
+    local path = vim.fn.tempname()
+    vim.fn.writefile({ "abc" }, path)
+    vim.cmd("edit " .. vim.fn.fnameescape(path))
+    local uri = vim.uri_from_fname(path)
+    local ranges = { { start = { line = 0, character = 1 }, ["end"] = { line = 0, character = 1 } } }
+    cursor.set_cursor(uri, "bob", "Bob", ranges)
+    vim.cmd("enew | bwipeout! #")
+    local ok, err = pcall(cursor.set_cursor, uri, "bob", "Bob", ranges)
+    check(ok, "cursor after bwipeout: " .. tostring(err))
+    vim.fn.delete(path)
+end
+
+-- A buffer that cannot be modified still follows the shared file, and an edit that never applies
+-- does not start an endless exchange with the daemon.
+do
+    local sent = {}
+    local function record(_, method, params)
+        if method ~= "cursor" then
+            table.insert(sent, { method, params })
+        end
+    end
+    local client = { files = {}, buffers = {}, connection = { send_request = record, send_notification = record } }
+    local buf = new_buf("ab\n")
+    vim.api.nvim_buf_set_name(buf, vim.fn.tempname())
+    local uri = vim.uri_from_bufnr(buf)
+    plugin._internal.track_edits(client, buf, uri, changetracker.get_all_lines_respecting_eol(buf))
+    local state = client.files[buf]
+    local function remote(line, text)
+        plugin._internal.process_operation_for_editor(
+            client,
+            "edit",
+            { uri = uri, revision = state.editor_revision, delta = { edit(line, 0, line, 0, text) } }
+        )
+    end
+    vim.bo[buf].modifiable = false
+    remote(0, "R")
+    check(logical(buf) == "Rab\n" and not vim.bo[buf].modifiable, "nomodifiable buffer follows remote edits")
+    check(#sent == 0, "and sends nothing back")
+    vim.bo[buf].modifiable = true
+    for _ = 1, 6 do
+        remote(9, "BAD")
+    end
+    local methods = vim.tbl_map(function(s)
+        return s[1]
+    end, sent)
+    check(table.concat(methods, " ") == "edit edit close", "gives up: " .. table.concat(methods, " "))
+end
+
+-- The daemon answers an `edit` with an error and forgets the file: reopen it, keeping what was typed.
+do
+    local requests = {}
+    local client = {
+        files = {},
+        buffers = {},
+        connection = {
+            send_request = function(_, method, params, ok, err)
+                if method ~= "cursor" then
+                    table.insert(requests, { method = method, params = params, ok = ok, err = err })
+                end
+            end,
+            send_notification = function(_, method)
+                table.insert(requests, { method = method })
+            end,
+        },
+    }
+    local buf = new_buf("ab\n")
+    vim.api.nvim_buf_set_name(buf, vim.fn.tempname())
+    local uri = vim.uri_from_bufnr(buf)
+    plugin._internal.track_edits(client, buf, uri, changetracker.get_all_lines_respecting_eol(buf))
+    local function type_text(text)
+        vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { text })
+    end
+    local rejection = { message = "Invalid edit" }
+    type_text("1")
+    requests[1].ok()
+    type_text("2")
+    type_text("3")
+    requests[2].err(rejection)
+    requests[3].err(rejection)
+    check(#requests == 4 and requests[4].method == "open", "reopen once")
+    check(requests[4].params.content == "1ab\n", "from the last text the daemon acknowledged")
+    type_text("4")
+    check(#requests == 4, "typing during the reopen waits")
+    requests[4].ok()
+    local text = "1ab\n"
+    for i = 5, #requests do
+        check(requests[i].params.revision == 0, "replayed at daemon revision 0")
+        text = apply(text, requests[i].params.delta[1])
+    end
+    check(text == "4321ab\n" and logical(buf) == text, "no typed text lost: " .. text)
+    local n = #requests
+    requests[5].err(rejection)
+    requests[6].err(rejection)
+    type_text("5")
+    check(#requests == n + 1 and requests[n + 1].method == "close", "rejected again: stop sharing")
+    check(logical(buf) == "54321ab\n" and vim.bo[buf].modified, "the text stays, marked unsaved")
+end
+
+-- A change of line ends by option reaches the daemon at once, not with the next typed text.
+do
+    local buf = new_buf("a\nb\n")
+    local emitted = track(buf)
+    local text = "a\nb\n"
+    local function sent()
+        for _, delta in ipairs(emitted) do
+            text = apply(text, delta[1])
+        end
+        emitted[1], emitted[2] = nil, nil
+        return text
+    end
+    vim.cmd("setlocal fileformat=dos")
+    check(sent() == "a\r\nb\r\n", "fileformat=dos sent: " .. vim.inspect(text))
+    vim.cmd("setlocal noendofline")
+    check(sent() == "a\r\nb", "noendofline sent: " .. vim.inspect(text))
+    new_buf("other\n")
+    vim.bo[buf].fileformat = "unix"
+    check(sent() == "a\nb", "option set from another buffer sent: " .. vim.inspect(text))
+    vim.cmd("setlocal fileformat=dos")
+    check(#emitted == 0, "options of an untracked buffer send nothing")
+end
+
+-- One edit of the daemon with thousands of parts, as when another re-indents a file.
+do
+    local lines, delta = {}, {}
+    for i = 1, 5000 do
+        lines[i] = ("line %05d of some ordinary text"):format(i)
+        delta[i] = edit(i - 1, 0, i - 1, 0, "  ")
+    end
+    local buf = new_buf(table.concat(lines, "\n") .. "\n")
+    local emitted = track(buf)
+    local start = os.time()
+    check(changetracker.apply_delta(buf, delta), "apply many changes")
+    check(os.time() - start < 20, "many changes are applied quickly")
+    check(#emitted == 0, "many changes are not echoed")
+    vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { "x" })
+    check(
+        #emitted == 1 and emitted[1][1].range.start.line == 0 and emitted[1][1].replacement == "x",
+        "typing after them"
+    )
 end
 
 if failures > 0 then

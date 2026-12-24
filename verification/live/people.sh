@@ -83,7 +83,7 @@ start_nvim() {
     eventually test -S "$work/$1.nvim" || fail "Neovim $1 did not start"
 }
 # `drop PERSON clean` closes the editor and then stops the daemon. `drop PERSON killed` kills the
-# daemon with SIGKILL under the running editor, which must then tell its user and refuse edits.
+# daemon with SIGKILL under the running editor, which must then tell its user.
 drop() {
     if [ "$2" = killed ]; then
         stop_daemon "$1" KILL
@@ -94,8 +94,7 @@ drop() {
     rm -f "$work/$1.nvim" "$work/$1/.teamtypev/socket"
 }
 nvim_says_disconnected() {
-    [ "$(nvim_expr "$1" '&modifiable')" = 0 ] &&
-        grep -q 'Connection to TeamTypeV daemon lost' "$work/$1.nvim.log"
+    grep -q 'TeamTypeV offline' "$work/$1.nvim.log"
 }
 rejoin() {
     start_daemon "$1"

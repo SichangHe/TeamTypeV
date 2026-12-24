@@ -6,7 +6,7 @@
 
 //! This module provides a [`ConnectionManager`], which can be used to connect to other daemons.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::future::IntoFuture;
 use std::io::{Read, Write};
@@ -20,7 +20,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures::{StreamExt, stream::FuturesUnordered};
 use iroh::address_lookup::DnsAddressLookup;
-use iroh::address_lookup::pkarr::PkarrPublisher;
+use iroh::address_lookup::pkarr::{PkarrPublisher, PkarrResolver};
 use iroh::endpoint::{
     Connection as IrohEndpointConnection, ConnectionError, RecvStream, RelayMode, RelayStatus,
     SendStream, TransportAddrInfo, presets,
@@ -72,8 +72,9 @@ struct SecretAddress {
 }
 
 impl SecretAddress {
-    fn reconnect_addr(&self, previous_attempts: usize) -> EndpointAddr {
-        if previous_attempts > 0 && previous_attempts.is_multiple_of(3) {
+    /// Without the peer's last direct addresses if it `moved`, and for every third attempt.
+    fn reconnect_addr(&self, previous_attempts: usize, moved: bool) -> EndpointAddr {
+        if moved || (previous_attempts > 0 && previous_attempts.is_multiple_of(3)) {
             EndpointAddr::from_parts(
                 self.endpoint_addr.id,
                 self.endpoint_addr
@@ -215,14 +216,20 @@ impl ConnectionManager {
         );
         builder = builder.address_lookup(iroh_dns_lookup);
 
-        let iroh_pkarr_lookup = match &app_config.iroh_pkarr_relay {
+        // Peers are also looked up at the server itself, over HTTPS. A joiner who asks the DNS
+        // before the sharer's address is published (about 4 s after its start) gets "no such
+        // name", which the network's DNS server then repeats for minutes: the join failed.
+        let (publisher, resolver) = match &app_config.iroh_pkarr_relay {
             Some(iroh_pkarr_relay) => {
-                let iroh_pkarr_relay_url = Url::parse(iroh_pkarr_relay)?;
-                PkarrPublisher::builder(iroh_pkarr_relay_url)
+                let url = Url::parse(iroh_pkarr_relay)?;
+                (
+                    PkarrPublisher::builder(url.clone()),
+                    PkarrResolver::builder(url),
+                )
             }
-            _ => PkarrPublisher::n0_dns(),
+            _ => (PkarrPublisher::n0_dns(), PkarrResolver::n0_dns()),
         };
-        builder = builder.address_lookup(iroh_pkarr_lookup);
+        builder = builder.address_lookup(publisher).address_lookup(resolver);
 
         Ok(builder.bind().await?)
     }
@@ -363,6 +370,17 @@ impl Origin {
     }
 }
 
+/// Whether somebody else answered at the address of the peer: the handshake, which proves the
+/// peer's identity, was refused. After a daemon ends, another one on its computer may get its port.
+fn answered_by_another(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ConnectionError>(),
+            Some(ConnectionError::TransportError(_) | ConnectionError::ConnectionClosed(_))
+        )
+    }) && !format!("{err:#}").contains("known protocol")
+}
+
 struct SyncTask {
     peer: PublicKey,
     abort: AbortHandle,
@@ -382,6 +400,8 @@ struct EndpointActor {
     tasks: HashMap<ConnId, SyncTask>,
     /// The address each peer we were told to connect to was given, updated with what we learn.
     dial_addresses: HashMap<PublicKey, SecretAddress>,
+    /// Peers at whose known addresses somebody else answered.
+    moved: HashSet<PublicKey>,
     next_conn: u64,
     forward_port: Option<u16>,
     started: tokio::time::Instant,
@@ -406,6 +426,7 @@ impl EndpointActor {
             my_passphrase,
             tasks: HashMap::new(),
             dial_addresses: HashMap::new(),
+            moved: HashSet::new(),
             next_conn: 0,
             forward_port: None,
             started: tokio::time::Instant::now(),
@@ -481,6 +502,10 @@ impl EndpointActor {
                         Some(id)
                     }
                     Err(err) => {
+                        debug!("Dialing peer {} failed: {err:#}", peer.fmt_short());
+                        if answered_by_another(&err) {
+                            self.moved.insert(peer);
+                        }
                         origin.err = Some(err);
                         None
                     }
@@ -531,6 +556,12 @@ impl EndpointActor {
                 if reset_dns && let Ok(resolver) = self.endpoint.dns_resolver() {
                     resolver.reset();
                 }
+                let moved = self.moved.remove(&peer);
+                if moved && self.tasks.is_empty() {
+                    // The endpoint tries every address it knows, for as long as it is asked to,
+                    // and whoever answers first decides. Only a new one forgets them.
+                    self.refresh_endpoint().await;
+                }
                 let response_tx = origin.response_tx.take();
                 let message_tx = self.message_tx.clone();
                 let Some(secret_address) = self.dial_addresses.get(&peer) else {
@@ -550,7 +581,7 @@ impl EndpointActor {
                     });
                     return;
                 };
-                let endpoint_addr = secret_address.reconnect_addr(previous_attempts);
+                let endpoint_addr = secret_address.reconnect_addr(previous_attempts, moved);
                 let connect_timeout = if initial {
                     CONNECT_TIMEOUT
                 } else {
@@ -713,21 +744,7 @@ impl EndpointActor {
                     resolver.reset();
                 }
             }
-            Effect::RefreshEndpoint => {
-                match ConnectionManager::bind_endpoint(
-                    &self.app_config,
-                    self.endpoint.secret_key().clone(),
-                )
-                .await
-                {
-                    Ok(endpoint) => {
-                        debug!("Refreshing the disconnected relay endpoint.");
-                        let previous_endpoint = std::mem::replace(&mut self.endpoint, endpoint);
-                        let _ = timeout(ENDPOINT_CLOSE_TIMEOUT, previous_endpoint.close()).await;
-                    }
-                    Err(err) => warn!("Could not refresh the disconnected endpoint: {err:#}"),
-                }
-            }
+            Effect::RefreshEndpoint => self.refresh_endpoint().await,
             Effect::Lost { peer } => info!(
                 "Connection to peer {} lost, will keep trying to reconnect...",
                 peer.fmt_short()
@@ -738,6 +755,20 @@ impl EndpointActor {
             Effect::WarnFlapping { peer } => warn!(
                 "Peer {peer} connected 10 times in a minute. Two teamtypev processes probably use the same .teamtypev/key, for example in a copied .teamtypev directory, and keep replacing each other; delete .teamtypev/key in all but one."
             ),
+        }
+    }
+
+    /// Replaces the endpoint by a new one with the same identity.
+    async fn refresh_endpoint(&mut self) {
+        match ConnectionManager::bind_endpoint(&self.app_config, self.endpoint.secret_key().clone())
+            .await
+        {
+            Ok(endpoint) => {
+                debug!("Replacing the disconnected endpoint.");
+                let previous_endpoint = std::mem::replace(&mut self.endpoint, endpoint);
+                let _ = timeout(ENDPOINT_CLOSE_TIMEOUT, previous_endpoint.close()).await;
+            }
+            Err(err) => warn!("Could not refresh the disconnected endpoint: {err:#}"),
         }
     }
 
@@ -1037,8 +1068,9 @@ mod recovery_tests {
                 .with_ip_addr("127.0.0.1:1234".parse()?),
             passphrase: SecretKey::generate(),
         };
-        assert_eq!(address.reconnect_addr(2), address.endpoint_addr);
-        let fresh = address.reconnect_addr(3);
+        assert_eq!(address.reconnect_addr(2, false), address.endpoint_addr);
+        let fresh = address.reconnect_addr(3, false);
+        assert_eq!(address.reconnect_addr(1, true), fresh);
         assert_eq!(fresh.relay_urls().collect::<Vec<_>>(), vec![&relay]);
         assert_eq!(fresh.ip_addrs().count(), 0);
         Ok(())
@@ -1166,6 +1198,51 @@ mod tests {
             "Caller retry must not compete with a background reconnect"
         );
         actor.endpoint.close().await;
+        Ok(())
+    }
+
+    /// The peer's daemon ended and another one got its port. The endpoint keeps knocking there,
+    /// also with the right address next to it; a new endpoint with the new address connects.
+    #[tokio::test]
+    async fn another_daemon_at_the_peers_old_address_is_noticed() -> Result<()> {
+        let bind = || async {
+            Ok::<_, anyhow::Error>(
+                Endpoint::builder(presets::Minimal)
+                    .alpns(vec![ALPN.to_vec()])
+                    .bind_addr("127.0.0.1:0")?
+                    .bind()
+                    .await?,
+            )
+        };
+        let (peer, other) = (bind().await?, bind().await?);
+        for server in [&peer, &other] {
+            let server = server.clone();
+            tokio::spawn(async move {
+                while let Some(incoming) = server.accept().await {
+                    let _ = incoming.await;
+                }
+            });
+        }
+        let old_address = EndpointAddr::from_parts(peer.id(), other.addr().addrs);
+        let client = bind().await?;
+        let error = timeout(CONNECT_TIMEOUT, client.connect(old_address, ALPN))
+            .await?
+            .err()
+            .context("connected to another daemon")?;
+        let error = anyhow::Error::from(error);
+        assert!(answered_by_another(&error), "{error:?}");
+
+        let client = bind().await?;
+        let connected = timeout(CONNECT_TIMEOUT, client.connect(peer.addr(), ALPN)).await?;
+        assert!(connected.is_ok());
+
+        // Nobody there, or a daemon of another version, is something else.
+        let refused = timeout(CONNECT_TIMEOUT, client.connect(peer.addr(), b"/other/1")).await?;
+        let refused = anyhow::Error::from(refused.err().context("connected")?);
+        assert!(!answered_by_another(&refused), "{refused:?}");
+        assert!(!answered_by_another(&anyhow::anyhow!(
+            "deadline has elapsed"
+        )));
         Ok(())
     }
 

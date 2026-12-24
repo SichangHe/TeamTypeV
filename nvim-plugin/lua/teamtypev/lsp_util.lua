@@ -25,17 +25,60 @@ function M.byte_index(s, ci)
     return i - 1
 end
 
+--- The "logical" buffer content, as the daemon has it: lines that join with "\n" to the file's text.
+--- If 'eol' is on, that's like a virtual empty line after the current lines. With 'fileformat' `dos`,
+--- the CR of each CRLF line end is part of its line.
+function M.get_all_lines_respecting_eol(bufnr)
+    local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, true)
+    if vim.bo[bufnr].eol then
+        table.insert(lines, "")
+    end
+    if vim.bo[bufnr].fileformat == "dos" then
+        for i = 1, #lines - 1 do
+            lines[i] = lines[i] .. "\r"
+        end
+    end
+    return lines
+end
+
+-- The edits of a `dos` buffer in buffer positions, where no position is between a CR and its LF and
+-- line ends are not written out. Nil if the new text has a bare LF, which such a buffer cannot hold.
+local function crlf_edits(edits, logical)
+    local function in_line_end(line, char)
+        return line < #logical - 1 and logical[line + 1]:sub(-1) == "\r" and char == nchars(logical[line + 1])
+    end
+    local result = {}
+    for _, edit in ipairs(edits) do
+        local e = vim.deepcopy(edit)
+        if in_line_end(e.start_line, e.start_char) then
+            e.start_char = e.start_char - 1
+            e.text = "\r" .. e.text
+        end
+        if in_line_end(e.end_line, e.end_char) then
+            e.end_line, e.end_char = e.end_line + 1, 0
+            e.text = e.text .. "\n"
+        end
+        e.text = e.text:gsub("\r\n", "\0")
+        if e.text:find("\n", 1, true) then
+            return nil
+        end
+        e.text = e.text:gsub("%z", "\n")
+        table.insert(result, e)
+    end
+    return result
+end
+
 --- Applies a list of text edits (all positions refer to the text before any edit), as the daemon sends them.
 ---
---- Positions are (line, character) in "logical" text: the buffer lines joined by "\n", plus one more
---- empty line if 'eol' is on (see docs/decisions/02-working-with-vims-eol-behavior.md). `character` counts
---- Unicode scalar values.
+--- Positions are (line, character) in the "logical" text of `get_all_lines_respecting_eol`. `character`
+--- counts Unicode scalar values.
 ---
 --- All edits are validated first. If they are not all valid, or applying throws, the buffer is left as it was
 --- and `false, reason` is returned. Otherwise returns `true`.
 ---
 --- Afterwards the buffer is in canonical form: 'eol' is on iff the logical text has at least two logical
---- lines and ends with "\n". The logical text is exactly what the edits describe.
+--- lines and ends with "\n". The logical text is exactly what the edits describe; a `dos` buffer that
+--- cannot hold it becomes `unix`, with the CRs in its lines.
 ---@param text_edits table list of `TextEdit` objects
 ---@param bufnr integer Buffer id
 ---@param offset_encoding string must be "utf-32"
@@ -62,10 +105,8 @@ function M.apply_text_edits(text_edits, bufnr, offset_encoding)
 
     local orig_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, true)
     local orig_eol = vim.bo[bufnr].eol
-    local logical = vim.list_extend({}, orig_lines)
-    if orig_eol then
-        table.insert(logical, "")
-    end
+    local orig_fileformat = vim.bo[bufnr].fileformat
+    local logical = M.get_all_lines_respecting_eol(bufnr)
 
     -- Validate, normalize reversed ranges, and index.
     local edits = {}
@@ -86,7 +127,7 @@ function M.apply_text_edits(text_edits, bufnr, offset_encoding)
             start_char = s.character,
             end_line = e.line,
             end_char = e.character,
-            text = (string.gsub(text_edit.newText, "\r\n?", "\n")),
+            text = text_edit.newText,
         })
     end
 
@@ -113,12 +154,38 @@ function M.apply_text_edits(text_edits, bufnr, offset_encoding)
         end
     end
 
+    -- One edit for those that touch, such as the insertion and the deletion of a replacement.
+    local merged = {}
+    for _, e in ipairs(edits) do
+        local prev = merged[#merged]
+        if prev and prev.end_line == e.start_line and prev.end_char == e.start_char then
+            prev.end_line, prev.end_char, prev.text = e.end_line, e.end_char, prev.text .. e.text
+        else
+            table.insert(merged, e)
+        end
+    end
+    edits = merged
+
+    local becomes_unix = false
+    if orig_fileformat == "dos" then
+        local converted = crlf_edits(edits, logical)
+        becomes_unix = converted == nil
+        edits = converted or edits
+    end
+
     local function restore()
+        vim.bo[bufnr].fileformat = orig_fileformat
         vim.bo[bufnr].eol = orig_eol
         vim.api.nvim_buf_set_lines(bufnr, 0, -1, true, orig_lines)
     end
 
     local ok, err = pcall(function()
+        if becomes_unix then
+            vim.bo[bufnr].fileformat = "unix"
+            local lines = vim.list_slice(logical, 1, orig_eol and #logical - 1 or #logical)
+            vim.api.nvim_buf_set_lines(bufnr, 0, -1, true, lines)
+        end
+
         -- Make the implicit final newline explicit, so that every logical position is a buffer position.
         -- (First clear 'eol', then add the line: the last change notification then sees consistent state.)
         if orig_eol then

@@ -86,11 +86,16 @@ fn single_op(expected: &str, replacement: &str) -> Result<Option<EditorTextOp>> 
     } else {
         delta.insert(&inserted);
     }
+    if n_deleted == 0 || inserted.is_empty() {
+        delta = delta.whole_lines(expected);
+    }
     let mut op = EditorTextDelta::try_from_delta(delta, expected)?
         .0
         .pop()
         .context("Delta produced no operation")?;
-    op.replacement = inserted;
+    if n_deleted > 0 {
+        op.replacement = inserted;
+    }
     Ok(Some(op))
 }
 
@@ -562,6 +567,17 @@ mod tests {
     #[test]
     fn single_op_replaces_only_the_differing_middle() {
         assert!(single_op("same", "same").unwrap().is_none());
+        // One of two items is removed: the whole line, not `A⏎\item `.
+        let removed_item = single_op("\\item A\n\\item B\n", "\\item B\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(removed_item).unwrap(),
+            serde_json::json!({
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}},
+                "replacement": "",
+            })
+        );
         assert_eq!(op("a\nb\n", "a\nb\nc\n"), (2, 0, 2, 0, "c\n".into()));
         assert_eq!(op("a\nxyz\n", "a\nxQz\n"), (1, 1, 1, 2, "Q".into()));
         assert_eq!(op("a\nb\nc\n", "a\nc\n"), (1, 0, 2, 0, String::new()));

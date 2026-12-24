@@ -90,6 +90,48 @@ fn base_marker_prefix(owner: &str) -> String {
     format!("{BASE_DIR}{owner}/")
 }
 
+/// Whether a file that has a pending write was written before the daemon died, and `on_disk` is what
+/// another program made of the `shared` text since then, not of the `base` before the write.
+/// Taking it for a change of `base` would add what the write brought a second time. The daemon
+/// cannot tell the two for sure; it takes the text that is closer to `on_disk`.
+fn was_written(base: Option<&[u8]>, shared: &str, on_disk: &[u8]) -> bool {
+    let (Ok(base_text), Ok(on_disk)) = (
+        std::str::from_utf8(base.unwrap_or_default()),
+        std::str::from_utf8(on_disk),
+    ) else {
+        return false;
+    };
+    // Bytes that turning `from` into the disk's text deletes and inserts.
+    let changed = |from: &str| {
+        crate::types::checked_diff(from, on_disk).iter().fold(
+            (0, 0),
+            |(deleted, inserted), chunk| match chunk {
+                dissimilar::Chunk::Equal(_) => (deleted, inserted),
+                dissimilar::Chunk::Delete(text) => (deleted + text.len(), inserted),
+                dissimilar::Chunk::Insert(text) => (deleted, inserted + text.len()),
+            },
+        )
+    };
+    let (since_write, since_base) = (changed(shared), changed(base_text));
+    // Without a base, the other program may have made a file of its own with part of the text.
+    since_write.0 + since_write.1 < since_base.0 + since_base.1
+        && (base.is_some() || since_write.0 == 0)
+}
+
+/// Added to the error of a write of a shared file that stopped because the shared document could
+/// not be saved first: the file itself is not at fault, and the cause follows it in the message.
+#[derive(Debug)]
+struct DocumentNotSaved;
+
+impl fmt::Display for DocumentNotSaved {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "not written, because the shared document could not be saved first (it is tried again)"
+        )
+    }
+}
+
 /// Markers of older versions had no owner, so every daemon shared them.
 fn is_ownerless_base_marker(path: &RelativePath) -> bool {
     path.display().to_string().starts_with(BASE_DIR) && path.components().count() == 3
@@ -104,18 +146,31 @@ fn load_marker_owner(base_dir: &Path) -> String {
         .unwrap_or_else(|_| base_dir.to_path_buf())
         .display()
         .to_string();
-    if let Ok(bytes) = sandbox::read_file(base_dir, &file)
-        && let Ok(text) = String::from_utf8(bytes)
-        && let Some((id, dir)) = text.split_once('\n')
-        && dir == here
-        && id.len() == 16
-        && id.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return id.to_owned();
+    let random_id = || -> String {
+        repeat_with(|| format!("{:02x}", rand::rng().random::<u8>()))
+            .take(8)
+            .collect()
+    };
+    match sandbox::read_file(base_dir, &file) {
+        Ok(bytes) => {
+            if let Ok(text) = String::from_utf8(bytes)
+                && let Some((id, dir)) = text.split_once('\n')
+                && dir == here
+                && id.len() == 16
+                && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return id.to_owned();
+            }
+        }
+        Err(error) if sandbox::is_not_found(&error) => {}
+        Err(error) => {
+            // The file may hold the id that this daemon's saved changes carry: a new id saved
+            // over it would make the next start another author than the one of its changes.
+            warn!("Could not read the marker id, using another for now: {error:#}");
+            return random_id();
+        }
     }
-    let id: String = repeat_with(|| format!("{:02x}", rand::rng().random::<u8>()))
-        .take(8)
-        .collect();
+    let id = random_id();
     if let Err(error) = sandbox::write_file(base_dir, &file, format!("{id}\n{here}").as_bytes()) {
         warn!("Could not save the marker id: {error:#}");
     }
@@ -131,6 +186,9 @@ thread_local! {
     static KILL_BEFORE_SWAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 pub(crate) const INITIAL_CONNECT_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Attempts go on for at least this long. A sharer that has just started has no published address
+/// for some seconds, and until then every attempt fails at once.
+const INITIAL_CONNECT_PATIENCE: Duration = Duration::from_secs(30);
 
 pub const TEST_FILE_PATH: &str = "text";
 
@@ -366,11 +424,14 @@ impl DocumentActor {
         if let Some(username) = &app_config.username {
             crdt_doc.set_label(username);
         }
+        let marker_owner = std::cell::OnceCell::new();
         if persist {
+            // Read once: a file that is deleted later must not make another id.
+            let owner = marker_owner.get_or_init(|| load_marker_owner(&app_config.base_dir));
             // The same actor across restarts: the daemon knows which text objects it made, and
             // never makes two different changes under one actor and sequence number (it saves a
             // change before sending it).
-            crdt_doc.set_actor_from_hex(&load_marker_owner(&app_config.base_dir));
+            crdt_doc.set_actor_from_hex(owner);
         }
 
         let mut s = Self {
@@ -391,7 +452,7 @@ impl DocumentActor {
             // are records without a saved document to load them for; left in the file, the next
             // save of the document would make them look like its records.
             pending: std::cell::RefCell::new(PendingWrites::new(records_void)),
-            marker_owner: std::cell::OnceCell::new(),
+            marker_owner,
             files_open_in_editors: HashSet::default(),
             disk_content: HashMap::new(),
             disk_edits: Vec::new(),
@@ -846,6 +907,11 @@ impl DocumentActor {
         timer.done(&[("bytes", saved_bytes), ("full", full)]);
         // Saving advances Automerge's incremental cursor even when disk I/O fails.
         self.save_fully = result.is_err();
+        if result.is_err() {
+            // The directory may be gone, and with it the copy of the pending records, which must
+            // be on disk before the next save of the document.
+            self.pending.borrow_mut().saved(false);
+        }
         if result.is_ok() {
             // The document now holds what the displaced files held.
             #[cfg(test)]
@@ -1020,8 +1086,14 @@ impl DocumentActor {
                     // A file that had no base was created by the peer; Git may have made one too.
                     // A saved merge base is newer than the record's: the document already has
                     // everything up to it.
-                    let base = self.merged_base(&path).or(base);
+                    let mut base = self.merged_base(&path).or(base);
                     if let Some(bytes) = on_disk {
+                        if let Some(document::Content::String(shared)) =
+                            self.current_file_content(&path)
+                            && was_written(base.as_deref(), shared, &bytes)
+                        {
+                            base = Some(shared.as_bytes().to_vec());
+                        }
                         self.disk_content
                             .insert(path.clone(), base.unwrap_or_default());
                         self.merge_disk_content(&path, bytes);
@@ -1321,6 +1393,8 @@ impl DocumentActor {
                         self.write_file(&relative_file_path);
                     }
                 }
+                // Handled where the events arrive (`spawn_file_watcher`): a rescan follows.
+                WatcherEventType::Lost => {}
                 WatcherEventType::Removed => {
                     let absolute = self.absolute_path_for_file_path(&relative_file_path);
                     if sandbox::exists(&self.app_config.base_dir, &absolute).unwrap_or(false) {
@@ -1692,7 +1766,11 @@ impl DocumentActor {
             return;
         }
         if let Err(error) = self.try_write_file(file_path) {
-            error!("Could not write shared file {file_path}: {error:#}");
+            if error.is::<DocumentNotSaved>() {
+                error!("Shared file {file_path}: {error:#}");
+            } else {
+                error!("Could not write shared file {file_path}: {error:#}");
+            }
         }
     }
 
@@ -1762,7 +1840,7 @@ impl DocumentActor {
                     // The record is cleared next; a restart must find the document at least as
                     // new as this file.
                     if self.persist {
-                        self.persist()?;
+                        self.persist().context(DocumentNotSaved)?;
                     }
                     return Ok(());
                 }
@@ -1774,7 +1852,7 @@ impl DocumentActor {
         }
 
         if self.persist {
-            self.persist()?;
+            self.persist().context(DocumentNotSaved)?;
         }
         #[cfg(test)]
         if KILL_BEFORE_SWAP.with(std::cell::Cell::get) {
@@ -1788,7 +1866,10 @@ impl DocumentActor {
             &abs_path,
             bytes,
             prefix.as_deref(),
-            self.disk_content.get(file_path).map(Vec::as_slice),
+            // Without a record the displaced bytes merge from the empty base (below); stored so,
+            // a restart after a kill merges them the same way, not from the base that the pending
+            // record has by then (our own bytes).
+            Some(self.disk_content.get(file_path).map_or(&[], Vec::as_slice)),
         )
         .with_context(|| format!("Failed to write to file {abs_path}"))?;
         if let Some(displaced) = displaced {
@@ -2725,7 +2806,7 @@ impl Daemon {
         git_forward::start(document_handle.clone())?;
 
         // Start file watcher.
-        spawn_file_watcher(&app_config, document_handle.clone());
+        spawn_file_watcher(&app_config, document_handle.clone())?;
 
         if persist {
             // Start persister.
@@ -2737,7 +2818,7 @@ impl Daemon {
         let connection_manager =
             peer::ConnectionManager::new(&app_config, document_handle.clone(), base_dir)
                 .await
-                .expect("Failed to start connection manager");
+                .context("Could not start the connection to other people")?;
         timer.done(&[]);
         let address = connection_manager.secret_address();
 
@@ -2758,6 +2839,7 @@ impl Daemon {
         }
         if let Some(config::Peer::SecretAddress(ref secret_address)) = app_config.peer {
             let mut n_attempts_left = INITIAL_CONNECT_ATTEMPTS;
+            let started = Instant::now();
             let mut attempt = 0u64;
             loop {
                 attempt += 1;
@@ -2765,8 +2847,8 @@ impl Daemon {
                 let result = connection_manager.connect(secret_address.clone()).await;
                 timer.done(&[("attempt", attempt), ("ok", u64::from(result.is_ok()))]);
                 let Err(err) = result else { break };
-                n_attempts_left -= 1;
-                if n_attempts_left == 0 {
+                n_attempts_left = n_attempts_left.saturating_sub(1);
+                if n_attempts_left == 0 && started.elapsed() >= INITIAL_CONNECT_PATIENCE {
                     return Err(err.context("Failed to connect to specified peer"));
                 }
                 if format!("{err:#}").contains("known protocol") {
@@ -2805,8 +2887,8 @@ impl Drop for Daemon {
 // Spawn a file watcher and feed its events to the document_handle.
 // In addition, a short timeout after the last event, do a full re-scan, so that we don't miss any
 // file changes - the watcher isn't necessarily exhaustive.
-fn spawn_file_watcher(app_config: &AppConfig, document_handle: DocumentActorHandle) {
-    let mut event_rx = Watcher::spawn(app_config.clone());
+fn spawn_file_watcher(app_config: &AppConfig, document_handle: DocumentActorHandle) -> Result<()> {
+    let mut event_rx = Watcher::spawn(app_config.clone())?;
 
     tokio::spawn(async move {
         let debounce_duration = Duration::from_millis(100);
@@ -2822,6 +2904,12 @@ fn spawn_file_watcher(app_config: &AppConfig, document_handle: DocumentActorHand
             tokio::select! {
                 maybe_event = event_rx.recv() => {
                     if let Some(watcher_event) = maybe_event {
+                        if watcher_event.event_type == WatcherEventType::Lost {
+                            // Not about one file: only the look at all files follows.
+                            debounce_timer.as_mut().reset(Instant::now() + debounce_duration);
+                            rescan_required = true;
+                            continue;
+                        }
                         if watcher_event.file_path.strip_prefix(document_handle.base_dir())
                             .is_ok_and(git_forward::excluded) {
                             continue;
@@ -2847,6 +2935,7 @@ fn spawn_file_watcher(app_config: &AppConfig, document_handle: DocumentActorHand
             }
         }
     });
+    Ok(())
 }
 
 /// What a peer's removal of a file does (`PatchEffect::FileRemoval` in `ReceiveSyncMessage`).
@@ -2940,6 +3029,7 @@ mod tests {
 
     mod document_actor {
         include!("daemon_save_tests.rs");
+        include!("daemon_repair_tests.rs");
         use tempfile::{TempDir, tempdir};
 
         use super::*;

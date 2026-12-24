@@ -10,5 +10,23 @@
 - VS Code registers `SichangHe.teamtypev`, `teamtypev.*` settings and commands, and the `teamtypev` URI scheme
   - daemon cursor notifications wait in the existing edit queue
     - a cursor can reference a new line whose preceding edit is still being applied asynchronously
+- a shared Emacs buffer stays shared when its major mode changes
+    - its sharing variables are permanent; lock files and change tracking are set up again
+- the text Emacs shares is the file's text, not the buffer's
+    - CRs of CRLF line ends and the byte order mark are added to what is sent and taken out of what is applied
+    - remote text that such a buffer cannot hold (a bare LF, a change of the byte order mark) turns it `utf-8-unix`, with the CRs visible
+- a remote edit that cannot be applied is answered with an empty edit, and the daemon sends it again
+    - read-only buffers take remote edits
+    - the third failure in a row ends the sharing: the text stays, read-only, and saving refuses
+- an `edit` the daemon answers with an error means it forgot the file
+    - reopen from the last acknowledged or received text, then send the difference to the buffer
+    - a second error before any acknowledgement ends the sharing, as above
+- `write-file` or a rename moves the session to the new file name
+    - a new name outside every shared directory ends the sharing
 - integration tests use `TEAMTYPEV_BINARY` to select the daemon
   - VS Code tests use `TEAMTYPEV_EMACS_BINARY` for native Emacs instead of Docker
+- Undo takes back the user's own changes only.
+    - Edits from others are applied outside `buffer-undo-list`, and the recorded positions move with them.
+    - Where an edit from others touches recorded text, or lands where text was deleted, that undo group and all older ones are dropped.
+    - An undo in a region that would change what others typed is refused: Emacs picks its changes by guesswork.
+    - A switch of line ends or byte order mark drops the whole history.

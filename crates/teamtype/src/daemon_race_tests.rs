@@ -2155,3 +2155,32 @@ async fn joiner_with_an_unreadable_saved_document_joins_again_without_merging() 
 }
 
 include!("git_world_tests.rs");
+
+/// A file that another program made and the daemon has not seen, and a peer's file of the same
+/// name arriving. The daemon swaps the peer's text in and keeps the other program's file until
+/// the merge of both is saved; it dies at any point of that. Both texts are in the shared text
+/// after the restart, whichever point it died at.
+#[tokio::test]
+async fn a_death_while_swapping_in_a_peers_file_keeps_the_unseen_file() {
+    for after in 0..60 {
+        let mut w = World::with(7, 2, "a", false, true).await;
+        w.tokens = Some(Tokens::default());
+        std::fs::write(w.peers[0].dir.path().join("a"), "mine\n").unwrap();
+        std::fs::write(w.peers[1].dir.path().join("a"), "yours\n").unwrap();
+        w.peers[1].watcher.push_back(WatcherEventType::Created);
+        w.watcher(1).await;
+        w.gen_sync(1, 0).await;
+        sandbox::fault::arm_at_any_point(w.peers[0].dir.path(), after, sandbox::fault::Action::Crash);
+        w.deliver(1, 0).await;
+        let died = sandbox::fault::disarm();
+        w.kill_restart(0, false).await;
+        w.end_faults().await;
+        w.quiesce().await;
+        let text = w.text_with_conflict_copies(0).unwrap_or_default();
+        assert!(
+            text.contains("mine") && text.contains("yours"),
+            "died at point {after} (died: {died}): {text:?}\n{}",
+            w.trace.join("\n")
+        );
+    }
+}
