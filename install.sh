@@ -155,7 +155,7 @@ emacs)
     mkdir -p "$(dirname "$init")"
     escaped_plugin=$(printf '%s' "$plugin" | sed 's/\\/\\\\/g; s/"/\\"/g')
     escaped_dir=$(printf '%s' "$dir" | sed 's/\\/\\\\/g; s/"/\\"/g')
-    printf '(add-to-list '\''exec-path "%s")\n(load "%s/teamtypev.el")\n' "$escaped_dir" "$escaped_plugin" >"$plugin/setup.el"
+    printf ';; -*- lexical-binding: t -*-\n(add-to-list '\''exec-path "%s")\n(load "%s/teamtypev.el")\n' "$escaped_dir" "$escaped_plugin" >"$plugin/setup.el"
     loader="(load \"$escaped_plugin/setup.el\")"
     if [ -f "${init}c" ]; then
         echo "Installed Emacs plugin, but automatic init setup was skipped: ${init}c is compiled."
@@ -163,6 +163,8 @@ emacs)
         printf '%s\n' "$loader"
     else
         if ! grep -Fqx "$loader" "$init" 2>/dev/null; then
+            # Emacs 31 warns about a file without this line.
+            [ -e "$init" ] || echo ';; -*- lexical-binding: t -*-' >"$init"
             printf '\n%s\n' "$loader" >>"$init"
         fi
         echo "Installed Emacs plugin and added its loader to $init. Restart Emacs."

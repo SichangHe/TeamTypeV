@@ -1,3 +1,6 @@
+;;; teamtypev.el --- edit shared files together  -*- lexical-binding: nil -*-
+;; Written for dynamic binding.  Emacs 31 warns about a file that does not say which it wants.
+;;
 ;; SPDX-FileCopyrightText: 2025 blinry <mail@blinry.org>
 ;; SPDX-FileCopyrightText: 2025 zormit <nt4u@kpvn.de>
 ;;
