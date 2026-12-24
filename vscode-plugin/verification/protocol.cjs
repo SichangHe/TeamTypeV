@@ -174,13 +174,34 @@ async function main() {
             opening: new Set(), rememberNativeCleanContent() {}, path: require("node:path"),
             configurations: {t: {rootMarkers: [".m"]}}, findMarkerDirectory: () => "/d",
             findOrCreateClient: () => ({}), clientTracksDocument: () => false, waitForClosedSession: async () => {},
-            startSharedSession: async (_client, at, _lines, from, content) => joined.push([at, from, content]),
+            startSharedSession: async (_client, at, from, content) => joined.push([at, from, content]),
             protocolUri: () => uri, getLines: () => ["tab"], showStatus() {}, keptBases: {get: () => kept},
             vscode: {window: {showErrorMessage(m) { throw new Error(m) }}},
         }, file)
         await fns.processUserOpen(document)
         await new Promise((r) => setImmediate(r))
         assert.deepEqual(joined, [[uri, base, "tab"]], `dirty ${isDirty}, kept ${kept}`)
+    }
+    // A remote edit moves the cursor while it is being applied, before the state has its new text.
+    {
+        const sent = []
+        const client = {
+            ot_states: {[uri]: {content: ["ab"]}},
+            connection: {sendNotification: (_type, p) => sent.push(p)},
+        }
+        const lines = ["new first line", "a🥕b"]
+        const document = {lineCount: lines.length, lineAt: (n) => ({text: lines[n]})}
+        const {fns} = loadReal(
+            ["processSelection", "getLines", "vsCodeRangeToTeamtypevRange", "vsCodePositionToTeamtypevPosition", "UTF16CodeUnitOffsetToCharOffset"],
+            {
+                clientsForDocument: () => [client], protocolUri: () => uri, cursorType: "cursor",
+                vscode: {window: {showErrorMessage(m) { assert.fail(m) }}},
+            },
+            file,
+        )
+        const position = {line: 1, character: 4}
+        fns.processSelection({textEditor: {document}, selections: [{start: position, end: position}]})
+        assert.deepEqual(JSON.parse(JSON.stringify(sent[0].ranges[0].end)), {line: 1, character: 3})
     }
     console.log("protocol regressions passed")
 }

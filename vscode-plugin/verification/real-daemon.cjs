@@ -569,7 +569,7 @@ async function scenario(seed) {
     let daemon = await startDaemon(dir)
     const client = new fns.Client("teamtypev", ["teamtypev", "client"], dir)
     context.clients = [client]
-    await fns.startSharedSession(client, uri, document.getText().split(eol), base, base, async () => {})
+    await fns.startSharedSession(client, uri, base, base, async () => {})
     await check("after opening")
     const stepCount = Number(process.env.REAL_STEPS ?? 20)
     for (let step = 0; step < stepCount; step++) {

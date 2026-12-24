@@ -25,7 +25,7 @@ async function scenario(applied, events, expectedDaemonRevision, expectedSent) {
         save: async () => ++document.nSaves > 0,
     }
     const client = {
-        ot_states: {[uri]: {revision: {daemon: 0, editor: 0}, content: ["base"], text: "base"}},
+        ot_states: {[uri]: {revision: {daemon: 0, editor: 0}, text: "base"}},
         connection: {sendRequest: (_type, edit) => { sent.push(edit); return Promise.resolve() }},
     }
     const context = vm.createContext({
@@ -38,7 +38,6 @@ async function scenario(applied, events, expectedDaemonRevision, expectedSent) {
         teamtypevDeltasToVSCodeTextEdits: () => [],
         contentAfterEdits: () => "xbase",
         clientsForDocument: () => [client],
-        updateContents: () => { client.ot_states[uri].content = document.text.split("\n") },
         editsOfChanges: (_before, changes, after) => changes.map(change => ({delta: [{replacement: change.text}], text: after})),
         debug() {},
         editType: "edit",
@@ -58,7 +57,7 @@ async function scenario(applied, events, expectedDaemonRevision, expectedSent) {
     assert.equal(document.nSaves, 0, "the plugin saved the document")
     assert.equal(client.ot_states[uri].revision.daemon, expectedDaemonRevision)
     assert.deepEqual(sent.filter(edit => edit.delta.length).map(edit => [edit.revision, edit.delta[0].replacement]), expectedSent)
-    assert.deepEqual(client.ot_states[uri].content, [document.text])
+    assert.equal(client.ot_states[uri].text, document.text)
 }
 
 async function main() {

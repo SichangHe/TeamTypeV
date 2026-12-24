@@ -74,7 +74,6 @@ interface Configuration {
 
 interface DocumentOTState {
     revision: Revision
-    content: string[]
     /** The text of the tab after the last change this state has seen. */
     text: string
     sync: SyncState
@@ -251,7 +250,6 @@ let t0 = Date.now()
 const mutex = new Mutex()
 interface PendingDocumentChange {
     event: vscode.TextDocumentChangeEvent
-    lines: string[]
     content: string
     version: number
 }
@@ -618,17 +616,15 @@ async function processEditFromDaemon(client: Client, edit: Edit) {
                         const text = document!.getText()
                         const delta = handoffDelta(pending.content, text)
                         if (delta.length) sendEdit(client, state, {uri, revision: revision.daemon, delta}, text)
-                        state.content = getLines(document!)
                         state.text = text
                     } else {
                         pending.changes.forEach((change, i) => {
                             if (worked && i === remote) {
                                 revision.daemon += 1
                                 syncDaemonEdit(state.sync, change.content)
-                                state.content = change.lines
                                 state.text = change.content
                             } else {
-                                processLocalEdit(change.event, change.lines, change.content)
+                                processLocalEdit(change.event, change.content)
                             }
                         })
                     }
@@ -758,15 +754,7 @@ function recover(client: Client, uri: string, refused: DocumentOTState, error: u
             vscode.window.showWarningMessage(
                 `TeamTypeV: the daemon refused an edit to ${decodeURI(uri)} (${error}). Sharing it again; your text is kept.`,
             )
-            const lines = getLines(document)
-            const {state: again, settled} = attachSession(
-                client,
-                uri,
-                lines,
-                state.sync.acked,
-                document.getText(),
-                "again",
-            )
+            const {state: again, settled} = attachSession(client, uri, state.sync.acked, document.getText(), "again")
             settled.catch((reason) => {
                 if (!isRefusal(reason)) return connectionFailed(client)
                 if (client.ot_states[uri] !== again) return
@@ -879,7 +867,7 @@ async function reconnectTabs(lost: Client): Promise<boolean> {
                 delete lost.ot_states[uri]
                 continue
             }
-            const {state, settled} = attachSession(fresh, uri, getLines(document), old.sync.acked, document.getText())
+            const {state, settled} = attachSession(fresh, uri, old.sync.acked, document.getText())
             delete lost.ot_states[uri]
             sessions.push(
                 settled.then(
@@ -928,7 +916,7 @@ async function joinSharedDocument(name: string, document: vscode.TextDocument, d
     if (clientTracksDocument(client, document)) return
     const content = document.getText()
     const base = (document.isDirty ? keptBases.get<string>(uri) : undefined) ?? content
-    await startSharedSession(client, uri, getLines(document), base, content, async () => {})
+    await startSharedSession(client, uri, base, content, async () => {})
     if (!client.lost) showStatus(true, directory)
 }
 
@@ -1012,7 +1000,7 @@ export async function openSharedDocument(name: string, document: vscode.TextDocu
     await closeNativeDocument(original)
     const uri = protocolUri(document)
     debug("OPEN " + decodeURI(uri))
-    await startSharedSession(client, uri, getLines(document), initialContent, transferredContent, () =>
+    await startSharedSession(client, uri, initialContent, transferredContent, () =>
         vscode.window.showTextDocument(document, {preview: false}),
     )
     debug("Successfully opened. Tracking changes.")
@@ -1022,7 +1010,6 @@ export async function openSharedDocument(name: string, document: vscode.TextDocu
 async function startSharedSession(
     client: Client,
     uri: string,
-    lines: string[],
     initialContent: string,
     transferredContent: string,
     show: () => Thenable<unknown>,
@@ -1031,7 +1018,7 @@ async function startSharedSession(
     let attached: ReturnType<typeof attachSession> | undefined
     if (!client.lost) {
         try {
-            attached = attachSession(client, uri, lines, initialContent, transferredContent)
+            attached = attachSession(client, uri, initialContent, transferredContent)
         } catch {
             // The connection ended before the process was seen to exit.
             connectionFailed(client)
@@ -1039,7 +1026,7 @@ async function startSharedSession(
     }
     if (!attached) {
         // The daemon went away since the client was chosen: the tab waits for the reconnect.
-        attachWithoutDaemon(client, uri, lines, initialContent, transferredContent)
+        attachWithoutDaemon(client, uri, initialContent, transferredContent)
         await show()
         return
     }
@@ -1059,8 +1046,8 @@ async function startSharedSession(
  * Attaches the tab to a client that cannot reach the daemon: the text the daemon has is `base`, and
  * a reconnect sends the rest. The client is kept, or put back, among those with tabs to reconnect.
  */
-function attachWithoutDaemon(client: Client, uri: string, lines: string[], base: string, content: string) {
-    client.ot_states[uri] = {revision: new Revision(), content: lines, text: content, sync: syncStart(base)}
+function attachWithoutDaemon(client: Client, uri: string, base: string, content: string) {
+    client.ot_states[uri] = {revision: new Revision(), text: content, sync: syncStart(base)}
     keptBases.update(uri, base)
     if (!clients.includes(client)) clients.push(client)
     if (client.lost) scheduleRetry(client)
@@ -1074,14 +1061,12 @@ function attachWithoutDaemon(client: Client, uri: string, lines: string[], base:
 function attachSession(
     client: Client,
     uri: string,
-    lines: string[],
     base: string,
     content: string,
     opening: "first" | "again" = "first",
 ) {
     const state: DocumentOTState = {
         revision: new Revision(),
-        content: lines,
         text: content,
         sync: syncStart(base),
         opening,
@@ -1473,16 +1458,15 @@ function processUserEdit(event: vscode.TextDocumentChangeEvent) {
     rememberNativeChange(event)
     if (event.contentChanges.length === 0) return
     const uri = protocolUri(event.document)
-    const lines = getLines(event.document)
     if (pendingRemote?.uri === uri) {
-        pendingRemote.changes.push({event, lines, content: event.document.getText(), version: event.document.version})
+        pendingRemote.changes.push({event, content: event.document.getText(), version: event.document.version})
         return
     }
-    processLocalEdit(event, lines, event.document.getText())
+    processLocalEdit(event, event.document.getText())
 }
 
 /** `content` is the text of the document right after the change. */
-function processLocalEdit(event: vscode.TextDocumentChangeEvent, lines: string[], content: string) {
+function processLocalEdit(event: vscode.TextDocumentChangeEvent, content: string) {
     for (let client of clientsForDocument(event.document)) {
         // The edit stays in the tab; the reconnect to a running daemon sends it with the rest.
         if (client.lost) continue
@@ -1502,11 +1486,6 @@ function processLocalEdit(event: vscode.TextDocumentChangeEvent, lines: string[]
                 debug(`sent edit for dR ${revision.daemon} (having edR ${revision.editor})`)
             }
             state.text = content
-
-            // TODO: Make this more efficient by replacing only the changed lines.
-            // The challenge with that is that we need to compute how many lines are
-            // left after the edit.
-            client.ot_states[uri].content = lines
         } catch (e) {
             vscode.window.showErrorMessage(`Error while sending edit to TeamTypeV daemon: ${e}`)
         }
@@ -1519,7 +1498,8 @@ export function processSelection(event: vscode.TextEditorSelectionChangeEvent) {
         // 🧑 "handle the error the way the plugin handled such positions before, without crashing"
         try {
             let uri = protocolUri(event.textEditor.document)
-            let content = client.ot_states[uri].content
+            // The document itself: a remote edit moves the cursor before the state has its text.
+            let content = getLines(event.textEditor.document)
             let ranges = event.selections.map((s) => {
                 return vsCodeRangeToTeamtypevRange(content, s)
             })
@@ -1582,10 +1562,6 @@ function debug(text: string) {
 function die(text: string): never {
     vscode.window.showErrorMessage(text)
     throw new Error(text)
-}
-
-function updateContents(client: Client, document: vscode.TextDocument) {
-    client.ot_states[protocolUri(document)].content = getLines(document)
 }
 
 function getLines(document: vscode.TextDocument): string[] {

@@ -227,7 +227,6 @@ async function scenario(seed) {
         const started = fns.startSharedSession(
             client,
             uri,
-            document.getText().split("\n"),
             document.getText(),
             handoff ? "H" + document.getText() : document.getText(),
             async () => {},

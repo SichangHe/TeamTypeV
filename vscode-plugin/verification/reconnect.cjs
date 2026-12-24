@@ -1140,7 +1140,7 @@ async function openTab(world, early) {
     if (early === "fast") world.die()
     if (early === "slow") world.dieSlow()
     await flush()
-    const started = fns.startSharedSession(client, uri, document.getText().split(world.eol), world.base, world.base, async () => {})
+    const started = fns.startSharedSession(client, uri, world.base, world.base, async () => {})
     await flush()
     await world.deliverAll()
     await started
@@ -1307,7 +1307,7 @@ async function cases() {
         const w = makeWorld(10)
         const client = new w.fns.Client("teamtypev", ["teamtypev", "client"], directory)
         w.context.clients = [client]
-        const started = w.fns.startSharedSession(client, uri, w.document.getText().split("\n"), w.base, w.base, async () => {})
+        const started = w.fns.startSharedSession(client, uri, w.base, w.base, async () => {})
         await flush()
         w.die()
         const settled = await Promise.race([started.then(() => "settled"), flush().then(() => "hung")])
