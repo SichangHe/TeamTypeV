@@ -223,6 +223,8 @@ current session: the daemon's edits for the old session precede the answer to th
      (message "TeamTypeV needs a daemon with daemon-owned saves: %S" err)
      (cl-return-from teamtypev--open-file nil)))
   (teamtypev--protect-files)
+  ;; This hook is buffer-local of itself: a global `add-hook' reaches only one buffer.
+  (add-hook 'write-contents-functions #'teamtypev--save nil t)
   (setq-local teamtypev--client client)
   (setq-local teamtypev--recovering nil)
   (teamtypev--send-open filepath (teamtypev--buffer-content)))
@@ -561,7 +563,6 @@ The edits refer to the text before any of them, so they are applied from the end
   (add-hook 'find-file-hook #'teamtypev--file-opened)
   (add-hook 'after-change-major-mode-hook #'teamtypev--after-major-mode)
   (add-hook 'kill-buffer-hook #'teamtypev--close-file)
-  (add-hook 'write-contents-functions #'teamtypev--save)
   (advice-add 'verify-visited-file-modtime :around #'teamtypev--verify-file-modtime)
   (teamtypev--prevent-prompt-when-file-changes-on-disk))
 (teamtypev--setup)

@@ -372,3 +372,20 @@
           (should buffer-read-only)
           (should (equal (buffer-string) "D321ab\n"))
           (should (= 5 (length requests))))))))
+
+(ert-deftest teamtypev-saving-any-shared-buffer-asks-the-daemon ()
+  (let ((file (make-temp-file "teamtypev-test")))
+    (with-temp-buffer
+      (setq-local buffer-file-name file
+                  buffer-file-truename file)
+      (set-visited-file-modtime)
+      (let (saved)
+        (cl-letf (((symbol-function 'jsonrpc-request)
+                   (lambda (_conn method _params) (when (eq method 'save) (setq saved t))))
+                  ((symbol-function 'jsonrpc-async-request) #'ignore))
+          (teamtypev--open-file (list :connection nil) file)
+          (insert "x")
+          (save-buffer))
+        (set-buffer-modified-p nil)
+        (should saved)))
+    (delete-file file)))
