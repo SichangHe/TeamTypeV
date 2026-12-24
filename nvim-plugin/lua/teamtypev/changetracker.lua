@@ -11,6 +11,8 @@ local M = {}
 -- Used to note that changes to buffers should be ignored, and not be sent out as deltas.
 -- We use this variable when we make changes to buffers ourselves.
 local ignore_edits = false
+-- Per buffer, the function that takes its content as known to the daemon.
+local resync = {}
 
 M.get_all_lines_respecting_eol = lsp_util.get_all_lines_respecting_eol
 
@@ -257,16 +259,17 @@ function M.track_changes(buffer, initial_lines, callback, is_live)
     -- Computes a TeamTypeV delta containing the changes between curr_lines and prev_lines.
     -- If the delta is not empty, call the callback.
     local function line_change(first_line, last_line, new_last_line)
+        -- Our own changes are not sent. Reading the whole buffer for each of their many parts would freeze Neovim,
+        -- so `apply_delta` resyncs once at the end.
+        if ignore_edits then
+            return
+        end
+
         -- TODO: optimize with a cache
         local curr_lines = M.get_all_lines_respecting_eol(buffer)
 
         local prev_lines_copy = prev_lines
         prev_lines = curr_lines
-
-        -- Are we currently ignoring edits? If so, do nothing.
-        if ignore_edits then
-            return
-        end
 
         -- Neovim's change hints are not always consistent with the buffer contents (e.g. when deleting down to a
         -- single empty line), and the diff computed from them is sometimes wrong. The line counts must match:
@@ -310,6 +313,11 @@ function M.track_changes(buffer, initial_lines, callback, is_live)
         callback(delta, curr_lines)
     end
 
+    local function take_buffer()
+        prev_lines = M.get_all_lines_respecting_eol(buffer)
+    end
+    resync[buffer] = take_buffer
+
     -- Step 1: Register a callback to catch all future buffer changes.
     vim.api.nvim_buf_attach(buffer, false, {
         on_lines = function(
@@ -332,6 +340,11 @@ function M.track_changes(buffer, initial_lines, callback, is_live)
             -- last_line and new_last_line are exclusive
 
             line_change(first_line, last_line, new_last_line)
+        end,
+        on_detach = function()
+            if resync[buffer] == take_buffer then
+                resync[buffer] = nil
+            end
         end,
     })
 
@@ -376,6 +389,9 @@ function M.apply_delta(buffer, delta)
     -- pcall, so that an error cannot leave `ignore_edits` set, which would silence all further edits.
     local ok, applied, reason = pcall(lsp_util.apply_text_edits, text_edits, buffer, "utf-32")
     ignore_edits = false
+    if resync[buffer] then
+        resync[buffer]()
+    end
     vim.bo[buffer].modifiable = modifiable
     if not ok then
         return false, tostring(applied)
