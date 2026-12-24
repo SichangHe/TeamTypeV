@@ -59,6 +59,7 @@ automerge = "0.10"
 dissimilar = "1"
 magic-wormhole = "0.8"
 operational-transform = "0.6"
+similar = "2"
 # `vstd`, `verus_builtin` and `verus_builtin_macros` let `src/position_core.rs` be both compiled by
 # cargo and verified by Verus (verification/inplace/README.md); the macro erases the specs.
 verus_builtin = "=0.0.0-2026-09-06-0133"
@@ -91,7 +92,6 @@ rust-ini = "0.21"
 serde_json.workspace = true
 tempfile.workspace = true
 data-encoding = "2.10.0"
-similar = "2"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies.clap]
 version = "4.5"
