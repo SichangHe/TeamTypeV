@@ -56,6 +56,7 @@ For example, this is a suitable configuration block for Lazy:
 - the daemon's lines end at `\n` only, so a CR belongs to its line
 - a `dos` buffer keeps CRLF out of its lines: the plugin adds the CRs to what it sends and takes them out of what it applies
     - remote text with a bare LF turns the buffer `unix`, with visible CRs, rather than differ from the daemon
+- a `:set` of `fileformat` or `endofline` is sent at once
 - `mac` buffers are not handled
 
 ## Deployment

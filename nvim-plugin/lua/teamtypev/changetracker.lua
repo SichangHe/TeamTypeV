@@ -331,6 +331,19 @@ function M.track_changes(buffer, initial_lines, callback, is_live)
         end,
     })
 
+    -- 'fileformat' and 'endofline' change the text without changing any line.
+    vim.api.nvim_create_autocmd("OptionSet", {
+        pattern = { "fileformat", "endofline" },
+        callback = function()
+            if is_live and not is_live() then
+                return true
+            end
+            if vim.api.nvim_get_current_buf() == buffer then
+                line_change(0, #prev_lines, #M.get_all_lines_respecting_eol(buffer))
+            end
+        end,
+    })
+
     -- Step 2: Initially compare the current buffer contents to the `initial_lines`, and maybe send out a diff.
     local curr_lines = M.get_all_lines_respecting_eol(buffer)
     -- A pristine new buffer has eol enabled but still writes zero bytes until the first edit.

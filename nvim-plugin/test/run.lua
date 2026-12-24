@@ -733,6 +733,29 @@ do
     check(logical(buf) == "54321ab\n" and vim.bo[buf].modified, "the text stays, marked unsaved")
 end
 
+-- A change of line ends by option reaches the daemon at once, not with the next typed text.
+do
+    local buf = new_buf("a\nb\n")
+    local emitted = track(buf)
+    local text = "a\nb\n"
+    local function sent()
+        for _, delta in ipairs(emitted) do
+            text = apply(text, delta[1])
+        end
+        emitted[1], emitted[2] = nil, nil
+        return text
+    end
+    vim.cmd("setlocal fileformat=dos")
+    check(sent() == "a\r\nb\r\n", "fileformat=dos sent: " .. vim.inspect(text))
+    vim.cmd("setlocal noendofline")
+    check(sent() == "a\r\nb", "noendofline sent: " .. vim.inspect(text))
+    new_buf("other\n")
+    vim.bo[buf].fileformat = "unix"
+    check(sent() == "a\nb", "option set from another buffer sent: " .. vim.inspect(text))
+    vim.cmd("setlocal fileformat=dos")
+    check(#emitted == 0, "options of an untracked buffer send nothing")
+end
+
 if failures > 0 then
     print(failures .. " check(s) failed")
     vim.cmd("cquit 1")
