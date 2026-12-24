@@ -30,6 +30,8 @@ jobs:
           - os: ubuntu-latest
             nvim-version: v0.11.7
     runs-on: ${{ matrix.os }}
+    # A hanging test otherwise runs until GitHub stops it after 6 hours. Usual runs take under 25 minutes.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
       - name: Test installer
