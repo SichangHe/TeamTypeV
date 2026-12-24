@@ -25,6 +25,36 @@
             {
                 "command": "teamtypev.showCursors",
                 "title": "TeamTypeV: List other cursor positions"
+            },
+            {
+                "command": "teamtypev.undo",
+                "title": "TeamTypeV: Undo My Last Change",
+                "enablement": "resourceScheme == teamtypev"
+            },
+            {
+                "command": "teamtypev.redo",
+                "title": "TeamTypeV: Redo My Last Change",
+                "enablement": "resourceScheme == teamtypev"
+            }
+        ],
+        "keybindings": [
+            {
+                "command": "teamtypev.undo",
+                "key": "ctrl+z",
+                "mac": "cmd+z",
+                "when": "editorTextFocus && !editorReadonly && resourceScheme == teamtypev"
+            },
+            {
+                "command": "teamtypev.redo",
+                "key": "ctrl+shift+z",
+                "mac": "cmd+shift+z",
+                "when": "editorTextFocus && !editorReadonly && resourceScheme == teamtypev"
+            },
+            {
+                "command": "teamtypev.redo",
+                "key": "ctrl+y",
+                "mac": "cmd+shift+z",
+                "when": "editorTextFocus && !editorReadonly && resourceScheme == teamtypev"
             }
         ],
         "configuration": {

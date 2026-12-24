@@ -12,6 +12,7 @@ var Mutex = require("async-mutex").Mutex
 
 import {setCursor, getCursorInfo, drawCursors} from "./cursor"
 import {fileKey} from "./fileKey"
+import {Change, History} from "./history"
 import {disposeStatus, join, offerRestart, resolveLocalCommand, restart, share, showStatus} from "./start"
 
 function findMarkerDirectory(dir: string, marker: string) {
@@ -252,6 +253,11 @@ interface PendingDocumentChange {
     content: string
     version: number
 }
+
+/** What the user did in each shared tab, for undo and redo. */
+const histories = new WeakMap<vscode.TextDocument, History>()
+/** The undo or redo being applied. */
+let pendingStep: {document: vscode.TextDocument; kind: "undo" | "redo"; content: string} | null = null
 
 let pendingRemote: {
     uri: string
@@ -626,6 +632,8 @@ async function processEditFromDaemon(client: Client, edit: Edit) {
                         syncDaemonEdit(state.sync, pending.content)
                         keepBase(uri, state.sync)
                         const text = document!.getText()
+                        rememberRemote(document!, pending.content)
+                        rememberLocal(document!, text)
                         const delta = handoffDelta(pending.content, text)
                         if (delta.length) sendEdit(client, state, {uri, revision: revision.daemon, delta}, text)
                         state.text = text
@@ -636,7 +644,9 @@ async function processEditFromDaemon(client: Client, edit: Edit) {
                                 syncDaemonEdit(state.sync, change.content)
                                 keepBase(uri, state.sync)
                                 state.text = change.content
+                                rememberRemote(document!, change.content, change.event)
                             } else {
+                                rememberLocal(document!, change.content, change.event)
                                 processLocalEdit(change.event, change.content)
                             }
                         })
@@ -1492,7 +1502,72 @@ function processUserEdit(event: vscode.TextDocumentChangeEvent) {
         pendingRemote.changes.push({event, content: event.document.getText(), version: event.document.version})
         return
     }
-    processLocalEdit(event, event.document.getText())
+    const content = event.document.getText()
+    if (pendingStep?.document === event.document && pendingStep.content === content) {
+        histories.get(event.document)?.done(pendingStep.kind)
+        pendingStep = null
+    } else rememberLocal(event.document, content, event)
+    processLocalEdit(event, content)
+}
+
+function changesOfEvent(event?: vscode.TextDocumentChangeEvent): Change[] {
+    return (event?.contentChanges ?? []).map((change) => ({
+        start: change.rangeOffset,
+        end: change.rangeOffset + change.rangeLength,
+        text: change.text,
+    }))
+}
+
+function rememberLocal(document: vscode.TextDocument, content: string, event?: vscode.TextDocumentChangeEvent) {
+    // The unsaved text of the unshared tab is copied into the shared one: nothing to take back here.
+    if (opening.has(document.uri.toString())) histories.set(document, new History(content))
+    else histories.get(document)?.local(changesOfEvent(event), content)
+}
+
+function rememberRemote(document: vscode.TextDocument, content: string, event?: vscode.TextDocumentChangeEvent) {
+    histories.get(document)?.remote(changesOfEvent(event), content)
+}
+
+function startHistory(document: vscode.TextDocument) {
+    if (document.uri.scheme === "teamtypev") histories.set(document, new History(document.getText()))
+}
+
+/**
+ * Takes back, or makes again, the last change of the user in the shared tab in front. Bound to the
+ * keys of VS Code's own undo, whose history has the edits of the others too.
+ */
+async function stepHistory(kind: "undo" | "redo") {
+    const editor = vscode.window.activeTextEditor
+    const history = editor && histories.get(editor.document)
+    if (!history) return
+    const document = editor.document
+    // No edit of others is applied meanwhile. A key typed meanwhile makes VS Code refuse the edit.
+    await mutex.runExclusive(async () => {
+        for (let attempt = 0; attempt < 3; attempt++) {
+            const next = history.next(kind)
+            if (!next) return
+            const length = history.text.length
+            let edits = next.changes.map((change) =>
+                vscode.TextEdit.replace(
+                    new vscode.Range(document.positionAt(change.start), document.positionAt(change.end)),
+                    change.text,
+                ),
+            )
+            if (contentAfterEdits(document, edits) !== next.text) {
+                // A change in the middle of a CRLF, which has no position in VS Code.
+                edits = [lineBreakSafeEdit(document, handoffDelta(document.getText(), next.text))]
+            }
+            pendingStep = {document, kind, content: next.text}
+            const worked = await applyEdit(document, edits)
+            pendingStep = null
+            if (!worked) continue
+            // The end of the last change.
+            const at = document.positionAt(next.changes[next.changes.length - 1].end + next.text.length - length)
+            editor.selection = new vscode.Selection(at, at)
+            editor.revealRange(editor.selection)
+            return
+        }
+    })
 }
 
 /** `content` is the text of the document right after the change. */
@@ -1554,11 +1629,16 @@ export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(
         vscode.workspace.registerFileSystemProvider("teamtypev", new SharedFileSystem(), {isCaseSensitive: true}),
         vscode.workspace.onDidChangeTextDocument(processUserEdit),
-        vscode.workspace.onDidOpenTextDocument(processUserOpen),
+        vscode.workspace.onDidOpenTextDocument((document) => {
+            startHistory(document)
+            return processUserOpen(document)
+        }),
         vscode.workspace.onDidCloseTextDocument(processUserClose),
         vscode.window.onDidChangeTextEditorSelection(processSelection),
         vscode.window.onDidChangeActiveTextEditor(drawCursors),
         vscode.commands.registerCommand("teamtypev.showCursors", showCursorNotification),
+        vscode.commands.registerCommand("teamtypev.undo", () => stepHistory("undo")),
+        vscode.commands.registerCommand("teamtypev.redo", () => stepHistory("redo")),
         vscode.commands.registerCommand("teamtypev.share", share),
         vscode.commands.registerCommand("teamtypev.join", join),
         vscode.commands.registerCommand("teamtypev.restart", (directory: string) => {
@@ -1567,6 +1647,7 @@ export function activate(context: vscode.ExtensionContext) {
         }),
     )
 
+    vscode.workspace.textDocuments.forEach(startHistory)
     openCurrentTextDocuments()
 
     debug("End of activation")

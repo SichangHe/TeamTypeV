@@ -87,6 +87,33 @@ const cases = {
             assert.equal(editor.document.lineAt(0).text, "typing   ")
             await until("they have the spaces", () => theirs(FILE).startsWith("typing   \n"))
         },
+        "undo and redo leave what others typed": async () => {
+            const editor = await open("link", FILE)
+            const before = editor.document.getText()
+            editor.selection = new vscode.Selection(0, 0, 0, 0)
+            await vscode.commands.executeCommand("type", {text: "mine"})
+            await until("they have my word", () => theirs(FILE) === `mine${before}`)
+            theyAdd(FILE, "theirs-before-undo")
+            await until("their line arrives", () => editor.document.getText() === `mine${before}theirs-before-undo\n`)
+            // VS Code's own undo would take their line back.
+            await vscode.commands.executeCommand("teamtypev.undo")
+            assert.equal(editor.document.getText(), `${before}theirs-before-undo\n`)
+            await until("they keep their line", () => theirs(FILE) === `${before}theirs-before-undo\n`)
+            await vscode.commands.executeCommand("teamtypev.redo")
+            await until("they have my word again", () => theirs(FILE) === `mine${before}theirs-before-undo\n`)
+            await vscode.commands.executeCommand("teamtypev.undo")
+            await vscode.commands.executeCommand("teamtypev.undo")
+            await until("nothing else is taken back", () => theirs(FILE).endsWith("theirs-before-undo\n"))
+            // VS Code's own undo, as from its menu, takes their line back; the next undo returns it.
+            theyAdd(FILE, "theirs-before-menu")
+            await until("their next line arrives", () => editor.document.getText().endsWith("theirs-before-menu\n"))
+            const both = editor.document.getText()
+            await vscode.commands.executeCommand("undo")
+            await until("they lost their line", () => !theirs(FILE).includes("theirs-before-menu"))
+            await vscode.commands.executeCommand("teamtypev.undo")
+            await until("they have it again", () => theirs(FILE) === both)
+            await inSync(FILE, "after-undo")
+        },
         "5: an explicit save works after others' edits": async () => {
             const editor = await open("link", FILE)
             await inSync(FILE, "save")

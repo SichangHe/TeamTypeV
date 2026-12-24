@@ -31,7 +31,7 @@ async function scenario(applied, events, expectedDaemonRevision, expectedSent) {
     const context = vm.createContext({
         mutex: {runExclusive: callback => callback()},
         pendingRemote: null,
-        rememberNativeChange() {},
+        rememberNativeChange() {}, rememberLocal() {}, rememberRemote() {}, pendingStep: null,
         documentForUri: () => document,
         protocolUri: () => uri,
         getLines: doc => doc.text.split("\n"),

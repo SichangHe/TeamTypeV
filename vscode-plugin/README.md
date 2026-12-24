@@ -45,7 +45,9 @@ Answer the questions TeamTypeV asks in the terminal panel, and keep the panel op
 
 Then open a text file. The extension finds `.teamtypev` and connects automatically. It replaces the ordinary file tab with a shared tab; edit there. Edits appear in other connected editors without saving, the daemon writes them to the file, and Save asks it to do so now. The plugin never saves by itself, since that would trim whitespace or format text that people are still typing, so a shared tab keeps the unsaved dot and VS Code asks when you close it: either answer is safe, and **Don't Save** takes nobody's text back. The status bar shows **TeamTypeV** while files are connected; click it to list other people's cursors. It shows **TeamTypeV: not running** when the daemon stopped; click it to start the daemon again.
 
-**Undo (Ctrl+Z) can take back what someone else typed**, for everyone. Look at what changed; if it was not yours, redo at once (Ctrl+Y, or Cmd+Shift+Z on a Mac).
+**Undo (Ctrl+Z, or Cmd+Z on a Mac) takes back only your own changes in a shared tab**, and redo (Ctrl+Y, Ctrl+Shift+Z, or Cmd+Shift+Z) makes them again. What you typed before sharing the file, or before a window reload, is not in this history.
+
+This works only for these keys and for **TeamTypeV: Undo My Last Change** in the Command Palette. **Undo in the Edit menu, a key you bound to `undo` yourself, and `u` in Vim extensions still run VS Code's own undo, which can take back what someone else typed**, for everyone. VS Code gives extensions no way to change that. If it happens, press Ctrl+Z: that puts their text back. To bind another key, use the commands `teamtypev.undo` and `teamtypev.redo`.
 
 If the Command Palette shows no TeamTypeV commands, the folder may be in Restricted Mode: run **Workspaces: Manage Workspace Trust** and trust it, if you do.
 
