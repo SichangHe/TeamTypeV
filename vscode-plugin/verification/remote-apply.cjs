@@ -7,7 +7,7 @@ const ts = require("typescript")
 
 const source = fs.readFileSync(process.argv[2] ?? path.join(__dirname, "../src/extension.ts"), "utf8")
 const parsed = ts.createSourceFile("extension.ts", source, ts.ScriptTarget.Latest, true)
-const names = new Set(["wellFormed", "recover", "processEditFromDaemon", "processUserEdit", "processLocalEdit", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "syncDaemonEdit"])
+const names = new Set(["wellFormed", "recover", "processEditFromDaemon", "processUserEdit", "processLocalEdit", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "keepBase", "syncDaemonEdit"])
 const functions = parsed.statements.filter(node => ts.isFunctionDeclaration(node) && names.has(node.name.text))
 const compiled = ts.transpileModule(functions.map(node => node.getText(parsed)).join("\n"), {
     compilerOptions: {target: ts.ScriptTarget.ES2022},
@@ -40,6 +40,7 @@ async function scenario(applied, events, expectedDaemonRevision, expectedSent) {
         clientsForDocument: () => [client],
         editsOfChanges: (_before, changes, after) => changes.map(change => ({delta: [{replacement: change.text}], text: after})),
         debug() {},
+        keptBases: {get() {}, update() {}},
         editType: "edit",
         vscode: {window: {showErrorMessage(message) { throw new Error(message) }}},
         applyEdit: async () => {

@@ -40,6 +40,29 @@ async function inSync(name, tag) {
     await until(`both have the same text (${tag})`, () => theirs(name) === shared(name).getText())
 }
 
+const sharer = () => Number(fs.readFileSync(path.join(root, "sharer.pid"), "utf8"))
+const startSharer = () => fs.writeFileSync(path.join(root, "start-sharer"), "")
+const endMark = () => fs.appendFileSync(path.join(root, "results"), "-- window reload\n")
+
+/** Types a line which the daemon, stopped, neither reads nor answers. */
+async function typeUnanswered(line) {
+    const editor = await open("link", FILE)
+    process.kill(sharer(), "SIGSTOP")
+    assert.ok(await editor.edit((edit) => edit.insert(new vscode.Position(0, 0), `${line}\n`)))
+    await sleep(2000)
+}
+
+/** The stopped daemon dies with what it had not read, and another one starts: the line must survive. */
+async function stillThere(line) {
+    await until("the tab is restored", () => shared(FILE), 30000)
+    await sleep(2000)
+    process.kill(sharer(), "SIGKILL")
+    startSharer()
+    const once = () => shared(FILE).getText().split(line).length === 2 && theirs(FILE) === shared(FILE).getText()
+    await until("both have the line once", once, 120000)
+    await inSync(FILE, `after-${line}`)
+}
+
 const cases = {
     first: {
         "3: a workspace opened through a symlink receives others' edits": async () => {
@@ -112,7 +135,7 @@ const cases = {
             const editor = await vscode.window.showTextDocument(shared(FILE), {preview: false})
             assert.ok(await editor.edit((edit) => edit.insert(new vscode.Position(0, 0), "typed-after-reload\n")))
             await sleep(2000)
-            fs.writeFileSync(path.join(root, "start-sharer"), "")
+            startSharer()
             const lines = ["typed-while-down", "typed-after-reload", "theirs-while-down"]
             const once = (text) => lines.every((line) => text.split(line).length === 2)
             await until(
@@ -122,6 +145,12 @@ const cases = {
             )
             await inSync(FILE, "daemon-back")
         },
+    },
+    unanswered: {
+        "1: a reload keeps what the daemon never answered": () => stillThere("typed-unanswered"),
+    },
+    hostKilled: {
+        "1: a killed extension host keeps what the daemon never answered": () => stillThere("typed-before-kill"),
     },
 }
 
@@ -137,11 +166,19 @@ const between = {
     },
     reloaded: async () => {
         const editor = await open("link", FILE)
-        process.kill(Number(fs.readFileSync(path.join(root, "sharer.pid"), "utf8")), "SIGTERM")
+        process.kill(sharer(), "SIGTERM")
         await sleep(3000)
         assert.ok(await editor.edit((edit) => edit.insert(new vscode.Position(0, 0), "typed-while-down\n")))
         theyAdd(FILE, "theirs-while-down")
         await sleep(3000)
+    },
+    daemonDown: () => typeUnanswered("typed-unanswered"),
+    // VS Code starts another extension host in the same window; nothing is deactivated.
+    unanswered: async () => {
+        await typeUnanswered("typed-before-kill")
+        endMark()
+        process.kill(process.pid, "SIGKILL")
+        await sleep(30000)
     },
 }
 
@@ -160,7 +197,7 @@ exports.run = async () => {
     }
     if (between[session]) {
         await between[session]().catch((error) => fs.appendFileSync(results, `FAIL  before a reload: ${error.message}\n`))
-        fs.appendFileSync(results, "-- window reload\n")
+        endMark()
         await vscode.commands.executeCommand("workbench.action.reloadWindow")
     } else {
         fs.appendFileSync(results, "end\n")

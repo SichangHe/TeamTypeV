@@ -20,8 +20,8 @@ function setup({applyEdit, convert = () => [], content = () => "new", withDocume
         ot_states: {[uri]: {revision: {daemon, editor}, content: ["base"], text: "base"}},
         connection: {sendRequest: (type, edit) => { sent.push(edit); return Promise.resolve() }},
     }
-    const {context, fns} = loadReal(["processEditFromDaemon", "wellFormed", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "syncDaemonEdit"], {
-        mutex: new Mutex(), pendingRemote: null, editType: "edit", debug() {},
+    const {context, fns} = loadReal(["processEditFromDaemon", "wellFormed", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "keepBase", "syncDaemonEdit"], {
+        mutex: new Mutex(), pendingRemote: null, editType: "edit", debug() {}, keptBases: {get() {}, update() {}},
         documentForUri: () => (withDocument ? document : undefined),
         teamtypevDeltasToVSCodeTextEdits: convert, contentAfterEdits: content,
         applyEdit: applyEdit ?? (async () => true),
@@ -127,8 +127,8 @@ async function main() {
         }
         const mutex = new Mutex()
         const document = {uri: {scheme: "teamtypev"}, version: 1, getText: () => "base", save: async () => true}
-        const {fns} = loadReal(["processEditFromDaemon", "processUserClose", "waitForClosedSession", "closingKey", "closingDocuments", "unlessLost", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "syncDaemonEdit"], {
-            mutex, pendingRemote: null, editType: "edit", closeType: "close", debug() {},
+        const {fns} = loadReal(["processEditFromDaemon", "processUserClose", "waitForClosedSession", "closingKey", "closingDocuments", "unlessLost", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "keepBase", "syncDaemonEdit"], {
+            mutex, pendingRemote: null, editType: "edit", closeType: "close", debug() {}, keptBases: {get() {}, update() {}},
             documentForUri: () => document, protocolUri: () => uri, clientsForDocument: () => [client],
             teamtypevDeltasToVSCodeTextEdits: () => [], contentAfterEdits: () => "OLD-SESSION-EDIT",
             applyEdit: async () => { client.applied = (client.applied ?? 0) + 1; return false },
@@ -161,26 +161,29 @@ async function main() {
     }
     // A shared tab that VS Code opens by itself (restored by a reload, reopened, another language
     // mode) is joined. The base is the tab's own text, so that others' changes come in; only a dirty
-    // tab that lost its daemon joins from the text the daemon had, so that what was typed since goes out.
+    // tab joins from the text the daemon had, so that what was typed since goes out. Without that text
+    // it is not joined: the daemon's answer would delete whatever the daemon never got.
     for (const [isDirty, kept, base] of [
         [false, undefined, "tab"],
         [false, "daemon had", "tab"],
-        [true, undefined, "tab"],
+        [true, undefined, undefined],
         [true, "daemon had", "daemon had"],
     ]) {
-        const joined = []
+        const joined = [], messages = []
         const document = {uri: {scheme: "teamtypev", fsPath: "/d/note.txt", toString: () => "teamtypev:/d/note.txt"}, fileName: "/d/note.txt", isDirty, getText: () => "tab"}
-        const {fns} = loadReal(["processUserOpen", "activateConfigForTextDocument", "joinSharedDocument"], {
+        const {fns} = loadReal(["processUserOpen", "activateConfigForTextDocument", "joinSharedDocument", "COPY_FIRST"], {
             opening: new Set(), rememberNativeCleanContent() {}, path: require("node:path"),
             configurations: {t: {rootMarkers: [".m"]}}, findMarkerDirectory: () => "/d",
             findOrCreateClient: () => ({}), clientTracksDocument: () => false, waitForClosedSession: async () => {},
             startSharedSession: async (_client, at, from, content) => joined.push([at, from, content]),
             protocolUri: () => uri, getLines: () => ["tab"], showStatus() {}, keptBases: {get: () => kept},
-            vscode: {window: {showErrorMessage(m) { throw new Error(m) }}},
+            vscode: {window: {showErrorMessage(m) { messages.push(m) }}},
         }, file)
         await fns.processUserOpen(document)
         await new Promise((r) => setImmediate(r))
-        assert.deepEqual(joined, [[uri, base, "tab"]], `dirty ${isDirty}, kept ${kept}`)
+        assert.deepEqual(joined, base ? [[uri, base, "tab"]] : [], `dirty ${isDirty}, kept ${kept}`)
+        assert.equal(messages.length, base ? 0 : 1)
+        if (!base) assert.match(messages[0], /Copy any text/)
     }
     // A remote edit moves the cursor while it is being applied, before the state has its new text.
     {
@@ -202,6 +205,29 @@ async function main() {
         const position = {line: 1, character: 4}
         fns.processSelection({textEditor: {document}, selections: [{start: position, end: position}]})
         assert.deepEqual(JSON.parse(JSON.stringify(sent[0].ranges[0].end)), {line: 1, character: 3})
+    }
+    // What is kept for a reload is what the daemon is known to have: from the start of a session, not
+    // only once it ends, as the extension host can be killed; an edit without an answer is not in it.
+    {
+        const kept = new Map(), answers = []
+        const client = {
+            ot_states: {}, lostCallbacks: new Set(),
+            connection: {sendRequest: (type) => new Promise((resolve) => type === "edit" && answers.push(resolve))},
+        }
+        const {fns} = loadReal(
+            ["attachSession", "sendEdit", "syncStart", "syncLocalEdit", "syncAnswered", "keepBase", "wellFormed", "Revision",
+                "editsBetween", "changedStretches", "keepLineBreaksWhole", "insideLineBreak", "handoffDelta",
+                "MAX_DIFF_COST", "MAX_DIFF_WORK", "MAX_EDITS"],
+            {editType: "edit", keptBases: {get: (k) => kept.get(k), update: (k, v) => kept.set(k, v)}},
+            file,
+        )
+        fns.attachSession(client, uri, "daemon has", "daemon has typed")
+        assert.equal(kept.get(uri), "daemon has")
+        answers[0]("success")
+        await new Promise((r) => setImmediate(r))
+        assert.equal(kept.get(uri), "daemon has typed")
+        fns.sendEdit(client, client.ot_states[uri], {uri, revision: 0, delta: []}, "daemon has typed more")
+        assert.equal(kept.get(uri), "daemon has typed")
     }
     console.log("protocol regressions passed")
 }

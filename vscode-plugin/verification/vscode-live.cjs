@@ -2,7 +2,8 @@
 // The built plugin in a real VS Code, on a real daemon, with a second person on a second daemon
 // (who edits their file on disk). Needs `npm run compile`, TEAMTYPEV_BIN (a built `teamtypev`) and
 // VSCODE_BIN (the `code` executable). Without a DISPLAY it runs headless.
-// The cases are in `vscode-live-cases.cjs`; the window is reloaded between their three groups.
+// The cases are in `vscode-live-cases.cjs`; between their groups the window is reloaded, or its
+// extension host killed.
 // TTV_PLUGIN overrides the plugin directory, to replay the cases against an older build.
 const fs = require("node:fs")
 const os = require("node:os")
@@ -84,7 +85,7 @@ async function main() {
     ], {env: {...env, TTV_ROOT: root}, stdio: ["ignore", log, log]})
     daemons.push(window)
     const read = () => (fs.existsSync(results) ? fs.readFileSync(results, "utf8") : "")
-    const deadline = Date.now() + 480000
+    const deadline = Date.now() + 900000
     const restart = path.join(root, "start-sharer")
     while (!read().includes("end\n") && window.exitCode === null && Date.now() < deadline) {
         // A case stops the sharing daemon and asks for it again with this file.

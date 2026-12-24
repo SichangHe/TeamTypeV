@@ -212,9 +212,6 @@ class Client {
      */
     private markLost() {
         this.lost = true
-        if (!this.probing) {
-            for (const [uri, state] of Object.entries(this.ot_states)) keptBases.update(uri, state.sync.acked)
-        }
         const callbacks = [...this.lostCallbacks]
         this.lostCallbacks.clear()
         callbacks.forEach((callback) => callback())
@@ -261,6 +258,9 @@ let pendingRemote: {
     changes: PendingDocumentChange[]
 } | null = null
 
+const COPY_FIRST =
+    "Copy any text of yours that the others lack, then close this tab without saving and reopen the file."
+
 const closeType = new rpc.RequestType<{uri: string}, string, void>("close")
 const editType = new rpc.RequestType<Edit, string, void>("edit")
 const cursorType = new rpc.NotificationType<Cursor>("cursor")
@@ -275,10 +275,16 @@ function fromDaemon<T extends {uri: string}>(message: T): T {
 }
 
 /**
- * For a tab that could not reach the daemon: the text the daemon is known to have, kept across a
- * reload of the window, where VS Code brings the tab back with what was typed since.
+ * For each shared tab, the text the daemon is known to have (`SyncState.acked`), kept across a
+ * reload of the window, where VS Code brings the tab back with what was typed since. It is saved
+ * whenever it changes, not when a tab stops being shared: the extension host can be killed at any
+ * time. Too old, it can make text appear twice; newer than the daemon, it would delete text.
  */
 let keptBases: vscode.Memento
+
+function keepBase(uri: string, sync: SyncState) {
+    if (keptBases.get(uri) !== sync.acked) keptBases.update(uri, sync.acked)
+}
 
 const sharedContents = new Map<string, Uint8Array>()
 const opening = new Set<string>()
@@ -593,6 +599,7 @@ async function processEditFromDaemon(client: Client, edit: Edit) {
                 if (content === document.getText()) {
                     revision.daemon += 1
                     syncDaemonEdit(state.sync, content)
+                    keepBase(uri, state.sync)
                     state.text = content
                     return
                 }
@@ -613,6 +620,7 @@ async function processEditFromDaemon(client: Client, edit: Edit) {
                         // local changes, so acknowledge it and send the difference as one local edit.
                         revision.daemon += 1
                         syncDaemonEdit(state.sync, pending.content)
+                        keepBase(uri, state.sync)
                         const text = document!.getText()
                         const delta = handoffDelta(pending.content, text)
                         if (delta.length) sendEdit(client, state, {uri, revision: revision.daemon, delta}, text)
@@ -622,6 +630,7 @@ async function processEditFromDaemon(client: Client, edit: Edit) {
                             if (worked && i === remote) {
                                 revision.daemon += 1
                                 syncDaemonEdit(state.sync, change.content)
+                                keepBase(uri, state.sync)
                                 state.text = change.content
                             } else {
                                 processLocalEdit(change.event, change.content)
@@ -700,7 +709,10 @@ function sendEdit(client: Client, state: DocumentOTState, edit: Edit, text: stri
     const count = syncLocalEdit(state.sync, text)
     state.revision.editor += 1
     request.then(
-        () => syncAnswered(state.sync, count),
+        () => {
+            syncAnswered(state.sync, count)
+            keepBase(edit.uri, state.sync)
+        },
         (error) => (isRefusal(error) ? recover(client, edit.uri, state, error) : connectionFailed(client)),
     )
     return request
@@ -905,8 +917,9 @@ async function activateConfigForTextDocument(name: string, document: vscode.Text
 
 /**
  * Shares a shared tab that no session holds: VS Code restored it after a reload, reopened it, or
- * closed and opened it to change its language. Unless the tab has text that never reached the
- * daemon, its own text is the base, so that the daemon answers with what others changed since.
+ * closed and opened it to change its language. A tab without unsaved text is its own base, so that
+ * the daemon answers with what others changed since. A tab with unsaved text may hold what the
+ * daemon never got, so its base is what was kept; without that, joining could delete the text.
  */
 async function joinSharedDocument(name: string, document: vscode.TextDocument, directory: string) {
     const uri = protocolUri(document)
@@ -914,7 +927,13 @@ async function joinSharedDocument(name: string, document: vscode.TextDocument, d
     await waitForClosedSession(client, uri)
     if (clientTracksDocument(client, document)) return
     const content = document.getText()
-    const base = (document.isDirty ? keptBases.get<string>(uri) : undefined) ?? content
+    const base = document.isDirty ? keptBases.get<string>(uri) : content
+    if (base === undefined) {
+        vscode.window.showErrorMessage(
+            `TeamTypeV is not sharing ${decodeURI(uri)}: it cannot tell which of this tab's unsaved text the others have. ${COPY_FIRST}`,
+        )
+        return
+    }
     await startSharedSession(client, uri, base, content, async () => {})
     if (!client.lost) showStatus(true, directory)
 }
@@ -1052,8 +1071,9 @@ async function startSharedSession(
  * a reconnect sends the rest. The client is kept, or put back, among those with tabs to reconnect.
  */
 function attachWithoutDaemon(client: Client, uri: string, base: string, content: string) {
-    client.ot_states[uri] = {revision: new Revision(), text: content, sync: syncStart(base)}
-    keptBases.update(uri, base)
+    const sync = syncStart(base)
+    client.ot_states[uri] = {revision: new Revision(), text: content, sync}
+    keepBase(uri, sync)
     if (!clients.includes(client)) clients.push(client)
     if (client.lost) scheduleRetry(client)
 }
@@ -1082,12 +1102,10 @@ function attachSession(
     )
     // Set last: a send on a closed connection throws, and no tab is then left attached to it.
     client.ot_states[uri] = state
+    keepBase(uri, state.sync)
     const settled = Promise.all([opened, ...edited])
     settled.then(
-        () => {
-            state.opening = undefined
-            keptBases.update(uri, undefined)
-        },
+        () => (state.opening = undefined),
         () => {},
     )
     return {state, settled}
@@ -1437,6 +1455,8 @@ function processUserClose(document: vscode.TextDocument) {
         }
 
         delete client.ot_states[uri]
+        // A tab without unsaved text is its own base when joined again.
+        if (!document.isDirty) keptBases.update(uri, undefined)
         if (client.lost && !hasTabs(client)) dropClient(client)
     }
 }

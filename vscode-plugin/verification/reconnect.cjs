@@ -712,6 +712,7 @@ function makeWorld(seed, {interleave = true, eol = "\n"} = {}) {
         conns: [],
         timers: new Map(),
         errors: [],
+        kept: new Map(), // the workspace state, which a reload keeps
         warnings: [],
         violations: [],
         delays: [],
@@ -799,7 +800,7 @@ function makeWorld(seed, {interleave = true, eol = "\n"} = {}) {
         debug() {},
         rpc,
         fileKey: (u) => u,
-        keptBases: {get() {}, update() {}},
+        keptBases: {get: (k) => world.kept.get(k), update: (k, v) => world.kept.set(k, v)},
         cp,
         resolveLocalCommand: (cmd) => cmd,
         die(text) {
@@ -860,7 +861,7 @@ function makeWorld(seed, {interleave = true, eol = "\n"} = {}) {
         "Client", "fromDaemon", "Revision", "hasTabs", "dropClient", "RETRY_FIRST_MS", "RETRY_LAST_MS", "nextRetryDelayMs",
         "scheduleRetry", "retry", "retryNow", "reconnect", "reconnectTabs", "attachSession", "editsBetween",
         "changedStretches", "MAX_DIFF_COST", "MAX_DIFF_WORK", "keepLineBreaksWhole", "insideLineBreak", "insideLineBreakOf", "lineBreakSafeEdit", "MAX_EDITS", "handoffDelta", "unlessLost", "sendEdit", "syncStart", "syncLocalEdit",
-        "syncAnswered", "syncDaemonEdit", "startSharedSession", "waitForClosedSession", "closingKey",
+        "syncAnswered", "keepBase", "COPY_FIRST", "syncDaemonEdit", "startSharedSession", "waitForClosedSession", "closingKey",
         "closingDocuments", "closeType", "editType", "processEditFromDaemon", "processUserEdit", "processLocalEdit",
         "processUserClose", "clientsForDocument", "clientTracksDocument", "editsOfChanges", "recover", "NOT_SHARED", "SharedFileSystem", "PROBE_TIMEOUT_MS",
         "isRefusal", "wellFormed", "connectionFailed", "attachWithoutDaemon", "findOrCreateClient", "activateConfigForTextDocument", "openSharedDocument", "hasLoneCarriageReturn",
@@ -1376,6 +1377,7 @@ async function cases() {
         assert.equal(w.nOpens, 2, "no third open")
         assert.equal(w.errors.length, 1, w.errors.join("|"))
         assert.match(w.errors[0], /Close this tab and reopen/)
+        assert.equal(w.kept.get(uri), w.base, "kept for a reload: the daemon got none of the refused edits")
         assert.ok(!(uri in client.ot_states), "the tab is not kept attached")
         // Typing on does not send anything or throw.
         tabEdit(w, 3, "x")

@@ -151,6 +151,8 @@ async function scenario(seed) {
         "syncStart",
         "syncLocalEdit",
         "syncAnswered",
+        "keepBase",
+        "COPY_FIRST",
         "syncDaemonEdit",
         "handoffDelta",
         "insideLineBreak",
