@@ -26,8 +26,8 @@ function Connection:send_request(method, params, result_callback, err_callback)
             if err.data and err.data ~= "" then
                 error_msg = error_msg .. " (" .. err.data .. ")"
             end
-            vim.api.nvim_err_writeln(error_msg)
             err_callback(err)
+            vim.api.nvim_err_writeln(error_msg)
         end
         if result then
             result_callback(result)
@@ -62,8 +62,6 @@ function M.connect(cmd, directory, dispatchers)
         -- While in Neovim 0.10, it is combined into one table.
         connection = vim.lsp.rpc.start(cmd, dispatchers, extra_spawn_params)
     end
-
-    print("Connected to TeamTypeV daemon!")
 
     local result = { connection = connection }
     setmetatable(result, { __index = Connection })

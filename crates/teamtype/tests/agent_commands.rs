@@ -25,6 +25,9 @@ fn agent(directory: &Path, args: &[&str]) -> Output {
         .arg("--directory")
         .arg(directory)
         .args(args)
+        // Not this process's: `spawn_editor_listener` changes that for a moment, to a directory
+        // of another test that may be deleted while the command runs.
+        .current_dir(directory)
         .env_remove("TEAMTYPEV_AGENT")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -204,6 +207,7 @@ fn blocked_read_snapshots_only_the_bytes_printed() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_teamtypev"))
         .arg("--directory")
         .arg(dir.path())
+        .current_dir(dir.path())
         .args(["agent-read", "--file", "note.txt"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -219,6 +223,298 @@ fn blocked_read_snapshots_only_the_bytes_printed() {
     assert_eq!(printed, original.as_bytes());
     let diff = successful(agent(dir.path(), &["agent-diff", "--file", "note.txt"]));
     assert!(diff.contains("+unseen\n"));
+}
+
+/// A command run from a working directory that has been deleted reached no daemon: finding the
+/// socket began with asking for the working directory, and failed there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_command_runs_from_a_deleted_working_directory() {
+    let dir = tempfile::tempdir().expect("project");
+    std::fs::create_dir(dir.path().join(".teamtypev")).expect("metadata");
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, "hello\n").expect("initial text");
+    let config = teamtypev::config::AppConfig {
+        base_dir: dir.path().into(),
+        ..teamtypev::config::AppConfig::default()
+    };
+    let document = teamtypev::daemon::DocumentActorHandle::new(&config, true, true, true);
+    spawn_editor_listener(&dir.path().join(".teamtypev/socket"), document);
+    let gone = tempfile::tempdir().expect("working directory");
+
+    let output = Command::new("sh")
+        .args(["-c", "rmdir \"$PWD\"; exec \"$@\"", "teamtypev-test"])
+        .arg(env!("CARGO_BIN_EXE_teamtypev"))
+        .arg("--directory")
+        .arg(dir.path())
+        .args(["agent-edit", "--file", "note.txt"])
+        .args(["--old", "hello", "--new", "world"])
+        .current_dir(gone.path())
+        .env_remove("TEAMTYPEV_AGENT")
+        .output()
+        .expect("agent command");
+
+    // Where a process's working directory cannot be deleted, this test shows nothing.
+    #[cfg(target_os = "linux")]
+    assert!(!gone.path().exists());
+    successful(output);
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("edited file"),
+        "world\n"
+    );
+}
+
+/// With more editor connections than the daemon may hold open files, taking the next one fails.
+/// The daemon stopped then (a panic); it must go on and take connections once some have closed.
+#[test]
+fn daemon_survives_more_editor_connections_than_it_can_hold() {
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex};
+
+    const REFUSAL: &str = "Could not take an editor's connection";
+
+    let dir = tempfile::tempdir().expect("project");
+    let metadata = dir.path().join(".teamtypev");
+    std::fs::create_dir(&metadata).expect("metadata");
+    let mut child = Command::new("sh")
+        .args(["-c", "ulimit -n 100; exec \"$@\"", "teamtypev-test"])
+        .arg(env!("CARGO_BIN_EXE_teamtypev"))
+        .arg("--directory")
+        .arg(dir.path())
+        .current_dir(dir.path())
+        .args(["share", "--no-join-code"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("daemon");
+    // The daemon's output as it comes: it says when it takes a connection and when it cannot.
+    let log = Arc::new(Mutex::new(String::new()));
+    let output = BufReader::new(child.stdout.take().expect("output"));
+    let reader = {
+        let log = Arc::clone(&log);
+        std::thread::spawn(move || {
+            for line in output.lines().map_while(Result::ok) {
+                let mut log = log.lock().expect("log");
+                log.push_str(&line);
+                log.push('\n');
+            }
+        })
+    };
+    let said = |text: &str| log.lock().expect("log").matches(text).count();
+    let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(
+                Instant::now() < deadline,
+                "{what} did not happen: {}",
+                log.lock().expect("log")
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let socket = metadata.join("socket");
+    wait_until_listening(&mut child, &socket);
+
+    // One connection at a time, each taken before the next is made, until the daemon says that
+    // it cannot take one (Linux says so as soon as no file can be opened, before a connection
+    // waits). At most one then waits in the socket's queue: how long that queue may get, and
+    // whether a full one refuses a connection (macOS) or makes it wait (Linux), does not matter.
+    let mut held = vec![];
+    while said(REFUSAL) == 0 {
+        assert!(held.len() < 400, "the limit on open files does not apply");
+        let taken = said(" connected.");
+        held.push(UnixStream::connect(&socket).expect("connection"));
+        wait_until("taking or refusing a connection", &|| {
+            said(" connected.") > taken || said(REFUSAL) > 0
+        });
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        child.try_wait().expect("daemon status").is_none(),
+        "daemon stopped with {} connections: {}",
+        held.len(),
+        log.lock().expect("log")
+    );
+    let count = held.len();
+    drop(held);
+    // The daemon has the files of the closed connections back once it says they are gone. A
+    // connection that arrives before is not served on macOS: taking it fails with too many open
+    // files, and the kernel drops a connection that fails to be taken (its peer reads the end of
+    // the stream, with no answer). That is the same refusal as the one the loop above allows.
+    // That is one per connection, but for the last one, which was still waiting to be taken, and
+    // one more for the probe that waited for the daemon to listen.
+    wait_until("closing the connections", &|| {
+        said(" disconnected.") >= count
+    });
+
+    // The daemon says that it takes connections again with the first one it takes.
+    assert_serves_editors(&mut child, &socket);
+    wait_until("taking connections again", &|| {
+        said("Editors can connect again.") > 0
+    });
+    child.kill().expect("stop daemon");
+    let _ = child.wait();
+    reader.join().expect("log reader");
+}
+
+/// A daemon whose output nobody reads any more (its terminal is gone, the program it was piped
+/// into has ended) stopped at its next log line: printing failed, which is a panic.
+#[test]
+fn daemon_survives_losing_the_reader_of_its_output() {
+    let dir = tempfile::tempdir().expect("project");
+    let metadata = dir.path().join(".teamtypev");
+    std::fs::create_dir(&metadata).expect("metadata");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_teamtypev"))
+        .arg("--directory")
+        .arg(dir.path())
+        .current_dir(dir.path())
+        .args(["share", "--no-join-code"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("daemon");
+    let socket = metadata.join("socket");
+    wait_until_listening(&mut child, &socket);
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+
+    // Each editor connection is a log line.
+    for _ in 0..3 {
+        assert_serves_editors(&mut child, &socket);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert_serves_editors(&mut child, &socket);
+    child.kill().expect("stop daemon");
+    let _ = child.wait();
+}
+
+/// Something else removed the daemon's files, as `git clean -fdx` does. Stopping then ended
+/// with a panic about the socket that could not be removed.
+#[test]
+fn daemon_stops_cleanly_after_its_directory_was_removed() {
+    let dir = tempfile::tempdir().expect("project");
+    let metadata = dir.path().join(".teamtypev");
+    std::fs::create_dir(&metadata).expect("metadata");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_teamtypev"))
+        .arg("--directory")
+        .arg(dir.path())
+        .current_dir(dir.path())
+        .args(["share", "--no-join-code"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("daemon");
+    wait_until_listening(&mut child, &metadata.join("socket"));
+    // The daemon handles the signal to stop only once it has said that it shares.
+    let mut output = BufReader::new(child.stdout.take().expect("output"));
+    let mut log = String::new();
+    while !log.contains("Keep this running") {
+        let read = output.read_line(&mut log).expect("a line");
+        assert!(read > 0, "daemon stopped: {log}");
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::remove_dir_all(&metadata).expect("remove the daemon's files");
+
+    let stop = Command::new("kill")
+        .arg(child.id().to_string())
+        .status()
+        .expect("kill");
+    assert!(stop.success());
+    output
+        .read_to_string(&mut log)
+        .expect("the rest of the output");
+    let rest = child.wait_with_output().expect("daemon output");
+    let log = log + &String::from_utf8_lossy(&rest.stderr);
+    assert!(log.contains("shutting down"), "{log}");
+    assert!(!log.contains("panicked"), "{log}");
+    assert_eq!(rest.status.code(), Some(0), "{log}");
+}
+
+/// The shared directory is moved away while the daemon runs, and an empty directory is at its
+/// path (as a mount point is once its disk went away, or a fresh copy made in its place). The
+/// daemon took every file for deleted and told the others so; it must stop instead.
+#[test]
+fn daemon_stops_when_its_directory_was_replaced() {
+    let root = tempfile::tempdir().expect("root");
+    let dir = root.path().join("p");
+    std::fs::create_dir_all(dir.join(".teamtypev")).expect("metadata");
+    std::fs::write(dir.join("note.txt"), "kept\n").expect("file");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_teamtypev"))
+        .arg("--directory")
+        .arg(&dir)
+        .current_dir(root.path())
+        .args(["share", "--no-join-code"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("daemon");
+    wait_until_listening(&mut child, &dir.join(".teamtypev/socket"));
+    let mut output = BufReader::new(child.stdout.take().expect("output"));
+    let mut log = String::new();
+    while !log.contains("Keep this running") {
+        let read = output.read_line(&mut log).expect("a line");
+        assert!(read > 0, "daemon stopped: {log}");
+    }
+
+    let moved = root.path().join("m");
+    std::fs::rename(&dir, &moved).expect("move the directory away");
+    std::fs::create_dir(&dir).expect("an empty directory in its place");
+    // An editor that connects makes the daemon act.
+    let editor = std::os::unix::net::UnixStream::connect(moved.join(".teamtypev/socket"));
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("daemon status") {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the daemon goes on");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    drop(editor);
+    output
+        .read_to_string(&mut log)
+        .expect("the rest of the output");
+    assert_eq!(status.code(), Some(1), "{log}");
+    assert!(
+        log.contains("is no longer the directory that TeamTypeV was started in"),
+        "{log}"
+    );
+    assert!(!log.contains("Removing"), "{log}");
+    assert_eq!(
+        std::fs::read_to_string(moved.join("note.txt")).expect("the moved file"),
+        "kept\n"
+    );
+    assert_eq!(std::fs::read_dir(&dir).expect("old path").count(), 0);
+}
+
+fn wait_until_listening(daemon: &mut std::process::Child, socket: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while std::os::unix::net::UnixStream::connect(socket).is_err() {
+        assert!(Instant::now() < deadline, "the daemon never listened");
+        assert!(
+            daemon.try_wait().expect("daemon status").is_none(),
+            "daemon stopped before listening"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A new connection is served: the daemon answers a line that is no request.
+fn assert_serves_editors(daemon: &mut std::process::Child, socket: &Path) {
+    use std::io::{BufRead, BufReader, Write};
+
+    let mut editor = std::os::unix::net::UnixStream::connect(socket).expect("connection");
+    editor
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("timeout");
+    editor.write_all(b"not a request\n").expect("write");
+    let mut answer = String::new();
+    let read = BufReader::new(&editor).read_line(&mut answer);
+    assert!(
+        daemon.try_wait().expect("daemon status").is_none(),
+        "daemon stopped"
+    );
+    read.expect("an answer");
+    assert!(answer.contains("Invalid request"), "{answer}");
 }
 
 #[test]
@@ -237,6 +533,7 @@ fn crash_recovery_keeps_offline_saves_and_starts() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_teamtypev"))
         .arg("--directory")
         .arg(dir.path())
+        .current_dir(dir.path())
         .args(["share", "--no-join-code"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -831,6 +1128,11 @@ fn teamtypev_in(directory: &Path, args: &[&str], answers: &str) -> Output {
         .take()
         .expect("stdin")
         .write_all(answers.as_bytes())
+        // A command that asks nothing ends without reading its input: writing may then fail.
+        .or_else(|err| match err.kind() {
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(err),
+        })
         .expect("answer");
     child.wait_with_output().expect("teamtypev exit")
 }

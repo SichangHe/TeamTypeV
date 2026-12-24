@@ -19,33 +19,70 @@ use teamtypev::editor_protocol::{EditorProtocolMessageFromEditor, IncomingMessag
 use teamtypev::jsonrpc_forwarder::{JSONRPCForwarder, UnixJSONRPCForwarder};
 use teamtypev::path::AbsolutePath;
 use teamtypev::types::{EditorTextDelta, EditorTextOp, TextDelta};
+use tokio::sync::watch;
+
+use crate::agent_core::{self, Act, Exchange, Find, Msg};
 
 const OPEN_ID: usize = 1;
 const BARRIER_ID: usize = 2;
 const EDIT_ID: usize = 3;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy)]
+enum Delivery {
+    Unsent,
+    Pending,
+    Accepted,
+    Rejected,
+}
+
+/// Dropping a submitted request cannot cancel the daemon's edit. Keep polling the
+/// same exchange after the warning so a late reply can still confirm the edit.
+async fn await_confirmation(
+    delivery: &watch::Receiver<Delivery>,
+    exchange: impl Future<Output = Result<()>> + Send,
+    timeout: Duration,
+) -> Result<()> {
+    tokio::pin!(exchange);
+    let result = match tokio::time::timeout(timeout, &mut exchange).await {
+        Ok(result) => result,
+        Err(_) if matches!(*delivery.borrow(), Delivery::Unsent) => {
+            bail!("Daemon did not answer in time. No edit was sent.")
+        }
+        Err(_) => {
+            eprintln!(
+                "Still waiting for confirmation. Interrupting will not cancel the edit. Do not retry."
+            );
+            exchange.await
+        }
+    };
+    let phase = *delivery.borrow();
+    match phase {
+        Delivery::Unsent | Delivery::Rejected => result,
+        Delivery::Pending => result.context(
+            "Edit outcome unknown. It may still apply. Check the shared text before retrying.",
+        ),
+        Delivery::Accepted => result.context(
+            "Daemon accepted the edit but did not confirm closing the file. Do not resend the edit.",
+        ),
+    }
+}
+
 /// The single replacement that turns `expected` into `replacement`, or `None` if they are equal.
 /// The daemon accepts at most one operation per edit, so the common prefix and suffix are kept and
 /// the middle is replaced; concurrent edits outside the middle then merge instead of being lost.
+/// The choice of middle is the verified `agent_core::single_op`.
 fn single_op(expected: &str, replacement: &str) -> Result<Option<EditorTextOp>> {
     let old: Vec<char> = expected.chars().collect();
     let new: Vec<char> = replacement.chars().collect();
-    let n_prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    let n_suffix = old[n_prefix..]
-        .iter()
-        .rev()
-        .zip(new[n_prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let n_deleted = old.len() - n_prefix - n_suffix;
+    let Some((n_prefix, n_deleted, n_suffix)) = agent_core::single_op(&old, &new) else {
+        return Ok(None);
+    };
     let inserted: String = new[n_prefix..new.len() - n_suffix].iter().collect();
     let mut delta = TextDelta::default();
     delta.retain(n_prefix);
     if n_deleted > 0 {
         delta.delete(n_deleted);
-    } else if inserted.is_empty() {
-        return Ok(None);
     } else {
         delta.insert(&inserted);
     }
@@ -62,21 +99,23 @@ fn replace_in(current: &str, old: Option<&str>, new: &str) -> Result<String> {
     old.map_or_else(|| Ok(new.to_owned()), |old| replace_once(current, old, new))
 }
 
-/// `current` with its only occurrence of `old` replaced by `new`.
+/// `current` with its only occurrence of `old` replaced by `new`; the decision is the verified
+/// `agent_core::find_once`.
 fn replace_once(current: &str, old: &str, new: &str) -> Result<String> {
-    if old.is_empty() {
-        bail!("Agent edit rejected: the text to replace is empty");
-    }
-    match current
-        .char_indices()
-        .filter(|(at, _)| current[*at..].starts_with(old))
-        .count()
-    {
-        1 => Ok(current.replacen(old, new, 1)),
-        0 => bail!(
+    let text: Vec<char> = current.chars().collect();
+    let pat: Vec<char> = old.chars().collect();
+    match agent_core::find_once(&text, &pat) {
+        Find::Once(at) => {
+            let ins: Vec<char> = new.chars().collect();
+            Ok(agent_core::splice_vec(&text, at, pat.len(), &ins)
+                .into_iter()
+                .collect())
+        }
+        Find::Empty => bail!("Agent edit rejected: the text to replace is empty"),
+        Find::Missing => bail!(
             "Agent edit rejected: the text to replace is not in the file; it may have changed, so read it again"
         ),
-        n => bail!(
+        Find::Many(n) => bail!(
             "Agent edit rejected: the text to replace occurs {n} times; include more context to make it unique"
         ),
     }
@@ -85,7 +124,7 @@ fn replace_once(current: &str, old: &str, new: &str) -> Result<String> {
 // 🧑 "support an agent command line tool whose edits cannot be silently overwritten by editor edits"
 // 🧑 "make sure this actually works and that agents cannot overwrite editor changes"
 /// Replaces the only occurrence of `old` in `file` with `new`, returning the agent's post-edit
-/// view for its snapshot, or fails without changing anything.
+/// view for its snapshot. A lost reply after submission leaves the outcome uncertain.
 ///
 /// The edit is computed from the file's current content on disk, which the daemon writes, so a
 /// stale snapshot held by the caller cannot revert other people's changes. The daemon then opens
@@ -122,9 +161,13 @@ async fn run_replacing(
         return Ok(replacement);
     }
     let uri = AbsolutePath::try_from(path)?.to_file_uri().to_string();
-    tokio::time::timeout(TIMEOUT, exchange(directory, uri, expected, old, new))
-        .await
-        .context("Daemon did not answer the agent edit in time")??;
+    let (updates, delivery) = watch::channel(Delivery::Unsent);
+    await_confirmation(
+        &delivery,
+        exchange(directory, uri, expected, old, new, &updates),
+        TIMEOUT,
+    )
+    .await?;
     Ok(replacement)
 }
 
@@ -134,6 +177,7 @@ async fn exchange(
     disk: String,
     old: Option<&str>,
     new: &str,
+    delivery: &watch::Sender<Delivery>,
 ) -> Result<()> {
     let (mut from_daemon, mut to_daemon) = UnixJSONRPCForwarder {}
         .connect_stream(directory)
@@ -170,8 +214,10 @@ async fn exchange(
     // The edit is computed against that text and sent as an editor that has seen those edits, so
     // nothing the daemon holds is overwritten.
     let mut daemon_text = disk.clone();
-    let mut seen = 0;
-    let mut edit_sent = false;
+    let mut state = Exchange {
+        seen: 0,
+        edit_sent: false,
+    };
     let close = |uri: &str, id: usize| {
         serde_json::to_string(&IncomingMessage::Request {
             id: id.into(),
@@ -183,50 +229,75 @@ async fn exchange(
     while let Some(line) = from_daemon.next().await {
         let message: Value = serde_json::from_str(&line?)?;
         if let Some(error) = message.get("error") {
+            if message["id"] == EDIT_ID + 1 {
+                bail!("Daemon rejected closing the file: {error}");
+            }
+            if message["id"] == EDIT_ID {
+                delivery.send_replace(Delivery::Rejected);
+            }
             bail!("Agent edit rejected: {error}");
         }
-        if message["method"] == "edit" && message["params"]["uri"] == uri.as_str() && !edit_sent {
-            let delta =
-                serde_json::from_value::<EditorTextDelta>(message["params"]["delta"].clone())
-                    .context("Agent edit rejected: the daemon sent an edit that cannot be read")?;
-            let Some(next) = apply_editor_delta(&daemon_text, &delta) else {
-                bail!(
-                    "Agent edit rejected: the daemon sent an edit that does not fit its text of the file ({} characters)",
-                    daemon_text.chars().count()
-                );
-            };
-            daemon_text = next;
-            seen += 1;
-        }
-        if message["id"] == BARRIER_ID && !edit_sent {
-            edit_sent = true;
-            let replacement = replace_in(&daemon_text, old, new).map_err(|error| {
-                anyhow::anyhow!(
-                    "{error:#}; the text on disk had it, but the daemon's text of the file differs from the disk's, {}. {DAEMON_BEHIND}",
-                    first_difference(&disk, &daemon_text),
+        // The transitions are the verified `agent_core::step`.
+        let msg = if message["method"] == "edit" && message["params"]["uri"] == uri.as_str() {
+            Msg::DaemonEdit
+        } else if message["id"] == BARRIER_ID {
+            Msg::Barrier
+        } else if message["id"] == EDIT_ID {
+            Msg::EditAck
+        } else if message["id"] == EDIT_ID + 1 {
+            Msg::CloseAck
+        } else {
+            Msg::Other
+        };
+        let (next_state, act) = agent_core::step(&state, &msg);
+        state = next_state;
+        match act {
+            Act::Apply => {
+                let delta = serde_json::from_value::<EditorTextDelta>(
+                    message["params"]["delta"].clone(),
                 )
-            })?;
-            let Some(op) = single_op(&daemon_text, &replacement)? else {
-                // The daemon's text already has the replacement.
+                .context("Agent edit rejected: the daemon sent an edit that cannot be read")?;
+                let Some(next) = apply_editor_delta(&daemon_text, &delta) else {
+                    bail!(
+                        "Agent edit rejected: the daemon sent an edit that does not fit its text of the file ({} characters)",
+                        daemon_text.chars().count()
+                    );
+                };
+                daemon_text = next;
+            }
+            Act::SendEdit => {
+                let replacement = replace_in(&daemon_text, old, new).map_err(|error| {
+                    anyhow::anyhow!(
+                        "{error:#}; the text on disk had it, but the daemon's text of the file differs from the disk's, {}. {DAEMON_BEHIND}",
+                        first_difference(&disk, &daemon_text),
+                    )
+                })?;
+                let Some(op) = single_op(&daemon_text, &replacement)? else {
+                    // The daemon's text already has the replacement.
+                    delivery.send_replace(Delivery::Accepted);
+                    to_daemon.send(close(&uri, EDIT_ID + 1)?).await?;
+                    continue;
+                };
+                let edit = IncomingMessage::Request {
+                    id: EDIT_ID.into(),
+                    payload: EditorProtocolMessageFromEditor::Edit {
+                        uri: uri.clone(),
+                        revision: state.seen,
+                        delta: EditorTextDelta(vec![op]),
+                    },
+                };
+                let request = serde_json::to_string(&edit)?;
+                delivery.send_replace(Delivery::Pending);
+                to_daemon.send(request).await?;
+            }
+            Act::SendClose => {
+                delivery.send_replace(Delivery::Accepted);
                 to_daemon.send(close(&uri, EDIT_ID + 1)?).await?;
-                continue;
-            };
-            let edit = IncomingMessage::Request {
-                id: EDIT_ID.into(),
-                payload: EditorProtocolMessageFromEditor::Edit {
-                    uri: uri.clone(),
-                    revision: seen,
-                    delta: EditorTextDelta(vec![op]),
-                },
-            };
-            to_daemon.send(serde_json::to_string(&edit)?).await?;
-        }
-        if message["id"] == EDIT_ID {
-            to_daemon.send(close(&uri, EDIT_ID + 1)?).await?;
-        }
-        if message["id"] == EDIT_ID + 1 {
+            }
             // The daemon writes the file to disk when it handles the close.
-            return Ok(());
+            Act::Done => return Ok(()),
+            Act::Ignore => {}
+            Act::Overflow => bail!("Agent edit rejected: too many daemon edits"),
         }
     }
     bail!("Daemon closed the connection before confirming the agent edit")
@@ -240,21 +311,14 @@ fn apply_editor_delta(text: &str, delta: &EditorTextDelta) -> Option<String> {
     let mut ops = vec![];
     for op in &delta.0 {
         let (start, len) = op.range.as_relative(text).ok()?;
-        ops.push((start, len, op.replacement.as_str()));
+        ops.push(agent_core::Op {
+            start,
+            len,
+            ins: op.replacement.chars().collect(),
+        });
     }
-    ops.sort_by_key(|(start, _, _)| *start);
-    let mut out = String::new();
-    let mut at = 0;
-    for (start, len, replacement) in ops {
-        if start < at || start + len > chars.len() {
-            return None;
-        }
-        out.extend(&chars[at..start]);
-        out.push_str(replacement);
-        at = start + len;
-    }
-    out.extend(&chars[at..]);
-    Some(out)
+    ops.sort_by_key(|op| op.start);
+    agent_core::apply_ops(&chars, &ops).map(|out| out.into_iter().collect())
 }
 
 /// Where `disk` and `daemon` first differ, with a few characters of each.
@@ -443,6 +507,45 @@ pub fn diff(directory: &Path, agent: &str, file: Option<&Path>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn agent_edit_deadline_preserves_submitted_request() -> Result<()> {
+        let (updates, delivery) = watch::channel(Delivery::Unsent);
+        let err = await_confirmation(&delivery, std::future::pending(), Duration::ZERO)
+            .await
+            .expect_err("an unresponsive daemon must time out before submission");
+        assert!(err.to_string().contains("No edit was sent"));
+
+        let (reply, confirmation) = tokio::sync::oneshot::channel();
+        let submitted = async {
+            updates.send_replace(Delivery::Pending);
+            confirmation.await?;
+            updates.send_replace(Delivery::Accepted);
+            Ok(())
+        };
+        let wait = await_confirmation(&delivery, submitted, Duration::ZERO);
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut wait)
+                .await
+                .is_err()
+        );
+        assert!(reply.send(()).is_ok());
+        wait.await?;
+
+        for (phase, expected) in [
+            (Delivery::Pending, "outcome unknown"),
+            (Delivery::Accepted, "accepted the edit"),
+            (Delivery::Rejected, "rejected"),
+        ] {
+            updates.send_replace(phase);
+            let error = await_confirmation(&delivery, async { bail!("rejected") }, TIMEOUT)
+                .await
+                .expect_err("the exchange returned an error");
+            assert!(error.to_string().contains(expected));
+        }
+        Ok(())
+    }
 
     fn op(expected: &str, replacement: &str) -> (usize, usize, usize, usize, String) {
         let op = single_op(expected, replacement).unwrap().unwrap();

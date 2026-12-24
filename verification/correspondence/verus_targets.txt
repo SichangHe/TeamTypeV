@@ -8,6 +8,7 @@
 ../convert_proof/apply_proof.rs
 ../liveness_proof/teamtype_liveness.rs
 ../git_persist_proof/crash/model.rs
+../git_persist_proof/pending/pending_multi.rs
 ../daemon_proof/daemon_proof.rs
 ../daemon_proof/disk_proof.rs
 ../daemon_proof/disk_full.rs
@@ -28,3 +29,8 @@
 ../daemon_proof/persist_order.rs
 ../daemon_proof/pending_copy.rs
 ../daemon_proof/git_queue.rs
+../daemon_proof/len_link.rs --verify-root
+../daemon_proof/ot_glue_link.rs --verify-root
+../git_persist_proof/sandbox_fd/beneath.rs
+../agent_keep/agent_keep.rs --verify-root
+../agent_keep/agent_keep_link.rs --verify-root

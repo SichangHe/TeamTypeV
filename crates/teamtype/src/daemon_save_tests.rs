@@ -822,3 +822,59 @@ fn kill_while_recovering_a_displaced_edit_after_its_save_keeps_it() -> Result<()
     assert_eq!(displaced_files(&dir), Vec::<String>::new());
     Ok(())
 }
+
+#[test]
+fn records_left_without_a_document_are_void() -> Result<()> {
+    // A run died after recording a write and before it ever saved the document.
+    let dir = setup_filesystem_for_testing();
+    let path = RelativePath::new("shared");
+    std::fs::write(dir.path().join("shared"), "line1\n")?;
+    std::fs::create_dir_all(dir.path().join(".teamtypev"))?;
+    let stale: Vec<(String, Option<Vec<u8>>)> = vec![("shared".into(), Some(b"old\n".to_vec()))];
+    std::fs::write(
+        dir.path().join(".teamtypev/pending-writes"),
+        postcard::to_allocvec(&stale)?,
+    )?;
+    // The next run has no document to load the records for; it takes the files as they are.
+    let mut actor = restarted_actor(&dir);
+    actor.persist()?;
+    drop(actor);
+    std::fs::write(dir.path().join("shared"), "line1\nuser\n")?;
+    let restarted = restarted_actor(&dir);
+    restarted.assert_file_content(&path, "line1\nuser\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("shared"))?,
+        "line1\nuser\n",
+        "the void record's base must not be merged against"
+    );
+    Ok(())
+}
+
+#[test]
+fn records_left_beside_an_unreadable_document_are_void() -> Result<()> {
+    // The saved document is damaged and set aside; the records were made for it, not for the
+    // empty one that replaces it.
+    let dir = setup_filesystem_for_testing();
+    let path = RelativePath::new("shared");
+    std::fs::write(dir.path().join("shared"), "old\n")?;
+    std::fs::create_dir_all(dir.path().join(".teamtypev"))?;
+    std::fs::write(dir.path().join(".teamtypev/doc"), b"not an automerge document")?;
+    let stale: Vec<(String, Option<Vec<u8>>)> = vec![("shared".into(), Some(b"old\n".to_vec()))];
+    std::fs::write(
+        dir.path().join(".teamtypev/pending-writes"),
+        postcard::to_allocvec(&stale)?,
+    )?;
+    let mut actor = restarted_actor(&dir);
+    actor.persist()?;
+    assert!(dir.path().join(".teamtypev/doc.corrupt").exists());
+    assert!(actor.pending.borrow().list().is_empty());
+    actor.assert_file_content(&path, "old\n");
+    drop(actor);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("shared"))?,
+        "old\n"
+    );
+    let restarted = restarted_actor(&dir);
+    restarted.assert_file_content(&path, "old\n");
+    Ok(())
+}

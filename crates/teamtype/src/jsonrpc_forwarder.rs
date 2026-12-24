@@ -89,14 +89,19 @@ impl JSONRPCForwarder<OwnedReadHalf, OwnedWriteHalf> for UnixJSONRPCForwarder {
         // The extra song and dance to change into the parent directory first is not needed by our CLI
         // (which already changes to that location) but it will make this API usable when linked as a
         // library without changing the parent thread's location for keeps.
-        let previous_cwd = env::current_dir()?;
+        // The working directory may be gone (deleted under this process): then there is none
+        // to return to, and none is needed to reach the socket.
+        let previous_cwd = env::current_dir().ok();
         env::set_current_dir(
             socket_path
                 .parent()
                 .context("Invalid socket creation location")?,
         )?;
-        let stream = UnixStream::connect(strip_current_dir(&socket_path)).await?;
-        env::set_current_dir(previous_cwd)?;
+        let stream = UnixStream::connect(strip_current_dir(&socket_path)).await;
+        if let Some(previous_cwd) = previous_cwd {
+            env::set_current_dir(previous_cwd)?;
+        }
+        let stream = stream?;
         let (socket_read, socket_write) = stream.into_split();
         let socket_read = FramedRead::new(socket_read, LinesCodec::new());
         let socket_write = FramedWrite::new(socket_write, LinesCodec::new());

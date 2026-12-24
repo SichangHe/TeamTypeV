@@ -1,5 +1,5 @@
-// (authored by agents) panic_wired.rs: snapshot (10:3x PST) of ../editor_conn_proof/{base,conn,daemon,refine,pcm}_part.rs
-// concatenated verbatim, followed by the round-5 wiring section at the end. Do not edit the snapshot part here.
+// (authored by agents) panic_wired.rs: near-identical copy of ../editor_conn_proof/editor_connection_proof.rs,
+// followed by the round-5 wiring section at the end. The two files are kept alike by hand.
 // Verus model of TeamType's editor/daemon concurrency: protocol model + refinement of the real
 // `OTServer` (see DESIGN.md). Sections: (1) trusted OT model, (2) protocol model and its proofs,
 // (3) refinement of ot.rs bodies against the model's transitions.
@@ -35,16 +35,18 @@ pub proof fn axiom_len_tr(m: int, t: int)
     ensures base_len_of(tr_their(m, t)) == tgt_len_of(m), base_len_of(tr_my(m, t)) == tgt_len_of(t),
 {}
 
-// TP1: m then t' == t then m'   (ASSUMED; unconditional in this model, the real crate needs
-// equal base lengths, which `transform_through_operations` establishes by padding)
+// TP1: m then t' == t then m'   (ASSUMED, for ops of equal base length that fit the text;
+// `transform_through_operations` establishes equal base lengths by padding)
 #[verifier::external_body]
 pub proof fn axiom_tp1(d: Seq<char>, m: int, t: int)
+    requires base_len_of(m) == base_len_of(t), base_len_of(m) <= d.len(),
     ensures ap(ap(d, m), tr_their(m, t)) == ap(ap(d, t), tr_my(m, t)),
 {}
 
-// a trailing retain does not change the result of force_apply (ASSUMED)
+// a trailing retain within the text does not change the result of force_apply (ASSUMED)
 #[verifier::external_body]
 pub proof fn axiom_pad(d: Seq<char>, o: int, n: nat)
+    requires base_len_of(o) + n <= d.len(),
     ensures ap(d, pad(o, n)) == ap(d, o),
 {}
 
@@ -89,117 +91,7 @@ pub proof fn lemma_fold_split(d: Seq<char>, q: Seq<int>, k: int)
     }
 }
 
-// the padding `transform_through_operations` does before each `transform`
-pub open spec fn fix_m(m: int, t: int) -> int {
-    if base_len_of(m) < base_len_of(t) { pad(m, (base_len_of(t) - base_len_of(m)) as nat) } else { m }
-}
-pub open spec fn fix_t(m: int, t: int) -> int {
-    if base_len_of(m) < base_len_of(t) { t } else { pad(t, (base_len_of(m) - base_len_of(t)) as nat) }
-}
-pub proof fn lemma_fix(d: Seq<char>, m: int, t: int)
-    ensures ap(d, fix_m(m, t)) == ap(d, m), ap(d, fix_t(m, t)) == ap(d, t),
-{
-    if base_len_of(m) < base_len_of(t) {
-        axiom_pad(d, m, (base_len_of(t) - base_len_of(m)) as nat);
-    } else {
-        axiom_pad(d, t, (base_len_of(m) - base_len_of(t)) as nat);
-    }
-}
-
-// transform_through_operations (their = o, my = q): returns (their', my')
-pub open spec fn tt(o: int, q: Seq<int>) -> (int, Seq<int>)
-    decreases q.len(),
-{
-    if q.len() == 0 {
-        (o, Seq::empty())
-    } else {
-        let fm = fix_m(q[0], o);
-        let ft = fix_t(q[0], o);
-        let r = tt(tr_their(fm, ft), q.drop_first());
-        (r.0, seq![tr_my(fm, ft)].add(r.1))
-    }
-}
-
-pub proof fn lemma_tt(d: Seq<char>, o: int, q: Seq<int>)
-    ensures
-        tt(o, q).1.len() == q.len(),
-        fold(ap(d, o), tt(o, q).1) == ap(fold(d, q), tt(o, q).0),
-    decreases q.len(),
-{
-    if q.len() > 0 {
-        let m = q[0];
-        let fm = fix_m(m, o);
-        let ft = fix_t(m, o);
-        axiom_tp1(d, fm, ft);
-        lemma_fix(d, m, o);
-        lemma_fix(ap(d, o), m, o);
-        lemma_tt(ap(d, m), tr_their(fm, ft), q.drop_first());
-        let rest = tt(tr_their(fm, ft), q.drop_first()).1;
-        assert(seq![tr_my(fm, ft)].add(rest).drop_first() =~= rest);
-        assert(seq![tr_my(fm, ft)].add(rest)[0] == tr_my(fm, ft));
-    }
-}
-
-// ---------- OTServer state (mirrors ot.rs fields; the history `operations` is not needed) ----------
-pub struct Srv {
-    pub er: nat,        // editor_revision
-    pub dr: nat,        // daemon_revision
-    pub q: Seq<int>,    // editor_queue
-    pub lc: Seq<char>,  // last_confirmed_editor_content
-    pub cur: Seq<char>, // current_content
-}
-pub struct Msg { pub rev: nat, pub op: int, pub g: nat } // daemon -> editor; g = absolute daemon-op index (ghost)
-pub struct Up { pub rev: nat, pub op: int }             // editor -> daemon
-pub struct Ed { pub buf: Seq<char>, pub rd: nat, pub re: nat } // plugin's revision.daemon / revision.editor
-
-pub open spec fn confirmed(s: Srv) -> int { s.dr - s.q.len() }
-pub open spec fn wf(s: Srv) -> bool { s.q.len() <= s.dr && fold(s.lc, s.q) == s.cur }
-
-// messages for a queue: op i is sent with revision `rev` at absolute index g0 + i
-pub open spec fn batch(q: Seq<int>, rev: nat, g0: nat) -> Seq<Msg>
-    decreases q.len(),
-{
-    if q.len() == 0 { Seq::empty() } else {
-        seq![Msg { rev, op: q[0], g: g0 }].add(batch(q.drop_first(), rev, g0 + 1))
-    }
-}
-
-// OTServer::apply_crdt_change
-pub open spec fn srv_crdt(s: Srv, o: int) -> (Srv, Msg) {
-    (Srv { er: s.er, dr: s.dr + 1, q: s.q.push(o), lc: s.lc, cur: ap(s.cur, o) },
-     Msg { rev: s.er, op: o, g: s.dr })
-}
-
-// OTServer::apply_editor_operation, for an edit that arrives with revision `rev` (a successful call)
-pub open spec fn srv_edit(s: Srv, rev: nat, o: int) -> (Srv, Seq<Msg>) {
-    let k = (rev - confirmed(s)) as int;
-    let lc1 = fold(s.lc, s.q.subrange(0, k));
-    let q1 = s.q.subrange(k, s.q.len() as int);
-    let r = tt(o, q1);
-    (Srv { er: s.er + 1, dr: s.dr, q: r.1, lc: ap(lc1, o), cur: ap(s.cur, r.0) },
-     batch(r.1, s.er + 1, rev))
-}
-
-pub proof fn lemma_srv_edit_wf(s: Srv, rev: nat, o: int)
-    requires wf(s), confirmed(s) <= rev <= s.dr,
-    ensures wf(srv_edit(s, rev, o).0),
-{
-    let k = (rev - confirmed(s)) as int;
-    let lc1 = fold(s.lc, s.q.subrange(0, k));
-    let q1 = s.q.subrange(k, s.q.len() as int);
-    lemma_fold_split(s.lc, s.q, k);
-    lemma_tt(lc1, o, q1);
-}
-
-pub proof fn lemma_srv_crdt_wf(s: Srv, o: int)
-    requires wf(s),
-    ensures wf(srv_crdt(s, o).0),
-{
-    lemma_fold_snoc(s.lc, s.q, o);
-}
-
-
-// ---------- length-fit invariant (new): every queued op fits the text it is applied to ----------
+// ---------- length fit: every queued op fits the text it is applied to ----------
 // `fits(d, o)`: the op's base does not reach past the text (the CRDT/`apply_to` success condition)
 pub open spec fn fits(d: Seq<char>, o: int) -> bool { base_len_of(o) <= d.len() }
 
@@ -208,7 +100,6 @@ pub open spec fn fitq(d: Seq<char>, q: Seq<int>) -> bool
 {
     q.len() == 0 || (fits(d, q[0]) && fitq(ap(d, q[0]), q.drop_first()))
 }
-pub open spec fn wf2(s: Srv) -> bool { wf(s) && fitq(s.lc, s.q) }
 
 pub proof fn lemma_fitq_snoc(d: Seq<char>, q: Seq<int>, x: int)
     requires fitq(d, q), fits(fold(d, q), x),
@@ -248,64 +139,131 @@ pub proof fn lemma_fitq_split(d: Seq<char>, q: Seq<int>, k: int)
     }
 }
 
-// the lengths of the transformed ops fit: tt keeps both the editor op and the queue fitting
-pub proof fn lemma_tt_fit(d: Seq<char>, o: int, q: Seq<int>)
-    requires fitq(d, q), fits(d, o),
-    ensures fitq(ap(d, o), tt(o, q).1), fits(fold(d, q), tt(o, q).0),
-    decreases q.len(),
+// the padding `transform_through_operations` does before each `transform`
+pub open spec fn fix_m(m: int, t: int) -> int {
+    if base_len_of(m) < base_len_of(t) { pad(m, (base_len_of(t) - base_len_of(m)) as nat) } else { m }
+}
+pub open spec fn fix_t(m: int, t: int) -> int {
+    if base_len_of(m) < base_len_of(t) { t } else { pad(t, (base_len_of(m) - base_len_of(t)) as nat) }
+}
+// padding keeps both ops fitting and makes their base lengths equal
+pub proof fn lemma_fix(d: Seq<char>, m: int, t: int)
+    requires fits(d, m), fits(d, t),
+    ensures
+        ap(d, fix_m(m, t)) == ap(d, m), ap(d, fix_t(m, t)) == ap(d, t),
+        base_len_of(fix_m(m, t)) == base_len_of(fix_t(m, t)),
+        fits(d, fix_m(m, t)), fits(d, fix_t(m, t)),
 {
-    if q.len() > 0 {
-        let q0 = q[0];
-        let df = q.drop_first();
-        let fm = fix_m(q0, o);
-        let ft = fix_t(q0, o);
-        let o2 = tr_their(fm, ft);
-        let my = tr_my(fm, ft);
-        let d1 = ap(d, q0);
-        axiom_len_ap(d, q0);
-        axiom_len_ap(d, o);
-        if base_len_of(q0) < base_len_of(o) {
-            axiom_len_pad(q0, (base_len_of(o) - base_len_of(q0)) as nat);
-        } else {
-            axiom_len_pad(o, (base_len_of(q0) - base_len_of(o)) as nat);
-        }
-        axiom_len_tr(fm, ft);
-        axiom_tp1(d, fm, ft);
-        lemma_fix(d, q0, o);
-        assert(ap(ap(d, o), my) == ap(d1, o2));
-        assert(fits(d1, o2));
-        assert(fits(ap(d, o), my));
-        lemma_tt_fit(d1, o2, df);
-        let rest = tt(o2, df).1;
-        assert(seq![my].add(rest).drop_first() =~= rest);
-        assert(seq![my].add(rest)[0] == my);
+    if base_len_of(m) < base_len_of(t) {
+        axiom_pad(d, m, (base_len_of(t) - base_len_of(m)) as nat);
+        axiom_len_pad(m, (base_len_of(t) - base_len_of(m)) as nat);
+    } else {
+        axiom_pad(d, t, (base_len_of(m) - base_len_of(t)) as nat);
+        axiom_len_pad(t, (base_len_of(m) - base_len_of(t)) as nat);
     }
 }
 
-pub proof fn lemma_crdt_wf2(s: Srv, o: int)
-    requires wf2(s), fits(s.cur, o),
-    ensures wf2(srv_crdt(s, o).0),
+// transform_through_operations (their = o, my = q): returns (their', my')
+pub open spec fn tt(o: int, q: Seq<int>) -> (int, Seq<int>)
+    decreases q.len(),
 {
-    lemma_srv_crdt_wf(s, o);
-    lemma_fitq_snoc(s.lc, s.q, o);
+    if q.len() == 0 {
+        (o, Seq::empty())
+    } else {
+        let fm = fix_m(q[0], o);
+        let ft = fix_t(q[0], o);
+        let r = tt(tr_their(fm, ft), q.drop_first());
+        (r.0, seq![tr_my(fm, ft)].add(r.1))
+    }
 }
 
-pub proof fn lemma_edit_wf2(s: Srv, rev: nat, o: int)
-    requires
-        wf2(s), confirmed(s) <= rev <= s.dr,
-        fits(fold(s.lc, s.q.subrange(0, (rev - confirmed(s)) as int)), o),
+// keeps every op fitting, including the transformed incoming one
+pub proof fn lemma_tt(d: Seq<char>, o: int, q: Seq<int>)
+    requires fits(d, o), fitq(d, q),
     ensures
-        wf2(srv_edit(s, rev, o).0),
+        tt(o, q).1.len() == q.len(),
+        fold(ap(d, o), tt(o, q).1) == ap(fold(d, q), tt(o, q).0),
+        fitq(ap(d, o), tt(o, q).1),
+        fits(fold(d, q), tt(o, q).0),
+    decreases q.len(),
+{
+    if q.len() > 0 {
+        let m = q[0];
+        let fm = fix_m(m, o);
+        let ft = fix_t(m, o);
+        lemma_fix(d, m, o);
+        axiom_tp1(d, fm, ft);
+        axiom_len_tr(fm, ft);
+        axiom_len_ap(d, fm);
+        axiom_len_ap(d, ft);
+        lemma_tt(ap(d, m), tr_their(fm, ft), q.drop_first());
+        let rest = tt(tr_their(fm, ft), q.drop_first()).1;
+        assert(seq![tr_my(fm, ft)].add(rest).drop_first() =~= rest);
+        assert(seq![tr_my(fm, ft)].add(rest)[0] == tr_my(fm, ft));
+    }
+}
+
+// ---------- OTServer state (mirrors ot.rs fields; the history `operations` is not needed) ----------
+pub struct Srv {
+    pub er: nat,        // editor_revision
+    pub dr: nat,        // daemon_revision
+    pub q: Seq<int>,    // editor_queue
+    pub lc: Seq<char>,  // last_confirmed_editor_content
+    pub cur: Seq<char>, // current_content
+}
+pub struct Msg { pub rev: nat, pub op: int, pub g: nat } // daemon -> editor; g = absolute daemon-op index (ghost)
+pub struct Up { pub rev: nat, pub op: int }             // editor -> daemon
+pub struct Ed { pub buf: Seq<char>, pub rd: nat, pub re: nat } // plugin's revision.daemon / revision.editor
+
+pub open spec fn confirmed(s: Srv) -> int { s.dr - s.q.len() }
+pub open spec fn wf(s: Srv) -> bool { s.q.len() <= s.dr && fold(s.lc, s.q) == s.cur && fitq(s.lc, s.q) }
+
+// messages for a queue: op i is sent with revision `rev` at absolute index g0 + i
+pub open spec fn batch(q: Seq<int>, rev: nat, g0: nat) -> Seq<Msg>
+    decreases q.len(),
+{
+    if q.len() == 0 { Seq::empty() } else {
+        seq![Msg { rev, op: q[0], g: g0 }].add(batch(q.drop_first(), rev, g0 + 1))
+    }
+}
+
+// OTServer::apply_crdt_change
+pub open spec fn srv_crdt(s: Srv, o: int) -> (Srv, Msg) {
+    (Srv { er: s.er, dr: s.dr + 1, q: s.q.push(o), lc: s.lc, cur: ap(s.cur, o) },
+     Msg { rev: s.er, op: o, g: s.dr })
+}
+
+// OTServer::apply_editor_operation, for an edit that arrives with revision `rev` (a successful call)
+pub open spec fn srv_edit(s: Srv, rev: nat, o: int) -> (Srv, Seq<Msg>) {
+    let k = (rev - confirmed(s)) as int;
+    let lc1 = fold(s.lc, s.q.subrange(0, k));
+    let q1 = s.q.subrange(k, s.q.len() as int);
+    let r = tt(o, q1);
+    (Srv { er: s.er + 1, dr: s.dr, q: r.1, lc: ap(lc1, o), cur: ap(s.cur, r.0) },
+     batch(r.1, s.er + 1, rev))
+}
+
+pub proof fn lemma_srv_edit_wf(s: Srv, rev: nat, o: int)
+    requires wf(s), confirmed(s) <= rev <= s.dr,
+        fits(fold(s.lc, s.q.subrange(0, rev - confirmed(s))), o),
+    ensures wf(srv_edit(s, rev, o).0),
         // the op the CRDT receives fits the text the CRDT holds (= the server's text)
-        fits(s.cur, tt(o, s.q.subrange((rev - confirmed(s)) as int, s.q.len() as int)).0),
+        fits(s.cur, tt(o, s.q.subrange(rev - confirmed(s), s.q.len() as int)).0),
 {
     let k = (rev - confirmed(s)) as int;
     let lc1 = fold(s.lc, s.q.subrange(0, k));
     let q1 = s.q.subrange(k, s.q.len() as int);
-    lemma_srv_edit_wf(s, rev, o);
-    lemma_fitq_split(s.lc, s.q, k);
     lemma_fold_split(s.lc, s.q, k);
-    lemma_tt_fit(lc1, o, q1);
+    lemma_fitq_split(s.lc, s.q, k);
+    lemma_tt(lc1, o, q1);
+}
+
+pub proof fn lemma_srv_crdt_wf(s: Srv, o: int)
+    requires wf(s), fits(s.cur, o),
+    ensures wf(srv_crdt(s, o).0),
+{
+    lemma_fold_snoc(s.lc, s.q, o);
+    lemma_fitq_snoc(s.lc, s.q, o);
 }
 
 // ---------- the world ----------
@@ -333,6 +291,8 @@ pub open spec fn inv(w: W) -> bool {
     &&& c <= e.rd <= s.dr
     &&& forall|i: int| 0 <= i < w.up.len() ==> (#[trigger] w.up[i]).rev == e.rd
     &&& e.buf == fold(fold(s.lc, s.q.subrange(0, e.rd - c)), up_ops(w.up))
+    // the editor's pending edits fit the buffers they are applied to
+    &&& fitq(fold(s.lc, s.q.subrange(0, e.rd - c)), up_ops(w.up))
     &&& forall|i: int| 0 <= i < w.down.len() ==> (#[trigger] w.down[i]).rev <= s.er
     &&& forall|i: int| 0 <= i < w.down.len() && (#[trigger] w.down[i]).rev == s.er ==>
             c <= w.down[i].g < s.dr && w.down[i].op == s.q[w.down[i].g - c]
@@ -436,8 +396,9 @@ pub proof fn lemma_covers_push(down: Seq<Msg>, er: nat, from: nat, to: nat, m: M
 }
 
 // ---------- the invariant is inductive ----------
+// a CRDT change: its op must fit the daemon's current text
 pub proof fn lemma_crdt_step(w: W, o: int)
-    requires inv(w),
+    requires inv(w), fits(w.srv.cur, o),
     ensures inv(crdt_step(w, o)),
 {
     let s = w.srv; let e = w.ed; let c = confirmed(s);
@@ -464,14 +425,16 @@ pub proof fn lemma_crdt_step(w: W, o: int)
     }
 }
 
+// the editor types an edit that fits its buffer
 pub proof fn lemma_ed_local(w: W, o: int)
-    requires inv(w),
+    requires inv(w), fits(w.ed.buf, o),
     ensures inv(ed_local(w, o)),
 {
     let w2 = ed_local(w, o);
     let s = w.srv; let e = w.ed; let c = confirmed(s);
     assert(up_ops(w2.up) =~= up_ops(w.up).push(o));
     lemma_fold_snoc(fold(s.lc, s.q.subrange(0, e.rd - c)), up_ops(w.up), o);
+    lemma_fitq_snoc(fold(s.lc, s.q.subrange(0, e.rd - c)), up_ops(w.up), o);
     assert forall|i: int| 0 <= i < w2.up.len() implies (#[trigger] w2.up[i]).rev == e.rd by {
         if i < w.up.len() { assert(w2.up[i] == w.up[i]); }
     }
@@ -490,7 +453,10 @@ pub proof fn lemma_srv_recv(w: W)
     let k = (e.rd - c) as int;
     let lc1 = fold(s.lc, s.q.subrange(0, k));
     let q1 = s.q.subrange(k, s.q.len() as int);
+    let ops = up_ops(w.up);
+    assert(ops[0] == u.op);
     lemma_srv_edit_wf(s, u.rev, u.op);
+    lemma_fitq_split(s.lc, s.q, k);
     lemma_tt(lc1, u.op, q1);
     let q2 = tt(u.op, q1).1;
     assert(s2.q == q2);
@@ -498,8 +464,6 @@ pub proof fn lemma_srv_recv(w: W)
     assert(confirmed(s2) == e.rd);
     assert(q2.subrange(0, 0) =~= Seq::<int>::empty());
     // the editor buffer: [u0] ++ rest applied on lc1
-    let ops = up_ops(w.up);
-    assert(ops[0] == u.op);
     assert(up_ops(w2.up) =~= ops.drop_first());
     assert(fold(lc1, ops) == fold(ap(lc1, u.op), ops.drop_first()));
     // messages
@@ -682,7 +646,7 @@ fn force_apply(document: &str, op_seq: OperationSeq) -> (r: String)
 
 pub open spec fn ops(v: Seq<OperationSeq>) -> Seq<int> { v.map_values(|o: OperationSeq| o@) }
 
-// corr: crates/teamtype/src/ot.rs :: transform_through_operations
+// formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: transform_through_operations
 fn transform_through_operations(
     their_op_seq: OperationSeq,
     my_operations: &Vec<OperationSeq>,
@@ -744,7 +708,7 @@ fn transform_through_operations(
     }
     (their_op_seq, transformed_my_operations)
 }
-// corr-end
+// formerly corr-end
 
 pub struct OTServer {
     pub editor_revision: usize,
@@ -767,7 +731,7 @@ impl OTServer {
         }
     }
 
-    // corr: crates/teamtype/src/ot.rs :: OTServer::new
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::new
     pub fn new(initial_content: String) -> (r: Self)
         ensures wf(r@), r@.er == 0, r@.dr == 0, r@.cur == initial_content@, r@.lc == initial_content@, r@.q.len() == 0,
     {
@@ -778,10 +742,10 @@ impl OTServer {
             operations: Vec::new(), editor_queue: Vec::new(),
         }
     }
-    // corr-end
+    // formerly corr-end
 
     // ot.rs `apply_crdt_change`
-    // corr: crates/teamtype/src/ot.rs :: OTServer::apply_crdt_change
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::apply_crdt_change
     pub fn apply_crdt_change(&mut self, delta: &TextDelta) -> (r: Result<RevisionedEditorTextDelta>)
         requires wf(old(self)@), old(self).daemon_revision < usize::MAX,
         ensures
@@ -825,10 +789,10 @@ impl OTServer {
             delta: editor_delta,
         })
     }
-    // corr-end
+    // formerly corr-end
 
     // ot.rs `apply_editor_operation`
-    // corr: crates/teamtype/src/ot.rs :: OTServer::apply_editor_operation
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::apply_editor_operation
     pub fn apply_editor_operation(
         &mut self,
         rev_editor_delta: RevisionedEditorTextDelta,
@@ -840,8 +804,6 @@ impl OTServer {
             final(self).daemon_revision == old(self).daemon_revision,
             // no error path breaks the server invariant
             wf(final(self)@),
-            // ... nor the length-fit invariant
-            wf2(old(self)@) ==> wf2(final(self)@),
             // a rejected edit never changes the daemon text
             r is Err ==> final(self).current_content@ == old(self).current_content@,
             // an accepted edit is exactly the model's `srv_edit` with the editor's op,
@@ -867,7 +829,7 @@ impl OTServer {
         let mut op_seq: OperationSeq;
 
         if daemon_revision > self.daemon_revision {
-            proof { lemma_wf_er_only(old(self)@, self@); lemma_wf2_er_only(old(self)@, self@); }
+            proof { lemma_wf_er_only(old(self)@, self@); }
             return Err(Error); // bail!
         }
 
@@ -878,7 +840,7 @@ impl OTServer {
         // daemon_revision. So we can remove them from the editor queue.
         let daemon_operations_to_transform = self.daemon_revision - daemon_revision;
         if self.editor_queue.len() < daemon_operations_to_transform {
-            proof { lemma_wf_er_only(old(self)@, self@); lemma_wf2_er_only(old(self)@, self@); }
+            proof { lemma_wf_er_only(old(self)@, self@); }
             return Err(Error); // bail!
         }
         let seen_operations = self.editor_queue.len() - daemon_operations_to_transform;
@@ -917,7 +879,7 @@ impl OTServer {
                 // the queue was drained and the confirmed text advanced: still consistent
                 proof {
                     assert(ops(self.editor_queue@) =~= q0.subrange(seen_operations as int, q0.len() as int));
-                    lemma_wf_after_confirm(old(self)@, seen_operations as int, self@); lemma_wf2_after_confirm(old(self)@, seen_operations as int, self@);
+                    lemma_wf_after_confirm(old(self)@, seen_operations as int, self@);
                 }
                 return Err(e)
             },
@@ -942,21 +904,18 @@ impl OTServer {
             let s0 = old(self)@;
             let k = seen_operations as int;
             assert(k == (rev_editor_delta.revision - confirmed(s0)) as int);
+            // `op_seq` fits the confirmed text (try_from_rev_ed_delta), which is `l1`
+            assert(l1 == fold(s0.lc, s0.q.subrange(0, k)));
             lemma_srv_edit_wf(s0, rev_editor_delta.revision as nat, e);
-            if wf2(s0) {
-                // `op_seq` fits the confirmed text (try_from_rev_ed_delta), which is `l1`
-                assert(l1 == fold(s0.lc, s0.q.subrange(0, k)));
-                lemma_edit_wf2(s0, rev_editor_delta.revision as nat, e);
-            }
             assert(self@ == srv_edit(s0, rev_editor_delta.revision as nat, e).0);
         }
 
         Ok((delta_from_op(op_seq), deltas_for_editor))
     }
-    // corr-end
+    // formerly corr-end
 
     // ot.rs `deltas_for_editor`
-    // corr: crates/teamtype/src/ot.rs :: OTServer::deltas_for_editor
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::deltas_for_editor
     fn deltas_for_editor(&self) -> (r: Vec<RevisionedEditorTextDelta>)
         ensures
             r@.len() == self.editor_queue@.len(),
@@ -985,7 +944,7 @@ impl OTServer {
             i += 1;
         }
         to_editor
-    // corr-end
+    // formerly corr-end
     }
 }
 
@@ -1001,6 +960,7 @@ pub proof fn lemma_wf_after_confirm(s0: Srv, k: int, s1: Srv)
     ensures wf(s1),
 {
     lemma_fold_split(s0.lc, s0.q, k);
+    lemma_fitq_split(s0.lc, s0.q, k);
 }
 
 
@@ -1009,6 +969,7 @@ pub proof fn lemma_wf_after_confirm(s0: Srv, k: int, s1: Srv)
 // the editor, retransmitted in transformed form, and applied. It ends quiescent, so
 // `theorem_quiescent_agreement` is not about an unreachable state.
 pub proof fn example_run(content: Seq<char>, o1: int, o2: int)
+    requires fits(content, o1), fits(content, o2),
     ensures ({
         let w0 = W { srv: Srv { er: 0, dr: 0, q: Seq::empty(), lc: content, cur: content },
                      ed: Ed { buf: content, rd: 0, re: 0 }, up: Seq::empty(), down: Seq::empty() };
@@ -1050,20 +1011,6 @@ pub proof fn example_run(content: Seq<char>, o1: int, o2: int)
     assert(w4.down.len() == 1);
     assert(w5.down.len() == 0);
     theorem_quiescent_agreement(w5);
-}
-
-pub proof fn lemma_wf2_er_only(s0: Srv, s1: Srv)
-    requires s1.dr == s0.dr, s1.q == s0.q, s1.lc == s0.lc, s1.cur == s0.cur,
-    ensures wf2(s0) ==> wf2(s1),
-{}
-
-pub proof fn lemma_wf2_after_confirm(s0: Srv, k: int, s1: Srv)
-    requires wf(s0), 0 <= k <= s0.q.len(), s1.dr == s0.dr,
-        s1.q == s0.q.subrange(k, s0.q.len() as int), s1.lc == fold(s0.lc, s0.q.subrange(0, k)), s1.cur == s0.cur,
-    ensures wf2(s0) ==> wf2(s1),
-{
-    lemma_wf_after_confirm(s0, k, s1);
-    if wf2(s0) { lemma_fitq_split(s0.lc, s0.q, k); }
 }
 
 // =====================================================================================
@@ -1222,7 +1169,6 @@ pub open spec fn err_edit_effect(old_m: Map<int, Srv>, new_m: Map<int, Srv>) -> 
         &&& new_m[k].cur == old_m[k].cur && new_m[k].dr == old_m[k].dr
         &&& new_m[k].er <= old_m[k].er + 1 && new_m[k].er >= old_m[k].er
         &&& wf(new_m[k])
-        &&& (wf2(old_m[k]) ==> wf2(new_m[k]))
     }
 }
 
@@ -1247,24 +1193,24 @@ impl EditorConnection {
         self.app_config.base_abs() && map_wf(self.ot_servers@)
     }
 
-    // corr: crates/teamtype/src/editor_connection.rs :: EditorConnection::new
+    // formerly corr (the real method is now thin glue over Sessions, verified in place in conn_core.rs): crates/teamtype/src/editor_connection.rs :: EditorConnection::new
     pub fn new(id: String, app_config: AppConfig) -> (r: Self)
         requires app_config.base_abs(),
         ensures r.inv(), r.ot_servers@ == Map::<int, Srv>::empty(), r.app_config == app_config,
     {
         Self { id, username: clone_username(&app_config), app_config, ot_servers: ServerMap::new() }
     }
-    // corr-end
+    // formerly corr-end
 
-    // corr: crates/teamtype/src/editor_connection.rs :: EditorConnection::owns
+    // formerly corr (the real method is now thin glue over Sessions, verified in place in conn_core.rs): crates/teamtype/src/editor_connection.rs :: EditorConnection::owns
     pub fn owns(&self, file_path: &RelativePath) -> (r: bool)
         ensures r == self.ot_servers@.contains_key(file_path@),
     {
         self.ot_servers.contains_key(file_path)
     }
-    // corr-end
+    // formerly corr-end
 
-    // corr: crates/teamtype/src/editor_connection.rs :: EditorConnection::invalidate_file
+    // formerly corr (the real method is now thin glue over Sessions, verified in place in conn_core.rs): crates/teamtype/src/editor_connection.rs :: EditorConnection::invalidate_file
     pub fn invalidate_file(&mut self, file_path: &RelativePath)
         requires old(self).inv(),
         ensures
@@ -1274,7 +1220,7 @@ impl EditorConnection {
     {
         self.ot_servers.remove(file_path);
     }
-    // corr-end
+    // formerly corr-end
 
     /// Daemon contract (not proved): an Edit for an open file fits that file's server text.
     pub open spec fn inside_ok(&self, m: &ComponentMessage) -> bool {
@@ -1635,7 +1581,7 @@ pub open spec fn all_drained(st: DState) -> bool { forall|f: int| #[trigger] pq(
 //      (so when nothing is pending, server text == document text);
 //  (3) all editors with f open agree on the server text.
 pub open spec fn dinv(st: DState) -> bool {
-    &&& forall|e: int, f: int| #[trigger] is_open(st, e, f) ==> wf2(st.eds[e][f])
+    &&& forall|e: int, f: int| #[trigger] is_open(st, e, f) ==> wf(st.eds[e][f])
     &&& forall|e: int, f: int| #[trigger] is_open(st, e, f) ==> {
         &&& is_text(st, f)
         &&& fold(st.eds[e][f].cur, pq(st, f)) == doc_text(st, f)
@@ -1699,7 +1645,7 @@ pub open spec fn step_ok(st: DState, step: Step) -> bool {
             // `message_from_editor` accepted: the editor's op fits the confirmed text (see its ensures)
             &&& fits(lc1_of(st.eds[e][f], rev), o)
         },
-        Step::EditorReject { e, f, s2 } => is_open(st, e, f) && s2.cur == st.eds[e][f].cur && wf2(s2),
+        Step::EditorReject { e, f, s2 } => is_open(st, e, f) && s2.cur == st.eds[e][f].cur && wf(s2),
         Step::EditorOpen { e, f, c, d } => {
             &&& all_drained(st)
             &&& st.eds.contains_key(e)
@@ -1810,7 +1756,7 @@ pub proof fn lemma_step(st: DState, step: Step)
     match step {
         Step::DocEdit { f, o } => {
             assert forall|e: int, g: int| #[trigger] is_open(st2, e, g) implies {
-                &&& wf2(st2.eds[e][g])
+                &&& wf(st2.eds[e][g])
                 &&& is_text(st2, g)
                 &&& fold(st2.eds[e][g].cur, pq(st2, g)) == doc_text(st2, g)
                 &&& fitq(st2.eds[e][g].cur, pq(st2, g))
@@ -1827,7 +1773,7 @@ pub proof fn lemma_step(st: DState, step: Step)
         }
         Step::SyncRemoval { f, before } => {
             assert forall|e: int, g: int| #[trigger] is_open(st2, e, g) implies {
-                &&& wf2(st2.eds[e][g])
+                &&& wf(st2.eds[e][g])
                 &&& is_text(st2, g)
                 &&& fold(st2.eds[e][g].cur, pq(st2, g)) == doc_text(st2, g)
                 &&& fitq(st2.eds[e][g].cur, pq(st2, g))
@@ -1848,7 +1794,7 @@ pub proof fn lemma_step(st: DState, step: Step)
         }
         Step::Invalidate { f } => {
             assert forall|e: int, g: int| #[trigger] is_open(st2, e, g) implies {
-                &&& wf2(st2.eds[e][g])
+                &&& wf(st2.eds[e][g])
                 &&& is_text(st2, g)
                 &&& fold(st2.eds[e][g].cur, pq(st2, g)) == doc_text(st2, g)
                 &&& fitq(st2.eds[e][g].cur, pq(st2, g))
@@ -1861,7 +1807,7 @@ pub proof fn lemma_step(st: DState, step: Step)
         }
         Step::FreeDoc { f, nc } => {
             assert forall|e: int, g: int| #[trigger] is_open(st2, e, g) implies {
-                &&& wf2(st2.eds[e][g])
+                &&& wf(st2.eds[e][g])
                 &&& is_text(st2, g)
                 &&& fold(st2.eds[e][g].cur, pq(st2, g)) == doc_text(st2, g)
                 &&& fitq(st2.eds[e][g].cur, pq(st2, g))
@@ -1878,7 +1824,7 @@ pub proof fn lemma_step(st: DState, step: Step)
                 assert(fitq(st.eds[e][f].cur, pq(st, f)));
             }
             assert forall|e: int, g: int| #[trigger] is_open(st2, e, g) implies {
-                &&& wf2(st2.eds[e][g])
+                &&& wf(st2.eds[e][g])
                 &&& is_text(st2, g)
                 &&& fold(st2.eds[e][g].cur, pq(st2, g)) == doc_text(st2, g)
                 &&& fitq(st2.eds[e][g].cur, pq(st2, g))
@@ -1887,7 +1833,7 @@ pub proof fn lemma_step(st: DState, step: Step)
                 if g == f {
                     let s = st.eds[e][f];
                     assert(fitq(s.cur, pq(st, f)));
-                    lemma_crdt_wf2(s, o);
+                    lemma_srv_crdt_wf(s, o);
                     assert(st2.eds[e][f] == srv_crdt(s, o).0);
                     assert(srv_crdt(s, o).0.cur == ap(s.cur, o));
                     assert(fold(s.cur, pq(st, f)) == fold(ap(s.cur, o), pq(st, f).drop_first()));
@@ -1907,13 +1853,13 @@ pub proof fn lemma_step(st: DState, step: Step)
             assert(pq(st, f).len() == 0);
             assert(fold(s0.cur, pq(st, f)) == s0.cur);
             assert(doc_text(st, f) == s0.cur);
-            lemma_edit_wf2(s0, rev, o);
+            lemma_srv_edit_wf(s0, rev, o);
             assert(fits(s0.cur, o2));
             assert forall|e2: int| e2 != e && #[trigger] is_open(st, e2, f) implies fits(st.eds[e2][f].cur, o2) by {
                 assert(st.eds[e2][f].cur == s0.cur);
             }
             assert forall|e2: int, g: int| #[trigger] is_open(st2, e2, g) implies {
-                &&& wf2(st2.eds[e2][g])
+                &&& wf(st2.eds[e2][g])
                 &&& is_text(st2, g)
                 &&& fold(st2.eds[e2][g].cur, pq(st2, g)) == doc_text(st2, g)
                 &&& fitq(st2.eds[e2][g].cur, pq(st2, g))
@@ -1926,7 +1872,7 @@ pub proof fn lemma_step(st: DState, step: Step)
                     } else {
                         let s2 = st.eds[e2][f];
                         assert(s2.cur == s0.cur);
-                        lemma_crdt_wf2(s2, o2);
+                        lemma_srv_crdt_wf(s2, o2);
                         assert(st2.eds[e2][g] == srv_crdt(s2, o2).0);
                     }
                     assert(fitq(st2.eds[e2][g].cur, Seq::<int>::empty()));
@@ -1946,7 +1892,7 @@ pub proof fn lemma_step(st: DState, step: Step)
         }
         Step::EditorReject { e, f, s2 } => {
             assert forall|e2: int, g: int| #[trigger] is_open(st2, e2, g) implies {
-                &&& wf2(st2.eds[e2][g])
+                &&& wf(st2.eds[e2][g])
                 &&& is_text(st2, g)
                 &&& fold(st2.eds[e2][g].cur, pq(st2, g)) == doc_text(st2, g)
                 &&& fitq(st2.eds[e2][g].cur, pq(st2, g))
@@ -1971,11 +1917,11 @@ pub proof fn lemma_step(st: DState, step: Step)
             let sn = if is_text(st, f) { match d { Some(dd) => srv_crdt(fresh_srv(c), dd).0, None => fresh_srv(c) } } else { fresh_srv(c) };
             let fr = fresh_srv(c);
             assert(fr.q =~= Seq::<int>::empty());
-            assert(wf2(fr));
+            assert(wf(fr));
             if is_text(st, f) {
-                if let Some(dd) = d { lemma_crdt_wf2(fr, dd); }
+                if let Some(dd) = d { lemma_srv_crdt_wf(fr, dd); }
             }
-            assert(wf2(sn));
+            assert(wf(sn));
             assert(sn.cur == doc_text(st, f) || !is_text(st, f));
             assert(sn.cur == c || is_text(st, f));
             assert(st2.doc.contains_key(f) && st2.doc[f] is Text);
@@ -1983,7 +1929,7 @@ pub proof fn lemma_step(st: DState, step: Step)
             assert(sn.q.len() == 0 || is_text(st, f));
             assert forall|g: int| #[trigger] pq(st2, g).len() == 0 by { assert(pq(st, g).len() == 0); }
             assert forall|e2: int, g: int| #[trigger] is_open(st2, e2, g) implies {
-                &&& wf2(st2.eds[e2][g])
+                &&& wf(st2.eds[e2][g])
                 &&& is_text(st2, g)
                 &&& fold(st2.eds[e2][g].cur, pq(st2, g)) == doc_text(st2, g)
                 &&& fitq(st2.eds[e2][g].cur, pq(st2, g))
@@ -2013,7 +1959,7 @@ pub proof fn lemma_step(st: DState, step: Step)
         }
         Step::EditorClose { e, f } => {
             assert forall|e2: int, g: int| #[trigger] is_open(st2, e2, g) implies {
-                &&& wf2(st2.eds[e2][g])
+                &&& wf(st2.eds[e2][g])
                 &&& is_text(st2, g)
                 &&& fold(st2.eds[e2][g].cur, pq(st2, g)) == doc_text(st2, g)
                 &&& fitq(st2.eds[e2][g].cur, pq(st2, g))
@@ -2023,7 +1969,7 @@ pub proof fn lemma_step(st: DState, step: Step)
         }
         Step::NewConn { e } => {
             assert forall|e2: int, g: int| #[trigger] is_open(st2, e2, g) implies {
-                &&& wf2(st2.eds[e2][g])
+                &&& wf(st2.eds[e2][g])
                 &&& is_text(st2, g)
                 &&& fold(st2.eds[e2][g].cur, pq(st2, g)) == doc_text(st2, g)
                 &&& fitq(st2.eds[e2][g].cur, pq(st2, g))
@@ -2033,7 +1979,7 @@ pub proof fn lemma_step(st: DState, step: Step)
         }
         Step::CloseConn { e } => {
             assert forall|e2: int, g: int| #[trigger] is_open(st2, e2, g) implies {
-                &&& wf2(st2.eds[e2][g])
+                &&& wf(st2.eds[e2][g])
                 &&& is_text(st2, g)
                 &&& fold(st2.eds[e2][g].cur, pq(st2, g)) == doc_text(st2, g)
                 &&& fitq(st2.eds[e2][g].cur, pq(st2, g))
@@ -2578,5 +2524,133 @@ pub proof fn lemma_merge_no_panic_w(base: Seq<char>, cur: Seq<char>, sh: int, ou
 {
     axiom_len_tr(sh, out);
 }
+
+// ---- tv3: three editor connections on one document (non-vacuity of the N-editor invariant) ----
+// Three connections open f (the first creates it from c, the others find it equal), editor 1 edits
+// with op o that fits c: every step is allowed, the CRDT and every other server accept the op
+// (`inside_fits`), and afterwards all three servers hold the document text.
+pub proof fn example_three_editors(f: int, c: Seq<char>, o: int)
+    requires fits(c, o),
+    ensures ({
+        let s0 = empty_state();
+        let s1 = dapply(s0, Step::NewConn { e: 1 });
+        let s2 = dapply(s1, Step::NewConn { e: 2 });
+        let s3 = dapply(s2, Step::NewConn { e: 3 });
+        let s4 = dapply(s3, Step::EditorOpen { e: 1, f, c, d: None });
+        let s5 = dapply(s4, Step::EditorOpen { e: 2, f, c, d: None });
+        let s6 = dapply(s5, Step::EditorOpen { e: 3, f, c, d: None });
+        let ed = Step::EditorEdit { e: 1, f, rev: 0, o };
+        let s7 = dapply(s6, ed);
+        &&& reachable(s6) && step_ok(s6, ed) && inside_fits(s6, ed) && reachable(s7)
+        &&& is_open(s7, 1, f) && is_open(s7, 2, f) && is_open(s7, 3, f)
+        &&& s7.eds[1][f].cur == s7.eds[2][f].cur && s7.eds[2][f].cur == s7.eds[3][f].cur
+        &&& fold(s7.eds[3][f].cur, pq(s7, f)) == doc_text(s7, f)
+    }),
+{
+    let s0 = empty_state();
+    assert(trace_ok(s0, Seq::<Step>::empty()) && run(s0, Seq::<Step>::empty()) == s0);
+    assert(reachable(s0));
+    assert forall|g: int| #[trigger] pq(s0, g).len() == 0 by {}
+    let s1 = dapply(s0, Step::NewConn { e: 1 });
+    theorem_daemon_expects_no_panic(s0, Step::NewConn { e: 1 });
+    assert forall|g: int| #[trigger] pq(s1, g).len() == 0 by { assert(s1.pend == s0.pend); }
+    let s2 = dapply(s1, Step::NewConn { e: 2 });
+    theorem_daemon_expects_no_panic(s1, Step::NewConn { e: 2 });
+    assert forall|g: int| #[trigger] pq(s2, g).len() == 0 by { assert(s2.pend == s0.pend); }
+    let s3 = dapply(s2, Step::NewConn { e: 3 });
+    theorem_daemon_expects_no_panic(s2, Step::NewConn { e: 3 });
+    assert forall|g: int| #[trigger] pq(s3, g).len() == 0 by { assert(s3.pend == s0.pend); }
+    assert(!is_text(s3, f));
+    let o1 = Step::EditorOpen { e: 1, f, c, d: None };
+    assert(step_ok(s3, o1));
+    let s4 = dapply(s3, o1);
+    theorem_daemon_expects_no_panic(s3, o1);
+    assert(is_text(s4, f) && doc_text(s4, f) == c);
+    assert forall|g: int| #[trigger] pq(s4, g).len() == 0 by { assert(s4.pend == s0.pend); }
+    let o2 = Step::EditorOpen { e: 2, f, c, d: None };
+    assert(step_ok(s4, o2));
+    let s5 = dapply(s4, o2);
+    theorem_daemon_expects_no_panic(s4, o2);
+    assert forall|g: int| #[trigger] pq(s5, g).len() == 0 by { assert(s5.pend == s0.pend); }
+    let o3 = Step::EditorOpen { e: 3, f, c, d: None };
+    assert(step_ok(s5, o3));
+    let s6 = dapply(s5, o3);
+    theorem_daemon_expects_no_panic(s5, o3);
+    assert forall|g: int| #[trigger] pq(s6, g).len() == 0 by { assert(s6.pend == s0.pend); }
+    assert(is_open(s6, 1, f) && is_open(s6, 2, f) && is_open(s6, 3, f));
+    let sv = s6.eds[1][f];
+    assert(sv == fresh_srv(c));
+    assert(sv.q.subrange(0, 0) =~= Seq::<int>::empty());
+    assert(lc1_of(sv, 0) == c);
+    let ed = Step::EditorEdit { e: 1, f, rev: 0, o };
+    assert(step_ok(s6, ed));
+    theorem_daemon_expects_no_panic(s6, ed);
+    let s7 = dapply(s6, ed);
+    assert(is_open(s7, 1, f) && is_open(s7, 2, f) && is_open(s7, 3, f));
+    lemma_reachable_dinv(s7);
+}
+
+// ---- tv3: peer removal decision extracted from daemon.rs (`ReceiveSyncMessage`, FileRemoval) ----
+// corr: crates/teamtype/src/daemon.rs :: enum RemovalPlan
+/// What a peer's removal of a file does (`PatchEffect::FileRemoval` in `ReceiveSyncMessage`).
+#[derive(PartialEq, Eq, Debug)]
+enum RemovalPlan {
+    /// The file is not shared (Git-internal): nothing.
+    Skip,
+    /// No editor has it open and a peer's file of the same name replaced it: written later.
+    Rewrite,
+    /// No editor has it open, Git is running: removed when Git finishes.
+    Defer,
+    /// No editor has it open: removed now, unless an outside write wins (`removed_action`).
+    RemoveOrMerge,
+    /// Some editor has it open: editors get a delete-all; the file stays as the empty text.
+    EmptyForEditors,
+}
+// corr-end
+
+// corr: crates/teamtype/src/daemon.rs :: removal_plan
+/// Pure decision, mirrored by `removal_step` in the panic-freedom proof (`panic_wired.rs`).
+#[expect(clippy::fn_params_excessive_bools)]
+fn removal_plan(excluded: bool, owned: bool, exists_after: bool, git_running: bool) -> (r: RemovalPlan)
+    ensures r == removal_plan_spec(excluded, owned, exists_after, git_running),
+{
+    if excluded {
+        RemovalPlan::Skip
+    } else if !owned {
+        RemovalPlan::EmptyForEditors
+    } else if exists_after {
+        RemovalPlan::Rewrite
+    } else if git_running {
+        RemovalPlan::Defer
+    } else {
+        RemovalPlan::RemoveOrMerge
+    }
+}
+// corr-end
+
+// `owns(f)` in daemon.rs: no connection has f open
+pub open spec fn owned_in(st: DState, f: int) -> bool { forall|e: int| !(#[trigger] is_open(st, e, f)) }
+
+// The model step for each plan: the document-only plans are `FreeDoc` (no editor sees them), the
+// editor plan is `SyncRemoval`. Refinement of the decision: a plan that touches the document
+// without editors is taken only when no editor has the file open, so its `FreeDoc` step is allowed;
+// with an editor open the code takes the `SyncRemoval` path (its other preconditions, queue drained
+// and `before` = text before the sync, are the step's existing assumptions).
+proof fn lemma_removal_plan_refines(st: DState, f: int, excluded: bool, exists_after: bool, git: bool, nc: Option<DocContent>)
+    ensures ({
+        let owned = owned_in(st, f);
+        let p = removal_plan_spec(excluded, owned, exists_after, git);
+        &&& (p == RemovalPlan::Rewrite || p == RemovalPlan::Defer || p == RemovalPlan::RemoveOrMerge)
+                ==> step_ok(st, Step::FreeDoc { f, nc })
+        &&& p == RemovalPlan::EmptyForEditors ==> exists|e: int| #[trigger] is_open(st, e, f)
+    }),
+{}
+
+spec fn removal_plan_spec(excluded: bool, owned: bool, exists_after: bool, git_running: bool) -> RemovalPlan {
+    if excluded { RemovalPlan::Skip } else if !owned { RemovalPlan::EmptyForEditors }
+    else if exists_after { RemovalPlan::Rewrite } else if git_running { RemovalPlan::Defer }
+    else { RemovalPlan::RemoveOrMerge }
+}
+
 } // verus!
 fn main() {}

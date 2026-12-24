@@ -40,6 +40,7 @@ use self::sync::{Connection, DocumentGone, PeerMessage, SyncActor};
 use crate::config::AppConfig;
 use crate::daemon::DocumentActorHandle;
 use crate::perf;
+use crate::wire::ALPN;
 
 mod links;
 #[cfg(test)]
@@ -48,10 +49,6 @@ pub(crate) mod sync;
 mod tunnel;
 
 pub use tunnel::run as run_tunnel;
-
-/// Changes whenever peers of different versions cannot understand each other, so that they fail
-/// to connect with a clear message instead of disconnecting after every message.
-const ALPN: &[u8] = b"/teamtype-fork/6";
 
 #[test]
 fn forwarding_protocol_rejects_legacy_alpn() {
@@ -850,13 +847,14 @@ impl EndpointActor {
         auth: PeerAuth,
     ) -> (Outcome, Result<()>) {
         let mut handshake_done = false;
+        let dialed = matches!(auth, PeerAuth::YourPassphrase(_));
         let result = async {
             let timer = perf::timer("peer.handshake");
             let stream =
                 timeout(PEER_TIMEOUT, PeerMessageStream::new(conn.clone(), auth)).await??;
             timer.done(&[]);
             handshake_done = true;
-            let syncer = SyncActor::new(document_handle, Box::new(stream));
+            let syncer = SyncActor::new(document_handle, Box::new(stream), dialed);
             syncer.run().await
         }
         .await;

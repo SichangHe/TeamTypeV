@@ -102,9 +102,12 @@ pub(crate) fn strip_current_dir(path: &Path) -> PathBuf {
         .map_or_else(|_| path.to_path_buf(), Path::to_path_buf)
 }
 
+/// The wait after a failed attempt to take an editor's connection.
+const ACCEPT_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// # Panics
 ///
-/// Will panic if we fail to listen on the socket, or if we fail to accept an incoming connection.
+/// Will panic if the socket path cannot be checked, or a socket left behind cannot be removed.
 pub fn spawn_socket_listener(
     socket_path: &Path,
     document_handle: DocumentActorHandle,
@@ -139,30 +142,56 @@ pub fn spawn_socket_listener(
     // The extra song and dance to change into the parent directory first is not needed by our CLI
     // (which already changes to that location) but it will make this API usable when linked as a
     // library without changing the parent thread's location for keeps.
-    let previous_cwd = env::current_dir()?;
+    // The working directory may be gone (deleted under this process): then there is none to
+    // return to.
+    let previous_cwd = env::current_dir().ok();
     env::set_current_dir(
         socket_path
             .parent()
             .context("Invalid socket creation location")?,
     )?;
-    let listener = UnixListener::bind(strip_current_dir(socket_path))?;
-    env::set_current_dir(previous_cwd)?;
+    let listener = UnixListener::bind(strip_current_dir(socket_path));
+    if let Some(previous_cwd) = previous_cwd {
+        env::set_current_dir(previous_cwd)?;
+    }
+    let listener = listener?;
     debug!("Listening on UNIX socket: {}", socket_path.display());
 
     tokio::spawn(async move {
+        // Whether the last attempt failed: a run of failures is reported once.
+        let mut failing = false;
         loop {
             match listener.accept().await {
                 Ok((stream, _addr)) => {
+                    if failing {
+                        info!("Editors can connect again.");
+                        failing = false;
+                    }
                     let id = document_handle.clone().next_editor_id();
                     let document_handle_clone = document_handle.clone();
                     tokio::spawn(async move {
                         handle_editor_connection(stream, document_handle_clone.clone(), id).await;
-                    })
+                    });
                 }
+                // The connection that waited is gone again, or the call was interrupted:
+                // nothing is wrong with accepting, the next one is taken at once.
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted
+                    ) => {}
+                // Such as too many open files. The editors already connected and the peers go
+                // on; the connection that waits is taken once accepting works again.
                 Err(err) => {
-                    panic!("Error while accepting socket connection: {err}");
+                    if !failing {
+                        error!(
+                            "Could not take an editor's connection: {err}. Trying again until it works."
+                        );
+                        failing = true;
+                    }
+                    tokio::time::sleep(ACCEPT_RETRY).await;
                 }
-            };
+            }
         }
     });
 

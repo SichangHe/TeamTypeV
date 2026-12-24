@@ -12,6 +12,11 @@ on:
     branches:
       - live-multi-editor
   workflow_dispatch:
+    inputs:
+      stage_only:
+        description: Keep assets in a draft for inspection before publication
+        type: boolean
+        default: false
 
 concurrency:
   group: nightly
@@ -27,10 +32,11 @@ jobs:
       - name: Create a release for this build
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STAGE_ONLY: ${{ inputs.stage_only }}
         run: |
           build="build-$GITHUB_RUN_ID"
           if ! gh release view "$build" >/dev/null 2>&1; then
-            gh release create "$build" --prerelease --target "$GITHUB_SHA" \
+            gh release create "$build" --draft="${STAGE_ONLY:-false}" --prerelease --target "$GITHUB_SHA" \
               --title "Nightly build $GITHUB_RUN_ID" --notes "Built from $GITHUB_SHA."
           fi
 
@@ -53,17 +59,25 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: taiki-e/upload-rust-binary-action@v1
+        id: binary
         env:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
           CARGO_PROFILE_RELEASE_LTO: fat
           CARGO_PROFILE_RELEASE_STRIP: symbols
         with:
+          dry-run: ${{ inputs.stage_only || false }}
           bin: teamtypev
           include: README.md,LICENSE.md
           archive: ${{ matrix.archive }}
           target: ${{ matrix.target }}
           ref: refs/tags/build-${{ github.run_id }}
           token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Stage binary in draft
+        if: inputs.stage_only
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARCHIVE: ${{ steps.binary.outputs.tar }}
+        run: gh release upload "build-$GITHUB_RUN_ID" "$ARCHIVE" --clobber
 
   upload-editor-assets:
     needs: create-release
@@ -87,6 +101,7 @@ jobs:
         run: gh release upload "build-$GITHUB_RUN_ID" teamtypev-nvim.tar.gz emacs-plugin/teamtypev.el teamtypev.vsix --clobber
 
   publish:
+    if: ${{ !inputs.stage_only }}
     needs: [upload-assets, upload-editor-assets]
     runs-on: ubuntu-latest
     steps:

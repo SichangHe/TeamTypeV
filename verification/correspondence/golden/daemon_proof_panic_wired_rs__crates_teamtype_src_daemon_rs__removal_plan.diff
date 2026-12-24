@@ -1,0 +1,9 @@
+--- repo
++++ proof
+ #[expect(clippy::fn_params_excessive_bools)]
+-fn removal_plan(excluded: bool, owned: bool, exists_after: bool, git_running: bool) -> RemovalPlan {
++fn removal_plan(excluded: bool, owned: bool, exists_after: bool, git_running: bool) -> (r: RemovalPlan)
++    ensures r == removal_plan_spec(excluded, owned, exists_after, git_running),
++{
+     if excluded {
+         RemovalPlan::Skip

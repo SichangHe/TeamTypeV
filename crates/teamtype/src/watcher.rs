@@ -8,7 +8,7 @@ use std::future::pending;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant},
 };
 
 use futures::executor;
@@ -40,7 +40,9 @@ pub enum WatcherEventType {
 
 struct PendingEvent {
     event_type: WatcherEventType,
-    timestamp: SystemTime,
+    /// When to hand the event on. Not the time of day: when that is set back, an event would
+    /// wait for as long as it was set back.
+    due: Instant,
 }
 
 /// Returns events among the files in `base_dir` that are not ignored.
@@ -187,20 +189,18 @@ impl Watcher {
         let next_pending_maybe = self
             .pending_events
             .iter()
-            .min_by_key(|(_, pending_event)| pending_event.timestamp);
+            .min_by_key(|(_, pending_event)| pending_event.due);
         if let Some((next_file_path, next_pending_event)) = next_pending_maybe {
             let pending_event = WatcherEvent {
                 file_path: next_file_path.clone(),
                 event_type: next_pending_event.event_type.clone(),
             };
 
-            let now = SystemTime::now();
-            match next_pending_event.timestamp.duration_since(now) {
-                Ok(duration) => Some((duration, pending_event)),
-                // If duration_since fails, the timestamp is already in the past.
-                // Trigger it immediately.
-                Err(_) => Some((Duration::from_secs(0), pending_event)),
-            }
+            // Zero when it is already due.
+            let wait = next_pending_event
+                .due
+                .saturating_duration_since(Instant::now());
+            Some((wait, pending_event))
         } else {
             None
         }
@@ -286,14 +286,9 @@ impl Watcher {
             }
         }
 
-        let timestamp = SystemTime::now() + Duration::from_millis(100);
-        self.pending_events.insert(
-            file_path.into(),
-            PendingEvent {
-                event_type,
-                timestamp,
-            },
-        );
+        let due = Instant::now() + Duration::from_millis(100);
+        self.pending_events
+            .insert(file_path.into(), PendingEvent { event_type, due });
     }
 }
 

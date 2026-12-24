@@ -38,6 +38,13 @@ default-features = false
 [workspace.dependencies.teamtypev]
 path = "crates/teamtype"
 
+# Faster builds, smaller `target/`: backtraces keep file and line, only debuggers lose information.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # The fuzzer in the e2e-tests crate will time out without optimizations enabled.
 # It is ignored by default, to run it one must use `cargo test --test fuzzer`.
 # Only the fuzzer tests actually time out without optimizations, and yes
@@ -46,6 +53,11 @@ path = "crates/teamtype"
 # build time lost for incremental builds. So just force all tests to optimize...
 [profile.test]
 opt-level = 3
+
+# Hexane scans entire columns twice per splice in debug assertions.
+# Cargo's test profile inherits this override from dev.
+[profile.dev.package."hexane@0.2.1"]
+debug-assertions = false
 
 [workspace.lints.clippy]
 allow_attributes = "warn"

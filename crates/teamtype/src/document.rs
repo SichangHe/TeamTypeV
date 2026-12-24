@@ -29,9 +29,15 @@ use crate::{
 /// which file, and how much: see `Document::save_displaced_text`.
 pub const DISPLACED_PREFIX: &str = ".teamtype/displaced/";
 
+/// Identifies the sharer's history; set when the sharer starts a new one.
+/// This CRDT key is not a disk path; keeping it preserves existing fork histories.
+/// The entry holds the id after one byte that is not text.
+pub const HISTORY_ID: &str = ".teamtype/history";
+
 /// Whether `path` is an entry that TeamTypeV keeps for itself in the document, such as
 /// `.teamtype/history`, and not a user's file; users are not told about these.
-fn is_internal(path: &RelativePath) -> bool {
+#[must_use]
+pub fn is_internal(path: &RelativePath) -> bool {
     path.starts_with(".teamtype")
 }
 
@@ -93,6 +99,8 @@ pub struct Document {
     conflict_copies: Vec<RelativePath>,
     /// Who the changes made here are recorded as (change message); the time is recorded too.
     label: Option<String>,
+    /// The heads when it was last saved, once known.
+    saved_heads: Option<Vec<ChangeHash>>,
 }
 
 /// One state of a file in the document's history: what a change (with everything before it)
@@ -111,6 +119,20 @@ pub struct FileVersion {
     /// The file's text after the change; `None` when the file did not exist or is binary.
     pub text: Option<String>,
     pub existed: bool,
+}
+
+/// A change's hash covers its time, so a test that must repeat exactly fixes the time of the
+/// changes its thread makes.
+#[cfg(test)]
+pub(crate) mod test_clock {
+    thread_local! {
+        pub static NOW: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Fixes the time of the changes this thread makes from now on.
+    pub fn fix(seconds: i64) {
+        NOW.with(|now| now.set(Some(seconds)));
+    }
 }
 
 impl Default for Document {
@@ -149,6 +171,7 @@ impl Document {
             doc,
             conflict_copies: vec![],
             label: None,
+            saved_heads: None,
         };
         result.update_files();
         Ok(result)
@@ -162,6 +185,7 @@ impl Document {
             doc,
             conflict_copies: vec![],
             label: None,
+            saved_heads: None,
         };
         result.update_files();
         result
@@ -176,9 +200,17 @@ impl Document {
     /// (An empty set of changes makes no change.) Runs before anything reads the document's
     /// changes: saving, syncing, and asking for heads.
     fn seal(&mut self) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        // Automerge opens a transaction to commit nothing. For an actor without changes, as when
+        // someone only reads along, that adds the actor to the whole document and removes it again:
+        // about 100 ms for a book, several times per message.
+        if self.doc.pending_ops() == 0 {
+            return;
+        }
+        let now = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+        #[cfg(test)]
+        let now = test_clock::NOW.with(std::cell::Cell::get).unwrap_or(now);
         let mut options = automerge::transaction::CommitOptions::default().with_time(now);
         if let Some(label) = &self.label {
             options = options.with_message(label.clone());
@@ -226,6 +258,7 @@ impl Document {
     #[must_use]
     pub fn save(&mut self) -> Vec<u8> {
         self.seal();
+        self.saved_heads = Some(self.doc.get_heads());
         self.doc.save()
     }
 
@@ -242,6 +275,13 @@ impl Document {
     #[must_use]
     pub fn save_incremental(&mut self) -> Vec<u8> {
         self.seal();
+        // Automerge reads through the whole document even to find nothing new, which takes tens of
+        // milliseconds for a book, and saving happens several times per keystroke.
+        let heads = Some(self.doc.get_heads());
+        if self.saved_heads == heads {
+            return vec![];
+        }
+        self.saved_heads = heads;
         self.doc.save_incremental()
     }
 
@@ -480,6 +520,18 @@ impl Document {
             if *actor != own || self.text_obj(path).is_ok_and(|now| now == *was) {
                 continue;
             }
+            // A deletion or sequential replacement removes the old object from the key.
+            // Only a concurrent creation leaves it among the conflicting values.
+            let Ok(files) = self.top_level_map_obj("files") else {
+                continue;
+            };
+            if !self
+                .doc
+                .get_all(files, path)
+                .is_ok_and(|values| values.len() > 1 && values.iter().any(|(_, id)| id == was))
+            {
+                continue;
+            }
             let Ok(text) = self.doc.text(was) else {
                 continue;
             };
@@ -621,7 +673,18 @@ impl Document {
         peer_state: &mut AutomergeSyncState,
     ) -> Option<AutomergeSyncMessage> {
         self.seal();
-        self.doc.sync().generate_sync_message(peer_state)
+        // Automerge answers a request for specific changes all or nothing: when the peer asked
+        // for one change this document lacks, no message is made at all, for as long as the
+        // peer keeps asking. A peer asks every neighbor for every change it misses, so with a
+        // missing change at each of two neighbors, neither would ever answer. Answer with the
+        // asked changes that are here; the whole request stays for later messages.
+        let asked = peer_state.their_need.clone();
+        if let Some(need) = peer_state.their_need.as_mut() {
+            need.retain(|hash| self.doc.get_change_meta_by_hash(hash).is_some());
+        }
+        let message = self.doc.sync().generate_sync_message(peer_state);
+        peer_state.their_need = asked;
+        message
     }
 
     pub fn apply_delta_to_doc(
@@ -668,6 +731,18 @@ impl Document {
             .insert(file_path.clone(), Content::String(new_text));
 
         Ok(())
+    }
+
+    /// Peers whose documents have different ids must not merge them.
+    #[must_use]
+    pub fn history_id(&self) -> Option<String> {
+        match self.current_file_content(&RelativePath::new(HISTORY_ID)) {
+            // A peer controls these bytes; an empty value is not an id.
+            Some(Content::Bytes(bytes)) => bytes
+                .get(1..)
+                .map(|id| String::from_utf8_lossy(id).into_owned()),
+            _ => None,
+        }
     }
 
     pub fn current_file_content(&self, file_path: &RelativePath) -> Option<&Content> {
@@ -1011,6 +1086,24 @@ mod tests {
     }
 
     #[test]
+    fn large_replacement_survives_reload() -> Result<()> {
+        let mut document = Document::default();
+        let file = RelativePath::new("memo.md");
+        let old = "文🙂\n".repeat(4382);
+        let new = "ab".repeat(6626);
+        let original = format!("α{old}ω");
+        document.set_file(Content::String(original.clone()), &file);
+        let before = document.get_heads();
+        document.apply_delta_to_doc(&replace(1, old.chars().count(), &new), &file)?;
+        let after = document.get_heads();
+        assert_eq!(document.doc.get_changes(&before).len(), 1);
+        let reloaded = Document::try_load(&document.save())?;
+        assert_eq!(reloaded.file_content_at(&file, &before)?, original);
+        assert_eq!(reloaded.file_content_at(&file, &after)?, format!("α{new}ω"));
+        Ok(())
+    }
+
+    #[test]
     fn can_apply_delta_multiple_ops() {
         let initial_text = "To be or not to be, that is the question";
 
@@ -1085,6 +1178,32 @@ mod tests {
             if let Some(m) = mb {
                 let _ = a.receive_sync_message_log_patches(m, &mut sa);
             }
+        }
+    }
+
+    #[test]
+    fn remote_removal_is_not_a_concurrent_creation() {
+        let file = RelativePath::new("mini.txt");
+        let (mut a, mut b) = (Document::default(), Document::default());
+        a.set_file(Content::String("keep".into()), &file);
+        sync(&mut a, &mut b);
+        b.remove_file(&file);
+        sync(&mut a, &mut b);
+        assert!(!a.file_exists(&file));
+        assert_eq!(a.take_conflict_copies(), Vec::<RelativePath>::new());
+
+        a.set_file(Content::String("first".into()), &file);
+        b.set_file(Content::String("second".into()), &file);
+        sync(&mut a, &mut b);
+        let mut copies = a.take_conflict_copies();
+        copies.extend(b.take_conflict_copies());
+        assert_eq!(copies.len(), 1);
+        for doc in [&a, &b] {
+            assert!(doc.file_exists(&copies[0]));
+            assert_ne!(
+                doc.current_file_content(&file),
+                doc.current_file_content(&copies[0])
+            );
         }
     }
 
@@ -1180,6 +1299,49 @@ mod tests {
         let loaded = Document::load(&bytes);
         assert_eq!(loaded.current_file_content(&RelativePath::new("int")), None);
         loaded.assert_file_content(&RelativePath::new("keep"), "t");
+    }
+
+    /// A peer asks every neighbor for every change it misses. Automerge alone makes no message
+    /// while a request names a change the document lacks, so two neighbors that each had a part
+    /// both stayed silent.
+    #[test]
+    fn a_request_for_changes_is_answered_with_the_ones_at_hand() {
+        let mut document = Document::default();
+        document.set_file(Content::String("text".into()), &RelativePath::new("file"));
+        let unknown = ChangeHash([7; 32]);
+        let asked: Vec<ChangeHash> = document.get_heads().into_iter().chain([unknown]).collect();
+        let mut state = AutomergeSyncState::new();
+        state.their_heads = Some(vec![]);
+        state.their_have = Some(vec![]);
+        state.their_need = Some(asked.clone());
+
+        let message = document
+            .generate_sync_message(&mut state)
+            .expect("an answer");
+
+        assert!(!message.changes.is_empty());
+        // The whole request stands: what is missing now is sent once it is here.
+        assert_eq!(state.their_need, Some(asked));
+    }
+
+    #[test]
+    fn incremental_saves_skip_nothing_but_hold_a_peer_edit() {
+        let file = RelativePath::new("f");
+        let (mut a, mut b) = (Document::default(), Document::default());
+        a.set_file(Content::String("one".into()), &file);
+        sync(&mut a, &mut b);
+        // `b` only reads along: its actor has no changes.
+        let mut saved = b.save();
+        assert_eq!(b.save_incremental(), Vec::<u8>::new());
+
+        a.set_file(Content::String("one two".into()), &file);
+        sync(&mut a, &mut b);
+        saved.extend(b.save_incremental());
+        assert_eq!(b.save_incremental(), Vec::<u8>::new());
+
+        let mut reloaded = Document::load(&saved);
+        reloaded.assert_file_content(&file, "one two");
+        assert_eq!(reloaded.get_heads(), a.get_heads());
     }
 
     /// Automerge refuses a second, different change with the same actor and sequence number. A peer

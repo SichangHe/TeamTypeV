@@ -4,6 +4,7 @@
 --
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 
+local lsp_util = require("teamtypev.lsp_util")
 local M = {}
 
 -- This variable is a table that maps user IDs to a list of cursors.
@@ -60,6 +61,12 @@ local function jump_to_user_id(user_id)
     end
 end
 
+-- Byte column of an LSP position. Neovim 0.13 removed its private function for this.
+local function byte_column(bufnr, position)
+    local line = vim.api.nvim_buf_get_lines(bufnr, position.line, position.line + 1, false)[1] or ""
+    return lsp_util.byte_index(line, position.character)
+end
+
 -- A new set of ranges means, we delete all existing ones for that user.
 function M.set_cursor(uri, user_id, name, ranges)
     -- Find correct buffer to apply edits to.
@@ -85,9 +92,9 @@ function M.set_cursor(uri, user_id, name, ranges)
         for i, range in ipairs(ranges) do
             -- Convert from LSP style ranges to Neovim style ranges.
             local start_row = range.start.line
-            local start_col = vim.lsp.util._get_line_byte_from_position(bufnr, range.start, offset_encoding)
+            local start_col = byte_column(bufnr, range.start)
             local end_row = range["end"].line
-            local end_col = vim.lsp.util._get_line_byte_from_position(bufnr, range["end"], offset_encoding)
+            local end_col = byte_column(bufnr, range["end"])
 
             -- If the range is backwards, swap the start and end positions.
             if not is_forward(start_row, end_row, start_col, end_col) then

@@ -17,8 +17,7 @@ use std::sync::{
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use automerge::ChangeHash;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
@@ -30,6 +29,8 @@ use crate::git_queue::Running;
 use tracing::warn;
 
 use crate::perf;
+use crate::wire::Terminal;
+pub use crate::wire::{Request, Response};
 
 #[path = "git_terminal.rs"]
 mod terminal;
@@ -75,34 +76,6 @@ const STALL_TIMEOUT: Duration = Duration::from_millis(300);
 pub(crate) const INPUT_CHUNK: usize = 16384;
 /// How long a process group may take to end after SIGTERM, and after SIGKILL.
 const GRACE: Duration = Duration::from_secs(2);
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Request {
-    pub id: u64,
-    args: Vec<Vec<u8>>,
-    cwd: Vec<u8>,
-    pub heads: Vec<ChangeHash>,
-    terminal: Option<terminal::Terminal>,
-    /// The guest's Git name and email; the sharer decides whether to use it.
-    pub identity: Option<crate::git_identity::Identity>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum Response {
-    Accepted,
-    Queued(String),
-    Stdout(Vec<u8>),
-    Stderr(Vec<u8>),
-    Exit(i32, Vec<ChangeHash>),
-    Error(String),
-    Started,
-}
-
-impl Response {
-    pub fn finished(&self) -> bool {
-        matches!(self, Self::Exit(..) | Self::Error(_))
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct Job {
@@ -789,7 +762,7 @@ pub async fn client(directory: Option<&Path>, args: Vec<OsString>) -> Result<i32
         args: args.into_iter().map(OsString::into_vec).collect(),
         cwd: cwd.as_os_str().as_bytes().to_vec(),
         heads: vec![],
-        terminal: terminal::Terminal::detect()?,
+        terminal: Terminal::detect()?,
         identity: crate::git_identity::from_local_git_config(&current),
     };
     let (started, running) = tokio::sync::watch::channel(false);
@@ -1195,6 +1168,7 @@ mod tests {
 
     use super::*;
     use crate::peer::sync::{Connection, PeerMessage, SyncActor};
+    use automerge::ChangeHash;
     include!("git_save_tests.rs");
     include!("git_job_world_tests.rs");
 
@@ -1263,7 +1237,7 @@ mod tests {
         let handle = DocumentActorHandle::new(&config, true, false, false);
         let (local, mut remote) = UnixStream::pair()?;
         let actor = tokio::spawn(
-            SyncActor::new(handle.clone(), Box::new(SlowConnection::new(local))).run(),
+            SyncActor::new(handle.clone(), Box::new(SlowConnection::new(local)), true).run(),
         );
         assert!(matches!(
             read_frame(&mut remote).await?,
@@ -1665,11 +1639,7 @@ mod tests {
         let heads = host.git_heads().await;
         let mut jobs = vec![];
         for (id, command, terminal) in [
-            (
-                0x0bb8 | id_bit,
-                "hold",
-                terminal.then(terminal::Terminal::fixed),
-            ),
+            (0x0bb8 | id_bit, "hold", terminal.then(Terminal::fixed)),
             (3_001, "mark", None),
         ] {
             let (input, mut writer) = Input::new()?;
@@ -1715,7 +1685,9 @@ mod tests {
         // that only reads would start (return true) as soon as writes are no longer deferred.
         let answered = timeout(Duration::from_secs(30), async {
             loop {
-                if host.git_started(heads.clone(), false).await? {
+                // Writes are released once the group is dead, which can happen between two
+                // checks: only releasing them while it still runs is wrong.
+                if host.git_started(heads.clone(), false).await? && alive() {
                     bail!(
                         "file writes were released while the Git group still ran (alive: {})",
                         alive()
@@ -1790,10 +1762,12 @@ mod tests {
         let (mut editor, uri) = test_editor(&host, "file", "initial").await?;
         start(host.clone())?;
         let (a, b) = UnixStream::pair()?;
-        let host_sync =
-            tokio::spawn(SyncActor::new(host.clone(), Box::new(SlowConnection::new(a))).run());
-        let join_sync =
-            tokio::spawn(SyncActor::new(join.clone(), Box::new(SlowConnection::new(b))).run());
+        let host_sync = tokio::spawn(
+            SyncActor::new(host.clone(), Box::new(SlowConnection::new(a)), false).run(),
+        );
+        let join_sync = tokio::spawn(
+            SyncActor::new(join.clone(), Box::new(SlowConnection::new(b)), true).run(),
+        );
         timeout(Duration::from_secs(3), async {
             while std::fs::read(join_root.path().join("file")).ok().as_deref() != Some(b"initial") {
                 tokio::time::sleep(Duration::from_millis(10)).await;

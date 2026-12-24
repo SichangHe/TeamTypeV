@@ -9,34 +9,13 @@ use std::{collections::HashMap, mem};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use automerge::sync::{Message as AutomergeSyncMessage, State as AutomergeSyncState};
-use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast::error::RecvError, oneshot};
 use tracing::{debug, error};
 
 use crate::daemon::{DocMessage, DocumentActorHandle};
-use crate::git_forward::{Request, Response};
+use crate::git_forward::Response;
 use crate::perf;
-use crate::types::EphemeralMessage;
-
-#[derive(Deserialize, Serialize)]
-/// The `PeerMessage` is used for peer to peer data exchange.
-pub enum PeerMessage {
-    /// The Sync message contains the changes to the CRDT
-    Sync(Vec<u8>),
-    /// The Ephemeral message currently is used for cursor messages, but can later be used for
-    /// other things that should not be persisted.
-    Ephemeral(EphemeralMessage),
-    GitRequest(Request),
-    GitInput(u64, Vec<u8>),
-    GitInputAck(u64),
-    GitResponse(u64, Response),
-    GitCancel(u64),
-    GitAck(u64),
-    /// Sent first: the sender's history ID, or an empty string.
-    Hello(String),
-    /// Keeps the ordered sync stream active so stalled reads cause a reconnect.
-    Heartbeat,
-}
+pub use crate::wire::{PeerMessage, repeats};
 
 #[async_trait]
 pub trait Connection<T>: Send + Sync {
@@ -53,6 +32,8 @@ pub struct SyncActor {
     last_sync_message: Option<Vec<u8>>,
     document_handle: DocumentActorHandle,
     connection: Box<dyn Connection<PeerMessage>>,
+    /// Whether we connected to the peer, as a joiner does to the sharer, and not it to us.
+    dialed: bool,
     pending_git: HashMap<u64, tokio::sync::mpsc::Sender<Response>>,
     running_git: HashMap<u64, oneshot::Sender<()>>,
     git_output: tokio::sync::mpsc::Sender<(u64, Response)>,
@@ -66,15 +47,6 @@ pub struct SyncActor {
     git_input_acks: HashMap<u64, tokio::sync::mpsc::Sender<()>>,
     git_uploads: HashMap<u64, tokio::task::AbortHandle>,
     git_tasks: tokio::task::JoinSet<()>,
-}
-
-/// Whether `message` equals the last one sent; records it as the last one otherwise.
-fn repeats(last: &mut Option<Vec<u8>>, message: &[u8]) -> bool {
-    if last.as_deref() == Some(message) {
-        return true;
-    }
-    *last = Some(message.to_vec());
-    false
 }
 
 /// The document's task has stopped, as while the daemon stops: the sync task ends quietly.
@@ -93,6 +65,7 @@ impl SyncActor {
     pub fn new(
         document_handle: DocumentActorHandle,
         connection: Box<dyn Connection<PeerMessage>>,
+        dialed: bool,
     ) -> Self {
         let (git_output, git_output_rx) = tokio::sync::mpsc::channel(8);
         let (git_ack, git_ack_rx) = tokio::sync::mpsc::channel(8);
@@ -115,6 +88,7 @@ impl SyncActor {
             last_sync_message: None,
             document_handle,
             connection,
+            dialed,
         }
     }
 
@@ -141,7 +115,7 @@ impl SyncActor {
                     .send_message(DocMessage::ReceiveEphemeral(cursor))
                     .await;
             }
-            PeerMessage::Hello(theirs) => self.check_history(&theirs).await,
+            PeerMessage::Hello(theirs) => self.check_history(&theirs).await?,
             PeerMessage::Heartbeat => {}
             PeerMessage::GitRequest(request) => {
                 if !self.document_handle.is_host() {
@@ -253,13 +227,19 @@ impl SyncActor {
     /// replaces each file both have with one side's version wholesale, which once reverted the
     /// sharer's files to a joiner's stale copies. The sharer's history wins: the joiner drops its
     /// own and stops, and joining again takes the sharer's files.
-    async fn check_history(&self, theirs: &str) {
+    ///
+    /// Only the peer we connected to can be the sharer. One that connected to us, such as a web
+    /// guest, must not make us drop our history: its connection is refused.
+    async fn check_history(&self, theirs: &str) -> Result<()> {
         if self.document_handle.is_host() || theirs.is_empty() {
-            return;
+            return Ok(());
         }
         let (mine, has_files) = self.document_handle.history_id().await;
         if mine.as_deref() == Some(theirs) || (mine.is_none() && !has_files) {
-            return;
+            return Ok(());
+        }
+        if !self.dialed {
+            bail!("The peer holds another history than ours");
         }
         error!(
             "The sharer started a new history, so your changes here cannot be merged with theirs. Nothing was overwritten. Save any changes you made since you were last connected elsewhere, then run `teamtypev join` again; it asks before replacing this directory's files with the sharer's."
@@ -486,7 +466,7 @@ mod tests {
             .generate_sync_message(&mut state)
             .context("a fresh document has a sync message")?;
         let handle = DocumentActorHandle::stopped(&config);
-        let mut syncer = SyncActor::new(handle, Box::new(UnusedConnection));
+        let mut syncer = SyncActor::new(handle, Box::new(UnusedConnection), true);
         let err = syncer
             .receive_peer_message(PeerMessage::Sync(message.encode()))
             .await
@@ -531,7 +511,25 @@ mod tests {
         SyncActor::new(
             DocumentActorHandle::new(&config, false, is_host, true),
             Box::new(UnusedConnection),
+            true,
         )
+    }
+
+    /// A web guest or any other peer that connects to a joiner must not make it drop its history.
+    #[tokio::test]
+    async fn peers_that_connected_to_us_cannot_end_our_history() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        fixture(directory.path(), Some("old"), true)?;
+        let mut syncer = actor(directory.path(), false);
+        syncer.dialed = false;
+        let refused = syncer
+            .receive_peer_message(PeerMessage::Hello("new".into()))
+            .await;
+        assert!(refused.is_err());
+        let (history, has_files) = syncer.document_handle.history_id().await;
+        assert_eq!((history.as_deref(), has_files), (Some("old"), true));
+        assert!(directory.path().join(".teamtypev/doc").exists());
+        Ok(())
     }
 
     #[tokio::test]
@@ -547,7 +545,7 @@ mod tests {
             let mut syncer = actor(directory.path(), is_host);
             let before = syncer.document_handle.history_id().await;
             syncer.receive_peer_message(PeerMessage::Heartbeat).await?;
-            syncer.check_history(remote).await;
+            syncer.check_history(remote).await?;
             assert_eq!(syncer.document_handle.history_id().await, before);
             assert!(directory.path().join(".teamtypev/doc").exists());
             assert!(directory.path().join(".teamtypev/joined").exists());
@@ -591,7 +589,7 @@ mod tests {
         };
         actor(std::path::Path::new(&directory), false)
             .check_history("new")
-            .await;
+            .await?;
         anyhow::bail!("History mismatch did not terminate the joiner")
     }
 }

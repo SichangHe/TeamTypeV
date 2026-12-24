@@ -33,7 +33,7 @@ pub open spec fn steps(w: W, os: Seq<int>) -> W
 }
 
 pub proof fn lemma_steps(w: W, os: Seq<int>)
-    requires inv(w),
+    requires inv(w), chain_fits(w.srv.cur, os),
     ensures inv(steps(w, os)), steps(w, os).srv.cur == fold(w.srv.cur, os),
     decreases os.len(),
 {
@@ -54,7 +54,7 @@ pub open spec fn bcast(m: M, os: Seq<int>) -> M {
 }
 
 pub proof fn lemma_bcast(m: M, os: Seq<int>)
-    requires inv_m(m), m.ct is Text,
+    requires inv_m(m), m.ct is Text, chain_fits(txt(m), os),
     ensures inv_m(bcast(m, os)),
 {
     let m2 = bcast(m, os);
@@ -93,7 +93,7 @@ pub proof fn lemma_close(m: M, e: nat)
 // Open from editor `e` with buffer `content` (`OTServer::new(content)`), then the catch-up edit
 // `od` the daemon sends when `content` differs from the CRDT (`process_component_message(Open)`),
 // or a new CRDT file when there is no text there.
-// ASSUMED (dissimilar::diff): `od` applied to `content` gives the CRDT text.
+// ASSUMED (dissimilar::diff): `od` fits `content` and applied to it gives the CRDT text.
 pub open spec fn open(m: M, e: nat, content: Seq<char>, od: int) -> M {
     match m.ct {
         Ct::Text(t) => M { ct: m.ct, eds: m.eds.insert(e,
@@ -108,7 +108,7 @@ pub open spec fn init_w(content: Seq<char>) -> W {
 pub proof fn lemma_open(m: M, e: nat, content: Seq<char>, od: int)
     requires inv_m(m),
         // e may already own the file: the real Open overwrites its OTServer (`ot_servers.insert`)
-        m.ct is Text ==> (content != txt(m) ==> ap(content, od) == txt(m)),
+        m.ct is Text ==> (content != txt(m) ==> fits(content, od) && ap(content, od) == txt(m)),
         // when the file is not text, nobody owns it (inv_m), nothing else to assume
     ensures inv_m(open(m, e, content, od)),
 {
@@ -125,7 +125,8 @@ pub proof fn lemma_open(m: M, e: nat, content: Seq<char>, od: int)
 // One editor's own moves (type, receive a daemon message).
 pub open spec fn upd(m: M, e: nat, w: W) -> M { M { ct: m.ct, eds: m.eds.insert(e, w) } }
 pub proof fn lemma_ed_local_m(m: M, e: nat, o: int)
-    requires inv_m(m), m.eds.dom().contains(e), ensures inv_m(upd(m, e, ed_local(m.eds[e], o))),
+    requires inv_m(m), m.eds.dom().contains(e), fits(m.eds[e].ed.buf, o),
+    ensures inv_m(upd(m, e, ed_local(m.eds[e], o))),
 {
     lemma_ed_local(m.eds[e], o);
     let m2 = upd(m, e, ed_local(m.eds[e], o));
@@ -169,6 +170,8 @@ pub proof fn lemma_from_editor(m: M, e: nat)
     lemma_srv_recv(w);
     let m2 = from_editor(m, e);
     let o2 = edit_out(w);
+    assert(up_ops(w.up)[0] == w.up[0].op);
+    lemma_srv_edit_wf(w.srv, w.up[0].rev, w.up[0].op);
     assert(srv_recv(w).srv.cur == ap(w.srv.cur, o2));
     assert forall|f: nat| m2.eds.dom().contains(f) implies
         m2.ct is Text && inv(#[trigger] m2.eds[f]) && m2.eds[f].srv.cur == txt(m2) by {
@@ -219,6 +222,7 @@ pub proof fn lemma_steps_one(w: W, o: int)
 // A reachable concrete schedule (non-vacuity): editor opens, a peer's edit is broadcast, the
 // editor receives it, types, the daemon transforms it and another editor sees it.
 pub proof fn example_two_editors(a: Seq<char>, o1: int, o2: int)
+    requires fits(a, o1), fits(a, o2),
     ensures true,
 {
     let m0 = M { ct: Ct::Text(a), eds: Map::empty() };
@@ -229,6 +233,7 @@ pub proof fn example_two_editors(a: Seq<char>, o1: int, o2: int)
     lemma_open(m1, 2, a, 0);
     assert(m2.eds.dom().contains(1) && m2.eds.dom().contains(2));
     let m3 = bcast(m2, seq![o1]);
+    assert(chain_fits(ap(a, o1), seq![o1].drop_first()));
     lemma_bcast(m2, seq![o1]);
     lemma_steps_one(m2.eds[1], o1);
     lemma_steps_one(m2.eds[2], o1);
@@ -247,20 +252,13 @@ pub proof fn example_two_editors(a: Seq<char>, o1: int, o2: int)
 // exceeds the server's text, or when `try_from_delta` fails (the second is an external, unproved
 // assumption). Every owner's server text equals the CRDT text (`inv_m`), so one fit check of an op
 // against the CRDT text covers all owners.
-pub open spec fn fits(t: Seq<char>, o: int) -> bool { base_len_of(o) <= t.len() }
-pub open spec fn chain_fits(t: Seq<char>, os: Seq<int>) -> bool
-    decreases os.len(),
-{
-    if os.len() == 0 { true } else { fits(t, os[0]) && chain_fits(ap(t, os[0]), os.drop_first()) }
-}
 pub proof fn lemma_owners_fit(m: M, os: Seq<int>, e: nat)
     requires inv_m(m), m.eds.dom().contains(e), chain_fits(txt(m), os),
     ensures chain_fits(m.eds[e].srv.cur, os),
 {}
 // NOT proved: that the ops fed to `bcast` fit the CRDT text. For sync messages and disk merges that
-// is the patch-position property of ../boundary_proof (`rep_ok`); for an editor edit it needs the
-// operational-transform crate property base_len(transform output) == length of the text it applies
-// to, which the concurrency model (total `ap`, padded `force_apply`) does not track.
+// is the patch-position property of ../boundary_proof (`rep_ok`). For an editor edit it is proved
+// (`lemma_srv_edit_wf` of ../concurrency, `theorem_edit_out_fits` of panic_proof.rs).
 
 // ---------- several paths ----------
 // The daemon state is one `M` per path (`EditorConnection::ot_servers` and the CRDT map are keyed by

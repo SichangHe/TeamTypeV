@@ -24,13 +24,9 @@ use tokio::io::unix::AsyncFd;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::signal::unix::{Signal as SignalStream, SignalKind, signal};
 
-use super::{INPUT_CHUNK, InputReader, Job, Output, ProcessGroup, Response, write_frame};
+use crate::wire::Terminal;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct Terminal {
-    size: [u16; 2],
-    term: String,
-}
+use super::{INPUT_CHUNK, InputReader, Job, Output, ProcessGroup, Response, write_frame};
 
 impl Terminal {
     /// A small terminal, for tests.

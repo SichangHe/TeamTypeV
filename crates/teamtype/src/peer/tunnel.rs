@@ -20,7 +20,7 @@ use tracing::{debug, info, warn};
 
 use super::SecretAddress;
 
-pub const ALPN: &[u8] = b"/teamtype-tunnel/0";
+pub use crate::wire::TUNNEL_ALPN as ALPN;
 
 /// Preserves independent TCP half-closes in both directions.
 async fn forward(tcp: TcpStream, mut send: SendStream, mut recv: RecvStream) {

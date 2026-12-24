@@ -6,6 +6,7 @@
 +    ensures
 +        final(self).wf(), final(self).base_len == old(self).base_len + n, final(self).target_len == old(self).target_len + n,
 +        ins(final(self).v()) == ins(old(self).v()),
++        insn(final(self).v()) == insn(old(self).v()), itx(final(self).v()) =~= itx(old(self).v()),
 +        forall|t: Seq<char>| t.len() == final(self).base_len ==>
 +            #[trigger] sem(t, final(self).v()) == sem(t.take(old(self).base_len as int), old(self).v()) + t.skip(old(self).base_len as int),
 +{

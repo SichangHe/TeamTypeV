@@ -1,2 +1,11 @@
 # scripts run by run_all.sh (paths relative to this dir); they must exit 0
 ../boundary_proof/check.sh
+../inplace/check.sh
+../inplace/check_disk.sh
+../inplace/check_agent.sh
+../git_persist_proof/check.sh
+../agent_keep/check.sh
+../inplace/check_ot.sh
+../daemon_proof/check_ot_glue.sh
+../inplace/check_pending.sh
+../inplace/check_conn.sh

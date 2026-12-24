@@ -17,6 +17,8 @@
 +            &&& a_prime.target_len <= self.target_len + other.target_len
 +            &&& ins(a_prime.v()) == ins(self.v())
 +            &&& ins(b_prime.v()) == ins(other.v())
++            &&& insn(a_prime.v()) <= insn(self.v()) && itx(a_prime.v()) =~= itx(self.v())
++            &&& insn(b_prime.v()) <= insn(other.v()) && itx(b_prime.v()) =~= itx(other.v())
 +            &&& sem(sem(doc, self.v()), b_prime.v()) == sem(sem(doc, other.v()), a_prime.v())
 +            &&& allr(self.ops@) ==> a_prime.target_len == a_prime.base_len
 +        }),
@@ -50,6 +52,10 @@
 +        assert(b_prime.v() =~= Seq::<SOp>::empty());
 +        if maybe_op1 is Some { assert(vop(maybe_op1->Some_0) == self.v()[0]); }
 +        if maybe_op2 is Some { assert(vop(maybe_op2->Some_0) == other.v()[0]); }
++        assert(rem(self.ops@, maybe_op1, i1) =~= self.v());
++        assert(rem(other.ops@, maybe_op2, i2) =~= other.v());
++        assert(itx(a_prime.v()) + itx(self.v()) =~= itx(self.v()));
++        assert(itx(b_prime.v()) + itx(other.v()) =~= itx(other.v()));
 +    }
 +    loop
 +        invariant
@@ -69,6 +75,10 @@
 +            other.target_len == tb.len() + prod(rem(other.ops@, maybe_op2, i2)),
 +            ins(self.v()) == ins(a_prime.v()) + ins(rem(self.ops@, maybe_op1, i1)),
 +            ins(other.v()) == ins(b_prime.v()) + ins(rem(other.ops@, maybe_op2, i2)),
++            insn(a_prime.v()) + insn(rem(self.ops@, maybe_op1, i1)) <= insn(self.v()),
++            insn(b_prime.v()) + insn(rem(other.ops@, maybe_op2, i2)) <= insn(other.v()),
++            itx(self.v()) =~= itx(a_prime.v()) + itx(rem(self.ops@, maybe_op1, i1)),
++            itx(other.v()) =~= itx(b_prime.v()) + itx(rem(other.ops@, maybe_op2, i2)),
 +            a_prime.wf(), b_prime.wf(),
 +            a_prime.base_len == tb.len(), b_prime.base_len == ta.len(),
 +            a_prime.target_len == b_prime.target_len,
@@ -86,6 +96,8 @@
 +            sem(doc, self.v()) == ta, sem(doc, other.v()) == tb,
 +            self.target_len == ta.len(), other.target_len == tb.len(),
 +            ins(self.v()) == ins(a_prime.v()), ins(other.v()) == ins(b_prime.v()),
++            insn(a_prime.v()) <= insn(self.v()), insn(b_prime.v()) <= insn(other.v()),
++            itx(self.v()) =~= itx(a_prime.v()), itx(other.v()) =~= itx(b_prime.v()),
 +            allr(self.ops@) ==> a_prime.target_len == a_prime.base_len,
 +        decreases
 +            (if maybe_op1 is Some { 1int } else { 0int }) + self.ops.len() - i1
@@ -99,8 +111,8 @@
 +        let ghost bp = b_prime;
 +        let ghost t = doc.skip(k as int);
 +        proof {
-+            if mo1 is None { assert(rem(self.ops@, mo1, j1) =~= Seq::<SOp>::empty()); }
-+            if mo2 is None { assert(rem(other.ops@, mo2, j2) =~= Seq::<SOp>::empty()); }
++            if mo1 is None { assert(rem(self.ops@, mo1, j1) =~= Seq::<SOp>::empty()); assert(itx(Seq::<SOp>::empty()) =~= Seq::<char>::empty()); }
++            if mo2 is None { assert(rem(other.ops@, mo2, j2) =~= Seq::<SOp>::empty()); assert(itx(Seq::<SOp>::empty()) =~= Seq::<char>::empty()); }
 +            if mo1 is Some { lemma_rem_some(self.ops@, mo1->Some_0, j1); lemma_add(seq![vop(mo1->Some_0)], vops(self.ops@.skip(j1 as int))); lemma_one(blank(cons_of(vop(mo1->Some_0)) as int), vop(mo1->Some_0)); }
 +            if mo2 is Some { lemma_rem_some(other.ops@, mo2->Some_0, j2); lemma_add(seq![vop(mo2->Some_0)], vops(other.ops@.skip(j2 as int))); lemma_one(blank(cons_of(vop(mo2->Some_0)) as int), vop(mo2->Some_0)); }
 +            lemma_len(t, rem(self.ops@, mo1, j1));
@@ -127,6 +139,8 @@
 +                    let o = mo1->Some_0;
 +                    let x = o->Insert_0@;
 +                    lemma_adv_whole(self.ops@, o, j1, maybe_op1, i1, t);
++                    lemma_rem_ins(self.ops@, o, j1, maybe_op1, i1);
++                    assert(itx(ap.v()) + x + itx(rem(self.ops@, maybe_op1, i1)) =~= itx(ap.v()) + (x + itx(rem(self.ops@, maybe_op1, i1))));
 +                    if maybe_op1 is Some { assert(vop(maybe_op1->Some_0) == self.v()[j1 as int]); }
 +                    assert(t.take(0) =~= seq![]);
 +                    assert(t.skip(0) =~= t);
@@ -150,6 +164,8 @@
 +                    let o = mo2->Some_0;
 +                    let x = o->Insert_0@;
 +                    lemma_adv_whole(other.ops@, o, j2, maybe_op2, i2, t);
++                    lemma_rem_ins(other.ops@, o, j2, maybe_op2, i2);
++                    assert(itx(bp.v()) + x + itx(rem(other.ops@, maybe_op2, i2)) =~= itx(bp.v()) + (x + itx(rem(other.ops@, maybe_op2, i2))));
 +                    if maybe_op2 is Some { assert(vop(maybe_op2->Some_0) == other.v()[j2 as int]); }
 +                    assert(t.take(0) =~= seq![]);
 +                    assert(t.skip(0) =~= t);
@@ -231,6 +247,12 @@
 +                    else { lemma_adv_part(self.ops@, mo1->Some_0, j1, maybe_op1->Some_0, m, t); }
 +                    if j <= i { lemma_adv_whole(other.ops@, mo2->Some_0, j2, maybe_op2, i2, t); }
 +                    else { lemma_adv_part(other.ops@, mo2->Some_0, j2, maybe_op2->Some_0, m, t); }
++                    if i <= j { lemma_rem_ins(self.ops@, mo1->Some_0, j1, maybe_op1, i1); }
++                    else { lemma_rem_ins_part(self.ops@, mo1->Some_0, j1, maybe_op1->Some_0); }
++                    if j <= i { lemma_rem_ins(other.ops@, mo2->Some_0, j2, maybe_op2, i2); }
++                    else { lemma_rem_ins_part(other.ops@, mo2->Some_0, j2, maybe_op2->Some_0); }
++                    assert(itx(ap.v()) + (seq![] + itx(rem(self.ops@, maybe_op1, i1))) =~= itx(ap.v()) + itx(rem(self.ops@, maybe_op1, i1)));
++                    assert(itx(bp.v()) + (seq![] + itx(rem(other.ops@, maybe_op2, i2))) =~= itx(bp.v()) + itx(rem(other.ops@, maybe_op2, i2)));
 +                    if i <= j && maybe_op1 is Some { assert(vop(maybe_op1->Some_0) == self.v()[j1 as int]); }
 +                    if j <= i && maybe_op2 is Some { assert(vop(maybe_op2->Some_0) == other.v()[j2 as int]); }
 +                    let ua = ta + w;
@@ -268,6 +290,12 @@
 +                    else { lemma_adv_part(self.ops@, mo1->Some_0, j1, maybe_op1->Some_0, m, t); }
 +                    if j <= i { lemma_adv_whole(other.ops@, mo2->Some_0, j2, maybe_op2, i2, t); }
 +                    else { lemma_adv_part(other.ops@, mo2->Some_0, j2, maybe_op2->Some_0, m, t); }
++                    if i <= j { lemma_rem_ins(self.ops@, mo1->Some_0, j1, maybe_op1, i1); }
++                    else { lemma_rem_ins_part(self.ops@, mo1->Some_0, j1, maybe_op1->Some_0); }
++                    if j <= i { lemma_rem_ins(other.ops@, mo2->Some_0, j2, maybe_op2, i2); }
++                    else { lemma_rem_ins_part(other.ops@, mo2->Some_0, j2, maybe_op2->Some_0); }
++                    assert(itx(ap.v()) + (seq![] + itx(rem(self.ops@, maybe_op1, i1))) =~= itx(ap.v()) + itx(rem(self.ops@, maybe_op1, i1)));
++                    assert(itx(bp.v()) + (seq![] + itx(rem(other.ops@, maybe_op2, i2))) =~= itx(bp.v()) + itx(rem(other.ops@, maybe_op2, i2)));
 +                    if i <= j && maybe_op1 is Some { assert(vop(maybe_op1->Some_0) == self.v()[j1 as int]); }
 +                    if j <= i && maybe_op2 is Some { assert(vop(maybe_op2->Some_0) == other.v()[j2 as int]); }
 +                    assert(t.skip(m as int) =~= doc.skip((k + m) as int));
@@ -318,6 +346,12 @@
 +                    else { lemma_adv_part(self.ops@, mo1->Some_0, j1, maybe_op1->Some_0, m, t); }
 +                    if j <= i { lemma_adv_whole(other.ops@, mo2->Some_0, j2, maybe_op2, i2, t); }
 +                    else { lemma_adv_part(other.ops@, mo2->Some_0, j2, maybe_op2->Some_0, m, t); }
++                    if i <= j { lemma_rem_ins(self.ops@, mo1->Some_0, j1, maybe_op1, i1); }
++                    else { lemma_rem_ins_part(self.ops@, mo1->Some_0, j1, maybe_op1->Some_0); }
++                    if j <= i { lemma_rem_ins(other.ops@, mo2->Some_0, j2, maybe_op2, i2); }
++                    else { lemma_rem_ins_part(other.ops@, mo2->Some_0, j2, maybe_op2->Some_0); }
++                    assert(itx(ap.v()) + (seq![] + itx(rem(self.ops@, maybe_op1, i1))) =~= itx(ap.v()) + itx(rem(self.ops@, maybe_op1, i1)));
++                    assert(itx(bp.v()) + (seq![] + itx(rem(other.ops@, maybe_op2, i2))) =~= itx(bp.v()) + itx(rem(other.ops@, maybe_op2, i2)));
 +                    if i <= j && maybe_op1 is Some { assert(vop(maybe_op1->Some_0) == self.v()[j1 as int]); }
 +                    if j <= i && maybe_op2 is Some { assert(vop(maybe_op2->Some_0) == other.v()[j2 as int]); }
 +                    let ub = tb + w;
@@ -371,6 +405,12 @@
 +                    else { lemma_adv_part(self.ops@, mo1->Some_0, j1, maybe_op1->Some_0, m, t); }
 +                    if j <= i { lemma_adv_whole(other.ops@, mo2->Some_0, j2, maybe_op2, i2, t); }
 +                    else { lemma_adv_part(other.ops@, mo2->Some_0, j2, maybe_op2->Some_0, m, t); }
++                    if i <= j { lemma_rem_ins(self.ops@, mo1->Some_0, j1, maybe_op1, i1); }
++                    else { lemma_rem_ins_part(self.ops@, mo1->Some_0, j1, maybe_op1->Some_0); }
++                    if j <= i { lemma_rem_ins(other.ops@, mo2->Some_0, j2, maybe_op2, i2); }
++                    else { lemma_rem_ins_part(other.ops@, mo2->Some_0, j2, maybe_op2->Some_0); }
++                    assert(itx(ap.v()) + (seq![] + itx(rem(self.ops@, maybe_op1, i1))) =~= itx(ap.v()) + itx(rem(self.ops@, maybe_op1, i1)));
++                    assert(itx(bp.v()) + (seq![] + itx(rem(other.ops@, maybe_op2, i2))) =~= itx(bp.v()) + itx(rem(other.ops@, maybe_op2, i2)));
 +                    if i <= j && maybe_op1 is Some { assert(vop(maybe_op1->Some_0) == self.v()[j1 as int]); }
 +                    if j <= i && maybe_op2 is Some { assert(vop(maybe_op2->Some_0) == other.v()[j2 as int]); }
 +                    let ua = ta + w;
