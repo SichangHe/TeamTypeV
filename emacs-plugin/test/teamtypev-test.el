@@ -299,3 +299,15 @@
                                       :replacement ""))))
           (unless (and (equal (teamtypev--buffer-content) expected) (null teamtypev-test--sent))
             (ert-fail (list case text from to new (teamtypev--buffer-content)))))))))
+
+(ert-deftest teamtypev-shares-every-utf-8-coding-system ()
+  (dolist (case '((utf-8-unix . t) (utf-8-with-signature-unix . t) (utf-8-dos . t) (prefer-utf-8-unix . t)
+                  (undecided-unix . t) (us-ascii-unix . t) (iso-latin-1-unix . nil)))
+    (with-temp-buffer
+      (setq-local buffer-file-coding-system (car case))
+      (let (opened)
+        (cl-letf (((symbol-function 'jsonrpc-request) #'ignore)
+                  ((symbol-function 'jsonrpc-async-request)
+                   (lambda (_conn method &rest _) (when (eq method 'open) (setq opened t)))))
+          (teamtypev--open-file (list :connection nil :process nil) teamtypev-test--path))
+        (should (equal (list (car case) opened) (list (car case) (cdr case))))))))

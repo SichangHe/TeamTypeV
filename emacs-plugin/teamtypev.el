@@ -202,7 +202,10 @@ current session: the daemon's edits for the old session precede the answer to th
 
 (cl-defun teamtypev--open-file (client filepath)
   "Open FILEPATH with CLIENT."
-  (unless (memq (coding-system-base buffer-file-coding-system) '(utf-8 undecided))
+  (unless (memq (coding-system-base buffer-file-coding-system)
+                '(utf-8 utf-8-auto utf-8-with-signature prefer-utf-8 us-ascii undecided))
+    (message "TeamTypeV: %s is not shared, because only UTF-8 files are and Emacs read it as %s"
+             filepath buffer-file-coding-system)
     (cl-return-from teamtypev--open-file nil))
   (condition-case err
       (jsonrpc-request (plist-get client :connection) 'daemonWriter '(:check t))
