@@ -48,6 +48,12 @@ applied.  Local changes are computed against it.")
 (defvar-local teamtypev--ignore-changes nil
   "When non-nil, buffer changes are ignored and not sent to daemon.")
 
+;; A change of major mode kills the other local variables; the buffer stays shared.
+(dolist (variable '(teamtypev--editor-revision teamtypev--daemon-revision teamtypev--client
+                    teamtypev--shared teamtypev--synced teamtypev--session teamtypev--shadow
+                    teamtypev--ignore-changes))
+  (put variable 'permanent-local t))
+
 ;;; Utility Functions
 
 (defun teamtypev--find-root (file)
@@ -150,6 +156,20 @@ final empty line exists only after a final newline.  Ignores narrowing."
         (let ((client (teamtypev--find-or-create-client root-dir)))
           (teamtypev--open-file client buffer-file-name))))))
 
+(defun teamtypev--protect-files ()
+  "Keep Emacs from writing lock, backup and auto-save files, or reverting, in a shared buffer."
+  ;; Lock files (`.#name`) in the shared directory would be synced as files.
+  (setq-local create-lockfiles nil)
+  (setq-local backup-inhibited t)
+  (auto-save-mode -1)
+  (when (bound-and-true-p auto-revert-mode) (auto-revert-mode -1)))
+
+(defun teamtypev--after-major-mode ()
+  "Protect the files of a shared buffer and track its changes again, after its major mode changed."
+  (when teamtypev--client
+    (teamtypev--protect-files)
+    (teamtypev--track-changes)))
+
 (defun teamtypev--open-answered (filepath session)
   "Handle the daemon's answer to the `open' request SESSION for FILEPATH.
 The answer of an older request (the buffer was closed and reopened meanwhile) must not start the
@@ -171,11 +191,7 @@ current session: the daemon's edits for the old session precede the answer to th
     (error
      (message "TeamTypeV needs a daemon with daemon-owned saves: %S" err)
      (cl-return-from teamtypev--open-file nil)))
-  ;; Lock files (`.#name`) in the shared directory would be synced as files.
-  (setq-local create-lockfiles nil)
-  (setq-local backup-inhibited t)
-  (auto-save-mode -1)
-  (when (bound-and-true-p auto-revert-mode) (auto-revert-mode -1))
+  (teamtypev--protect-files)
   (setq-local teamtypev--client client)
   (setq-local teamtypev--editor-revision 0)
   (setq-local teamtypev--daemon-revision 0)
@@ -418,6 +434,7 @@ The edits refer to the buffer before any of them, so they are applied from the e
 (defun teamtypev--setup ()
   "Set up TeamTypeV for the current Emacs session."
   (add-hook 'find-file-hook #'teamtypev--file-opened)
+  (add-hook 'after-change-major-mode-hook #'teamtypev--after-major-mode)
   (add-hook 'kill-buffer-hook #'teamtypev--close-file)
   (add-hook 'write-contents-functions #'teamtypev--save)
   (advice-add 'verify-visited-file-modtime :around #'teamtypev--verify-file-modtime)

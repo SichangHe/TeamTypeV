@@ -10,5 +10,7 @@
 - VS Code registers `SichangHe.teamtypev`, `teamtypev.*` settings and commands, and the `teamtypev` URI scheme
   - daemon cursor notifications wait in the existing edit queue
     - a cursor can reference a new line whose preceding edit is still being applied asynchronously
+- a shared Emacs buffer stays shared when its major mode changes
+    - its sharing variables are permanent; lock files and change tracking are set up again
 - integration tests use `TEAMTYPEV_BINARY` to select the daemon
   - VS Code tests use `TEAMTYPEV_EMACS_BINARY` for native Emacs instead of Docker

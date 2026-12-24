@@ -241,3 +241,11 @@
     (let ((path (concat "/d/" name)))
       (should (equal path (teamtypev--uri-to-path (teamtypev--path-to-uri path))))
       (should-not (string-match-p "[#? \\]" (substring (teamtypev--path-to-uri path) 7))))))
+
+(ert-deftest teamtypev-major-mode-change-keeps-sharing ()
+  (teamtypev-test--with-buffer "ab"
+    (text-mode)
+    (insert "x")
+    (should (= 1 (length teamtypev-test--sent)))
+    (should teamtypev--synced)
+    (should-not create-lockfiles)))
