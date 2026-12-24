@@ -591,6 +591,15 @@ do
     check(last("close").uri == vim.uri_from_fname(path("a.txt")), "saveas closes the old file")
     local n = #sent
     vim.api.nvim_buf_set_text(0, 0, 0, 0, 0, { "x" })
+    local function on_change_on_disk(buf)
+        vim.v.fcs_choice = ""
+        vim.api.nvim_exec_autocmds("FileChangedShell", { buffer = buf })
+        return vim.v.fcs_choice
+    end
+    check(on_change_on_disk(vim.api.nvim_get_current_buf()) == "", "a shared file changing on disk is silent")
+    local other = vim.fn.bufadd(path("unshared"))
+    check(on_change_on_disk(other) == "ask", "other files keep Neovim's change warning")
+    vim.api.nvim_buf_delete(other, { force = true })
     check(#sent == n + 1 and last("edit").uri == vim.uri_from_fname(path("b.txt")), "typing edits the new file, once")
 
     vim.cmd("file " .. vim.fn.fnameescape(path("c.txt")))

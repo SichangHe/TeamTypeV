@@ -527,8 +527,17 @@ local function activate_plugin()
     vim.api.nvim_create_autocmd("BufFilePost", { callback = on_rename_end })
 
     -- This autocommand prevents that, when a file changes on disk while Neovim has the file open,
-    -- it should not attempt to reload it. Related to issue #176.
-    vim.api.nvim_create_autocmd("FileChangedShell", { callback = function() end })
+    -- it should not attempt to reload it. Related to issue #176. Other files get Neovim's default.
+    vim.api.nvim_create_autocmd("FileChangedShell", {
+        callback = function(ev)
+            for _, client in ipairs(clients) do
+                if vim.tbl_contains(client.buffers, ev.buf) then
+                    return
+                end
+            end
+            vim.v.fcs_choice = "ask"
+        end,
+    })
 
     vim.api.nvim_create_user_command("TeamtypevInfo", print_info, {})
     vim.api.nvim_create_user_command("TeamtypevJumpToCursor", cursor.jump_to_cursor, {})
