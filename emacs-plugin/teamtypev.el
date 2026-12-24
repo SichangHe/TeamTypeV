@@ -28,6 +28,9 @@
 (defvar-local teamtypev--client nil
   "The teamtypev client associated with this buffer.")
 
+(defvar-local teamtypev--file nil
+  "The file of the session, which `buffer-file-name' no longer names after a rename.")
+
 (defvar-local teamtypev--shared nil
   "Whether native writes are forbidden for this buffer.")
 
@@ -61,7 +64,7 @@ applied.  Local changes are computed against it.")
 (dolist (variable '(teamtypev--editor-revision teamtypev--daemon-revision teamtypev--client
                     teamtypev--shared teamtypev--synced teamtypev--session teamtypev--shadow
                     teamtypev--ignore-changes teamtypev--failures teamtypev--confirmed
-                    teamtypev--recovering))
+                    teamtypev--recovering teamtypev--file))
   (put variable 'permanent-local t))
 
 ;;; Utility Functions
@@ -210,8 +213,9 @@ current session: the daemon's edits for the old session precede the answer to th
         (setq-local teamtypev--synced t))))
   (message "TeamTypeV: tracking %s" filepath))
 
-(cl-defun teamtypev--open-file (client filepath)
-  "Open FILEPATH with CLIENT."
+(cl-defun teamtypev--open-file (client filepath &optional base)
+  "Open FILEPATH with CLIENT.
+With BASE, the text the daemon has for it, send the buffer's difference from it as an edit."
   (unless (memq (coding-system-base buffer-file-coding-system)
                 '(utf-8 utf-8-auto utf-8-with-signature prefer-utf-8 us-ascii undecided))
     (message "TeamTypeV: %s is not shared, because only UTF-8 files are and Emacs read it as %s"
@@ -227,7 +231,8 @@ current session: the daemon's edits for the old session precede the answer to th
   (add-hook 'write-contents-functions #'teamtypev--save nil t)
   (setq-local teamtypev--client client)
   (setq-local teamtypev--recovering nil)
-  (teamtypev--send-open filepath (teamtypev--buffer-content)))
+  (teamtypev--send-open filepath (or base (teamtypev--buffer-content)))
+  (teamtypev--resync))
 
 (defun teamtypev--send-open (filepath content)
   "Start a session for FILEPATH, visited by the current buffer, from the text CONTENT."
@@ -238,6 +243,7 @@ current session: the daemon's edits for the old session precede the answer to th
   (setq-local teamtypev--session (list 'session))
   (setq-local teamtypev--shadow content)
   (setq-local teamtypev--confirmed content)
+  (setq-local teamtypev--file filepath)
 
   (let* ((uri (teamtypev--path-to-uri filepath))
          (session teamtypev--session)
@@ -283,8 +289,8 @@ The daemon gets the last text it knew, then the difference to the buffer, so tha
 
 (defun teamtypev--close-file ()
   "Close the current file in TeamTypeV."
-  (when (and teamtypev--client buffer-file-name)
-    (let* ((uri (teamtypev--path-to-uri buffer-file-name))
+  (when (and teamtypev--client (or teamtypev--file buffer-file-name))
+    (let* ((uri (teamtypev--path-to-uri (or teamtypev--file buffer-file-name)))
            (connection (plist-get teamtypev--client :connection)))
       (jsonrpc-notify connection 'close `(:uri ,uri))
       (setq-local teamtypev--synced nil)
@@ -299,6 +305,23 @@ Its text stays.  It becomes read-only and refuses to save, so that it cannot ove
   (setq buffer-read-only t)
   (display-warning 'teamtypev (format "Stopped sharing %s: %s. Copy what you need, then close the buffer and open the file again."
                                       buffer-file-name why)))
+
+(defun teamtypev--visited-file-renamed ()
+  "Move the session to the buffer's new file, after `write-file' or a rename."
+  (when (and teamtypev--client (not (equal teamtypev--file buffer-file-name)))
+    (teamtypev--close-file)
+    (setq-local teamtypev--shared nil)
+    (let* ((file buffer-file-name)
+           (root (and file (teamtypev--find-root file))))
+      (when root
+        (teamtypev--open-file
+         (teamtypev--find-or-create-client root) file
+         ;; The buffer replaces what the new file holds, which is nothing if it does not exist.
+         (with-temp-buffer
+           (when (file-exists-p file)
+             (let ((coding-system-for-read 'utf-8-unix))
+               (insert-file-contents file)))
+           (buffer-string)))))))
 
 ;;; Change Tracking
 
@@ -563,6 +586,7 @@ The edits refer to the text before any of them, so they are applied from the end
   (add-hook 'find-file-hook #'teamtypev--file-opened)
   (add-hook 'after-change-major-mode-hook #'teamtypev--after-major-mode)
   (add-hook 'kill-buffer-hook #'teamtypev--close-file)
+  (add-hook 'after-set-visited-file-name-hook #'teamtypev--visited-file-renamed)
   (advice-add 'verify-visited-file-modtime :around #'teamtypev--verify-file-modtime)
   (teamtypev--prevent-prompt-when-file-changes-on-disk))
 (teamtypev--setup)

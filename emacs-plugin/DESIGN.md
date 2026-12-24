@@ -21,5 +21,7 @@
 - an `edit` the daemon answers with an error means it forgot the file
     - reopen from the last acknowledged or received text, then send the difference to the buffer
     - a second error before any acknowledgement ends the sharing, as above
+- `write-file` or a rename moves the session to the new file name
+    - a new name outside every shared directory ends the sharing
 - integration tests use `TEAMTYPEV_BINARY` to select the daemon
   - VS Code tests use `TEAMTYPEV_EMACS_BINARY` for native Emacs instead of Docker
