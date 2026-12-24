@@ -775,20 +775,6 @@ pub open spec fn splice(c: Seq<char>, at: int, del: int, r: Seq<char>) -> Seq<ch
     c.take(at) + r + c.skip(at + del)
 }
 
-// total length change of a list of replacements
-pub open spec fn osum(e: Seq<Trip>) -> int decreases e.len() {
-    if e.len() == 0 { 0 } else { osum(e.drop_last()) + e.last().r.len() - (e.last().b - e.last().a) }
-}
-
-// document.rs: apply the replacements in order; each one's start (an original offset) is shifted
-// by the net length change of the earlier ones
-pub open spec fn run(orig: Seq<char>, e: Seq<Trip>) -> Seq<char> decreases e.len() {
-    if e.len() == 0 { orig } else {
-        let t = e.last();
-        splice(run(orig, e.drop_last()), t.a + osum(e.drop_last()), t.b - t.a, t.r)
-    }
-}
-
 proof fn lemma_push_unfold(t: Seq<char>, q: Seq<SOp>, o: SOp)
     ensures
         cons(q.push(o)) == cons(q) + cons_of(o),
@@ -822,78 +808,6 @@ proof fn lemma_fsem_push(t: Seq<char>, q: Seq<SOp>, o: SOp)
     lemma_push_unfold(t.take(cq + k), q, o);
     assert(t.take(cq + k).take(cq) =~= t.take(cq));
     assert(t.take(cq + k).skip(cq) =~= t.skip(cq).take(k));
-}
-
-#[verifier::spinoff_prover]
-proof fn lemma_run_step(orig: Seq<char>, q: Seq<SOp>, o: SOp)
-    requires cons(q) + cons_of(o) <= orig.len(),
-    ensures ({
-        let p = q.push(o);
-        let cq = cons(q) as int;
-        &&& cons(p) == cq + cons_of(o)
-        &&& (run(orig, ed_of(q)) == fsem(orig, q) && osum(ed_of(q)) == prod(q) as int - cq
-            ==> run(orig, ed_of(p)) == fsem(orig, p) && osum(ed_of(p)) == prod(p) as int - cons(p) as int)
-    }),
-{
-    let p = q.push(o);
-    assert(p.drop_last() =~= q);
-    assert(p.last() == o);
-    lemma_push_unfold(blank(cons(p) as int), q, o);
-    let cq = cons(q) as int;
-    lemma_fsem_push(orig, q, o);
-    lemma_len(orig.take(cq), q);
-    let x = sem(orig.take(cq), q);
-    let pq = prod(q) as int;
-    let rest = orig.skip(cq);
-    let cur = x + rest;
-    assert(x.len() == pq);
-    if run(orig, ed_of(q)) == fsem(orig, q) && osum(ed_of(q)) == prod(q) as int - cq {
-        assert(fsem(orig, q) == cur);
-        match o {
-            SOp::R(k) => {
-                assert(ed_of(p) =~= ed_of(q));
-                assert(rest =~= rest.take(k as int) + orig.skip(cq + k));
-            }
-            SOp::D(k) => {
-                let t = Trip { a: cq, b: cq + k, r: seq![] };
-                assert(ed_of(p) =~= ed_of(q).push(t));
-                assert(ed_of(p).drop_last() =~= ed_of(q));
-                assert(ed_of(p).last() == t);
-                assert(cur.take(pq) =~= x);
-                assert(cur.skip(pq + k) =~= orig.skip(cq + k));
-            }
-            SOp::I(y) => {
-                let t = Trip { a: cq, b: cq, r: y };
-                assert(ed_of(p) =~= ed_of(q).push(t));
-                assert(ed_of(p).drop_last() =~= ed_of(q));
-                assert(ed_of(p).last() == t);
-                assert(cur.take(pq) =~= x);
-                assert(cur.skip(pq) =~= rest);
-            }
-        }
-    }
-}
-
-proof fn lemma_run_fsem(orig: Seq<char>, p: Seq<SOp>)
-    requires cons(p) <= orig.len(),
-    ensures
-        run(orig, ed_of(p)) == fsem(orig, p),
-        osum(ed_of(p)) == prod(p) as int - cons(p) as int,
-    decreases p.len(),
-{
-    if p.len() == 0 {
-        assert(orig.take(0) =~= Seq::<char>::empty());
-        assert(orig.skip(0) =~= orig);
-        assert(sem(orig.take(0), p) =~= Seq::<char>::empty());
-        assert(fsem(orig, p) =~= orig);
-    } else {
-        let q = p.drop_last();
-        let o = p.last();
-        assert(p =~= q.push(o));
-        lemma_push_unfold(blank(cons(p) as int), q, o);
-        lemma_run_fsem(orig, q);
-        lemma_run_step(orig, q, o);
-    }
 }
 
 // ======================= conversion + apply: real try_from_delta / apply_delta_to_doc =======================
@@ -936,35 +850,6 @@ proof fn lemma_ed_unfold(q: Seq<SOp>, o: SOp)
     let p = q.push(o);
     assert(p.drop_last() =~= q);
     assert(p.last() == o);
-}
-
-// the j-th replacement is produced by one op p[m]; the replacements before it are those of p[..m]
-proof fn lemma_ed_split(p: Seq<SOp>, j: int)
-    requires 0 <= j < ed_of(p).len(),
-    ensures exists|m: int| 0 <= m < p.len() && #[trigger] ed_of(p.take(m)) =~= ed_of(p).take(j)
-        && ed_of(p.take(m + 1)) =~= ed_of(p).take(j + 1),
-    decreases p.len(),
-{
-    let q = p.drop_last();
-    let o = p.last();
-    assert(p =~= q.push(o));
-    lemma_ed_unfold(q, o);
-    if j < ed_of(q).len() {
-        lemma_ed_split(q, j);
-        let m = choose|m: int| 0 <= m < q.len() && #[trigger] ed_of(q.take(m)) =~= ed_of(q).take(j)
-            && ed_of(q.take(m + 1)) =~= ed_of(q).take(j + 1);
-        assert(q.take(m) =~= p.take(m));
-        assert(q.take(m + 1) =~= p.take(m + 1));
-        assert(ed_of(p).take(j) =~= ed_of(q).take(j));
-        assert(ed_of(p).take(j + 1) =~= ed_of(q).take(j + 1));
-    } else {
-        let m = q.len() as int;
-        assert(p.take(m) =~= q);
-        assert(p.take(m + 1) =~= p);
-        assert(j == ed_of(q).len());
-        assert(ed_of(p).take(j) =~= ed_of(q));
-        assert(ed_of(p).take(j + 1) =~= ed_of(p));
-    }
 }
 
 proof fn lemma_off_le(c: Seq<char>, p: Position)
@@ -1042,6 +927,160 @@ pub fn try_from_delta(delta: TextDelta, content: &str) -> (r: Result<EditorTextD
 }
 // corr-end
 
+// swapping an insertion and the deletion after it changes nothing
+proof fn lemma_swap(q: Seq<SOp>, x: Seq<char>, k: nat)
+    ensures
+        cons(q.push(SOp::D(k)).push(SOp::I(x))) == cons(q.push(SOp::I(x)).push(SOp::D(k))),
+        ins(q.push(SOp::D(k)).push(SOp::I(x))) == ins(q.push(SOp::I(x)).push(SOp::D(k))),
+        forall|t: Seq<char>| t.len() == cons(q) + k ==>
+            #[trigger] sem(t, q.push(SOp::D(k)).push(SOp::I(x))) == sem(t, q.push(SOp::I(x)).push(SOp::D(k))),
+{
+    let d = SOp::D(k);
+    let i = SOp::I(x);
+    lemma_push_unfold(blank(0), q, d);
+    lemma_push_unfold(blank(0), q.push(d), i);
+    lemma_push_unfold(blank(0), q, i);
+    lemma_push_unfold(blank(0), q.push(i), d);
+    assert forall|t: Seq<char>| t.len() == cons(q) + k implies
+        #[trigger] sem(t, q.push(d).push(i)) == sem(t, q.push(i).push(d)) by {
+        let c = cons(q) as int;
+        lemma_push_unfold(t, q.push(d), i);
+        lemma_push_unfold(t.take(c + k), q, d);
+        lemma_push_unfold(t, q.push(i), d);
+        lemma_push_unfold(t.take(c), q, i);
+        assert(t.take(c + k) =~= t);
+        assert(t.take(c).take(c) =~= t.take(c));
+        assert(sem(t, q.push(d).push(i)) =~= sem(t.take(c), q) + x);
+        assert(sem(t, q.push(i).push(d)) =~= sem(t.take(c), q) + x);
+    }
+}
+
+// the same meaning on every text
+pub open spec fn same(p: Seq<SOp>, q: Seq<SOp>) -> bool {
+    &&& cons(p) == cons(q)
+    &&& ins(p) == ins(q)
+    &&& forall|t: Seq<char>| t.len() == cons(p) ==> #[trigger] sem(t, p) == sem(t, q)
+}
+
+proof fn lemma_same_push(p: Seq<SOp>, q: Seq<SOp>, o: SOp)
+    requires same(p, q),
+    ensures same(p.push(o), q.push(o)),
+{
+    lemma_push_unfold(blank(0), p, o);
+    lemma_push_unfold(blank(0), q, o);
+    assert forall|t: Seq<char>| t.len() == cons(p.push(o)) implies
+        #[trigger] sem(t, p.push(o)) == sem(t, q.push(o)) by {
+        lemma_push_unfold(t, p, o);
+        lemma_push_unfold(t, q, o);
+        assert(t.take(cons(p) as int).len() == cons(p));
+    }
+}
+
+impl TextDelta {
+    // corr: crates/teamtype/src/types.rs :: TextDelta::deletions_first
+    pub fn deletions_first(self) -> (r: Self)
+        ensures same(self.v(), r.v()),
+    {
+        let mut ops: Vec<TextOp> = Vec::new();
+        // src: `for op in self.0`
+        let mut i: usize = 0;
+        proof { assert(tvops(self.0@.take(0)) =~= tvops(ops@)); }
+        while i < self.0.len()
+            invariant i <= self.0@.len(), same(tvops(self.0@.take(i as int)), tvops(ops@)),
+            decreases self.0@.len() - i,
+        {
+            let op = clone_text_op(&self.0[i]);
+            let n = ops.len();
+            let ghost before = ops@;
+            let ghost done = tvops(self.0@.take(i as int));
+            let ghost o = tvop(op);
+            proof {
+                assert(tvops(self.0@.take(i + 1)) =~= done.push(o));
+                lemma_same_push(done, tvops(before), o);
+            }
+            if matches!(op, TextOp::Delete(_)) && n > 0 && matches!(ops[n - 1], TextOp::Insert(_)) {
+                ops.insert(n - 1, op);
+                proof {
+                    let q = tvops(before.drop_last());
+                    let last = tvop(before.last());
+                    assert(tvops(before) =~= q.push(last));
+                    assert(tvops(ops@) =~= q.push(o).push(last));
+                    match (last, o) { (SOp::I(x), SOp::D(k)) => {
+                        lemma_swap(q, x, k);
+                        lemma_push_unfold(blank(0), q, last);
+                        lemma_push_unfold(blank(0), q.push(last), o);
+                    }, _ => { assert(false); } }
+                }
+            } else {
+                ops.push(op);
+                proof { assert(tvops(ops@) =~= tvops(before).push(o)); }
+            }
+            i += 1;
+        }
+        proof { assert(self.0@.take(i as int) =~= self.0@); }
+        TextDelta(ops)
+    }
+    // corr-end
+}
+
+// document.rs: apply the replacements from the last to the first, at their original offsets
+pub open spec fn run_back(doc: Seq<char>, e: Seq<Trip>) -> Seq<char> decreases e.len() {
+    if e.len() == 0 { doc } else {
+        let t = e.last();
+        run_back(splice(doc, t.a, t.b - t.a, t.r), e.drop_last())
+    }
+}
+
+// the replacements are in order and do not overlap
+proof fn lemma_ed_sorted(p: Seq<SOp>)
+    ensures
+        forall|j: int| 0 <= j < ed_of(p).len() ==> 0 <= (#[trigger] ed_of(p)[j]).a <= ed_of(p)[j].b <= cons(p),
+        forall|i: int, j: int| 0 <= i < j < ed_of(p).len() ==> (#[trigger] ed_of(p)[i]).b <= (#[trigger] ed_of(p)[j]).a,
+    decreases p.len(),
+{
+    if p.len() > 0 {
+        let q = p.drop_last();
+        lemma_ed_sorted(q);
+        assert(p =~= q.push(p.last()));
+        lemma_ed_unfold(q, p.last());
+        lemma_push_unfold(blank(0), q, p.last());
+    }
+}
+
+proof fn lemma_run_back(doc: Seq<char>, p: Seq<SOp>)
+    requires cons(p) <= doc.len(),
+    ensures run_back(doc, ed_of(p)) == fsem(doc, p),
+    decreases p.len(),
+{
+    if p.len() == 0 {
+        assert(fsem(doc, p) =~= doc);
+    } else {
+        let q = p.drop_last();
+        let o = p.last();
+        assert(p =~= q.push(o));
+        lemma_ed_unfold(q, o);
+        lemma_push_unfold(blank(0), q, o);
+        lemma_fsem_push(doc, q, o);
+        let c = cons(q) as int;
+        match o {
+            SOp::R(k) => {
+                assert(ed_of(p) =~= ed_of(q));
+                lemma_run_back(doc, q);
+                assert(fsem(doc, p) =~= fsem(doc, q));
+            }
+            _ => {
+                let t = ed_of(p).last();
+                assert(ed_of(p).drop_last() =~= ed_of(q));
+                let next = splice(doc, t.a, t.b - t.a, t.r);
+                lemma_run_back(next, q);
+                assert(next.take(c) =~= doc.take(c));
+                assert(next.skip(c) =~= t.r + doc.skip(t.b));
+                assert(fsem(next, q) =~= fsem(doc, p));
+            }
+        }
+    }
+}
+
 // corr: crates/teamtype/src/document.rs :: Document::apply_delta_to_doc
 // src: document.rs `Document::apply_delta_to_doc`, Automerge half (the `splice_text` loop) and
 // the cached-content half (`delta.apply_to(old_text)`, modelled by `fsem`; it errs iff a
@@ -1056,83 +1095,59 @@ pub fn apply_delta_to_doc(delta: &TextDelta, text: &str) -> (r: Result<String, E
     ensures
         cons(delta.v()) <= text@.len() ==> (r matches Ok(s) && s@ == fsem(text@, delta.v())),
 {
-    let ghost p = delta.v();
-    // src: `let text = text.clone();` / `EditorTextDelta::try_from_delta(delta.clone(), &text)?`
-    let ed_delta = match try_from_delta(delta.clone_delta(), text) { Ok(d) => d, Err(e) => return Err(e) };
+    // src: `let text = text.clone();` / `EditorTextDelta::try_from_delta(..)?`
+    let swapped = delta.clone_delta().deletions_first();
+    let ghost p = swapped.v();
+    let ed_delta = match try_from_delta(swapped, text) { Ok(d) => d, Err(e) => return Err(e) };
     let mut doc: Vec<char> = chars_of(text);
-    let mut offset: isize = 0;
-    proof { axiom_str_len(text); }
     let ghost e = ed_of(p);
     let ghost orig = text@;
-    let mut j: usize = 0;
+    let mut j: usize = ed_delta.0.len();
     proof {
-        assert(e.take(0) =~= Seq::<Trip>::empty());
+        axiom_str_len(text);
+        lemma_ed_sorted(p);
+        assert(e.take(j as int) =~= e);
+        assert forall|i: int| 0 <= i < j implies (#[trigger] e[i]).b <= doc@.len() by {
+            assert(ed_delta.0@[i].range.end.ok(text@));
+            lemma_off_le(text@, ed_delta.0@[i].range.end);
+        }
     }
-    // src: `for op in &ed_delta.0`
-    while j < ed_delta.0.len()
+    // src: `for op in ed_delta.0.iter().rev()`
+    while j > 0
         invariant
-            cons(p) <= MAXL, text@.len() <= L, ins(p) <= L, p == delta.v(), orig == text@, e == ed_of(p),
+            orig == text@, e == ed_of(p), text@.len() <= L,
             decodes(ed_delta.0@, text@, e),
-            j <= e.len(), doc@ == run(orig, e.take(j as int)), offset == osum(e.take(j as int)),
-            ed_delta.0@.len() == e.len(),
-        decreases ed_delta.0@.len() - j,
+            j <= e.len(), ed_delta.0@.len() == e.len(),
+            run_back(doc@, e.take(j as int)) == run_back(orig, e),
+            forall|i: int| 0 <= i < j ==> (#[trigger] e[i]).b <= doc@.len(),
+            forall|i: int| 0 <= i < e.len() ==> 0 <= (#[trigger] e[i]).a <= e[i].b,
+            forall|i: int, k: int| 0 <= i < k < e.len() ==> (#[trigger] e[i]).b <= (#[trigger] e[k]).a,
+        decreases j,
     {
+        j -= 1;
         let op = &ed_delta.0[j];
+        proof {
+            assert(ed_delta.0@[j as int].range.start.ok(text@) && ed_delta.0@[j as int].range.end.ok(text@));
+            assert(0 <= e[j as int].a <= e[j as int].b);
+        }
         // src: `op.range.as_relative(&text)?`
         let (start, length) = match op.range.as_relative(text) { Ok(x) => x, Err(e) => return Err(e) };
         proof {
-            lemma_ed_split(p, j as int);
-            let m = choose|m: int| 0 <= m < p.len() && #[trigger] ed_of(p.take(m)) =~= e.take(j as int)
-                && ed_of(p.take(m + 1)) =~= e.take(j as int + 1);
-            let q = p.take(m);
-            let o = p[m];
-            assert(p.take(m + 1) =~= q.push(o));
-            lemma_cons_prefix(p, m + 1);
-            lemma_push_unfold(blank(cons(q.push(o)) as int), q, o);
-            lemma_ed_unfold(q, o);
             let t = e[j as int];
-            assert(e.take(j as int + 1).last() == t);
-            assert(e.take(j as int + 1).drop_last() =~= e.take(j as int));
-            assert(ed_of(q.push(o)).last() == t);
-            assert(ed_of(q.push(o)).drop_last() =~= ed_of(q));
-            assert(ed_delta.0@[j as int].range.start.ok(text@) && ed_delta.0@[j as int].range.end.ok(text@));
-            // t.b is an offset of the text, so the op fits
-            lemma_off_le(text@, ed_delta.0@[j as int].range.end);
-            assert(t.b <= text@.len());
-            assert(t.a == cons(q) as int);
-            assert(cons(q) + cons_of(o) <= orig.len());
-            lemma_run_step(orig, q, o);
-            lemma_cons_prefix(q, q.len() as int);
-            lemma_run_fsem(orig, q);
-            lemma_len(orig.take(cons(q) as int), q);
             assert(start as int == t.a && length as int == t.b - t.a);
-            assert(osum(e.take(j as int)) == prod(q) as int - cons(q) as int);
-            assert(doc@ == fsem(orig, q));
-            assert(doc@.len() == prod(q) + orig.len() - cons(q));
-            assert(prod(q) <= cons(q) + ins(q));
-            assert(ins(q) <= ins(p));
-            assert(ed_delta.0@[j as int].replacement@.len() <= ins(p)) by {
-                lemma_cons_prefix(p, m + 1);
-                assert(ins(q.push(o)) <= ins(p));
-            }
-        }
-        let rep_len = num_chars(op.replacement.as_str());
-        let at = ((start as isize) + offset) as usize;
-        // src: `self.doc.splice_text(text_obj, start + offset, length, &op.replacement).expect(..)`
-        splice_chars(&mut doc, at, length, op.replacement.as_str());
-        offset = offset - (length as isize) + (rep_len as isize);
-        proof {
-            let t = e[j as int];
-            assert(e.take(j as int + 1).drop_last() =~= e.take(j as int));
+            assert(t.b <= doc@.len());
             assert(e.take(j as int + 1).last() == t);
+            assert(e.take(j as int + 1).drop_last() =~= e.take(j as int));
         }
-        j += 1;
+        // src: `self.doc.splice_text(text_obj, start, length, &op.replacement).expect(..)`
+        splice_chars(&mut doc, start, length, op.replacement.as_str());
     }
     proof {
+        assert(e.take(0) =~= Seq::<Trip>::empty());
+        assert(doc@ == run_back(orig, e));
         if cons(p) <= text@.len() {
-            assert(j == ed_delta.0@.len());
-            assert(e.take(j as int) =~= e);
-            lemma_run_fsem(orig, p);
+            lemma_run_back(orig, p);
+            assert(orig.take(cons(p) as int).len() == cons(p));
         }
     }
     Ok(string_of(&doc))

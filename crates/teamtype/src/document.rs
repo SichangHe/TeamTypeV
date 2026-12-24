@@ -696,8 +696,6 @@ impl Document {
         let text_obj = self
             .text_obj(file_path)
             .expect("Couldn't get automerge text object, so not able to modify it");
-        let mut offset = 0isize;
-
         let Some(Content::String(text)) = self.current_file_content(file_path) else {
             bail!("File {file_path} not initialized before applying delta");
         };
@@ -705,21 +703,17 @@ impl Document {
         let text = text.clone();
 
         // TODO: Can we avoid/handle this panic, same as the one below?
-        let ed_delta = EditorTextDelta::try_from_delta(delta.clone(), &text)?;
+        let ed_delta = EditorTextDelta::try_from_delta(delta.clone().deletions_first(), &text)?;
 
-        for op in &ed_delta.0 {
+        // From the end, so that a new text is inserted after the old text it replaces, which is
+        // deleted next. Before it, a line that somebody else added above at the same time could
+        // land between the new start of a line and its rest.
+        for op in ed_delta.0.iter().rev() {
             // TODO: Can we avoid/handle this panic, e.g. by undoing previous deltas of this set?
             let (start, length) = op.range.as_relative(&text)?;
             self.doc
-                .splice_text(
-                    text_obj.clone(),
-                    ((start as isize) + offset) as usize,
-                    length as isize,
-                    &op.replacement,
-                )
+                .splice_text(text_obj.clone(), start, length as isize, &op.replacement)
                 .expect("Failed to splice Automerge text object");
-            offset -= length as isize;
-            offset += op.replacement.chars().count() as isize;
         }
 
         // Update cached content.
@@ -1204,6 +1198,40 @@ mod tests {
                 doc.current_file_content(&file),
                 doc.current_file_content(&copies[0])
             );
+        }
+    }
+
+    /// One person replaces the start of a line while another adds a line above it. Which of the
+    /// two texts comes first depends on random ids, so this is tried many times.
+    #[test]
+    fn a_line_added_above_stays_whole() {
+        let file = RelativePath::new("file");
+        for i in 0..40 {
+            let (mut a, mut b) = (Document::default(), Document::default());
+            a.set_file(Content::String("one\n- two\n".into()), &file);
+            sync(&mut a, &mut b);
+            let mut replaced = TextDelta::default();
+            replaced.retain(4);
+            // An editor's edit has the insertion first.
+            if i % 2 == 0 {
+                replaced.delete(1);
+                replaced.insert("*");
+            } else {
+                replaced.insert("*");
+                replaced.delete(1);
+            }
+            a.apply_delta_to_doc(&replaced, &file).unwrap();
+            let mut added = TextDelta::default();
+            added.retain(4);
+            added.insert("new\n");
+            b.apply_delta_to_doc(&added, &file).unwrap();
+            sync(&mut a, &mut b);
+            for doc in [&a, &b] {
+                assert_eq!(
+                    doc.current_file_content(&file).unwrap(),
+                    &Content::String("one\nnew\n* two\n".into())
+                );
+            }
         }
     }
 
