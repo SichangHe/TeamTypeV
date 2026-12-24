@@ -411,6 +411,9 @@ the difference is sent instead, so that the daemon never has text other than the
      (plist-get teamtypev--client :connection) 'save
      `(:uri ,(teamtypev--path-to-uri buffer-file-name)))
     (set-visited-file-modtime)
+    ;; `basic-save-buffer' gives the buffer this coding system, here that of the daemon's answer, and
+    ;; so would drop its CRLF line ends.
+    (setq last-coding-system-used buffer-file-coding-system)
     t))
 
 ;;; Protocol Message Handlers

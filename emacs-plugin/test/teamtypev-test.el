@@ -379,15 +379,20 @@
       (setq-local buffer-file-name file
                   buffer-file-truename file)
       (set-visited-file-modtime)
+      (setq-local buffer-file-coding-system 'utf-8-dos)
       (let (saved)
         (cl-letf (((symbol-function 'jsonrpc-request)
-                   (lambda (_conn method _params) (when (eq method 'save) (setq saved t))))
+                   (lambda (_conn method _params)
+                     (when (eq method 'save)
+                       ;; As the real request leaves it, having read the daemon's answer.
+                       (setq last-coding-system-used 'utf-8-unix saved t))))
                   ((symbol-function 'jsonrpc-async-request) #'ignore))
           (teamtypev--open-file (list :connection nil) file)
           (insert "x")
           (save-buffer))
         (set-buffer-modified-p nil)
-        (should saved)))
+        (should saved)
+        (should (eq buffer-file-coding-system 'utf-8-dos))))
     (delete-file file)))
 
 (ert-deftest teamtypev-save-as-moves-the-session-to-the-new-file ()
