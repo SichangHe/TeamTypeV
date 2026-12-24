@@ -51,6 +51,7 @@ async function scenario(knownBaseline, cleanReload = false) {
         editType: "edit",
         debug() {},
         showStatus() {},
+        opening: new Set(),
         keptBases: {get() {}, update() {}},
         waitForClosedSession: async () => {},
         clients: [client],

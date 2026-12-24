@@ -891,16 +891,15 @@ async function reconnectTabs(lost: Client): Promise<boolean> {
 
 async function activateConfigForTextDocument(name: string, document: vscode.TextDocument, directory: string) {
     const isShared = document.uri.scheme === "teamtypev"
-    // Opening a file also covers the shared tab it opens, which must not be joined a second time.
-    const keys = [document.uri, ...(isShared ? [] : [document.uri.with({scheme: "teamtypev"})])].map(String)
-    if (opening.has(keys[0])) return
-    keys.forEach((key) => opening.add(key))
+    const key = document.uri.toString()
+    if (opening.has(key)) return
+    opening.add(key)
     try {
         await (isShared ? joinSharedDocument : openSharedDocument)(name, document, directory)
     } catch (error) {
         vscode.window.showErrorMessage(`TeamTypeV could not transfer this file: ${error}`)
     } finally {
-        keys.forEach((key) => opening.delete(key))
+        opening.delete(key)
     }
 }
 
@@ -981,29 +980,35 @@ export async function openSharedDocument(name: string, document: vscode.TextDocu
     const sharedUri = original.uri.with({scheme: "teamtypev"})
     const transferredContent = original.getText()
     const transferredVersion = original.version
-    sharedContents.set(sharedUri.toString(), Buffer.from(initialContent, "utf8"))
-    document = await vscode.workspace.openTextDocument(sharedUri)
-    sharedContents.delete(sharedUri.toString())
-    if (document.getText() !== transferredContent) {
-        const transfer = new vscode.WorkspaceEdit()
-        transfer.replace(sharedUri, new vscode.Range(0, 0, document.lineCount, 0), transferredContent)
-        if (!(await vscode.workspace.applyEdit(transfer))) {
-            throw new Error("Could not copy the native edits; the original remains open and read-only")
+    // The shared tab opened here is shared here: it must not also be joined when VS Code reports it.
+    opening.add(sharedUri.toString())
+    try {
+        sharedContents.set(sharedUri.toString(), Buffer.from(initialContent, "utf8"))
+        document = await vscode.workspace.openTextDocument(sharedUri)
+        sharedContents.delete(sharedUri.toString())
+        if (document.getText() !== transferredContent) {
+            const transfer = new vscode.WorkspaceEdit()
+            transfer.replace(sharedUri, new vscode.Range(0, 0, document.lineCount, 0), transferredContent)
+            if (!(await vscode.workspace.applyEdit(transfer))) {
+                throw new Error("Could not copy the native edits; the original remains open and read-only")
+            }
         }
-    }
-    if (original.version !== transferredVersion) {
-        vscode.window.showErrorMessage(
-            "TeamTypeV: the native document changed during transfer. Its edits remain in the read-only native tab; sharing has not started.",
+        if (original.version !== transferredVersion) {
+            vscode.window.showErrorMessage(
+                "TeamTypeV: the native document changed during transfer. Its edits remain in the read-only native tab; sharing has not started.",
+            )
+            return
+        }
+        await closeNativeDocument(original)
+        const uri = protocolUri(document)
+        debug("OPEN " + decodeURI(uri))
+        await startSharedSession(client, uri, initialContent, transferredContent, () =>
+            vscode.window.showTextDocument(document, {preview: false}),
         )
-        return
+        debug("Successfully opened. Tracking changes.")
+    } finally {
+        opening.delete(sharedUri.toString())
     }
-    await closeNativeDocument(original)
-    const uri = protocolUri(document)
-    debug("OPEN " + decodeURI(uri))
-    await startSharedSession(client, uri, initialContent, transferredContent, () =>
-        vscode.window.showTextDocument(document, {preview: false}),
-    )
-    debug("Successfully opened. Tracking changes.")
 }
 
 /** Starts the session, sends `open` (and the handoff edit), and settles when the daemon answered both. */
