@@ -610,6 +610,21 @@ do
     transport.connect = original
 end
 
+-- A wiped buffer that showed someone's cursor does not break their later cursors.
+do
+    local cursor = require("teamtypev.cursor")
+    local path = vim.fn.tempname()
+    vim.fn.writefile({ "abc" }, path)
+    vim.cmd("edit " .. vim.fn.fnameescape(path))
+    local uri = vim.uri_from_fname(path)
+    local ranges = { { start = { line = 0, character = 1 }, ["end"] = { line = 0, character = 1 } } }
+    cursor.set_cursor(uri, "bob", "Bob", ranges)
+    vim.cmd("enew | bwipeout! #")
+    local ok, err = pcall(cursor.set_cursor, uri, "bob", "Bob", ranges)
+    check(ok, "cursor after bwipeout: " .. tostring(err))
+    vim.fn.delete(path)
+end
+
 if failures > 0 then
     print(failures .. " check(s) failed")
     vim.cmd("cquit 1")
