@@ -59,7 +59,8 @@ automerge = "0.10"
 dissimilar = "1"
 magic-wormhole = "0.8"
 operational-transform = "0.6"
-similar = "2"
+# In a browser, only `wasm32_web_time` gives it the clock that its time limit needs.
+similar = { version = "2", features = ["wasm32_web_time"] }
 # `vstd`, `verus_builtin` and `verus_builtin_macros` let `src/position_core.rs` be both compiled by
 # cargo and verified by Verus (verification/inplace/README.md); the macro erases the specs.
 verus_builtin = "=0.0.0-2026-09-06-0133"
