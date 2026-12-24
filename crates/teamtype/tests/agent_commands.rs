@@ -263,8 +263,9 @@ async fn agent_command_runs_from_a_deleted_working_directory() {
     );
 }
 
-/// With more editor connections than the daemon may hold open files, taking the next one fails.
-/// The daemon stopped then (a panic); it must go on and take connections once some have closed.
+/// More editors than the daemon can serve with the files it may open wait. It once took them until
+/// no file was left and stopped then (a panic, and on macOS a crash); it must go on and take
+/// connections once some have closed.
 #[test]
 fn daemon_survives_more_editor_connections_than_it_can_hold() {
     use std::os::unix::net::UnixStream;
@@ -276,7 +277,7 @@ fn daemon_survives_more_editor_connections_than_it_can_hold() {
     let metadata = dir.path().join(".teamtypev");
     std::fs::create_dir(&metadata).expect("metadata");
     let mut child = Command::new("sh")
-        .args(["-c", "ulimit -n 100; exec \"$@\"", "teamtypev-test"])
+        .args(["-c", "ulimit -n 100; exec \"$@\" 2>&1", "teamtypev-test"])
         .arg(env!("CARGO_BIN_EXE_teamtypev"))
         .arg("--directory")
         .arg(dir.path())
@@ -315,9 +316,7 @@ fn daemon_survives_more_editor_connections_than_it_can_hold() {
     wait_until_listening(&mut child, &socket);
 
     // One connection at a time, each taken before the next is made, until the daemon says that
-    // it cannot take one (Linux says so as soon as no file can be opened, before a connection
-    // waits). At most one then waits in the socket's queue: how long that queue may get, and
-    // whether a full one refuses a connection (macOS) or makes it wait (Linux), does not matter.
+    // one has to wait.
     let mut held = vec![];
     while said(REFUSAL) == 0 {
         assert!(held.len() < 400, "the limit on open files does not apply");
@@ -336,12 +335,7 @@ fn daemon_survives_more_editor_connections_than_it_can_hold() {
     );
     let count = held.len();
     drop(held);
-    // The daemon has the files of the closed connections back once it says they are gone. A
-    // connection that arrives before is not served on macOS: taking it fails with too many open
-    // files, and the kernel drops a connection that fails to be taken (its peer reads the end of
-    // the stream, with no answer). That is the same refusal as the one the loop above allows.
-    // That is one per connection, but for the last one, which was still waiting to be taken, and
-    // one more for the probe that waited for the daemon to listen.
+    // Also the one that waited is taken now, and closed.
     wait_until("closing the connections", &|| {
         said(" disconnected.") >= count
     });

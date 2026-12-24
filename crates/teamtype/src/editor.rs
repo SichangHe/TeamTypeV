@@ -8,14 +8,17 @@
 
 use std::os::unix::{fs::PermissionsExt, net::UnixStream as StdUnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::{env, fs};
 
 use anyhow::bail;
 use anyhow::{Context, Result};
 use futures::StreamExt;
+use nix::sys::resource::{Resource, getrlimit};
 use tokio::{
     io::WriteHalf,
     net::{UnixListener, UnixStream},
+    sync::Semaphore,
 };
 use tokio_util::{
     bytes::BytesMut,
@@ -160,9 +163,21 @@ pub fn spawn_socket_listener(
     tokio::spawn(async move {
         // Whether the last attempt failed: a run of failures is reported once.
         let mut failing = false;
+        let most = most_editor_connections();
+        let slots = Arc::new(Semaphore::new(most));
         loop {
             match listener.accept().await {
                 Ok((stream, _addr)) => {
+                    let slot = if let Ok(slot) = Arc::clone(&slots).try_acquire_owned() {
+                        slot
+                    } else {
+                        error!(
+                            "Could not take an editor's connection yet: {most} are open, which is half of the files that this program may open. Taking it once another one closes."
+                        );
+                        failing = true;
+                        let slot = Arc::clone(&slots).acquire_owned().await;
+                        slot.expect("the semaphore is never closed")
+                    };
                     if failing {
                         info!("Editors can connect again.");
                         failing = false;
@@ -171,6 +186,7 @@ pub fn spawn_socket_listener(
                     let document_handle_clone = document_handle.clone();
                     tokio::spawn(async move {
                         handle_editor_connection(stream, document_handle_clone.clone(), id).await;
+                        drop(slot);
                     });
                 }
                 // The connection that waited is gone again, or the call was interrupted:
@@ -196,6 +212,16 @@ pub fn spawn_socket_listener(
     });
 
     Ok(())
+}
+
+/// Half of the files that this process may open. The rest is for saving, the network and the file
+/// watcher: without any file left nothing can be saved, and on macOS the process even crashes when
+/// `netdev` before 0.48.1 (through iroh) lists the network interfaces.
+fn most_editor_connections() -> usize {
+    let limit = getrlimit(Resource::RLIMIT_NOFILE).map_or(256, |(soft, _hard)| soft);
+    usize::try_from(limit / 2)
+        .unwrap_or(usize::MAX)
+        .clamp(1, Semaphore::MAX_PERMITS)
 }
 
 async fn handle_editor_connection(

@@ -81,7 +81,7 @@ blake3 = "1"
 docstr.workspace = true
 futures.workspace = true
 ignore = "0.4"
-nix = { version = "0.29", features = ["signal", "process", "poll", "term", "fs"] }
+nix = { version = "0.29", features = ["signal", "process", "poll", "term", "fs", "resource"] }
 portable-pty = "0.9"
 rustix = { version = "1", features = ["fs"] }
 iroh = "1"
