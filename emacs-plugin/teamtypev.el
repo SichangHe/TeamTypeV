@@ -51,10 +51,17 @@ applied.  Local changes are computed against it.")
 (defvar-local teamtypev--failures 0
   "Number of edits from the daemon that failed to apply in a row.")
 
+(defvar-local teamtypev--confirmed nil
+  "The last text that the daemon is known to know: it acknowledged it, or edited it since.")
+
+(defvar-local teamtypev--recovering nil
+  "Non-nil from the reopening after a rejected edit until the daemon accepts an edit.")
+
 ;; A change of major mode kills the other local variables; the buffer stays shared.
 (dolist (variable '(teamtypev--editor-revision teamtypev--daemon-revision teamtypev--client
                     teamtypev--shared teamtypev--synced teamtypev--session teamtypev--shadow
-                    teamtypev--ignore-changes teamtypev--failures))
+                    teamtypev--ignore-changes teamtypev--failures teamtypev--confirmed
+                    teamtypev--recovering))
   (put variable 'permanent-local t))
 
 ;;; Utility Functions
@@ -217,18 +224,22 @@ current session: the daemon's edits for the old session precede the answer to th
      (cl-return-from teamtypev--open-file nil)))
   (teamtypev--protect-files)
   (setq-local teamtypev--client client)
+  (setq-local teamtypev--recovering nil)
+  (teamtypev--send-open filepath (teamtypev--buffer-content)))
+
+(defun teamtypev--send-open (filepath content)
+  "Start a session for FILEPATH, visited by the current buffer, from the text CONTENT."
   (setq-local teamtypev--editor-revision 0)
   (setq-local teamtypev--daemon-revision 0)
   (setq-local teamtypev--failures 0)
   (setq-local teamtypev--synced nil)
   (setq-local teamtypev--session (list 'session))
-  (setq-local teamtypev--shadow (teamtypev--buffer-content))
+  (setq-local teamtypev--shadow content)
+  (setq-local teamtypev--confirmed content)
 
   (let* ((uri (teamtypev--path-to-uri filepath))
          (session teamtypev--session)
-         (content teamtypev--shadow)
-         (connection (plist-get client :connection))
-         (process (plist-get client :process)))
+         (connection (plist-get teamtypev--client :connection)))
 
     ;; Requests must not block: a blocking `jsonrpc-request' returns at the response and leaves
     ;; an edit notification that follows it unread until the daemon sends more data.
@@ -242,8 +253,31 @@ current session: the daemon's edits for the old session precede the answer to th
                   (when-let ((buffer (find-buffer-visiting ,filepath)))
                     (with-current-buffer buffer
                       (when (eq teamtypev--session ',session)
-                        (setq-local teamtypev--client nil)
-                        (setq-local teamtypev--synced nil))))))))
+                        (if teamtypev--recovering
+                            (teamtypev--give-up (plist-get err :message))
+                          (setq-local teamtypev--client nil)
+                          (setq-local teamtypev--synced nil)))))))))
+
+(defun teamtypev--recover (why)
+  "Open the file again after the daemon rejected an edit because of WHY, and so forgot the file.
+The daemon gets the last text it knew, then the difference to the buffer, so that nothing typed is lost."
+  (if teamtypev--recovering
+      (teamtypev--give-up why)
+    (message "TeamTypeV: the daemon rejected an edit of %s (%s). Reopening it." buffer-file-name why)
+    (teamtypev--send-open buffer-file-name teamtypev--confirmed)
+    (setq-local teamtypev--recovering t)
+    (teamtypev--resync)))
+
+(defun teamtypev--edit-answered (buffer session text error)
+  "Handle the daemon's answer to an edit of SESSION in BUFFER that led to TEXT, rejected with ERROR."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      ;; Answers to earlier sessions, such as the edits following a rejected one, do not count.
+      (when (and teamtypev--client (eq teamtypev--session session))
+        (if error
+            (teamtypev--recover (plist-get error :message))
+          (setq-local teamtypev--confirmed text)
+          (setq-local teamtypev--recovering nil))))))
 
 (defun teamtypev--close-file ()
   "Close the current file in TeamTypeV."
@@ -282,9 +316,14 @@ With nil START the delta is empty."
       (jsonrpc-async-request
        connection 'edit
        `(:uri ,uri :revision ,revision :delta ,delta)
+       ;; This file is dynamically bound, so the callbacks get their values by backquote.
        ;; The default success callback fails on the daemon\'s string result.
-       :success-fn #'ignore
-       :error-fn (lambda (err) (message "TeamTypeV edit rejected: %S" err))))))
+       :success-fn `(lambda (_result)
+                      (teamtypev--edit-answered ,(current-buffer) ',teamtypev--session ,teamtypev--shadow nil))
+       :error-fn `(lambda (err)
+                    (teamtypev--edit-answered ,(current-buffer) ',teamtypev--session nil err))
+       ;; A dropped answer would leave `teamtypev--confirmed' behind the daemon.
+       :timeout nil))))
 
 (defun teamtypev--send-difference (old new)
   "Send the edit that turns the text OLD into NEW, if they differ."
@@ -325,14 +364,14 @@ the difference is sent instead, so that the daemon never has text other than the
              (replacement (and (<= 0 from) (<= end (1+ (length text))) (substring text from (1- end))))
              (expected (and replacement (<= to (length old))
                             (concat (substring old 0 from) replacement (substring old to)))))
+        (setq-local teamtypev--shadow text)
         (cond
          ((equal old text))             ; Nothing changed.
          ((and expected (equal expected text))
           (teamtypev--send-edit (teamtypev--offset-to-line-col old from)
                                 (teamtypev--offset-to-line-col old to)
                                 replacement))
-         (t (teamtypev--send-difference old text)))
-        (setq-local teamtypev--shadow text)))))
+         (t (teamtypev--send-difference old text)))))))
 
 (defun teamtypev--track-changes ()
   "Start tracking changes for the current buffer."
@@ -384,6 +423,7 @@ daemon will send a transformed one.  An edit that cannot be applied is answered 
               (progn
                 (setq-local teamtypev--failures 0)
                 (setq-local teamtypev--daemon-revision (1+ teamtypev--daemon-revision))
+                (setq-local teamtypev--confirmed teamtypev--shadow)
                 ;; If something else changed the buffer while applying (hooks), tell the daemon.
                 (teamtypev--resync))
             ;; The daemon sends the edit again after the empty one.

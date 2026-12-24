@@ -18,5 +18,8 @@
 - a remote edit that cannot be applied is answered with an empty edit, and the daemon sends it again
     - read-only buffers take remote edits
     - the third failure in a row ends the sharing: the text stays, read-only, and saving refuses
+- an `edit` the daemon answers with an error means it forgot the file
+    - reopen from the last acknowledged or received text, then send the difference to the buffer
+    - a second error before any acknowledgement ends the sharing, as above
 - integration tests use `TEAMTYPEV_BINARY` to select the daemon
   - VS Code tests use `TEAMTYPEV_EMACS_BINARY` for native Emacs instead of Docker
