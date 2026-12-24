@@ -51,6 +51,7 @@ async function scenario(knownBaseline, cleanReload = false) {
         editType: "edit",
         debug() {},
         showStatus() {},
+        keptBases: {get() {}, update() {}},
         waitForClosedSession: async () => {},
         clients: [client],
         MAX_DIFF_COST: 3000, MAX_DIFF_WORK: 20_000_000, MAX_EDITS: 32,

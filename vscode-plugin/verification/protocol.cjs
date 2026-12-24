@@ -159,6 +159,29 @@ async function main() {
         assert.equal(fns.hasLoneCarriageReturn("a\r\nb\n"), false)
         assert.equal(fns.hasLoneCarriageReturn("a\u2028b\u0085"), false)
     }
+    // A shared tab that VS Code opens by itself (restored by a reload, reopened, another language
+    // mode) is joined. The base is the tab's own text, so that others' changes come in; only a dirty
+    // tab that lost its daemon joins from the text the daemon had, so that what was typed since goes out.
+    for (const [isDirty, kept, base] of [
+        [false, undefined, "tab"],
+        [false, "daemon had", "tab"],
+        [true, undefined, "tab"],
+        [true, "daemon had", "daemon had"],
+    ]) {
+        const joined = []
+        const document = {uri: {scheme: "teamtypev", fsPath: "/d/note.txt", toString: () => "teamtypev:/d/note.txt"}, fileName: "/d/note.txt", isDirty, getText: () => "tab"}
+        const {fns} = loadReal(["processUserOpen", "activateConfigForTextDocument", "joinSharedDocument"], {
+            opening: new Set(), rememberNativeCleanContent() {}, path: require("node:path"),
+            configurations: {t: {rootMarkers: [".m"]}}, findMarkerDirectory: () => "/d",
+            findOrCreateClient: () => ({}), clientTracksDocument: () => false, waitForClosedSession: async () => {},
+            startSharedSession: async (_client, at, _lines, from, content) => joined.push([at, from, content]),
+            protocolUri: () => uri, getLines: () => ["tab"], showStatus() {}, keptBases: {get: () => kept},
+            vscode: {window: {showErrorMessage(m) { throw new Error(m) }}},
+        }, file)
+        await fns.processUserOpen(document)
+        await new Promise((r) => setImmediate(r))
+        assert.deepEqual(joined, [[uri, base, "tab"]], `dirty ${isDirty}, kept ${kept}`)
+    }
     console.log("protocol regressions passed")
 }
 main().catch(e => { console.error(e); process.exitCode = 1 })

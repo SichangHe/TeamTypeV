@@ -213,6 +213,9 @@ class Client {
      */
     private markLost() {
         this.lost = true
+        if (!this.probing) {
+            for (const [uri, state] of Object.entries(this.ot_states)) keptBases.update(uri, state.sync.acked)
+        }
         const callbacks = [...this.lostCallbacks]
         this.lostCallbacks.clear()
         callbacks.forEach((callback) => callback())
@@ -272,6 +275,12 @@ function protocolUri(document: vscode.TextDocument): string {
 function fromDaemon<T extends {uri: string}>(message: T): T {
     return {...message, uri: fileKey(message.uri)}
 }
+
+/**
+ * For a tab that could not reach the daemon: the text the daemon is known to have, kept across a
+ * reload of the window, where VS Code brings the tab back with what was typed since.
+ */
+let keptBases: vscode.Memento
 
 const sharedContents = new Map<string, Uint8Array>()
 const opening = new Set<string>()
@@ -894,16 +903,34 @@ async function reconnectTabs(lost: Client): Promise<boolean> {
 }
 
 async function activateConfigForTextDocument(name: string, document: vscode.TextDocument, directory: string) {
-    const key = document.uri.toString()
-    if (opening.has(key)) return
-    opening.add(key)
+    const isShared = document.uri.scheme === "teamtypev"
+    // Opening a file also covers the shared tab it opens, which must not be joined a second time.
+    const keys = [document.uri, ...(isShared ? [] : [document.uri.with({scheme: "teamtypev"})])].map(String)
+    if (opening.has(keys[0])) return
+    keys.forEach((key) => opening.add(key))
     try {
-        await openSharedDocument(name, document, directory)
+        await (isShared ? joinSharedDocument : openSharedDocument)(name, document, directory)
     } catch (error) {
         vscode.window.showErrorMessage(`TeamTypeV could not transfer this file: ${error}`)
     } finally {
-        opening.delete(key)
+        keys.forEach((key) => opening.delete(key))
     }
+}
+
+/**
+ * Shares a shared tab that no session holds: VS Code restored it after a reload, reopened it, or
+ * closed and opened it to change its language. Unless the tab has text that never reached the
+ * daemon, its own text is the base, so that the daemon answers with what others changed since.
+ */
+async function joinSharedDocument(name: string, document: vscode.TextDocument, directory: string) {
+    const uri = protocolUri(document)
+    const client = findOrCreateClient(name, directory)
+    await waitForClosedSession(client, uri)
+    if (clientTracksDocument(client, document)) return
+    const content = document.getText()
+    const base = (document.isDirty ? keptBases.get<string>(uri) : undefined) ?? content
+    await startSharedSession(client, uri, getLines(document), base, content, async () => {})
+    if (!client.lost) showStatus(true, directory)
 }
 
 export async function openSharedDocument(name: string, document: vscode.TextDocument, directory: string) {
@@ -1036,6 +1063,7 @@ async function startSharedSession(
  */
 function attachWithoutDaemon(client: Client, uri: string, lines: string[], base: string, content: string) {
     client.ot_states[uri] = {revision: new Revision(), content: lines, text: content, sync: syncStart(base)}
+    keptBases.update(uri, base)
     if (!clients.includes(client)) clients.push(client)
     if (client.lost) scheduleRetry(client)
 }
@@ -1068,7 +1096,10 @@ function attachSession(
     client.ot_states[uri] = state
     const settled = Promise.all([opened, ...edited])
     settled.then(
-        () => (state.opening = undefined),
+        () => {
+            state.opening = undefined
+            keptBases.update(uri, undefined)
+        },
         () => {},
     )
     return {state, settled}
@@ -1372,7 +1403,7 @@ async function closeNativeDocument(original: vscode.TextDocument) {
 async function processUserOpen(document: vscode.TextDocument) {
     rememberNativeCleanContent(document)
     // Ignore documents using the git: scheme, which is used by VS Code's Git integration.
-    if (document.uri.scheme !== "file") {
+    if (document.uri.scheme !== "file" && document.uri.scheme !== "teamtypev") {
         return
     }
 
@@ -1514,6 +1545,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     // 🧑 "Treat us as a separate project."
     configurations = vscode.workspace.getConfiguration("teamtypev").get<{[key: string]: Configuration}>("configs", {})
+    keptBases = context.workspaceState
 
     context.subscriptions.push(
         vscode.workspace.registerFileSystemProvider("teamtypev", new SharedFileSystem(), {isCaseSensitive: true}),

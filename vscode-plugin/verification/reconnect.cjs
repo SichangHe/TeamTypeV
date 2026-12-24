@@ -799,6 +799,7 @@ function makeWorld(seed, {interleave = true, eol = "\n"} = {}) {
         debug() {},
         rpc,
         fileKey: (u) => u,
+        keptBases: {get() {}, update() {}},
         cp,
         resolveLocalCommand: (cmd) => cmd,
         die(text) {
@@ -1434,7 +1435,7 @@ async function cases() {
         const file = path.join(require("node:os").tmpdir(), `reconnect-open-${process.pid}.txt`)
         require("node:fs").writeFileSync(file, BASE)
         const native = {
-            uri: {scheme: "file", fsPath: file, toString: () => "file:///native.txt"},
+            uri: {scheme: "file", fsPath: file, toString: () => "file:///native.txt", with: () => "teamtypev:/native.txt"},
             isDirty: false,
             version: 1,
             getText: () => BASE,

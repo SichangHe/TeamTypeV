@@ -112,6 +112,7 @@ async function scenario(seed) {
     }
     const globals = {
         mutex: new Mutex(),
+        keptBases: {get() {}, update() {}},
         pendingRemote: null,
         editType: {method: "edit"},
         closeType: {method: "close"},

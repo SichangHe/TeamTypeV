@@ -212,6 +212,7 @@ async function scenario(seed) {
         debug() {},
         rpc,
         fileKey: (u) => u,
+        keptBases: {get() {}, update() {}},
         cp: require("node:child_process"),
         resolveLocalCommand: (cmd) => [bin, ...cmd.slice(1)],
         die(text) {
