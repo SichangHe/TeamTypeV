@@ -568,11 +568,11 @@ mod tests {
     fn single_op_replaces_only_the_differing_middle() {
         assert!(single_op("same", "same").unwrap().is_none());
         // One of two items is removed: the whole line, not `A⏎\item `.
-        let op = single_op("\\item A\n\\item B\n", "\\item B\n")
+        let removed_item = single_op("\\item A\n\\item B\n", "\\item B\n")
             .unwrap()
             .unwrap();
         assert_eq!(
-            serde_json::to_value(op).unwrap(),
+            serde_json::to_value(removed_item).unwrap(),
             serde_json::json!({
                 "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}},
                 "replacement": "",
