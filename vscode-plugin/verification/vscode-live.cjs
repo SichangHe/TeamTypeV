@@ -2,7 +2,7 @@
 // The built plugin in a real VS Code, on a real daemon, with a second person on a second daemon
 // (who edits their file on disk). Needs `npm run compile`, TEAMTYPEV_BIN (a built `teamtypev`) and
 // VSCODE_BIN (the `code` executable). Without a DISPLAY it runs headless.
-// The cases are in `vscode-live-cases.cjs`; the window is reloaded halfway.
+// The cases are in `vscode-live-cases.cjs`; the window is reloaded between their three groups.
 // TTV_PLUGIN overrides the plugin directory, to replay the cases against an older build.
 const fs = require("node:fs")
 const os = require("node:os")
@@ -25,7 +25,9 @@ async function until(what, check) {
 
 function daemon(dir, args, env) {
     const log = fs.openSync(`${dir}.log`, "a")
-    daemons.push(spawn(bin, args, {cwd: dir, env, stdio: ["ignore", log, log]}))
+    const child = spawn(bin, args, {cwd: dir, env, stdio: ["ignore", log, log]})
+    daemons.push(child)
+    return child
 }
 
 async function main() {
@@ -44,7 +46,11 @@ async function main() {
     }))
     const env = {...process.env, HOME: home, PATH: `${tools}${path.delimiter}${process.env.PATH}`}
     for (const key of ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) delete env[key]
-    daemon(dirA, ["share", "--no-join-code", "--show-secret-address"], env)
+    const share = () => {
+        const child = daemon(dirA, ["share", "--no-join-code", "--show-secret-address"], env)
+        fs.writeFileSync(path.join(root, "sharer.pid"), String(child.pid))
+    }
+    share()
     let address
     await until("the sharing daemon prints its address", () => (address = fs.readFileSync(`${dirA}.log`, "utf8").match(/peer=\S+/)?.[0]))
     // The address is looked up by DNS: asked before the sharer has published it, the "no such name" is cached.
@@ -78,8 +84,16 @@ async function main() {
     ], {env: {...env, TTV_ROOT: root}, stdio: ["ignore", log, log]})
     daemons.push(window)
     const read = () => (fs.existsSync(results) ? fs.readFileSync(results, "utf8") : "")
-    const deadline = Date.now() + 300000
-    while (!read().includes("end\n") && window.exitCode === null && Date.now() < deadline) await sleep(500)
+    const deadline = Date.now() + 480000
+    const restart = path.join(root, "start-sharer")
+    while (!read().includes("end\n") && window.exitCode === null && Date.now() < deadline) {
+        // A case stops the sharing daemon and asks for it again with this file.
+        if (fs.existsSync(restart)) {
+            fs.rmSync(restart)
+            share()
+        }
+        await sleep(500)
+    }
     console.log(read())
     if (!read().endsWith("end\n") || read().includes("FAIL")) process.exitCode = 1
 }

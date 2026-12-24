@@ -10,8 +10,8 @@ const FILE = "file.txt"
 const ODD = "odd (1) [x]@+=,&!'.txt"
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-async function until(what, check) {
-    const deadline = Date.now() + 8000
+async function until(what, check, timeoutMs = 8000) {
+    const deadline = Date.now() + timeoutMs
     while (!(await check())) {
         if (Date.now() > deadline) throw new Error(`Timed out: ${what}`)
         await sleep(100)
@@ -106,12 +106,50 @@ const cases = {
             assert.equal(shared(FILE).getText().split("theirs-while-away").length, 2, "their line once")
         },
     },
+    daemonDown: {
+        "4: a reload while the daemon is down keeps what was typed, and merges what others typed": async () => {
+            await until("the tab is restored", () => shared(FILE))
+            const editor = await vscode.window.showTextDocument(shared(FILE), {preview: false})
+            assert.ok(await editor.edit((edit) => edit.insert(new vscode.Position(0, 0), "typed-after-reload\n")))
+            await sleep(2000)
+            fs.writeFileSync(path.join(root, "start-sharer"), "")
+            const lines = ["typed-while-down", "typed-after-reload", "theirs-while-down"]
+            const once = (text) => lines.every((line) => text.split(line).length === 2)
+            await until(
+                "both have every line once",
+                () => once(shared(FILE).getText()) && theirs(FILE) === shared(FILE).getText(),
+                120000,
+            )
+            await inSync(FILE, "daemon-back")
+        },
+    },
 }
 
-/** Runs once before the reload of the window and once after it, which the results file tells apart. */
+/** What ends a group of cases: what happens while the window is down, then the reload of the window. */
+const between = {
+    first: async () => {
+        await open("link", FILE)
+        theyAdd(FILE, "theirs-before-reload")
+        await sleep(1000)
+        // What they write while the window is down arrives when the restored tab is joined.
+        setTimeout(() => theyAdd(FILE, "theirs-while-away"), 100)
+        await sleep(200)
+    },
+    reloaded: async () => {
+        const editor = await open("link", FILE)
+        process.kill(Number(fs.readFileSync(path.join(root, "sharer.pid"), "utf8")), "SIGTERM")
+        await sleep(3000)
+        assert.ok(await editor.edit((edit) => edit.insert(new vscode.Position(0, 0), "typed-while-down\n")))
+        theyAdd(FILE, "theirs-while-down")
+        await sleep(3000)
+    },
+}
+
+/** Runs once in each window, which the results file tells apart. */
 exports.run = async () => {
     const results = path.join(root, "results")
-    const session = fs.existsSync(results) ? "reloaded" : "first"
+    const done = fs.existsSync(results) ? fs.readFileSync(results, "utf8").split("-- window reload\n").length - 1 : 0
+    const session = Object.keys(cases)[done]
     for (const [name, run] of Object.entries(cases[session])) {
         try {
             await run()
@@ -120,13 +158,9 @@ exports.run = async () => {
             fs.appendFileSync(results, `FAIL  ${name}: ${String(error.message).split("\n")[0]}\n`)
         }
     }
-    if (session === "first") {
-        await open("link", FILE).catch(() => {})
-        theyAdd(FILE, "theirs-before-reload")
-        await sleep(1000)
-        // What they write while the window is down arrives when the restored tab is joined.
-        setTimeout(() => theyAdd(FILE, "theirs-while-away"), 100)
-        await sleep(200)
+    if (between[session]) {
+        await between[session]().catch((error) => fs.appendFileSync(results, `FAIL  before a reload: ${error.message}\n`))
+        fs.appendFileSync(results, "-- window reload\n")
         await vscode.commands.executeCommand("workbench.action.reloadWindow")
     } else {
         fs.appendFileSync(results, "end\n")
