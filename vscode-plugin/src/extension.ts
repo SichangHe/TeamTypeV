@@ -764,7 +764,7 @@ function recover(client: Client, uri: string, refused: DocumentOTState, error: u
             if (state.opening === "again") {
                 delete client.ot_states[uri]
                 vscode.window.showErrorMessage(
-                    `TeamTypeV stopped sharing ${decodeURI(uri)}: the daemon refuses it again (${error}). Close this tab and reopen the file.`,
+                    `TeamTypeV stopped sharing ${decodeURI(uri)}: the daemon refuses it again (${error}). ${COPY_FIRST}`,
                 )
                 return
             }
@@ -777,7 +777,7 @@ function recover(client: Client, uri: string, refused: DocumentOTState, error: u
                 if (client.ot_states[uri] !== again) return
                 delete client.ot_states[uri]
                 vscode.window.showErrorMessage(
-                    `TeamTypeV could not share ${decodeURI(uri)} again: ${reason}. Close this tab and reopen the file.`,
+                    `TeamTypeV could not share ${decodeURI(uri)} again: ${reason}. ${COPY_FIRST}`,
                 )
             })
         })
@@ -894,7 +894,7 @@ async function reconnectTabs(lost: Client): Promise<boolean> {
                         if (!isRefusal(error)) return connectionFailed(fresh)
                         if (fresh.ot_states[uri] === state) delete fresh.ot_states[uri]
                         vscode.window.showErrorMessage(
-                            `TeamTypeV could not reconnect ${decodeURI(uri)}: ${error}. Close this tab and reopen the file.`,
+                            `TeamTypeV could not reconnect ${decodeURI(uri)}: ${error}. ${COPY_FIRST}`,
                         )
                     },
                 ),

@@ -1375,7 +1375,7 @@ async function cases() {
         assert.equal(w.nRefused, 2)
         assert.equal(w.nOpens, 2, "no third open")
         assert.equal(w.errors.length, 1, w.errors.join("|"))
-        assert.match(w.errors[0], /Close this tab and reopen/)
+        assert.match(w.errors[0], /Copy any text.*reopen the file/)
         assert.equal(w.kept.get(uri), w.base, "kept for a reload: the daemon got none of the refused edits")
         assert.ok(!(uri in client.ot_states), "the tab is not kept attached")
         // Typing on does not send anything or throw.
