@@ -16,14 +16,7 @@ Install the executable and Emacs plugin together:
 curl -fsSL https://raw.githubusercontent.com/SichangHe/TeamTypeV/main/install.sh | sh -s -- --editor emacs
 ```
 
-**Do not use the Emacs plugin of the current build (Nightly of Dec 23, 2026): it loses text.** It never shows what others type, and saving in Emacs then deletes that for everyone. The plugin in this repository works with that build. Until a newer build is out:
-
-- New installation: install only the executable, with `sh -s -- --no-editor` at the end of the command above, then follow the checkout-based installation below.
-- Already installed: replace the plugin, then restart Emacs:
-
-    ```bash
-    curl -fsSL https://raw.githubusercontent.com/SichangHe/TeamTypeV/main/emacs-plugin/teamtypev.el -o ~/.local/share/teamtypev/emacs/teamtypev.el
-    ```
+**If you installed before Dec 24, 2026, run this again and restart Emacs.** The older plugin never shows what others type, and saving in Emacs then deletes that for everyone.
 
 The installer adds a loader to your Emacs init file, configures Emacs to find the executable, and prints the init file's location. Restart Emacs.
 

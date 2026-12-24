@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/SichangHe/TeamTypeV/main/install.sh
 
 To choose directly, replace `sh` with `sh -s -- --editor emacs`, `sh -s -- --editor code` (VS Code), `sh -s -- --editor codium`, or `sh -s -- --editor nvim`. Select several with repeated options, such as `sh -s -- --editor emacs --editor code`, or enter space-separated choices in the menu. Use `sh -s -- --no-editor` to install only the executable.
 
-**Do not use the Emacs plugin of the current build (Nightly of Dec 23, 2026): it loses text.** It never shows what others type, and saving in Emacs then deletes that for everyone. The installer refuses it. Use the plugin in this repository instead: see [Emacs](emacs-plugin/README.md#install).
+**If you installed before Dec 24, 2026, run the installer again**, with the same editor: the older build can lose text, above all in Emacs. Everyone in a shared session should update.
 
 Add `--dir DIR` to install elsewhere, or `--release TAG` for another release, after `sh -s --`. For the default location, run this in each terminal used for TeamTypeV or launching your editor:
 
