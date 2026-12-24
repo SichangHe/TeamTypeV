@@ -50,6 +50,8 @@ class Chaos:
         """Markers whose edit or deletion was refused or timed out: they may exist, once."""
         self.in_copies: set[str] = set()
         """Markers whose delivery Neovim could not confirm: it kept a copy and told the user."""
+        self.quit_offline: set[str] = set()
+        """Markers whose Neovim quit while its daemon was away, before anybody had the edit."""
         self.faults: Counter[str] = Counter()
 
     def log(self, text: str) -> None:
@@ -242,10 +244,12 @@ class Chaos:
                     marker in self.text(p, name) for p in self.people):
                 del self.present[marker]
                 self.uncertain.add(marker)
+                self.quit_offline.add(marker)
         for marker in list(self.deleted):
             if marker.startswith(f"{person}-"):
                 self.deleted.discard(marker)
                 self.uncertain.add(marker)
+                self.quit_offline.add(marker)
 
     async def set_aside_copied(self, name: str, lost: set[str], back: set[str]) -> None:
         """Lines whose fate the person was told to check: a copy of the buffer has them (typed) or
@@ -356,8 +360,10 @@ async def run(args: argparse.Namespace) -> bool:
     finally:
         await chaos.close()
     print(f"seed {args.seed}: fine; {args.rounds} rounds, interruptions {dict(chaos.faults)}, "
-          f"{chaos.n_markers} lines, {len(chaos.uncertain)} uncertain, "
-          f"{len(chaos.in_copies)} of them in copies Neovim kept, "
+          f"{chaos.n_markers} lines, not judged: "
+          f"{len(chaos.uncertain - chaos.in_copies - chaos.quit_offline)} never accepted, "
+          f"{len(chaos.quit_offline)} where Neovim quit offline, "
+          f"{len(chaos.in_copies)} in copies Neovim kept; "
           f"slowest agreement {slowest_s:.1f} s")
     shutil.rmtree(work)
     return True
