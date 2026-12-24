@@ -106,6 +106,14 @@ async fn main() -> Result<()> {
         _ => {}
     }
 
+    if matches!(
+        cli.command,
+        Commands::Share { .. } | Commands::Join { .. }
+    ) {
+        // Before the join code, which works once, is used.
+        sandbox::check_can_exchange(&directory)?;
+    }
+
     // TODO: If the result of this joined future handles were to go out of scope and hence be
     // dropped, *some* but not all parts of the daemon would shut down. Notably the local socket
     // will go away but the remote networking connections would stay up! This is a fundamental issue

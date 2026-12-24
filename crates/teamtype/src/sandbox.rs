@@ -317,6 +317,40 @@ fn create_in_metadata_dir(
     }
 }
 
+/// Tries on files of its own in `.teamtypev` what `exchange` and `put_back` need. Some file systems,
+/// such as NFS, refuse it, and then nothing that others type could be saved here.
+///
+/// # Errors
+///
+/// When the file system refuses, or the files cannot be made.
+pub fn check_can_exchange(absolute_base_dir: &Path) -> Result<()> {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "redox"
+    ))]
+    {
+        use rustix::fs::{RenameFlags, renameat_with, unlinkat};
+        let (meta, _, a) = create_in_metadata_dir(absolute_base_dir, ".tmp")?;
+        let result = create_in_metadata_dir(absolute_base_dir, ".tmp").and_then(|(_, _, b)| {
+            let renamed = renameat_with(&meta, &a, &meta, &b, RenameFlags::EXCHANGE)
+                .and_then(|()| unlinkat(&meta, &b, AtFlags::empty()))
+                .and_then(|()| renameat_with(&meta, &a, &meta, &b, RenameFlags::NOREPLACE));
+            let _ = unlinkat(&meta, &b, AtFlags::empty());
+            renamed.with_context(|| {
+                format!(
+                    "TeamTypeV cannot save files safely in '{}': the file system there cannot swap two files in one step. Network folders (NFS) often cannot. Use a directory on a local disk",
+                    absolute_base_dir.display()
+                )
+            })
+        });
+        let _ = unlinkat(&meta, &a, AtFlags::empty());
+        result?;
+    }
+    Ok(())
+}
+
 fn sidecar_of(staged: &OsStr) -> OsString {
     let mut name = staged.to_owned();
     name.push(".base");
@@ -1282,6 +1316,14 @@ mod toctou_tests {
     use std::os::unix::fs::symlink;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn checking_for_exchange_passes_on_a_local_disk_and_leaves_no_files() {
+        let dir = tempfile::tempdir().unwrap();
+        check_can_exchange(dir.path()).unwrap();
+        let left = fs::read_dir(dir.path().join(".teamtypev")).unwrap().count();
+        assert_eq!(left, 0);
+    }
 
     /// A concurrent local actor swaps a checked directory for a symlink to outside the base
     /// directory between the sandbox check and the syscall.

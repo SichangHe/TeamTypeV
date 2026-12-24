@@ -17,6 +17,10 @@ A file opened before the daemon (`teamtypev share` or `join`) was started is not
 
 When the daemon stops while files are connected, the editors say so and stop sharing those files. Start the daemon again, then restart Neovim or reopen the files in Emacs. VS Code reconnects its shared tabs by itself, keeping what you typed meanwhile; no reload is needed.
 
+## Network folders (NFS) are refused
+
+`teamtypev share` and `join` stop with "cannot save files safely" when the file system cannot swap two files in one step, which TeamTypeV needs so that no change to a file is lost while it saves. Use a directory on a local disk.
+
 ## Can't work on files from multiple projects in one editor session
 
 The editor plugins currently only connect to a single daemon, when the first file from a shared directory is opened.
