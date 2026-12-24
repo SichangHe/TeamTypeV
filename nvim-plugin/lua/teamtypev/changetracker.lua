@@ -236,7 +236,8 @@ end
 -- Subscribes the callback to changes for a given buffer id and reports with a delta.
 --
 -- The delta can be expected to be in the format as specified in the daemon-editor protocol.
-function M.track_changes(buffer, initial_lines, callback)
+-- The listener detaches once `is_live` returns false.
+function M.track_changes(buffer, initial_lines, callback, is_live)
     -- Used to remember the previous content of the buffer, so that we can
     -- calculate the difference between the previous and the current content.
     local prev_lines = initial_lines
@@ -307,6 +308,10 @@ function M.track_changes(buffer, initial_lines, callback)
             last_line,
             new_last_line
         )
+            if is_live and not is_live() then
+                return true
+            end
+
             -- First, clear the "modified" option, so that the buffer is not displayed as dirty.
             -- Being modified doesn't have meaning for teamtypev-enabled files.
             vim.api.nvim_buf_set_option(buffer, "modified", false)

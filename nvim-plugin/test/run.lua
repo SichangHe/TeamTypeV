@@ -532,6 +532,84 @@ do
     transport.connect = original
 end
 
+-- Writing a shared buffer to another path, and renaming it.
+do
+    local transport = require("teamtypev.connection")
+    local original = transport.connect
+    local sent = {}
+    local function record(_, method, params, reply)
+        if method ~= "cursor" then
+            table.insert(sent, { method = method, params = params })
+        end
+        if reply then
+            reply("success")
+        end
+    end
+    transport.connect = function()
+        return { send_notification = record, send_request = record }
+    end
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir, "p")
+    local function path(name)
+        return dir .. "/" .. name
+    end
+    local function read(name)
+        return vim.fn.filereadable(path(name)) == 1 and table.concat(vim.fn.readfile(path(name)), "|")
+    end
+    local function last(method)
+        for i = #sent, 1, -1 do
+            if sent[i].method == method then
+                return sent[i].params
+            end
+        end
+    end
+    local function opened(name)
+        return vim.wait(500, function()
+            return last("open") ~= nil and last("open").uri == vim.uri_from_fname(path(name))
+        end)
+    end
+    vim.fn.writefile({ "one", "two" }, path("a.txt"))
+    plugin.config("rename", {
+        cmd = {},
+        root_dir = function(_, start)
+            start(dir)
+        end,
+    })
+    plugin.enable("rename")
+    vim.cmd("edit " .. vim.fn.fnameescape(path("a.txt")))
+    vim.cmd("silent write " .. path("copy.txt"))
+    check(read("copy.txt") == "one|two", "write to another path writes it")
+    vim.cmd("silent 2write! " .. path("copy.txt"))
+    check(read("copy.txt") == "two", "write a range to another path")
+    vim.cmd("silent write >> " .. path("copy.txt"))
+    check(read("copy.txt") == "two|one|two", "append to another path")
+    check(not pcall(vim.cmd, "silent write " .. path("copy.txt")), "no overwrite without !")
+
+    local ok, err = pcall(vim.cmd, "silent saveas " .. path("b.txt"))
+    check(ok and read("b.txt") == "one|two", "saveas creates the new file: " .. tostring(err))
+    check(opened("b.txt"), "saveas opens the new file")
+    check(last("close").uri == vim.uri_from_fname(path("a.txt")), "saveas closes the old file")
+    local n = #sent
+    vim.api.nvim_buf_set_text(0, 0, 0, 0, 0, { "x" })
+    check(#sent == n + 1 and last("edit").uri == vim.uri_from_fname(path("b.txt")), "typing edits the new file, once")
+
+    vim.cmd("file " .. vim.fn.fnameescape(path("c.txt")))
+    check(opened("c.txt") and read("c.txt") == "xone|two", "a renamed buffer is shared under its new name")
+
+    local outside = vim.fn.tempname()
+    plugin.enable("rename", false)
+    vim.cmd("file " .. vim.fn.fnameescape(outside))
+    vim.wait(50)
+    check(vim.api.nvim_get_option_value("autoread", { scope = "local" }) == nil, "autoread is as before")
+    vim.cmd("silent write")
+    check(vim.fn.readfile(outside)[1] == "xone", "a buffer renamed out of sharing writes normally")
+    vim.fn.delete(outside)
+
+    vim.cmd("bwipeout!")
+    vim.fn.delete(dir, "rf")
+    transport.connect = original
+end
+
 if failures > 0 then
     print(failures .. " check(s) failed")
     vim.cmd("cquit 1")

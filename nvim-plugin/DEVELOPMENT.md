@@ -35,6 +35,12 @@ For example, this is a suitable configuration block for Lazy:
         - keep a separate modified buffer for manual recovery
         - resending could duplicate text
 
+## Writing and renaming
+
+- writing a shared buffer to its own path does nothing: the daemon writes that file
+    - another path is written as Neovim would
+- `:saveas` and `:file` close the old file, then open the new name
+
 ## Line ends
 
 - the daemon's lines end at `\n` only, so a CR belongs to its line

@@ -128,16 +128,31 @@ local function ensure_autoread_is_off(buf)
     vim.bo[buf].autoread = false
 end
 
+local write_guards = vim.api.nvim_create_augroup("TeamtypevWriteGuard", {})
+
 -- In teamtypev-enabled buffers, "writing" is no longer a concept. We also want to avoid error messages
--- when the file has changed on disk, so make all writing operations a no-op.
+-- when the file has changed on disk, so make writing the shared file a no-op. Other paths are written.
 local function disable_writing(buf)
+    vim.api.nvim_clear_autocmds({ group = write_guards, buffer = buf })
     return vim.api.nvim_create_autocmd({ "BufWriteCmd", "FileWriteCmd", "FileAppendCmd" }, {
+        group = write_guards,
         buffer = buf,
-        callback = function()
+        callback = function(ev)
             -- Trigger this autocommand so that plugins like autoformatters still work.
             vim.api.nvim_exec_autocmds("BufWritePre", {
                 buffer = buf,
             })
+            if vim.fn.fnamemodify(ev.match, ":p") ~= vim.api.nvim_buf_get_name(buf) then
+                -- The write Neovim would have done: `'[` and `']` hold its range.
+                vim.cmd(
+                    ("noautocmd '[,']write%s %s %s%s"):format(
+                        vim.v.cmdbang == 1 and "!" or "",
+                        vim.v.cmdarg,
+                        ev.event == "FileAppendCmd" and ">> " or "",
+                        vim.fn.fnameescape(ev.match)
+                    )
+                )
+            end
         end,
     })
 end
@@ -167,16 +182,15 @@ local function track_edits(client, bufnr, uri, initial_lines)
     end
 
     changetracker.track_changes(bufnr, initial_lines, function(delta)
-        if client.files[bufnr] ~= state then
-            -- The file was closed (and maybe reopened) since: not part of this session anymore.
-            return
-        end
         if state.pending then
             table.insert(state.pending, delta)
             vim.bo[bufnr].modified = true
         else
             state.send(delta)
         end
+    end, function()
+        -- False once the file was closed (and maybe reopened): not part of this session anymore.
+        return client.files[bufnr] == state
     end)
     cursor.track_cursor(bufnr, function(ranges)
         if client.files[bufnr] ~= state or state.pending then
@@ -363,7 +377,9 @@ local function activate_config_for_buffer(config_name, buf_nr, root_dir)
     -- to prevent a warning that the file has been created externally (W13).
     -- This resolves issue #92.
     if string.find(uri, "file://") == 1 and vim.fn.filereadable(filename) == 0 then
-        vim.cmd("silent write")
+        vim.api.nvim_buf_call(buf_nr, function()
+            vim.cmd("silent write")
+        end)
         if vim.fn.getfsize(filename) == 0 then
             lines = { "" }
         end
@@ -388,8 +404,7 @@ local function activate_config_for_buffer(config_name, buf_nr, root_dir)
     end, release)
 end
 
-local function on_buffer_open()
-    local buf_nr = tonumber(vim.fn.expand("<abuf>"))
+local function open_buffer(buf_nr)
     local buf_name = vim.api.nvim_buf_get_name(buf_nr)
 
     -- Early return to avoid unnamed buffers such as diagnostics
@@ -423,23 +438,34 @@ local function on_buffer_open()
     end
 end
 
-local function on_buffer_close()
-    local buf_nr = tonumber(vim.fn.expand("<abuf>"))
+local function on_buffer_open()
+    open_buffer(tonumber(vim.fn.expand("<abuf>")))
+end
+
+-- Ends the sharing of a buffer. Returns whether it was shared.
+local function close_buffer(buf_nr)
     local closed_file = vim.api.nvim_buf_get_name(buf_nr)
 
     if closed_file == "" then
         -- This is a temporary buffer without a name.
-        return
+        return false
     end
 
-    debug("on_buffer_close: " .. closed_file)
+    debug("close_buffer: " .. closed_file)
 
+    local was_shared = false
     -- Find the correct client, and remove this buffer from it.
     for _, client in ipairs(clients) do
         for j, buffer in ipairs(client.buffers) do
             if buffer == buf_nr then
+                was_shared = true
+                vim.api.nvim_clear_autocmds({ group = write_guards, buffer = buf_nr })
                 client.files[buf_nr] = nil
-                release_open_guard(buf_nr, client.sessions[buf_nr])
+                local session = client.sessions[buf_nr]
+                release_open_guard(buf_nr, session)
+                if session then
+                    vim.bo[buf_nr].autoread = session.autoread
+                end
                 client.sessions[buf_nr] = nil
 
                 local uri = vim.uri_from_bufnr(buf_nr)
@@ -449,6 +475,26 @@ local function on_buffer_close()
                 table.remove(client.buffers, j)
             end
         end
+    end
+    return was_shared
+end
+
+-- `:saveas` and `:file` give the buffer another file. The old one is closed under its old name, and the
+-- new one opened once the command is done, so that `:saveas` writes it itself.
+local renaming = {}
+
+local function on_rename_start(ev)
+    renaming[ev.buf] = close_buffer(ev.buf) or nil
+end
+
+local function on_rename_end(ev)
+    if renaming[ev.buf] then
+        renaming[ev.buf] = nil
+        vim.schedule(function()
+            if vim.api.nvim_buf_is_loaded(ev.buf) then
+                open_buffer(ev.buf)
+            end
+        end)
     end
 end
 
@@ -472,7 +518,13 @@ end
 local function activate_plugin()
     vim.api.nvim_create_autocmd({ "BufRead" }, { callback = on_buffer_open })
     vim.api.nvim_create_autocmd({ "BufNewFile" }, { callback = on_buffer_open })
-    vim.api.nvim_create_autocmd("BufUnload", { callback = on_buffer_close })
+    vim.api.nvim_create_autocmd("BufUnload", {
+        callback = function()
+            close_buffer(tonumber(vim.fn.expand("<abuf>")))
+        end,
+    })
+    vim.api.nvim_create_autocmd("BufFilePre", { callback = on_rename_start })
+    vim.api.nvim_create_autocmd("BufFilePost", { callback = on_rename_end })
 
     -- This autocommand prevents that, when a file changes on disk while Neovim has the file open,
     -- it should not attempt to reload it. Related to issue #176.
