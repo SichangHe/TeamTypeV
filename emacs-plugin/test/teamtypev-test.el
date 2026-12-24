@@ -326,3 +326,19 @@
       (should (equal closed '(close)))
       (should buffer-read-only)
       (should-error (teamtypev--save) :type 'user-error))))
+
+(ert-deftest teamtypev-open-answer-from-the-daemon-starts-applying-edits ()
+  (with-temp-buffer
+    (setq-local buffer-file-name teamtypev-test--path
+                buffer-file-truename teamtypev-test--path)
+    (let (answer)
+      (cl-letf (((symbol-function 'jsonrpc-request) #'ignore)
+                ((symbol-function 'jsonrpc-async-request)
+                 (lambda (_conn method _params &rest args)
+                   (when (eq method 'open) (setq answer (plist-get args :success-fn)))))
+                ((symbol-function 'find-buffer-visiting) (lambda (_) (current-buffer))))
+        (teamtypev--open-file (list :connection nil) teamtypev-test--path)
+        (funcall answer "success")
+        (teamtypev-test--daemon-edit 0 0 0 0 0 "theirs")))
+    (should (equal (buffer-string) "theirs"))
+    (set-buffer-modified-p nil)))

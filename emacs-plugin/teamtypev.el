@@ -236,12 +236,12 @@ current session: the daemon's edits for the old session precede the answer to th
     (jsonrpc-async-request
      connection 'open `(:uri ,uri :content ,content :daemonWrites t)
      ;; This file is dynamically bound, so the callbacks get `filepath' by backquote.
-     :success-fn `(lambda (_result) (teamtypev--open-answered ,filepath ,session))
+     :success-fn `(lambda (_result) (teamtypev--open-answered ,filepath ',session))
      :error-fn `(lambda (err)
                   (message "TeamTypeV error opening file: %S" err)
                   (when-let ((buffer (find-buffer-visiting ,filepath)))
                     (with-current-buffer buffer
-                      (when (eq teamtypev--session ,session)
+                      (when (eq teamtypev--session ',session)
                         (setq-local teamtypev--client nil)
                         (setq-local teamtypev--synced nil))))))))
 
