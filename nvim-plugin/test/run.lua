@@ -779,6 +779,26 @@ do
     check(#emitted == 0, "options of an untracked buffer send nothing")
 end
 
+-- One edit of the daemon with thousands of parts, as when another re-indents a file.
+do
+    local lines, delta = {}, {}
+    for i = 1, 5000 do
+        lines[i] = ("line %05d of some ordinary text"):format(i)
+        delta[i] = edit(i - 1, 0, i - 1, 0, "  ")
+    end
+    local buf = new_buf(table.concat(lines, "\n") .. "\n")
+    local emitted = track(buf)
+    local start = os.time()
+    check(changetracker.apply_delta(buf, delta), "apply many changes")
+    check(os.time() - start < 20, "many changes are applied quickly")
+    check(#emitted == 0, "many changes are not echoed")
+    vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { "x" })
+    check(
+        #emitted == 1 and emitted[1][1].range.start.line == 0 and emitted[1][1].replacement == "x",
+        "typing after them"
+    )
+end
+
 if failures > 0 then
     print(failures .. " check(s) failed")
     vim.cmd("cquit 1")

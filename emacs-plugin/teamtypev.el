@@ -73,18 +73,25 @@ applied.  Local changes are computed against it.")
   "Find the root directory containing .teamtypev for FILE."
   (locate-dominating-file file ".teamtypev"))
 
-(defun teamtypev--line-col-to-offset (text line col)
+(defun teamtypev--line-starts (text)
+  "Vector of the offsets at which the lines of TEXT start."
+  (let ((starts (list 0))
+        (at 0))
+    (while (setq at (string-search "\n" text at))
+      (push (setq at (1+ at)) starts))
+    (vconcat (nreverse starts))))
+
+(defun teamtypev--line-col-to-offset (text line col &optional starts)
   "Offset in TEXT of zero-based LINE and character COL, or nil.
 Like the daemon: lines end at newline characters, COL may be at most the line length, and a
-final empty line exists only after a final newline."
-  (when (and (integerp line) (integerp col) (>= line 0) (>= col 0))
-    (let ((bol 0))
-      (while (and bol (> line 0))
-        (let ((newline (cl-position ?\n text :start bol)))
-          (setq bol (and newline (1+ newline))
-                line (1- line))))
-      (when (and bol (<= col (- (or (cl-position ?\n text :start bol) (length text)) bol)))
-        (+ bol col)))))
+final empty line exists only after a final newline.
+STARTS, if given, is `teamtypev--line-starts' of TEXT, to look up many positions."
+  (let ((starts (or starts (teamtypev--line-starts text))))
+    (when (and (integerp line) (integerp col) (< -1 line (length starts)) (>= col 0))
+      (let ((bol (aref starts line))
+            (eol (if (< (1+ line) (length starts)) (1- (aref starts (1+ line))) (length text))))
+        (when (<= col (- eol bol))
+          (+ bol col))))))
 
 ;; The daemon shares the file's text. Emacs takes the CR of CRLF line ends and the byte order mark
 ;; out of the buffer, so these convert between the two.
@@ -467,14 +474,15 @@ daemon will send a transformed one.  An edit that cannot be applied is answered 
 (defun teamtypev--resolve-delta (text delta)
   "The list of (BEG END REPLACEMENT) in offsets of TEXT for DELTA, sorted by position, or nil.
 Returns the symbol `invalid' if a position does not exist or edits overlap."
-  (let ((changes
-         (mapcar (lambda (change)
+  (let* ((starts (teamtypev--line-starts text))
+         (changes
+          (mapcar (lambda (change)
                    (let* ((range (plist-get change :range))
                           (start (plist-get range :start))
                           (end (plist-get range :end))
                           (replacement (plist-get change :replacement))
-                          (beg (teamtypev--line-col-to-offset text (plist-get start :line) (plist-get start :character)))
-                          (fin (teamtypev--line-col-to-offset text (plist-get end :line) (plist-get end :character))))
+                          (beg (teamtypev--line-col-to-offset text (plist-get start :line) (plist-get start :character) starts))
+                          (fin (teamtypev--line-col-to-offset text (plist-get end :line) (plist-get end :character) starts)))
                      (if (and beg fin (stringp replacement))
                          (list (min beg fin) (max beg fin) replacement)
                        (throw 'teamtypev-invalid 'invalid))))
@@ -488,29 +496,48 @@ Returns the symbol `invalid' if a position does not exist or edits overlap."
 
 (defun teamtypev--apply-changes (text changes)
   "TEXT with the sorted CHANGES of `teamtypev--resolve-delta' made."
-  (dolist (change (reverse changes) text)
-    (setq text (concat (substring text 0 (car change)) (caddr change) (substring text (cadr change))))))
+  (let ((at 0)
+        (parts nil))
+    (dolist (change changes)
+      (push (substring text at (car change)) parts)
+      (push (caddr change) parts)
+      (setq at (cadr change)))
+    (push (substring text at) parts)
+    (mapconcat #'identity (nreverse parts) "")))
 
 (defun teamtypev--buffer-changes (text changes)
   "CHANGES of the shared TEXT as changes of buffer positions.
 Touching changes are joined, and none starts or ends between a CR and its LF."
-  (let ((in-line-end (lambda (offset)
-                       (and (teamtypev--crlf-p) (< 0 offset (length text))
-                            (eq (aref text (1- offset)) ?\r) (eq (aref text offset) ?\n))))
-        (position (lambda (offset) (1+ (length (teamtypev--from-shared (substring text 0 offset))))))
-        joined)
+  (let* ((crlf (teamtypev--crlf-p))
+         (bom (teamtypev--bom))
+         (marked (if (and (not (equal bom "")) (string-prefix-p bom text)) 1 0))
+         (next (and crlf (string-search "\r\n" text)))
+         (dropped 0)
+         (in-line-end (lambda (offset)
+                        (and crlf (< 0 offset (length text))
+                             (eq (aref text (1- offset)) ?\r) (eq (aref text offset) ?\n))))
+         ;; Asked for ascending offsets, so the CRs before them are counted in one pass.
+         (position (lambda (offset)
+                     (while (and next (< next offset))
+                       (setq dropped (1+ dropped)
+                             next (string-search "\r\n" text (+ next 2))))
+                     (- (1+ offset) dropped (if (> offset 0) marked 0))))
+         (joined nil))
+    ;; Each is (BEG END . REPLACEMENTS), the replacements in reverse.
     (dolist (change changes)
       (if (and joined (= (cadr (car joined)) (car change)))
-          (setcar joined (list (car (car joined)) (cadr change) (concat (caddr (car joined)) (caddr change))))
-        (push change joined)))
+          (setcdr (car joined) (cons (cadr change) (cons (caddr change) (cddr (car joined)))))
+        (push (list (car change) (cadr change) (caddr change)) joined)))
     (mapcar (lambda (change)
-              (cl-destructuring-bind (beg end replacement) change
+              (let ((beg (car change))
+                    (end (cadr change))
+                    (replacement (mapconcat #'identity (reverse (cddr change)) "")))
                 (when (funcall in-line-end beg)
                   (setq beg (1- beg) replacement (concat "\r" replacement)))
                 (when (funcall in-line-end end)
                   (setq end (1+ end) replacement (concat replacement "\n")))
                 (list (funcall position beg) (funcall position end)
-                      (if (teamtypev--crlf-p)
+                      (if crlf
                           (replace-regexp-in-string "\r\n" "\n" replacement t t)
                         replacement))))
             (nreverse joined))))
@@ -537,45 +564,82 @@ Touching changes are joined, and none starts or ends between a CR and its LF."
       (setcdr cells nil)
       (setq cells next))))
 
-(defun teamtypev--rebase-history (start end length)
-  "Move the undo history over another's replacement of START to END by LENGTH characters.
-Positions are those before the replacement.  The history is cut before the first group that
-touches the replaced text; return nil then, and non-nil if all of it was kept."
+(defun teamtypev--rebase-history (changes)
+  "Move the undo history over another's CHANGES, a list of (START END LENGTH).
+Each replaced START to END by LENGTH characters.  They are sorted, do not overlap, and their
+positions are those before any of them.  The history is cut before the first group that touches
+replaced text; return nil then, and non-nil if all of it was kept."
   ;; The conses of the list stay, so `pending-undo-list' and `undo-equiv-table' stay valid.  The
   ;; entries are replaced, never changed, as an undo in a region may hold them too.
-  (let ((cell buffer-undo-list)
-        (boundary nil)
-        (kept t))
-    (while (and kept (consp cell))
-      (let* ((entry (car cell))
-             (delta (- length (- end start)))
-             (shift (lambda (position)
-                      (cond ((>= position end) (+ position delta))
-                            ((> position start) start)
-                            (t position)))))
-        (pcase entry
-          ('nil (setq boundary cell))
-          ((pred integerp) (setcar cell (funcall shift entry)))
-          (`(t . ,_) nil)
-          (`(,(pred markerp) . ,_) nil)
-          (`(,(and (pred integerp) from) . ,(and (pred integerp) to))
-           (cond ((<= end from) (setcar cell (cons (+ from delta) (+ to delta))))
-                 ((>= start to) (setq start (- start (- to from))
-                                      end (- end (- to from))))
-                 (t (setq kept nil))))
-          (`(,(and (pred stringp) string) . ,position)
-           (let ((at (abs position)))
-             ;; Others' insertion at the very place of the deletion could go on either side of
-             ;; the deleted text; after an undo, a wrong guess removes theirs.
-             (cond ((= start end at) (setq kept nil))
-                   ((<= end at) (setcar cell (cons string (if (< position 0) (- (+ at delta)) (+ at delta)))))
-                   ((>= start at) (setq start (+ start (length string))
-                                        end (+ end (length string))))
-                   (t (setq kept nil)))))
-          (`(nil ,property ,value ,from . ,to)
-           (setcar cell `(nil ,property ,value ,(funcall shift from) . ,(funcall shift to))))
-          (_ (setq kept nil))))
-      (setq cell (cdr cell)))
+  ;; One walk for all changes: walking back in time, an entry moves only the changes after it,
+  ;; all by the same amount, which the Fenwick tree `moved' sums up.
+  (let* ((n (length changes))
+         (starts (vconcat (mapcar #'car changes)))
+         (ends (vconcat (mapcar #'cadr changes)))
+         (grown (make-vector (1+ n) 0))
+         (moved (make-vector (1+ n) 0))
+         (cell buffer-undo-list)
+         (boundary nil)
+         (kept t))
+    (dotimes (i n)
+      (aset grown (1+ i) (+ (aref grown i)
+                            (- (nth 2 (car changes)) (- (aref ends i) (aref starts i)))))
+      (setq changes (cdr changes)))
+    (cl-labels
+        ((moved-by (i)
+           (let ((j (1+ i)) (sum 0))
+             (while (> j 0)
+               (setq sum (+ sum (aref moved j))
+                     j (logand j (1- j))))
+             sum))
+         (move-from (i amount)
+           (let ((j (1+ i)))
+             (while (<= j n)
+               (aset moved j (+ (aref moved j) amount))
+               (setq j (+ j (logand j (- j)))))))
+         (start-of (i) (+ (aref starts i) (moved-by i)))
+         ;; The number of changes that end at POSITION or before it.
+         (before (position)
+           (let ((low 0) (high n))
+             (while (< low high)
+               (let ((middle (/ (+ low high) 2)))
+                 (if (<= (+ (aref ends middle) (moved-by middle)) position)
+                     (setq low (1+ middle))
+                   (setq high middle))))
+             low))
+         (shift (position)
+           (let ((k (before position)))
+             (+ (if (and (< k n) (< (start-of k) position)) (start-of k) position)
+                (aref grown k)))))
+      (while (and kept (consp cell))
+        (let ((entry (car cell)))
+          (pcase entry
+            ('nil (setq boundary cell))
+            ((pred integerp) (setcar cell (shift entry)))
+            (`(t . ,_) nil)
+            (`(,(pred markerp) . ,_) nil)
+            (`(,(and (pred integerp) from) . ,(and (pred integerp) to))
+             (let ((k (before from)))
+               (if (and (< k n) (< (start-of k) to))
+                   (setq kept nil)
+                 (setcar cell (cons (+ from (aref grown k)) (+ to (aref grown k))))
+                 (move-from k (- from to)))))
+            (`(,(and (pred stringp) string) . ,position)
+             (let* ((at (abs position))
+                    (k (before at)))
+               ;; Others' insertion at the very place of the deletion could go on either side of
+               ;; the deleted text; after an undo, a wrong guess removes theirs.
+               (if (or (and (> k 0) (= (start-of (1- k)) at))
+                       (and (< k n) (< (start-of k) at)))
+                   (setq kept nil)
+                 (setcar cell (cons string (if (< position 0)
+                                               (- (+ at (aref grown k)))
+                                             (+ at (aref grown k)))))
+                 (move-from k (length string)))))
+            (`(nil ,property ,value ,from . ,to)
+             (setcar cell `(nil ,property ,value ,(shift from) . ,(shift to))))
+            (_ (setq kept nil))))
+        (setq cell (cdr cell))))
     (unless kept
       (if boundary
           (progn (teamtypev--forget-history (cdr boundary))
@@ -641,8 +705,8 @@ The edits refer to the text before any of them, so they are applied from the end
                         (if reshown
                             (progn (teamtypev--forget-history buffer-undo-list)
                                    (setq buffer-undo-list nil))
-                          (dolist (change (nreverse applied))
-                            (apply #'teamtypev--rebase-history change)))
+                          ;; Pushed from the last change to the first, so sorted.
+                          (teamtypev--rebase-history applied))
                         (teamtypev--end-stale-undo))))
                   ;; What the daemon expects the buffer to be now.
                   (setq-local teamtypev--shadow new)
