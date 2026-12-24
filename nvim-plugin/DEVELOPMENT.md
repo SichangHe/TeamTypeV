@@ -35,6 +35,30 @@ For example, this is a suitable configuration block for Lazy:
         - keep a separate modified buffer for manual recovery
         - resending could duplicate text
 
+## Rejected edits
+
+- a remote edit that cannot be applied is answered with an empty edit, and the daemon sends it again
+    - `nomodifiable` buffers are made modifiable while applying
+    - the third failure in a row ends the sharing of the buffer
+- an `edit` the daemon answers with an error means it forgot the file
+    - reopen from the last acknowledged or received text and replay the difference, as after a lost daemon
+    - a second error before any acknowledgement ends the sharing
+- ending the sharing keeps the text and leaves `:w` a no-op, so it cannot overwrite what others typed
+
+## Writing and renaming
+
+- writing a shared buffer to its own path does nothing: the daemon writes that file
+    - another path is written as Neovim would
+- `:saveas` and `:file` close the old file, then open the new name
+
+## Line ends
+
+- the daemon's lines end at `\n` only, so a CR belongs to its line
+- a `dos` buffer keeps CRLF out of its lines: the plugin adds the CRs to what it sends and takes them out of what it applies
+    - remote text with a bare LF turns the buffer `unix`, with visible CRs, rather than differ from the daemon
+- a `:set` of `fileformat` or `endofline` is sent at once
+- `mac` buffers are not handled
+
 ## Deployment
 
 The plugin ships in this repository's `nvim-plugin` directory. TeamTypeV does not publish changes to upstream Teamtype's plugin repository.

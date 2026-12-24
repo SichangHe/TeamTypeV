@@ -12,17 +12,7 @@ local M = {}
 -- We use this variable when we make changes to buffers ourselves.
 local ignore_edits = false
 
--- Get the "logical" buffer content, including the optional last newline.
-function M.get_all_lines_respecting_eol(buffer)
-    local lines = vim.api.nvim_buf_get_lines(buffer, 0, -1, true)
-
-    -- If eol is on, that's like a virtual empty line after the current lines.
-    if vim.bo[buffer].eol then
-        table.insert(lines, "")
-    end
-
-    return lines
-end
+M.get_all_lines_respecting_eol = lsp_util.get_all_lines_respecting_eol
 
 -- Checks whether an TextDocumentContentChangeEvent has no effect.
 local function is_empty(diff)
@@ -247,10 +237,19 @@ local function full_diff(prev_lines, curr_lines)
     }
 end
 
+-- The delta turning the logical lines `prev_lines` into `curr_lines`, or nil if they are the same.
+function M.delta_between(prev_lines, curr_lines)
+    local diff = full_diff(prev_lines, curr_lines)
+    if not is_empty(diff) then
+        return lsp_diff_to_teamtypev_delta(diff)
+    end
+end
+
 -- Subscribes the callback to changes for a given buffer id and reports with a delta.
 --
 -- The delta can be expected to be in the format as specified in the daemon-editor protocol.
-function M.track_changes(buffer, initial_lines, callback)
+-- The callback also gets the logical lines the delta leads to. The listener detaches once `is_live` returns false.
+function M.track_changes(buffer, initial_lines, callback, is_live)
     -- Used to remember the previous content of the buffer, so that we can
     -- calculate the difference between the previous and the current content.
     local prev_lines = initial_lines
@@ -308,7 +307,7 @@ function M.track_changes(buffer, initial_lines, callback)
         end
 
         local delta = lsp_diff_to_teamtypev_delta(diff)
-        callback(delta)
+        callback(delta, curr_lines)
     end
 
     -- Step 1: Register a callback to catch all future buffer changes.
@@ -321,6 +320,10 @@ function M.track_changes(buffer, initial_lines, callback)
             last_line,
             new_last_line
         )
+            if is_live and not is_live() then
+                return true
+            end
+
             -- First, clear the "modified" option, so that the buffer is not displayed as dirty.
             -- Being modified doesn't have meaning for teamtypev-enabled files.
             vim.api.nvim_buf_set_option(buffer, "modified", false)
@@ -332,11 +335,30 @@ function M.track_changes(buffer, initial_lines, callback)
         end,
     })
 
+    -- 'fileformat' and 'endofline' change the text without changing any line.
+    vim.api.nvim_create_autocmd("OptionSet", {
+        pattern = { "fileformat", "endofline" },
+        callback = function()
+            if is_live and not is_live() then
+                return true
+            end
+            if vim.api.nvim_get_current_buf() == buffer then
+                line_change(0, #prev_lines, #M.get_all_lines_respecting_eol(buffer))
+            end
+        end,
+    })
+
     -- Step 2: Initially compare the current buffer contents to the `initial_lines`, and maybe send out a diff.
     local curr_lines = M.get_all_lines_respecting_eol(buffer)
     -- A pristine new buffer has eol enabled but still writes zero bytes until the first edit.
-    if #prev_lines == 1 and prev_lines[1] == "" and not vim.bo[buffer].modified
-        and #curr_lines == 2 and curr_lines[1] == "" and curr_lines[2] == "" then
+    if
+        #prev_lines == 1
+        and prev_lines[1] == ""
+        and not vim.bo[buffer].modified
+        and #curr_lines == 2
+        and curr_lines[1] == ""
+        and curr_lines[2] == ""
+    then
         return
     end
     line_change(0, #prev_lines, #curr_lines)
@@ -347,10 +369,14 @@ end
 function M.apply_delta(buffer, delta)
     local text_edits = teamtypev_delta_to_lsp_text_edits(delta)
 
+    -- A buffer the user made `nomodifiable` still shows the shared file.
+    local modifiable = vim.bo[buffer].modifiable
+    vim.bo[buffer].modifiable = true
     ignore_edits = true
     -- pcall, so that an error cannot leave `ignore_edits` set, which would silence all further edits.
     local ok, applied, reason = pcall(lsp_util.apply_text_edits, text_edits, buffer, "utf-32")
     ignore_edits = false
+    vim.bo[buffer].modifiable = modifiable
     if not ok then
         return false, tostring(applied)
     end

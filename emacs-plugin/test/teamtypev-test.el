@@ -142,8 +142,8 @@
 
 (ert-deftest teamtypev-apply-error-does-not-ignore-later-edits ()
   (teamtypev-test--with-buffer "ab"
-    (setq buffer-read-only t)
-    (teamtypev-test--daemon-edit 0 0 0 0 0 "X")
+    (put-text-property 1 2 'modification-hooks (list (lambda (&rest _) (error "No"))))
+    (teamtypev-test--daemon-edit 0 0 0 0 1 "X")
     (should (equal (buffer-string) "ab"))
     (should (null teamtypev--ignore-changes))
     (should (equal teamtypev-test--sent '((0))))))
@@ -241,3 +241,339 @@
     (let ((path (concat "/d/" name)))
       (should (equal path (teamtypev--uri-to-path (teamtypev--path-to-uri path))))
       (should-not (string-match-p "[#? \\]" (substring (teamtypev--path-to-uri path) 7))))))
+
+(ert-deftest teamtypev-major-mode-change-keeps-sharing ()
+  (teamtypev-test--with-buffer "ab"
+    (text-mode)
+    (insert "x")
+    (should (= 1 (length teamtypev-test--sent)))
+    (should teamtypev--synced)
+    (should-not create-lockfiles)))
+
+(defun teamtypev-test--use-coding (coding)
+  "Give the tracked buffer the file coding system CODING, as if its file had been read with it."
+  (setq-local buffer-file-coding-system coding)
+  (setq teamtypev--shadow (teamtypev--buffer-content)))
+
+(defun teamtypev-test--position (text offset)
+  (let ((lines (split-string (substring text 0 offset) "\n")))
+    (list :line (1- (length lines)) :character (length (car (last lines))))))
+
+(ert-deftest teamtypev-crlf-and-bom-are-part-of-the-shared-text ()
+  (teamtypev-test--with-buffer "a\nb\n"
+    (teamtypev-test--use-coding 'utf-8-with-signature-dos)
+    (should (equal teamtypev--shadow "\ufeffa\r\nb\r\n"))
+    (goto-char 3)
+    (insert "new\n")
+    (should (equal (teamtypev-test--only-edit) '(1 0 1 0 "new\r\n")))
+    ;; The daemon's diffs start and end between a CR and its LF.
+    (teamtypev-test--daemon-edit 1 0 3 1 4 "")
+    (should (equal (buffer-string) "a\nb\n"))
+    (should (equal teamtypev--shadow "\ufeffa\r\nb\r\n"))
+    (should (eq buffer-file-coding-system 'utf-8-with-signature-dos))
+    ;; A bare LF cannot be shown in such a buffer: the CRs become visible.
+    (teamtypev-test--daemon-edit 1 1 0 1 0 "lf\n")
+    (should (equal (buffer-string) "\ufeffa\r\nlf\nb\r\n"))
+    (should (equal (teamtypev--buffer-content) teamtypev--shadow))
+    (should (= 1 (length teamtypev-test--sent)))))
+
+(ert-deftest teamtypev-random-daemon-edits-of-crlf-buffers ()
+  (random "crlf")
+  (let ((atoms ["a" "é" "\r" "\n" "\r\n" "\r\n" "\ufeff"]))
+    (dotimes (case 1500)
+      (teamtypev-test--with-buffer (nth (random 4) '("" "x\ny" "xx\n\n" "x\n"))
+        (teamtypev-test--use-coding (if (zerop (random 2)) 'utf-8-dos 'utf-8-with-signature-dos))
+        (let* ((text teamtypev--shadow)
+               (from (random (1+ (length text))))
+               (to (+ from (random (1+ (- (length text) from)))))
+               (new (mapconcat (lambda (_) (aref atoms (random (length atoms)))) (make-list (random 4) nil) ""))
+               (expected (concat (substring text 0 from) new (substring text to))))
+          ;; As the daemon sends a replacement: an insertion and a deletion at one place.
+          (teamtypev--handle-edit-notification
+           (list :uri (teamtypev--path-to-uri teamtypev-test--path) :revision 0
+                 :delta (vector (list :range (list :start (teamtypev-test--position text from)
+                                                   :end (teamtypev-test--position text from))
+                                      :replacement new)
+                                (list :range (list :start (teamtypev-test--position text from)
+                                                   :end (teamtypev-test--position text to))
+                                      :replacement ""))))
+          (unless (and (equal (teamtypev--buffer-content) expected) (null teamtypev-test--sent))
+            (ert-fail (list case text from to new (teamtypev--buffer-content)))))))))
+
+(ert-deftest teamtypev-shares-every-utf-8-coding-system ()
+  (dolist (case '((utf-8-unix . t) (utf-8-with-signature-unix . t) (utf-8-dos . t) (prefer-utf-8-unix . t)
+                  (undecided-unix . t) (us-ascii-unix . t) (iso-latin-1-unix . nil)))
+    (with-temp-buffer
+      (setq-local buffer-file-coding-system (car case))
+      (let (opened)
+        (cl-letf (((symbol-function 'jsonrpc-request) #'ignore)
+                  ((symbol-function 'jsonrpc-async-request)
+                   (lambda (_conn method &rest _) (when (eq method 'open) (setq opened t)))))
+          (teamtypev--open-file (list :connection nil :process nil) teamtypev-test--path))
+        (should (equal (list (car case) opened) (list (car case) (cdr case))))))))
+
+(ert-deftest teamtypev-read-only-buffer-follows-and-failing-edits-stop ()
+  (teamtypev-test--with-buffer "ab"
+    (setq buffer-read-only t)
+    (teamtypev-test--daemon-edit 0 0 0 0 0 "R")
+    (should (equal (buffer-string) "Rab"))
+    (should (null teamtypev-test--sent))
+    (let (closed)
+      (cl-letf (((symbol-function 'jsonrpc-notify) (lambda (_conn method _params) (push method closed))))
+        (dotimes (_ 6)
+          (teamtypev-test--daemon-edit teamtypev--editor-revision 9 0 9 0 "BAD")))
+      (should (equal teamtypev-test--sent '((1) (1))))
+      (should (equal closed '(close)))
+      (should buffer-read-only)
+      (should-error (teamtypev--save) :type 'user-error))))
+
+(ert-deftest teamtypev-open-answer-from-the-daemon-starts-applying-edits ()
+  (with-temp-buffer
+    (setq-local buffer-file-name teamtypev-test--path
+                buffer-file-truename teamtypev-test--path)
+    (let (answer)
+      (cl-letf (((symbol-function 'jsonrpc-request) #'ignore)
+                ((symbol-function 'jsonrpc-async-request)
+                 (lambda (_conn method _params &rest args)
+                   (when (eq method 'open) (setq answer (plist-get args :success-fn)))))
+                ((symbol-function 'find-buffer-visiting) (lambda (_) (current-buffer))))
+        (teamtypev--open-file (list :connection nil) teamtypev-test--path)
+        (funcall answer "success")
+        (teamtypev-test--daemon-edit 0 0 0 0 0 "theirs")))
+    (should (equal (buffer-string) "theirs"))
+    (set-buffer-modified-p nil)))
+
+(ert-deftest teamtypev-rejected-edit-reopens-without-losing-text ()
+  (let (requests closed)
+    (teamtypev-test--with-buffer "ab\n"
+      (cl-letf (((symbol-function 'jsonrpc-async-request)
+                 (lambda (_conn method params &rest args)
+                   (setq requests (append requests (list (list method params args))))))
+                ((symbol-function 'jsonrpc-notify) (lambda (_conn method _params) (push method closed)))
+                ((symbol-function 'find-buffer-visiting) (lambda (_) (current-buffer))))
+        (cl-flet ((params (n) (nth 1 (nth n requests)))
+                  (answer (n key) (funcall (plist-get (nth 2 (nth n requests)) key) '(:message "Invalid edit")))
+                  (type (text) (goto-char 1) (insert text)))
+          (type "1")
+          (answer 0 :success-fn)
+          (type "2")
+          (type "3")
+          (answer 1 :error-fn)
+          (answer 2 :error-fn)         ; of the session given up: ignored
+          (should (equal (mapcar #'car requests) '(edit edit edit open edit)))
+          (should (equal (plist-get (params 3) :content) "1ab\n"))
+          (should (equal (plist-get (params 4) :revision) 0))
+          (should (equal (teamtypev-test--range (aref (plist-get (params 4) :delta) 0)) '(0 0 0 0 "32")))
+          (answer 3 :success-fn)
+          (teamtypev-test--daemon-edit 1 0 0 0 0 "D")
+          (should (equal (buffer-string) "D321ab\n"))
+          (answer 4 :error-fn)         ; rejected again before anything was accepted
+          (should (equal closed '(close)))
+          (should buffer-read-only)
+          (should (equal (buffer-string) "D321ab\n"))
+          (should (= 5 (length requests))))))))
+
+(ert-deftest teamtypev-saving-any-shared-buffer-asks-the-daemon ()
+  (let ((file (make-temp-file "teamtypev-test")))
+    (with-temp-buffer
+      (setq-local buffer-file-name file
+                  buffer-file-truename file)
+      (set-visited-file-modtime)
+      (setq-local buffer-file-coding-system 'utf-8-dos)
+      (let (saved)
+        (cl-letf (((symbol-function 'jsonrpc-request)
+                   (lambda (_conn method _params)
+                     (when (eq method 'save)
+                       ;; As the real request leaves it, having read the daemon's answer.
+                       (setq last-coding-system-used 'utf-8-unix saved t))))
+                  ((symbol-function 'jsonrpc-async-request) #'ignore))
+          (teamtypev--open-file (list :connection nil) file)
+          (insert "x")
+          (save-buffer))
+        (set-buffer-modified-p nil)
+        (should saved)
+        (should (eq buffer-file-coding-system 'utf-8-dos))))
+    (delete-file file)))
+
+(ert-deftest teamtypev-save-as-moves-the-session-to-the-new-file ()
+  (let* ((dir (file-name-as-directory (make-temp-file "teamtypev-test" t)))
+         requests)
+    (make-directory (concat dir ".teamtypev"))
+    (cl-letf (((symbol-function 'teamtypev--find-or-create-client) (lambda (_) (list :connection nil)))
+              ((symbol-function 'jsonrpc-request)
+               (lambda (_conn method params)
+                 (setq requests (append requests (list (cons method params))))))
+              ((symbol-function 'jsonrpc-async-request)
+               (lambda (_conn method params &rest _)
+                 (setq requests (append requests (list (cons method params))))))
+              ((symbol-function 'jsonrpc-notify)
+               (lambda (_conn method params)
+                 (setq requests (append requests (list (cons method params)))))))
+      (dolist (target '(("new.txt" . nil) ("old.txt" . "theirs\n")))
+        (when (cdr target)
+          (write-region (cdr target) nil (concat dir (car target))))
+        (with-temp-buffer
+          (insert "mine\n")
+          (setq-local buffer-file-name (concat dir "a.txt")
+                      buffer-file-truename buffer-file-name)
+          (teamtypev--open-file (list :connection nil) buffer-file-name)
+          (setq requests nil)
+          (write-file (concat dir (car target)))
+          (should (equal (mapcar #'car requests) '(close daemonWriter open edit save)))
+          (should (string-suffix-p "a.txt" (plist-get (cdr (nth 0 requests)) :uri)))
+          (should (string-suffix-p (car target) (plist-get (cdr (nth 2 requests)) :uri)))
+          (should (equal (plist-get (cdr (nth 2 requests)) :content) (or (cdr target) "")))
+          (should (equal teamtypev--shadow "mine\n"))
+          (set-buffer-modified-p nil))))
+    (delete-directory dir t)))
+
+(defun teamtypev-test--filter (regexp text)
+  "The characters of TEXT that match REGEXP, in order."
+  (let ((case-fold-search nil))
+    (mapconcat (lambda (c) (if (string-match-p regexp (string c)) (string c) "")) text "")))
+
+(defun teamtypev-test--random-string (alphabet max)
+  (mapconcat (lambda (_) (string (aref alphabet (random (length alphabet))))) (make-list (1+ (random max)) nil) ""))
+
+(defun teamtypev-test--local-position (text offset)
+  (list :line (cl-count ?\n text :end offset)
+        :character (- offset (1+ (or (cl-position ?\n text :from-end t :end offset) -1)))))
+
+(defun teamtypev-test--remote-edit (start end replacement)
+  "Have another person replace the offsets START to END of the buffer with REPLACEMENT."
+  (let ((text (teamtypev--buffer-content)))
+    (teamtypev--handle-edit-notification
+     (list :uri (teamtypev--path-to-uri teamtypev-test--path) :revision teamtypev--editor-revision
+           :delta (vector (list :range (list :start (teamtypev-test--local-position text start)
+                                             :end (teamtypev-test--local-position text end))
+                                :replacement replacement))))))
+
+(defun teamtypev-test--replay (model)
+  "Apply the recorded local edits to MODEL, the daemon's text, and forget them."
+  (dolist (sent (reverse teamtypev-test--sent) (progn (setq teamtypev-test--sent nil) model))
+    (dolist (edit (cdr sent))
+      (pcase-let* ((`(,sl ,sc ,el ,ec ,text) (teamtypev-test--range edit))
+                   (beg (teamtypev--line-col-to-offset model sl sc))
+                   (end (teamtypev--line-col-to-offset model el ec)))
+        (setq model (concat (substring model 0 beg) text (substring model end)))))))
+
+(defvar teamtypev-test--last-command nil)
+
+(defun teamtypev-test--command (function)
+  "Run FUNCTION as the command loop would, one undo group per command.
+Return nil if it had nothing to do."
+  (setq last-command teamtypev-test--last-command this-command function)
+  (let ((done (condition-case nil
+                  (progn (funcall function) t)
+                (user-error (setq this-command nil)))))
+    (setq teamtypev-test--last-command this-command)
+    (undo-boundary)
+    done))
+
+(defmacro teamtypev-test--with-undo-buffer (content &rest body)
+  (declare (indent 1))
+  `(teamtypev-test--with-buffer ""
+     (save-window-excursion
+       (switch-to-buffer (current-buffer))
+       (let ((teamtypev--ignore-changes t))
+         (insert ,content))
+       (setq teamtypev--shadow (teamtypev--buffer-content))
+       (buffer-enable-undo)
+       (setq teamtypev-test--last-command nil)
+       ,@body)))
+
+(ert-deftest teamtypev-undo-keeps-the-text-of-others ()
+  (teamtypev-test--with-undo-buffer "ab\n"
+    (teamtypev-test--command (lambda () (interactive) (goto-char 2) (insert "mine")))
+    (teamtypev-test--remote-edit 0 0 "THEIRS ")
+    (teamtypev-test--command #'undo)
+    (should (equal (buffer-string) "THEIRS ab\n"))
+    (teamtypev-test--command #'ignore)
+    (teamtypev-test--command #'undo-redo)
+    (should (equal (buffer-string) "THEIRS amineb\n"))))
+
+(ert-deftest teamtypev-random-undo-with-remote-edits ()
+  ;; Others type upper case, the user lower case, and Greek letters were there before: the upper
+  ;; case text never changes by what the user does, and undoing all leaves only the others' edits.
+  (random "undo")
+  (let ((n-full 0) (n-cut 0) (initial "αβγδ\nεζηθ\n"))
+    (dotimes (case 600)
+      (teamtypev-test--with-undo-buffer initial
+        (let ((model initial) (gone nil) (cut nil) (trace nil))
+          (cl-letf* ((rebase (symbol-function 'teamtypev--rebase-history))
+                     ((symbol-function 'teamtypev--rebase-history)
+                      (lambda (&rest args) (let ((ok (apply rebase args))) (unless ok (setq cut t)) ok))))
+            (dotimes (step 25)
+              (let ((others (teamtypev-test--filter "[A-Z]" (buffer-string)))
+                    (kind (random 9))
+                    (size (buffer-size)))
+                (push kind trace)
+                (pcase kind
+                  ((or 0 1) (teamtypev-test--command
+                             (lambda () (interactive)
+                               (goto-char (1+ (random (1+ (buffer-size)))))
+                               (insert (teamtypev-test--random-string "abc\n" 3)))))
+                  (2 (teamtypev-test--command
+                      (lambda () (interactive)
+                        ;; Delete some text that is not another's.
+                        (goto-char (1+ (random (1+ (buffer-size)))))
+                        (let ((start (point)))
+                          (skip-chars-forward "^A-Z" (+ start 1 (random 4)))
+                          (delete-region start (point))))))
+                  (3 (teamtypev-test--command #'undo))
+                  (4 (teamtypev-test--command #'undo-redo))
+                  (5 (teamtypev-test--command
+                      (lambda () (interactive)
+                        (let ((transient-mark-mode t))
+                          (goto-char (1+ (random (1+ (buffer-size)))))
+                          (set-mark (1+ (random (1+ (buffer-size)))))
+                          (setq mark-active t)
+                          (undo)))))
+                  (_ (let* ((start (random (1+ size)))
+                            (end (if (= kind 8) (min size (+ start (random 4))) start))
+                            (new (if (and (= kind 8) (zerop (random 2))) ""
+                                   (teamtypev-test--random-string "XYZ" 2))))
+                       (setq model (teamtypev-test--replay model))
+                       (setq gone (concat gone (teamtypev-test--filter "[α-ω]" (substring model start end))))
+                       (teamtypev-test--remote-edit start end new)
+                       (setq model (concat (substring model 0 start) new (substring model end))))))
+                (setq model (teamtypev-test--replay model))
+                (unless (and (equal model (buffer-string)) (equal teamtypev--shadow model))
+                  (ert-fail (list :diverged case (reverse trace) model (buffer-string))))
+                (when (< kind 6)
+                  (unless (equal others (teamtypev-test--filter "[A-Z]" (buffer-string)))
+                    (ert-fail (list :others case (reverse trace) others (buffer-string)))))))
+            (let ((others (teamtypev-test--filter "[A-Z]" (buffer-string))))
+              (teamtypev-test--command #'ignore)
+              (let ((n 0))
+                (while (teamtypev-test--command #'undo)
+                  (should (< (cl-incf n) 1000))))
+              (setq model (teamtypev-test--replay model))
+              (unless (and (equal model (buffer-string))
+                           (equal others (teamtypev-test--filter "[A-Z]" model)))
+                (ert-fail (list :undo-all case (reverse trace) others model)))
+              (if cut
+                  (cl-incf n-cut)
+                (cl-incf n-full)
+                (let ((expected (cl-remove-if (lambda (c) (cl-position c gone))
+                                              (teamtypev-test--filter "[α-ω]" initial))))
+                  (unless (and (equal (teamtypev-test--filter "[^A-Z\n]" model) expected))
+                    (ert-fail (list :not-only-others case (reverse trace) model gone))))))))))
+    ;; Both kinds of history must have been exercised.
+    (should (> n-full 50))
+    (should (> n-cut 100))))
+
+(ert-deftest teamtypev-undo-in-region-spares-the-text-of-others ()
+  (teamtypev-test--with-undo-buffer "ab\n"
+    (teamtypev-test--remote-edit 0 0 "THEIRS ")
+    ;; Emacs's own choice of changes within a region can cover text that was never in them.
+    (let ((undo-in-progress t)
+          (undo-in-region t))
+      (should-error (primitive-undo 1 (list (cons 1 4))) :type 'user-error))
+    (should (equal (buffer-string) "THEIRS ab\n"))))
+
+(ert-deftest teamtypev-cursor-notifications-are-silent ()
+  (let (messages)
+    (cl-letf (((symbol-function 'message) (lambda (&rest args) (push args messages))))
+      (teamtypev--handle-notification nil 'cursor '(:uri "file:///x" :ranges [])))
+    (should-not messages)))
