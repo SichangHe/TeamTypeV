@@ -171,3 +171,21 @@ fn an_outside_change_after_an_unrecorded_write_does_not_repeat_the_write() {
         assert_eq!(std::fs::read_to_string(&file).expect("read"), *shared);
     }
 }
+
+/// The user deletes lines while the daemon is down, after it died before writing a peer's deletion.
+#[test]
+fn an_outside_deletion_does_not_bring_back_what_a_peer_deleted() {
+    let dir = setup_filesystem_for_testing();
+    let path = RelativePath::new("file1");
+    let file = dir.path().join("file1");
+    std::fs::write(&file, "a\nbbbbbb\ncccccc\nd\n").expect("written");
+    let mut actor = restart(&dir);
+    actor.read_current_content_from_dir(false);
+    actor.crdt_doc.update_text("a\n", &path);
+    actor.mark_pending([path.clone()]);
+    actor.persist().expect("saves");
+    drop(actor);
+    std::fs::write(&file, "a\nd\n").expect("written");
+    let _actor = restart(&dir);
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), "a\n");
+}
