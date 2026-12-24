@@ -90,6 +90,34 @@ fn base_marker_prefix(owner: &str) -> String {
     format!("{BASE_DIR}{owner}/")
 }
 
+/// Whether a file that has a pending write was written before the daemon died, and `on_disk` is what
+/// another program made of the `shared` text since then, not of the `base` before the write.
+/// Taking it for a change of `base` would add what the write brought a second time. The daemon
+/// cannot tell the two for sure; it takes the text that is closer to `on_disk`.
+fn was_written(base: Option<&[u8]>, shared: &str, on_disk: &[u8]) -> bool {
+    let (Ok(base_text), Ok(on_disk)) = (
+        std::str::from_utf8(base.unwrap_or_default()),
+        std::str::from_utf8(on_disk),
+    ) else {
+        return false;
+    };
+    // Bytes that turning `from` into the disk's text deletes and inserts.
+    let changed = |from: &str| {
+        crate::types::checked_diff(from, on_disk).iter().fold(
+            (0, 0),
+            |(deleted, inserted), chunk| match chunk {
+                dissimilar::Chunk::Equal(_) => (deleted, inserted),
+                dissimilar::Chunk::Delete(text) => (deleted + text.len(), inserted),
+                dissimilar::Chunk::Insert(text) => (deleted, inserted + text.len()),
+            },
+        )
+    };
+    let (since_write, since_base) = (changed(shared), changed(base_text));
+    // Without a base, the other program may have made a file of its own with part of the text.
+    since_write.0 + since_write.1 < since_base.0 + since_base.1
+        && (base.is_some() || since_write.0 == 0)
+}
+
 /// Added to the error of a write of a shared file that stopped because the shared document could
 /// not be saved first: the file itself is not at fault, and the cause follows it in the message.
 #[derive(Debug)]
@@ -1058,8 +1086,14 @@ impl DocumentActor {
                     // A file that had no base was created by the peer; Git may have made one too.
                     // A saved merge base is newer than the record's: the document already has
                     // everything up to it.
-                    let base = self.merged_base(&path).or(base);
+                    let mut base = self.merged_base(&path).or(base);
                     if let Some(bytes) = on_disk {
+                        if let Some(document::Content::String(shared)) =
+                            self.current_file_content(&path)
+                            && was_written(base.as_deref(), shared, &bytes)
+                        {
+                            base = Some(shared.as_bytes().to_vec());
+                        }
                         self.disk_content
                             .insert(path.clone(), base.unwrap_or_default());
                         self.merge_disk_content(&path, bytes);

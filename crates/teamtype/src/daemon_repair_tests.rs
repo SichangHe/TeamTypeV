@@ -134,3 +134,40 @@ fn an_unreadable_marker_id_is_not_replaced() {
     may(0o600);
     assert_eq!(load_marker_owner(dir.path()), saved);
 }
+
+/// The daemon dies after it wrote a file and before it cleared the record of that write. Another
+/// program then changes the file. The restart must not add what the write brought once more.
+#[test]
+fn an_outside_change_after_an_unrecorded_write_does_not_repeat_the_write() {
+    for (written, on_disk, expected) in [
+        // Written, then changed from outside.
+        (true, "content1\npeer\noutside\n", "content1\npeer\noutside\n"),
+        (true, "peer\noutside\n", "peer\noutside\n"),
+        // Not written: the outside change is one of the old file.
+        (false, "content1\noutside\n", "content1\npeer\noutside\n"),
+        (false, "outside\n", "peer\noutside\n"),
+    ] {
+        let dir = setup_filesystem_for_testing();
+        let path = RelativePath::new("file1");
+        let file = dir.path().join("file1");
+        std::fs::write(&file, "content1\n").expect("written");
+        let mut actor = restart(&dir);
+        actor.read_current_content_from_dir(false);
+        actor.crdt_doc.update_text("content1\npeer\n", &path);
+        actor.mark_pending([path.clone()]);
+        actor.persist().expect("saves");
+        drop(actor);
+        std::fs::write(&file, on_disk).expect("written");
+        let actor = restart(&dir);
+        let shared = actor.current_file_content(&path);
+        let Some(document::Content::String(shared)) = shared else {
+            panic!("no text");
+        };
+        let mut lines: Vec<&str> = shared.lines().collect();
+        lines.sort_unstable();
+        let mut expected: Vec<&str> = expected.lines().collect();
+        expected.sort_unstable();
+        assert_eq!(lines, expected, "written: {written}, on disk: {on_disk:?}");
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), *shared);
+    }
+}
