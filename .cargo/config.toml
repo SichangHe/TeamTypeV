@@ -11,3 +11,9 @@ target-dir = "target"
 [env]
 CARGO_WORKSPACE_DIR = { value = "", relative = true }
 TEAMTYPEV_DEBUG_BINARY = { value = "target/debug/teamtypev", relative = true }
+
+[alias]
+# For edits with a few tests: `cargo quick -p teamtypev --lib FILTER`. Leaves only our own crate
+# unoptimized, so it rebuilds in 4 to 7 s instead of 16; dependencies stay as `cargo test` built
+# them. Use `cargo test` for the race tests and full runs, which need the optimization.
+quick = ["test", "--config", "profile.test.package.teamtypev.opt-level=0"]
