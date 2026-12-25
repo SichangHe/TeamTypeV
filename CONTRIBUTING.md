@@ -34,9 +34,9 @@ If you have made "significant" contributions (up to your and our [discretion](ht
 
 We will do this until the number of contributors grow too large and then switch to a [new format](https://reuse.software/faq/#many-copyright-statements).
 
-## Upstream contributions
+## A separate project
 
-TeamTypeV includes agent-assisted changes. Upstream Teamtype has its own [contribution policy](https://github.com/teamtype/teamtype/blob/main/CONTRIBUTING.md), including a prohibition on LLM-generated contributions and communication. That policy applies when contributing to upstream; this repository is maintained separately.
+TeamTypeV is a project of its own. Its changes, many of them made with agents, stay in this repository.
 
 ## Committing
 
