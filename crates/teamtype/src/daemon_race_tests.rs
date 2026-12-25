@@ -1907,10 +1907,10 @@ async fn rewriting_a_file_on_disk_repeats_no_character_of_the_old_text() {
 /// A tool empties the shared file on one peer's disk, again and again. Everything typed before
 /// stays readable in the history of every peer; the wiping peer's trash holds the text that was
 /// lost, and never grows past its bounds.
-#[tokio::test]
-async fn emptied_files_stay_in_the_history_and_the_trash_stays_bounded() {
-    let mut kept_in_trash = 0;
-    for seed in 0..seed_count(3) {
+/// Every third seed from `first` on: 3 tests share the seeds, so that they run at the same time.
+async fn emptied_files_seeds(first: u64) {
+    for seed in (first..seed_count(3)).step_by(3) {
+        let mut kept_in_trash = 0;
         let mut w = World::with(26_000 + seed, 3, "a", true, true).await;
         w.disk_writes = true;
         w.tokens = Some(Tokens::default());
@@ -1964,8 +1964,23 @@ async fn emptied_files_stay_in_the_history_and_the_trash_stays_bounded() {
             }
             assert!(versions.iter().filter(|v| v.existed).all(|v| v.time.is_some()));
         }
+        assert!(kept_in_trash >= 7, "seed {seed}: the world should empty big files; only {kept_in_trash}");
     }
-    assert!(kept_in_trash > 20, "the world should empty big files; only {kept_in_trash}");
+}
+
+#[tokio::test]
+async fn emptied_files_stay_in_the_history_and_the_trash_stays_bounded_1_of_3() {
+    emptied_files_seeds(0).await;
+}
+
+#[tokio::test]
+async fn emptied_files_stay_in_the_history_and_the_trash_stays_bounded_2_of_3() {
+    emptied_files_seeds(1).await;
+}
+
+#[tokio::test]
+async fn emptied_files_stay_in_the_history_and_the_trash_stays_bounded_3_of_3() {
+    emptied_files_seeds(2).await;
 }
 
 /// The files of peer `p`'s directory by name, after checking that its daemon shares exactly them.
