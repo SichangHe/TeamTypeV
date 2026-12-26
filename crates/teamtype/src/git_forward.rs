@@ -265,7 +265,7 @@ fn socket_address(dir: &Path) -> Result<(PathBuf, Option<tempfile::TempDir>)> {
     let link = temp.path().join("s");
     let short = link.join("git.sock");
     SocketAddr::from_pathname(&short).context("Choose a shorter TMPDIR for the Git socket")?;
-    std::os::unix::fs::symlink(dir.canonicalize()?, link)?;
+    std::os::unix::fs::symlink(std::path::absolute(dir)?, link)?;
     Ok((short, Some(temp)))
 }
 
@@ -2165,6 +2165,8 @@ mod tests {
         std::fs::create_dir_all(root.join(".teamtypev"))?;
         let (listener, _lock) = bind_socket(&root)?;
         let _client = connect_socket(&root).await?;
+        let offline = connect_socket(&root.join("missing")).await;
+        assert!(offline.is_err_and(|error| error.to_string().contains("daemon is offline")));
         let _accepted = listener.accept().await?;
         Ok(())
     }
