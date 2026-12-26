@@ -261,12 +261,18 @@ fn socket_address(dir: &Path) -> Result<(PathBuf, Option<tempfile::TempDir>)> {
     if SocketAddr::from_pathname(&path).is_ok() {
         return Ok((path, None));
     }
-    let temp = tempfile::tempdir()?;
+    let temp = private_dir().tempdir()?;
     let link = temp.path().join("s");
     let short = link.join("git.sock");
     SocketAddr::from_pathname(&short).context("Choose a shorter TMPDIR for the Git socket")?;
     std::os::unix::fs::symlink(std::path::absolute(dir)?, link)?;
     Ok((short, Some(temp)))
+}
+
+fn private_dir() -> tempfile::Builder<'static, 'static> {
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(std::fs::Permissions::from_mode(0o700));
+    builder
 }
 
 async fn connect_socket(root: &Path) -> Result<UnixStream> {
@@ -284,7 +290,7 @@ fn bind_socket(root: &Path) -> Result<(UnixListener, std::fs::File)> {
     if socket.exists() {
         std::fs::remove_file(&socket)?;
     }
-    let private = tempfile::tempdir_in(socket.parent().context("Missing socket directory")?)?;
+    let private = private_dir().tempdir_in(socket.parent().context("Missing socket directory")?)?;
     let private_socket = private.path().join("git.sock");
     let (address, _alias) = socket_address(private.path())?;
     let listener = UnixListener::bind(address)?;
@@ -2163,7 +2169,11 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("a".repeat(120));
         std::fs::create_dir_all(root.join(".teamtypev"))?;
+        let (_, alias) = socket_address(&root.join(".teamtypev"))?;
+        let alias = alias.context("Expected a short alias")?;
+        assert_eq!(alias.path().metadata()?.permissions().mode() & 0o077, 0);
         let (listener, _lock) = bind_socket(&root)?;
+        assert!(bind_socket(&root).is_err());
         let _client = connect_socket(&root).await?;
         let offline = connect_socket(&root.join("missing")).await;
         assert!(offline.is_err_and(|error| error.to_string().contains("daemon is offline")));
