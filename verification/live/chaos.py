@@ -43,6 +43,7 @@ class Chaos:
         self.daemons: dict[str, asyncio.subprocess.Process] = {}
         self.editors: dict[str, asyncio.subprocess.Process] = {}
         self.n_markers = 0
+        self.targets: dict[str, str] = {}
         self.present: dict[str, str] = {}
         """Marker of a line that must exist, to its file."""
         self.deleted: set[str] = set()
@@ -134,11 +135,13 @@ class Chaos:
         except FileNotFoundError:
             return "(missing)"
 
-    def new_marker(self, person: str, kind: str) -> str:
+    def new_marker(self, person: str, kind: str, name: str) -> str:
         self.n_markers += 1
         # Different lines of real text have little in common, so neither do these.
         letters = random.Random(self.n_markers).choices("abcdefghijklmnopqrstuvwxyz", k=24)
-        return f"{person}-{kind}-{self.n_markers}-{''.join(letters)}"
+        marker = f"{person}-{kind}-{self.n_markers}-{''.join(letters)}"
+        self.targets[marker] = name
+        return marker
 
     async def edit_in_nvim(self, person: str) -> None:
         name = self.rng.choice(OPEN_FILES)
@@ -164,7 +167,7 @@ class Chaos:
                 self.uncertain_deletions.add(marker)
             self.log(f"{person} deletes {marker} from {name}: {done}")
             return
-        marker = self.new_marker(person, "nvim")
+        marker = self.new_marker(person, "nvim", name)
         self.uncertain.add(marker)
         done = await self.lua(person, f'''
             local b = vim.fn.bufnr("{name}")
@@ -182,7 +185,7 @@ class Chaos:
 
     async def edit_as_agent(self, person: str) -> None:
         name = self.rng.choice(OPEN_FILES + CLOSED_FILES)
-        marker = self.new_marker(person, "agent")
+        marker = self.new_marker(person, "agent", name)
         self.uncertain.add(marker)
         status, text = await self.output(
             BINARY, "agent-edit", "--directory", self.work / person, "--file", name,
@@ -197,7 +200,7 @@ class Chaos:
 
     async def edit_from_outside(self, person: str) -> None:
         name = self.rng.choice(CLOSED_FILES)
-        marker = self.new_marker(person, "echo")
+        marker = self.new_marker(person, "echo", name)
         with (self.work / person / name).open("a") as out:
             _ = out.write(f"{marker}\n")
         self.present[marker] = name
@@ -304,6 +307,7 @@ class Chaos:
                 if self.text(person, name) != reference:
                     found.append(f"{name} of {person} differs from {name} of a")
             lines = Counter(line for line in reference.splitlines() if MARKER.match(line))
+            found += [f"{name}: unexpected {m}" for m in lines if self.targets.get(m) != name]
             owed = {marker for marker, file in self.present.items() if file == name}
             if last_try:
                 await self.set_aside_copied(name, owed - self.confirmed_present - set(lines),
