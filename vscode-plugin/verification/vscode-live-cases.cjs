@@ -206,6 +206,18 @@ const cases = {
             await inSync(FILE, "daemon-back")
         },
     },
+    reconnecting: {
+        "a reload during an unanswered reconnect keeps edits on both sides": async () => {
+            await until("the tab is restored", () => shared(FILE), 30000)
+            startSharer()
+            await until("both edits arrive once", () => {
+                const text = shared(FILE).getText()
+                return ["mine-during-retry", "theirs-during-retry"].every((line) => text.split(line).length === 2)
+                    && text === theirs(FILE)
+            }, 120000)
+            await inSync(FILE, "retry")
+        },
+    },
     unanswered: {
         "1: a reload keeps what the daemon never answered": () => stillThere("typed-unanswered"),
     },
@@ -232,7 +244,34 @@ const between = {
         theyAdd(FILE, "theirs-while-down")
         await sleep(3000)
     },
-    daemonDown: () => typeUnanswered("typed-unanswered"),
+    daemonDown: async () => {
+        const editor = await open("link", FILE)
+        process.kill(sharer(), "SIGTERM")
+        await sleep(3000)
+        const socket = path.join(root, "a", ".teamtypev", "socket")
+        fs.rmSync(socket, {force: true})
+        let opening
+        const server = require("node:net").createServer((client) => {
+            const lines = require("node:readline").createInterface({input: client})
+            lines.on("line", (line) => {
+                const {method, id, params} = JSON.parse(line)
+                if (method === "daemonWriter") client.write(JSON.stringify({jsonrpc: "2.0", id, result: "success"}) + "\n")
+                if (method === "open" && path.basename(vscode.Uri.parse(params.uri).path) === FILE) opening = client
+            })
+        })
+        await new Promise((resolve, reject) => server.once("error", reject).listen(socket, resolve))
+        try {
+            await until("a reconnect reaches open", () => opening?.readyState === "open", 30000)
+            const pending = opening
+            assert.ok(await editor.edit((edit) => edit.insert(new vscode.Position(0, 0), "mine-during-retry\n")))
+            theyAdd(FILE, "theirs-during-retry")
+            await sleep(1500)
+            assert.equal(pending.readyState, "open", "the reconnect must still be waiting at reload")
+        } finally {
+            server.close()
+        }
+    },
+    reconnecting: () => typeUnanswered("typed-unanswered"),
     // VS Code starts another extension host in the same window; nothing is deactivated.
     unanswered: async () => {
         await typeUnanswered("typed-before-kill")
