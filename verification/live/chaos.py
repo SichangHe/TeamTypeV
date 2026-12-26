@@ -32,6 +32,15 @@ OPEN_FILES = ["open0.txt", "open1.txt"]
 CLOSED_FILES = ["closed0.txt", "closed1.txt"]
 MARKER = re.compile(r"^[a-h]-(?:nvim|agent|echo)-\d+-[a-z]{24}$")
 
+# Recovery buffers have no name. Only the plugin's warning identifies their source.
+TRACK_COPIES = """lua
+    local notify = vim.notify
+    vim.notify = function(msg, ...)
+        local uri, copy = msg:match("^TeamTypeV lost the reply for (.+)%. Compare your copy with :buffer (%d+)$")
+        if copy then vim.b[tonumber(copy)].chaos_source = vim.uri_to_fname(uri) end
+        return notify(msg, ...)
+    end""".replace("\n", " ")
+
 
 @final
 class Chaos:
@@ -47,6 +56,7 @@ class Chaos:
         self.present: dict[str, str] = {}
         """Marker of a line that must exist, to its file."""
         self.deleted: set[str] = set()
+        self.last_buffer_before_delete: dict[str, int] = {}
         self.confirmed_deleted: set[str] = set()
         self.confirmed_present: set[str] = set()
         self.refused: set[str] = set()
@@ -94,7 +104,7 @@ class Chaos:
         with (self.work / f"{person}.nvim.log").open("ab") as out:
             self.editors[person] = await asyncio.create_subprocess_exec(
                 "nvim", "--headless", "--clean", "-n", "--listen", str(listening), "--cmd",
-                f"set runtimepath^={PLUGIN}", "-p", *OPEN_FILES, cwd=self.work / person,
+                f"set runtimepath^={PLUGIN}", "--cmd", TRACK_COPIES, "-p", *OPEN_FILES, cwd=self.work / person,
                 stdin=asyncio.subprocess.DEVNULL, stdout=out, stderr=out,
                 env=dict(os.environ, TEAMTYPEV_BINARY=str(BINARY),
                          PATH=f"{BINARY.parent}:{os.environ['PATH']}"))
@@ -154,11 +164,12 @@ class Chaos:
                 for i, line in ipairs(vim.api.nvim_buf_get_lines(b, 0, -1, true)) do
                     if line == "{marker}" then
                         vim.api.nvim_buf_set_lines(b, i - 1, i, true, {{}})
-                        return "done"
+                        return "done:" .. vim.fn.bufnr("$")
                     end
                 end
                 return "absent"'''.replace("\n", " "))
-            if done == "done" and marker in self.present:
+            if done and done.startswith("done:") and marker in self.present:
+                self.last_buffer_before_delete[marker] = int(done.removeprefix("done:"))
                 del self.present[marker]
                 self.deleted.add(marker)
             elif done is None and marker in self.present:
@@ -274,18 +285,19 @@ class Chaos:
             # People delete in Neovim also lines that they added with `agent-edit`.
             mine = {m for m in lost if m.startswith(f"{person}-nvim-")}
             mine |= {m for m in back if m.startswith(f"{person}-")}
-            copies = mine and await self.lua(person, '''
-                local copies = {}
+            copies = mine and await self.lua(person, f'''
+                local copies = {{}}
                 for _, b in ipairs(vim.api.nvim_list_bufs()) do
-                    if vim.api.nvim_buf_get_name(b) == "" and vim.bo[b].modified then
-                        table.insert(copies,
+                    if vim.b[b].chaos_source == vim.fn.fnamemodify("{name}", ":p") and vim.bo[b].modified then
+                        table.insert(copies, b .. ":" ..
                             table.concat(vim.api.nvim_buf_get_lines(b, 0, -1, true), "\\n"))
                     end
                 end
                 return table.concat(copies, "\\1")'''.replace("\n                ", " "))
-            texts = [set(text.splitlines()) for text in (copies or "").split("\1") if text]
+            texts = [text.split(":", 1) for text in (copies or "").split("\1") if text]
             for marker in mine:
-                if any((marker in text) == (marker in lost) for text in texts):
+                if any(int(buf) > self.last_buffer_before_delete.get(marker, 0)
+                       and (marker in text.splitlines()) == (marker in lost) for buf, text in texts):
                     _ = self.present.pop(marker, None)
                     self.deleted.discard(marker)
                     self.uncertain.add(marker)
