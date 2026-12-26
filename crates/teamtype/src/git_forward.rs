@@ -253,6 +253,29 @@ pub fn remove_old_hook(root: &Path) {
     }
 }
 
+/// Unix limits the address passed to bind/connect. Keep the socket on the project's
+/// filesystem for atomic publication, and keep the alias alive through the call.
+fn socket_address(dir: &Path) -> Result<(PathBuf, Option<tempfile::TempDir>)> {
+    use std::os::unix::net::SocketAddr;
+    let path = dir.join("git.sock");
+    if SocketAddr::from_pathname(&path).is_ok() {
+        return Ok((path, None));
+    }
+    let temp = tempfile::tempdir()?;
+    let link = temp.path().join("s");
+    let short = link.join("git.sock");
+    SocketAddr::from_pathname(&short).context("Choose a shorter TMPDIR for the Git socket")?;
+    std::os::unix::fs::symlink(dir.canonicalize()?, link)?;
+    Ok((short, Some(temp)))
+}
+
+async fn connect_socket(root: &Path) -> Result<UnixStream> {
+    let (path, _alias) = socket_address(&root.join(".teamtypev"))?;
+    UnixStream::connect(path)
+        .await
+        .context("TeamTypeV daemon is offline; start share or join before running Git")
+}
+
 fn bind_socket(root: &Path) -> Result<(UnixListener, std::fs::File)> {
     let socket = root.join(".teamtypev/git.sock");
     let lock = std::fs::File::create(socket.with_extension("lock"))?;
@@ -263,7 +286,8 @@ fn bind_socket(root: &Path) -> Result<(UnixListener, std::fs::File)> {
     }
     let private = tempfile::tempdir_in(socket.parent().context("Missing socket directory")?)?;
     let private_socket = private.path().join("git.sock");
-    let listener = UnixListener::bind(&private_socket)?;
+    let (address, _alias) = socket_address(private.path())?;
+    let listener = UnixListener::bind(address)?;
     std::fs::set_permissions(&private_socket, std::fs::Permissions::from_mode(0o600))?;
     std::fs::rename(&private_socket, &socket)?;
     Ok((listener, lock))
@@ -754,9 +778,7 @@ pub async fn client(directory: Option<&Path>, args: Vec<OsString>) -> Result<i32
     let cwd = current
         .strip_prefix(&root)
         .unwrap_or_else(|_| Path::new(""));
-    let mut socket = UnixStream::connect(root.join(".teamtypev/git.sock"))
-        .await
-        .context("TeamTypeV daemon is offline; start share or join before running Git")?;
+    let mut socket = connect_socket(&root).await?;
     let request = Request {
         id: 0,
         args: args.into_iter().map(OsString::into_vec).collect(),
@@ -2133,6 +2155,17 @@ mod tests {
             String::from_utf8_lossy(&stdout)
         );
         assert_eq!(stdout, [ROOT_MARKER, b"\n"].concat());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn git_socket_in_a_deep_project() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("a".repeat(120));
+        std::fs::create_dir_all(root.join(".teamtypev"))?;
+        let (listener, _lock) = bind_socket(&root)?;
+        let _client = connect_socket(&root).await?;
+        let _accepted = listener.accept().await?;
         Ok(())
     }
 
