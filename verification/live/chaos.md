@@ -11,8 +11,10 @@
     - meanwhile 1 to 3 daemons are stopped, killed or frozen for up to 8 s; some editors restart too
     - then edits stop, and within 60 s all files and buffers must agree
 - fails if a line is lost, doubled, back after its deletion, or cut by another line
-    - not if its edit was refused or its Neovim quit while offline
-    - not if Neovim could not confirm it and kept a copy, as it tells the user; counted in the output
+    - a refused insertion must stay absent, a refused deletion leaves the original line required
+    - an unconfirmed agent edit seen on disk counts as delivered
+    - after agreement, every line seen and every deletion observed stays checked across editor restarts
+    - an unconfirmed insertion never seen on disk may still be missing, including when Neovim quit offline or kept a copy
 - joiners start at once after the sharer, before its address is published
 - not covered: other editors, edits inside a line, several computers, lost network (see `catchup.md`)
 

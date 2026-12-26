@@ -46,8 +46,12 @@ class Chaos:
         self.present: dict[str, str] = {}
         """Marker of a line that must exist, to its file."""
         self.deleted: set[str] = set()
+        self.confirmed_deleted: set[str] = set()
+        self.confirmed_present: set[str] = set()
+        self.refused: set[str] = set()
         self.uncertain: set[str] = set()
-        """Markers whose edit or deletion was refused or timed out: they may exist, once."""
+        """Markers whose delivery is unknown: they may exist, once."""
+        self.uncertain_deletions: set[str] = set()
         self.in_copies: set[str] = set()
         """Markers whose delivery Neovim could not confirm: it kept a copy and told the user."""
         self.quit_offline: set[str] = set()
@@ -141,8 +145,6 @@ class Chaos:
         mine = [m for m, file in self.present.items() if file == name and m.startswith(person)]
         if mine and self.rng.random() < 0.3:
             marker = self.rng.choice(mine)
-            del self.present[marker]
-            self.uncertain.add(marker)
             done = await self.lua(person, f'''
                 local b = vim.fn.bufnr("{name}")
                 if not vim.bo[b].modifiable then return "refused" end
@@ -153,9 +155,13 @@ class Chaos:
                     end
                 end
                 return "absent"'''.replace("\n", " "))
-            if done == "done":
-                self.uncertain.discard(marker)
+            if done == "done" and marker in self.present:
+                del self.present[marker]
                 self.deleted.add(marker)
+            elif done is None and marker in self.present:
+                del self.present[marker]
+                self.uncertain.add(marker)
+                self.uncertain_deletions.add(marker)
             self.log(f"{person} deletes {marker} from {name}: {done}")
             return
         marker = self.new_marker(person, "nvim")
@@ -169,6 +175,9 @@ class Chaos:
         if done == "done":
             self.uncertain.discard(marker)
             self.present[marker] = name
+        elif done == "refused":
+            self.uncertain.discard(marker)
+            self.refused.add(marker)
         self.log(f"{person} types {marker} into {name}: {done}")
 
     async def edit_as_agent(self, person: str) -> None:
@@ -178,7 +187,10 @@ class Chaos:
         status, text = await self.output(
             BINARY, "agent-edit", "--directory", self.work / person, "--file", name,
             "--old", f"anchor-{person}\n", "--new", f"{marker}\nanchor-{person}\n")
-        if status == 0:
+        if status != 0 and "Agent edit needs a running daemon" in text:
+            self.uncertain.discard(marker)
+            self.refused.add(marker)
+        elif status == 0 or any(marker in self.text(p, name).splitlines() for p in self.people):
             self.uncertain.discard(marker)
             self.present[marker] = name
         self.log(f"{person} agent-edit {marker} in {name}: {status} {text.strip()[-200:]}")
@@ -240,15 +252,16 @@ class Chaos:
         editor.kill()
         _ = await editor.wait()
         for marker, name in list(self.present.items()):
-            if marker.startswith(f"{person}-nvim-") and not any(
+            if marker not in self.confirmed_present and marker.startswith(f"{person}-nvim-") and not any(
                     marker in self.text(p, name) for p in self.people):
                 del self.present[marker]
                 self.uncertain.add(marker)
                 self.quit_offline.add(marker)
-        for marker in list(self.deleted):
+        for marker in self.deleted - self.confirmed_deleted:
             if marker.startswith(f"{person}-"):
                 self.deleted.discard(marker)
                 self.uncertain.add(marker)
+                self.uncertain_deletions.add(marker)
                 self.quit_offline.add(marker)
 
     async def set_aside_copied(self, name: str, lost: set[str], back: set[str]) -> None:
@@ -273,6 +286,8 @@ class Chaos:
                     _ = self.present.pop(marker, None)
                     self.deleted.discard(marker)
                     self.uncertain.add(marker)
+                    if marker in back:
+                        self.uncertain_deletions.add(marker)
                     self.in_copies.add(marker)
                     self.log(f"{marker} of {name} is in a copy in the Neovim of {person}")
 
@@ -291,11 +306,13 @@ class Chaos:
             lines = Counter(line for line in reference.splitlines() if MARKER.match(line))
             owed = {marker for marker, file in self.present.items() if file == name}
             if last_try:
-                await self.set_aside_copied(name, owed - set(lines), self.deleted & set(lines))
+                await self.set_aside_copied(name, owed - self.confirmed_present - set(lines),
+                                            (self.deleted - self.confirmed_deleted) & set(lines))
                 owed &= self.present.keys()
             found += [f"{name}: lost {marker}" for marker in owed - set(lines)]
             found += [f"{name}: {n} times {marker}" for marker, n in lines.items() if n > 1]
             found += [f"{name}: deleted {marker} is back" for marker in self.deleted & set(lines)]
+            found += [f"{name}: refused {marker} appeared" for marker in self.refused & set(lines)]
             odd = [line for line in reference.splitlines() if not MARKER.match(line)]
             if sorted(odd) != sorted(["top", *(f"anchor-{p}" for p in self.people)]):
                 found.append(f"{name}: other lines are {odd}")
@@ -308,6 +325,22 @@ class Chaos:
         return [f"{name} in the Neovim of {person} differs from the file"
                 for (person, name), buffer in zip(where, buffers)
                 if buffer is None or buffer.rstrip("\n") != self.text(person, name).rstrip("\n")]
+
+    def confirm_round(self) -> None:
+        """Agreement proves delivery even when the command timed out or Neovim quit."""
+        for name in OPEN_FILES + CLOSED_FILES:
+            for marker in self.uncertain.intersection(self.text("a", name).splitlines()):
+                self.present[marker] = name
+                self.uncertain.remove(marker)
+                self.quit_offline.discard(marker)
+                self.in_copies.discard(marker)
+        self.deleted.update(self.uncertain_deletions & self.uncertain)
+        self.uncertain -= self.uncertain_deletions
+        self.quit_offline -= self.uncertain_deletions
+        self.in_copies -= self.uncertain_deletions
+        self.uncertain_deletions.clear()
+        self.confirmed_present = set(self.present)
+        self.confirmed_deleted = self.deleted.copy()
 
     async def round(self, n_faults: int) -> tuple[list[str], float]:
         stop = asyncio.Event()
@@ -332,6 +365,8 @@ class Chaos:
             # Edits held back while offline are sent again within 15 s after the daemon is back.
             tried_copies = waited_s > self.settle_limit_s / 2
             await asyncio.sleep(0.5)
+        if not found:
+            self.confirm_round()
         return found, time.monotonic() - began
 
     async def close(self) -> None:
@@ -360,8 +395,8 @@ async def run(args: argparse.Namespace) -> bool:
     finally:
         await chaos.close()
     print(f"seed {args.seed}: fine; {args.rounds} rounds, interruptions {dict(chaos.faults)}, "
-          f"{chaos.n_markers} lines, not judged: "
-          f"{len(chaos.uncertain - chaos.in_copies - chaos.quit_offline)} never accepted, "
+          f"{chaos.n_markers} attempts, {len(chaos.refused)} refused insertions, not judged: "
+          f"{len(chaos.uncertain - chaos.in_copies - chaos.quit_offline)} unconfirmed, "
           f"{len(chaos.quit_offline)} where Neovim quit offline, "
           f"{len(chaos.in_copies)} in copies Neovim kept; "
           f"slowest agreement {slowest_s:.1f} s")
