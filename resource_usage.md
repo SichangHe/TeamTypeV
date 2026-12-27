@@ -84,7 +84,7 @@ Static check 2026-12-18 at `76cad6ab403f89c9bf19944063ffb972807d41b8` with 15 lo
 
 - The `teamtypev` library filter `sync_liveness_tests` exercises 2–4 in-memory peers in 604 default simulations. Document histories, serialization and queues use memory. Increasing `SYNC_SEEDS` increases CPU work. Debug output can grow logs. No repeated disk writes found in these test bodies.
 - Cargo builds before filtering. Build jobs and test threads have separate limits. The earlier attempt at `f7a704a` failed at the user bus before any confirmed build. Its 2 cores and 5 GB were requests. The old selector `teamtype` differs from the package name `teamtypev`.
-- Even with a target override, `crates/teamtype/build.rs` recreates workspace completions and manuals and can regenerate the tracked Automerge document. Concurrent or repeated clean builds can cause substantial writes. See the partial dependency review below.
+- Even with a target override, `crates/teamtype/build.rs` recreates workspace completions and manuals. Concurrent or repeated clean builds can cause substantial writes. See the partial dependency review below.
 - The serial Verus recipe in `verification/correspondence/run_all.sh` mentions about 0.4 GB RSS per invocation. Solver coverage and measurement provenance are unknown. The 4 GB guard is not a memory limit.
 
 ## Large replacement regression

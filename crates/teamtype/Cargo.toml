@@ -40,7 +40,6 @@ cli = ["dep:clap", "tokio/signal", "tokio/rt-multi-thread"]
 
 [build-dependencies]
 anyhow.workspace = true
-automerge = "0.10"
 clap_complete = "4"
 clap_mangen = "0.3"
 regex = "1"

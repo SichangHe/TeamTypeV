@@ -984,6 +984,38 @@ mod tests {
     use super::*;
     use crate::types::factories::*;
 
+    /// All peers must start from the same first change: another one breaks compatibility with old
+    /// clients.
+    #[test]
+    fn initial_document_has_one_change_and_empty_maps() -> Result<()> {
+        let mut doc = AutoCommit::load(include_bytes!("initial_automerge_doc.bin"))?;
+        assert_eq!(doc.get_heads().len(), 1);
+        assert_eq!(doc.get_changes(&[]).len(), 1);
+        assert_eq!(
+            doc.keys(automerge::ROOT).collect::<Vec<_>>(),
+            ["files", "states"]
+        );
+        for name in ["files", "states"] {
+            let (value, map) = doc.get(automerge::ROOT, name)?.expect(name);
+            assert_eq!(value, Value::Object(ObjType::Map));
+            assert_eq!(doc.length(map), 0);
+        }
+        Ok(())
+    }
+
+    /// Only for a new breaking version of the document: `cargo test -p teamtypev --lib
+    /// write_new_initial_document -- --ignored`, then commit the file.
+    #[test]
+    #[ignore = "replaces the tracked initial document, which breaks compatibility"]
+    fn write_new_initial_document() -> Result<()> {
+        let mut doc = AutoCommit::new();
+        doc.put_object(automerge::ROOT, "files", ObjType::Map)?;
+        doc.put_object(automerge::ROOT, "states", ObjType::Map)?;
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/initial_automerge_doc.bin");
+        std::fs::write(path, doc.save())?;
+        Ok(())
+    }
+
     #[test]
     fn entries_the_daemon_keeps_for_itself_are_internal_and_user_files_are_not() {
         for internal in [

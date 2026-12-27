@@ -4,11 +4,9 @@
 // SPDX-License-Identifier: CC0-1.0
 
 use std::env::{var, var_os};
-use std::fs::{create_dir_all, read, remove_dir_all, write};
-use std::path::Path;
+use std::fs::{create_dir_all, remove_dir_all};
 
 use anyhow::Result;
-use automerge::{AutoCommit, ObjType, transaction::Transactable};
 use clap::{CommandFactory as _, ValueEnum as _};
 use clap_complete::Shell;
 use clap_complete::generate_to as generate_completions_to;
@@ -19,7 +17,6 @@ use vergen_git2::{Emitter, Git2Builder};
 include!("src/cli.rs");
 
 fn main() -> Result<()> {
-    instantiate_initial_automerge_doc()?;
     let version = derive_version_details()?;
     // Pass version info for use in CLI's --version flag.
     println!("cargo::rustc-env=TEAMTYPEV_VERSION={version}");
@@ -29,36 +26,6 @@ fn main() -> Result<()> {
         output_completions(version)?;
         output_manpages(version)?;
     }
-    Ok(())
-}
-
-fn instantiate_initial_automerge_doc() -> Result<()> {
-    let initial_automerge_doc_path = Path::new("src").join("initial_automerge_doc.bin");
-    println!(
-        "cargo::rerun-if-changed={}",
-        initial_automerge_doc_path.display()
-    );
-    let force_generate = var_os("TEAMTYPEV_GENERATE_NEW_INITIAL_AUTOMERGE_DOC").is_some();
-    // The initial Automerge document state is hard coded and changing it would imply a breaking
-    // TeamTypeV release incompatible with old clients. Hence, the document generated here is tracked
-    // in our VCS so we can see if it ever needs to be bumped, e.g. to use a new breaking version of
-    // Automerge. Most people will never need to regenerate it, but removing the file or setting an
-    // env var can be used to force a regeneration.
-    if !initial_automerge_doc_path.exists() || force_generate {
-        let mut automerge_doc = AutoCommit::new();
-        automerge_doc.put_object(automerge::ROOT, "files", ObjType::Map)?;
-        automerge_doc.put_object(automerge::ROOT, "states", ObjType::Map)?;
-        let bytes = automerge_doc.save();
-        write(&initial_automerge_doc_path, &bytes)?;
-    }
-    let automerge_doc_bytes = read(initial_automerge_doc_path)?;
-    let mut initial_automerge_doc = AutoCommit::load(&automerge_doc_bytes)?;
-    let doc_heads = initial_automerge_doc.get_heads();
-    assert_eq!(
-        doc_heads.len(),
-        1,
-        "Change root not found in initial Automerge document"
-    );
     Ok(())
 }
 
