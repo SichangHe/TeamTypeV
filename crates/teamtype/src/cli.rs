@@ -50,7 +50,16 @@ Options:
   teamtypev guide files     a file or image does not show up for the other person
   teamtypev guide slow      joining or syncing feels slow
   teamtypev guide history   get an earlier version back; commit under your own name
-  teamtypev guide git       use Git from a joined directory"
+  teamtypev guide git       use Git from a joined directory
+
+Resources:
+  share, join   One process each, running until you stop it. For a few text files: under 1% of a
+                CPU core on average, 30 to 80 MB of memory. Memory and starting time grow with
+                the shared text and its whole edit history. Each saved edit is appended to
+                `.teamtypev/doc`, which is written anew at every start.
+  git           Runs Git on the sharer's computer, at the cost of that Git command.
+  history       Short, but loads the text and its whole edit history into memory.
+  the others    Very little CPU, memory and disk I/O."
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -105,6 +114,8 @@ pub enum Commands {
     /// Keep this running while you work together, and open files from this directory in your
     /// editor. Stop with Ctrl+C. Run it again later to continue: people who joined before
     /// reconnect without a code.
+    ///
+    /// It takes little CPU and disk I/O; memory grows with the shared text and its edit history.
     #[command(after_help = "First time? Run `teamtypev guide start`.
 A file or image missing for the other person? It is probably ignored (for example by a
 .gitignore). Run `teamtypev guide files`.")]
@@ -150,6 +161,8 @@ A file or image missing for the other person? It is probably ignored (for exampl
     ///
     /// Keep this running while you work together, and open files from this directory in your
     /// editor. Stop with Ctrl+C. Run `teamtypev join` without a code later to reconnect.
+    ///
+    /// It takes little CPU and disk I/O; memory grows with the shared text and its edit history.
     #[command(after_help = "First time? Run `teamtypev guide start`.
 A file or image missing here? The sharer's ignore rules decide what is shared. Run
 `teamtypev guide files`. Joining feels slow? Run `teamtypev guide slow`.")]

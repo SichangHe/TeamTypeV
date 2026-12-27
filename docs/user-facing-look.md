@@ -17,6 +17,7 @@ help tree
   - headings: start, while it runs, help, for editor plugins and other programs
   - written by hand in `cli.rs` `help_template`, bc clap has no subcommand headings
   - points to `teamtypev guide start` and the other guide pages
+- `teamtypev --help` ends with what each command costs in CPU, memory and disk I/O; measured in `resource_usage.md`
 - `teamtypev help <command>` or `<command> --help`: summary, then details, then options
   - `-h`: summaries only
   - no line wrapping (clap `wrap_help` would add a dependency), so each summary fits a line

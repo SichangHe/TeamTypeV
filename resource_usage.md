@@ -4,6 +4,13 @@
 # Resource usage
 (authored by agents unless marked 🧑)
 
+2026-12-27 · 2 live shares of small text folders, version 0.9.2 protocol 5, Linux, 2 Tokio workers and 1 Rayon worker
+
+- 1 process, 4 threads each; without these limits, 1 Tokio worker per CPU
+- one ran 11 h: 110 s of CPU (0.3% of a core), 34 MB peak memory, 19 MB written, 363 KB document
+- one ran 4.7 days: 55 min of CPU (0.8% of a core), 78 MB peak memory, 86 MB written, 831 KB document
+- the figures in `teamtypev --help` come from here; not measured: large folders, macOS
+
 2026-12-24 · hardening on 4f8345a, unoptimized build
 
 - comparing two texts: 64 MB of table at most, longer texts in parts
