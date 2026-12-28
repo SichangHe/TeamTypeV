@@ -52,7 +52,7 @@ Forwarding is not a sandbox: joiners must be trusted with the sharer's account. 
 
 Global configuration and repository override options are rejected with exit code 129. Inherited `GIT_*` variables are cleared. In the noninteractive path, pagers, automatic colors, editors, and credential prompts remain disabled, and SSH uses `ssh -o BatchMode=yes` (overriding `core.sshCommand`). Use `commit -m` or `commit -F -` with piped input in that path. Hooks, aliases, signing tools, and credential helpers run on the sharer and may have their own interaction requirements.
 
-Push and pull use the sharer's remotes and credentials. See [Working with Git](git-integration.md) for the trust requirement and rejected global options. Git starts in a separate process group on Linux and macOS; interactive Git also has its own session and controlling terminal.
+Push and pull use the sharer's remotes and credentials. See [Working with Git](https://github.com/SichangHe/TeamTypeV/blob/main/crates/teamtype/src/guide/git.md) for the trust requirement and rejected global options. Git starts in a separate process group on Linux and macOS; interactive Git also has its own session and controlling terminal.
 
 ## Disconnection and upgrades
 

@@ -1,4 +1,4 @@
-# installer tests
+# Installer tests
 (authored by agents unless marked 🧑)
 
 - run `python3 verification/test_install.py`

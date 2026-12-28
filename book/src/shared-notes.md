@@ -5,58 +5,34 @@ SPDX-FileCopyrightText: 2024 zormit <nt4u@kpvn.de>
 SPDX-License-Identifier: CC-BY-SA-4.0
 -->
 
-# Using TeamTypeV for writing shared notes
+# Shared notes
 (authored by agents unless marked 🧑)
 
-Another use case for TeamTypeV is to have a **long-lasting collaboration session** on a directory of text files (over the span of months or years).
-This is similar to how you would use Google Docs, TeamTypeV or Hedgedoc to work on text.
-It would be suited for groups who want to write notes or documentation together.
+For a group that edits a directory of notes over months, people are rarely online at the same time. Keep one copy on a computer that is always on, and let everyone connect to that one.
 
-This use case is different from the "pair-programming" use case, because there, all peers are online at the same time.
-When you're working on a directory of notes for a longer time, it might happen that you make a change to a file, and then go offline, while the other peers are also offline.
-Still, you want other peers to be able to receive your changes.
+You need a server that you can log in to, with [TeamTypeV installed](https://github.com/SichangHe/TeamTypeV#installation).
 
-We suggest to use a ["cloud peer"](connection-making.md#cloud-peer), a peer that is always online.
-
-## Step-by-step guide
-
-You need to have access to a server on the Internet, and install the TeamTypeV daemon there.
-
-### 1. Set up the directory
-
-On the server, create a new directory for your shared project:
+## 1. On the server: share
 
 ```bash
-mkdir my-project
-cd my-project
+mkdir notes
+cd notes
+teamtypev share --show-secret-address
 ```
 
-### 2. Start the daemon
+It asks once whether to share this directory, then prints a *secret address*. Anyone who has it can connect, any number of times, so treat it like a password. Then keep the command running after you log out, for example inside `tmux` or as a systemd service.
 
-Launch the daemon in a way where it will keep running once you disconnect from your terminal session on the server.
-You could use `screen`, `tmux`, write a systemd service, or, in the easiest case, launch it with `nohup`:
-
-```bash
-nohup teamtypev share --show-secret-address &
-```
-
-Check the output of the command (written to the file `nohup.out` when using `nohup`) for the node's secret address.
-
-### 3. Collaborate!
-
-Other peers can now connect to the "cloud peer".
-It is most convenient for them to put the secret address into their configuration file:
+## 2. Everyone else: join
 
 ```bash
-echo "peer=<secret address>" >> .teamtypev/config
-```
-
-Then, they can connect anytime using
-
-```bash
+mkdir -p notes/.teamtypev
+cd notes
+echo "peer=SECRET_ADDRESS" >> .teamtypev/config
 teamtypev join
 ```
 
-## Tracking edits over time
+From then on, `teamtypev join` in that directory is enough.
 
-To keep track of edits over time, we recommend you use a version control system like Git, see the [Working with Git](git-integration.md) section.
+## Keeping track of changes
+
+`teamtypev history` shows [who changed a file and when](https://github.com/SichangHe/TeamTypeV/blob/main/crates/teamtype/src/guide/history.md). For backups and savepoints, make the directory on the server a Git repository.

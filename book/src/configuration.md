@@ -5,22 +5,26 @@ SPDX-FileCopyrightText: 2024 zormit <nt4u@kpvn.de>
 SPDX-License-Identifier: CC-BY-SA-4.0
 -->
 
-# Configuration
+# Configuration file
+(authored by agents unless marked 🧑)
 
-You can put the following options into a configuration file at `.teamtypev/config`:
+Settings for one shared directory go into `.teamtypev/config` in it. None is required. Most have a command-line option; see `teamtypev help share` and `teamtypev help join`.
 
 ```ini
-username = <string>
-peer = <secret_address>
+# The name others see next to your cursor. Default: your Git user name.
+username = Ada
 
-emit_join_code = <true/false>
-emit_secret_address = <true/false>
+# The secret address `teamtypev join` connects to. Saved by the first join.
+peer = SECRET_ADDRESS
 
-magic_wormhole_relay = <magic_wormhole_mailbox_relay_url>
-iroh_relay = <iroh_relay_url>
-iroh_dns_domain = <iroh_dns_domain>
-iroh_pkarr_relay = <iroh_pkarr_relay>
+# Whether `teamtypev share` prints a join code (default: true)
+# and the secret address (default: false).
+emit_join_code = true
+emit_secret_address = false
+
+# Your own servers instead of the public ones; see "Running your own relays".
+magic_wormhole_relay = ws://localhost:4000/v1
+iroh_relay = http://localhost:3340
+iroh_dns_domain = irohdns.example
+iroh_pkarr_relay = http://localhost:8080/pkarr
 ```
-
-After a successful `teamtypev join`, the peer's secret address is automatically stored in your `.teamtypev/config`.
-In the future, you can then use `teamtypev join` without a join code to reconnect to the same peer.

@@ -8,8 +8,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 # Related Projects
 (authored by agents unless marked 🧑)
 
-There have been a number of attempts of enabling collaborative text editing!
-If you think a project is missing, feel free to [submit an issue or a PR][teamtype] to add them to the list!
+Other software for editing text together. If a project is missing, [tell us][teamtype].
 
 <!-- Note for editors: This table uses "binary ordering" - first order by the first column, then the second, and so on. -->
 

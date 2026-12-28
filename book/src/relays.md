@@ -91,7 +91,7 @@ Read [Iroh's relay documentation](https://docs.iroh.computer/concepts/relays) fo
 
 ### Running your own
 
-Using Rust's `cargo`, run `cargo install cargo install iroh-relay@0.35.0 --features=server`.
+Using Rust's `cargo`, run `cargo install iroh-relay@0.35.0 --features=server`.
 Then, run:
 
     iroh-relay --dev

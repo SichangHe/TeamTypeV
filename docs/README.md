@@ -1,0 +1,28 @@
+<!--
+SPDX-FileCopyrightText: 2026 TeamTypeV contributors
+
+SPDX-License-Identifier: CC-BY-SA-4.0
+-->
+
+# Developer documentation
+(authored by agents unless marked 🧑)
+
+Start with the [system overview](../book/src/system-overview.md). Then read what you need.
+
+How a part works
+- [Saving files](decisions/daemon-writes.md): the daemon is the only writer
+- [Peer connections](peer-links.md)
+- [Git forwarding](git-forwarding.md)
+- [What the user sees](user-facing-look.md): help pages, messages, first run, VS Code
+- [Editor protocol](../book/src/editor-plugin-dev-guide.md)
+- Plugins: [Neovim](../nvim-plugin/DEVELOPMENT.md), [VS Code](../vscode-plugin/DEVELOPMENT.md), [Emacs](../emacs-plugin/DESIGN.md)
+
+Why it is so
+- [Decision records](decisions/README.md), most of them from upstream Teamtype
+- [Crash recovery, agent edits and tunnels](decisions/non-git-recovery.md)
+- [The project's name](project-name.md)
+
+Keeping it right
+- [Tests and proofs](../verification/README.md)
+- [Resource usage](../resource_usage.md)
+- [Notes for maintainers](decisions/maintaining.md): publishing, and known gaps

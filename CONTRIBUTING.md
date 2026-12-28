@@ -11,7 +11,19 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 We're happy you want to contribute to TeamTypeV!
 
-Note: This document is in draft form and it's bringing up a few points that are important to us, but isn't expected to be complete yet.
+## Finding your way
+
+- `crates/teamtype`: the `teamtypev` program, that is the daemon and the command line
+- `nvim-plugin`, `vscode-plugin`, `emacs-plugin`: the editor plugins
+- `book`: the user documentation; `crates/teamtype/src/guide` holds the pages that `teamtypev guide` prints
+- `docs`: [how the program is built and why](docs/README.md)
+- `verification`: [proofs, and tests with real daemons and editors](verification/README.md)
+
+To support another editor, read [how a plugin talks to the daemon](book/src/editor-plugin-dev-guide.md).
+
+## Testing
+
+Before a commit, run `cargo fmt --all -- --check`, `cargo clippy --all-targets`, and the tests of what you changed, for example `cargo test -p teamtypev`. [Feature tests](verification/feature-tests.md) lists the rest, including what the editor plugins need. GitHub runs most of them on each push to `main`.
 
 ## Compiling the daemon from source
 

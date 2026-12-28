@@ -10,32 +10,29 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 [Introduction](introduction.md)
 
-# User documentation
+# Using TeamTypeV
 
 - [Getting started](getting-started.md)
-- [Concepts](concepts.md)
-    - [System overview](system-overview.md)
-    - [File ownership](file-ownership.md)
-    - [Connection making](connection-making.md)
-    - [Local first](local-first.md)
-- [Features](features.md)
-    - [File events](file-events.md)
-    - [Ignored files and images](ignored-files.md)
-    - [Offline support](offline-support.md)
-    - [Configuration](configuration.md)
-    - [Workarounds](workarounds.md)
-    - [When something feels slow](performance.md)
-    - [Earlier versions and Git users](history.md)
-- [TeamTypeV in practice](in-practice.md)
-    - [Pair programming](pair-programming.md)
-    - [Shared notes](shared-notes.md)
-    - [Working with Git](git-integration.md)
-        - [Independent repositories](git-integration-manual.md)
-        - [Forwarded commands](git-integration-synchronized.md)
-    - [Running your own relays](relays.md)
+- [Ignored files and images](ignored-files.md)
+- [When something feels slow](performance.md)
+- [Earlier versions and Git users](history.md)
+- [Working with Git](git-integration.md)
+    - [Setup and limits](git-integration-synchronized.md)
+    - [Separate repositories](git-integration-manual.md)
+- [Pair programming](pair-programming.md)
+- [Shared notes](shared-notes.md)
+- [Known limits and workarounds](workarounds.md)
+
+# How it works
+
+- [System overview](system-overview.md)
+- [Saving, and changes by other programs](outside-changes.md)
+- [Working offline](offline-support.md)
+- [How computers connect](connection-making.md)
+
+# Reference
+
+- [Configuration file](configuration.md)
+- [Running your own relays](relays.md)
+- [Writing an editor plugin](editor-plugin-dev-guide.md)
 - [Related projects](related-projects.md)
-
-# Developer documentation
-
-- [Writing new editor plugins](editor-plugin-dev-guide.md)
-- [What to learn from us](learn-from-us.md)

@@ -1,11 +1,19 @@
-# In-place Verus verification spike: position conversion
+# Code proved as it stands
 (authored by agents unless marked 🧑)
 
-Branch `inplace-verus` (not merged; for the human to decide). It makes proof and code the same
-file, so "the proof copy drifted from the code" cannot happen for the verified part.
+Proof and code are the same file here, so a proof copy cannot drift from the code. Cargo compiles these files, and Verus proves them. Each has a script that also checks that broken versions are rejected.
 
-## What changed
-- `crates/teamtype/src/position_core.rs` (new): pure `from_offset` / `to_offset` over a line-start
+- `position_core.rs`: positions in text, `check.sh`, described below
+- `disk_core.rs`: merging with the disk, `check_disk.sh`
+- `agent_core.rs`: agent edits, `check_agent.sh`
+- `conn_core.rs`: editor sessions, `check_conn.sh`, [conn.md](conn.md)
+- `pending_core.rs`: pending writes, `check_pending.sh`
+- `ot_core.rs`: transforming edits made at the same time, `check_ot.sh`
+
+This works for pure code with thin glue around it. The glue is only tested.
+
+## Position conversion
+- `crates/teamtype/src/position_core.rs`: pure `from_offset` / `to_offset` over a line-start
   table (`starts: &[usize]`, `total`), written inside `verus!{}`. Plain `cargo` compiles it (the macro
   erases specs); `verus --crate-type=lib` verifies the same file.
 - `types.rs`: `Position::try_from_offset` / `try_to_offset` are now thin glue: `line_starts()` scans
@@ -42,25 +50,3 @@ model, so the trusted Ropey axioms vanish for these two functions.
   would try to verify the whole crate.
 - Build/test as usual: `cargo test --locked --no-default-features -p teamtypev`.
 - The `check.sh` mutants (drop the `- 1`, weaken the scan, off-by-one on `line`) are each rejected.
-
-## Costs
-See the numbers recorded in the commit message / report. Dependency tree: 7 new crates (vstd,
-verus_builtin, verus_builtin_macros, verus_prettyplease, verus_state_machines_macros, verus_syn,
-convert_case 0.4.0), all MIT or MIT/Apache-2.0, all in `deny.toml`'s allow list (cargo-deny not installed
-here, so not run). `reuse lint` passes. `verus_syn` and the macro crates are proc-macro build-time
-dependencies; `vstd` and `verus_builtin` are linked but nearly empty without `verus_keep_ghost`.
-Behaviour change: `line_of_offset` is a linear scan (O(lines)) after an O(n) table build, where
-Ropey did O(n) build + O(log n) lookup: same order per call (both rebuild from `&str`).
-
-## Open problems / recommendation
-- This works because the core is pure over integers. The rest of the proofs (OT, `ot.rs`,
-  `editor_connection.rs`, Automerge glue) use `anyhow`, `?`, `bail!`, `Vec<OperationSeq>`, async; each
-  would need a similar pure core with thin glue, which is real refactoring, one function at a time.
-- The glue (`line_starts`) and the trusted library edges are still outside the proof; the differential
-  test is the guard.
-- CI: add the `check.sh` step only on a runner with Verus; ordinary CI is unaffected except for the
-  extra dependencies' compile time.
-- Recommendation: adopt for pure arithmetic cores (positions, length bookkeeping) if the extra
-  dependencies and build time are acceptable; keep corr.py for the code that cannot be made pure.
-
-See `conn.md` for the editor-session core (`conn_core.rs`, `check_conn.sh`).

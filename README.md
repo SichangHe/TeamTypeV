@@ -9,91 +9,84 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 # TeamTypeV
 (authored by agents unless marked 🧑)
 
-TeamTypeV lets several people edit the files of one directory at the same time, each on their own computer and in their own [editor](#editor-plugins). What one person types shows up for the others as they type. The files stay ordinary local files, the computers connect peer to peer, and Git commands are forwarded to the person sharing the directory.
+TeamTypeV lets several people edit the files of one directory at the same time, each on their own computer and in their own editor: VS Code, Neovim or Emacs. What one person types shows up for the others as they type, with everyone's cursors.
 
-```bash
-teamtypev share                      # in the directory to share; prints a join code
-teamtypev join 5-paragraph-bedlamp   # the other person, in an empty directory
-```
+- **Your files stay yours.** Everyone has ordinary files on their own disk, and can go on working offline.
+- **No account and no server to run.** The computers connect directly where they can, always encrypted.
+- **Git works for everyone.** One person has the repository; the others run `teamtypev git` in it from their own computer.
+- **Tools and coding agents can join in.** Edits by other programs are merged with what people type, and `teamtypev agent-edit` changes one piece of text without touching the rest.
 
-Then both open files from their directory in their editor. After [installing](#installation), `teamtypev guide start` walks through a first session, and `teamtypev --help` lists everything else.
-
-TeamTypeV is independently maintained and derived from [Teamtype](https://github.com/teamtype/teamtype), previously called Ethersync. The original authors built the peer-to-peer collaboration engine, editor protocol, and plugins on which this project depends. Please report TeamTypeV problems [here](https://github.com/SichangHe/TeamTypeV/issues), rather than to the upstream maintainers.
-
-TeamTypeV uses the `teamtypev` command, `.teamtypev` state directory, `.teamtypevignore` files, and its own editor plugins. Upstream Teamtype can remain installed with its separate names. Install TeamTypeV from this repository; packages named `teamtype` in public package managers belong to upstream.
+It runs on Linux and macOS, and on Windows inside WSL.
 
 ## Installation
-
-Install the latest nightly build into `~/.local/bin` on Linux or macOS. In a terminal, the installer also asks which editor to set up:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/SichangHe/TeamTypeV/main/install.sh | sh
 ```
 
-To choose directly, replace `sh` with `sh -s -- --editor emacs`, `sh -s -- --editor code` (VS Code), `sh -s -- --editor codium`, or `sh -s -- --editor nvim`. Select several with repeated options, such as `sh -s -- --editor emacs --editor code`, or enter space-separated choices in the menu. Use `sh -s -- --no-editor` to install only the executable.
+This puts the latest nightly build in `~/.local/bin`, asks which editor to set up, and says if you must add that directory to your `PATH`. Then restart your editor.
 
-**If you installed before Dec 24, 2026, run the installer again**, with the same editor: the older build can lose text, above all in Emacs. Everyone in a shared session should update.
+**If you installed before Dec 24, 2026, run the installer again**: the older build can lose text, above all in Emacs. Everyone in a shared session should update.
 
-Add `--dir DIR` to install elsewhere, or `--release TAG` for another release, after `sh -s --`. For the default location, run this in each terminal used for TeamTypeV or launching your editor:
+<details>
+<summary>Installer options, and building from source</summary>
 
-```bash
-export PATH="$HOME/.local/bin:$PATH"
-```
+Put options after `sh -s --`, for example `sh -s -- --editor code`:
 
-Add that line to your shell's startup configuration to keep it for future terminals. Restart your editor. The VS Code extension also finds the executable in `~/.local/bin` by itself; for another location, launch VS Code with `code .` from a terminal with this PATH.
+- `--editor nvim|emacs|code|codium`: set up this editor without asking; repeat it for several
+- `--no-editor`: install only the program
+- `--dir DIR`: install elsewhere
+- `--release TAG`: install another release
 
-To build from source, clone this repository, check out `main`, and run `cargo build --locked --release`. The executable is `target/release/teamtypev`.
+To build from source, run `cargo build --locked --release` in a clone of this repository. The program is `target/release/teamtypev`. The pages under [Editors](#editors) say how to install a plugin by hand.
+
+</details>
 
 ## Share or join
 
-For a first session, follow the [getting-started guide](crates/teamtype/src/guide/start.md), which `teamtypev guide start` also prints.
-
-In the directory to share:
+One person shares a directory:
 
 ```bash
-teamtypev share
+teamtypev share                      # prints a join code
 ```
 
-It prints a join code. Each code works for one person, once; a new one appears after each join. In an empty directory, the other person joins with the code:
+The other person joins from an empty directory:
 
 ```bash
-teamtypev join CODE
+teamtypev join 5-paragraph-bedlamp   # the code works for one person, once
 ```
 
-Join from an empty directory if you can. In a directory that has files, TeamTypeV asks first. Then the sharer's files win: a file of yours that differs from the sharer's file of the same name is kept next to it as `NAME.conflict-…`, and your other files are sent to everyone. Keep backups of important work.
+Leave both commands running, open a file from your own copy of the directory in your editor, and type. Ctrl+C stops. To continue later, run `teamtypev share` again, and `teamtypev join` without a code.
 
-Leave both commands running while editing; they run the collaboration daemons used by the editor plugins. Stop them with Ctrl+C. To continue later, run `teamtypev share` again, and `teamtypev join` without a code. In VS Code, the commands **TeamTypeV: Share This Folder** and **TeamTypeV: Join a Shared Folder…** run them for you.
+Only share with people you trust: they can change every shared file, and run Git commands on the sharer's computer. Keep backups of important work.
 
-## Editor plugins
+[Your first session](crates/teamtype/src/guide/start.md) explains each step, and what to do if nothing shows up.
 
-Use the TeamTypeV plugin for your editor. Upstream marketplace plugins may lack TeamTypeV's editor changes.
+## Editors
 
+- [VS Code and VSCodium](vscode-plugin/README.md)
 - [Neovim](nvim-plugin/README.md)
-- [VS Code/Codium](vscode-plugin/README.md)
 - [Emacs](emacs-plugin/README.md)
-- [Obsidian](https://github.com/SichangHe/teamtypev-obsidian) (experimental, installed separately)
+- [Obsidian](https://github.com/SichangHe/teamtypev-obsidian), experimental, installed separately
 
-## Git in a shared directory
+## Learn more
 
-The sharer keeps the Git repository. Joiners run `teamtypev git status`, `teamtypev git add FILE`, and `teamtypev git commit -m "MESSAGE"`; commands wait for their preceding edits and execute on the sharer. Checkout and other file changes synchronize to everyone. Joiners need no `.git`.
+These pages are also in the program: `teamtypev guide` lists them.
 
-For ordinary `git`, run `source .teamtypev/activate` in bash or zsh, or `source .teamtypev/activate.fish` in fish, before starting your editor. Run `deactivate` to restore your PATH. Terminal commands support interactive editors, `add -p`, pagers, and colors using the sharer's programs and configuration. Tools that read `.git` directly still need a local repository. Both VCS synchronization flags are deprecated no-ops. See [Git setup and limits](book/src/git-integration-synchronized.md), including automatic activation with direnv.
+- [A file or image does not show up](crates/teamtype/src/guide/files.md)
+- [Joining or syncing feels slow](crates/teamtype/src/guide/slow.md)
+- [Get an earlier version of a file back](crates/teamtype/src/guide/history.md)
+- [Use Git from a joined directory](crates/teamtype/src/guide/git.md)
 
-## Documentation and checks
+The [user documentation](book/src/introduction.md) covers the rest: [how it works](book/src/system-overview.md), [an always-online copy for a group](book/src/shared-notes.md), [settings](book/src/configuration.md), [your own relays](book/src/relays.md) and [known limits](book/src/workarounds.md).
 
-`teamtypev --help` groups the commands, and `teamtypev guide` lists help pages that the program carries with it:
+To change TeamTypeV or write a plugin for another editor, start at [CONTRIBUTING.md](CONTRIBUTING.md). Report problems [here](https://github.com/SichangHe/TeamTypeV/issues).
 
-- [start](crates/teamtype/src/guide/start.md): a first session
-- [files](crates/teamtype/src/guide/files.md): a file or image does not show up for the other person
-- [slow](crates/teamtype/src/guide/slow.md): joining or syncing feels slow
-- [history](crates/teamtype/src/guide/history.md): get an earlier version of a file back; commit under your own name
-- [git](crates/teamtype/src/guide/git.md): use Git from a joined directory
-
-Read the [user documentation](book/src/introduction.md), [editor protocol](book/src/editor-plugin-dev-guide.md), and [contributing guide](CONTRIBUTING.md).
-
-The repository contains [automated feature checks](verification/feature-tests.md) and tests against real daemons and editors. The name TeamTypeV does not imply that the whole system is formally verified; tests establish only the behaviors they exercise.
+The "V" does not mean that the whole program is formally verified. Some core parts are; [verification](verification/README.md) says which, and what is only tested.
 
 ## Upstream credit
+
+TeamTypeV is an independent project derived from [Teamtype](https://github.com/teamtype/teamtype), previously called Ethersync, whose authors built the collaboration engine, the editor protocol and the plugins it depends on. Both can be installed side by side: TeamTypeV has its own command, `.teamtypev` directory, `.teamtypevignore` files and plugins. Packages named `teamtype` in package managers are Teamtype, not this project.
 
 Credit belongs to [Teamtype's contributors](https://github.com/teamtype/teamtype/graphs/contributors), including Moritz Neeb (zormit), blinry, and Caleb Maclennan. Copyright notices, license files, Git history, and the [upstream changelog](CHANGELOG.md) preserve their contributions. Historical design records describe upstream decisions under the original name.
 

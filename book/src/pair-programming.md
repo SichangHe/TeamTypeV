@@ -5,65 +5,12 @@ SPDX-FileCopyrightText: 2024 zormit <nt4u@kpvn.de>
 SPDX-License-Identifier: CC-BY-SA-4.0
 -->
 
-# Using TeamTypeV for pair programming
+# Pair programming
 (authored by agents unless marked 🧑)
 
-One use case for TeamTypeV is to do a **short collaboration session** on an existing project.
-You could do this, for example, to pair program with another person, editing code together at the same time.
+For a short session on an existing project, with two people or more.
 
-This would also work for more than two people.
-One person will start the session, and others can connect to it.
-
-## Step-by-step guide
-
-### 1. Starting conditions
-
-If both people already have a copy of the project, make sure you're on the same state – for example, by making sure that you're on the same commit with a clean working tree.
-If the joining peer has a different state, the first peer's files win, and each differing file of the joining peer is kept next to it as a `.conflict-…` copy.
-
-An alternative is that the joining peer starts from scratch, with an empty directory.
-
-Make sure you're both inside the project directory on the command line.
-
-### 2. First peer
-
-To start the session, run:
-
-```bash
-teamtypev share
-```
-
-This will print, among other initialization information, a [join code](connection-making.md#join-codes), which looks like `3-exhausted-bananas`.
-
-You can share this with one other person, to allow them to connect.
-
-### 3. Other peers
-
-To join a session, run a command like this:
-
-```bash
-teamtypev join 3-exhausted-bananas
-```
-
-This should show you a message like "Connected to peer ...".
-The hosting daemon should show a message like "Someone connected: peer ...".
-
-### 4. Collaborate!
-
-Connected peers can now open files and edit them together.
-Note the [common pitfalls](workarounds.md).
-
-### 5. Stop TeamTypeV
-
-To stop collaborating, stop the daemon (by pressing Ctrl-C in its terminal).
-Both peers will still have the code they worked on, and can continue their work independently.
-
-### 6. Reconnect later
-
-Note that if the shared folder is **inside a Git repository with a remote**, your daemon will start a new history every time you start it.
-This is because when you're using TeamTypeV in parallel with Git fetches, updating your local files from the previous history doesn't make sense anymore.
-
-If you don't have a Git remote, TeamTypeV uses the [offline support](offline-support.md) feature.
-When you re-start TeamTypeV, it will scan for changes you've made in the meantime, and try to send them to the other peer.
-If you don't want this, you can delete the CRDT state in `.teamtypev/doc` as a joining peer, to receive the history from your peer.
-The hosting peer doesn't need to do that, it will simply update their state to the latest file content and share that with others.
+1. **Agree on the starting point.** The simplest way is that only one person has the project, shares it, and the others join from empty directories. Someone who joins from their own clone should be on the same commit with nothing uncommitted: where files differ, the sharer's win, and the other version is kept next to it as `NAME.conflict-…`.
+2. **Share and join** as in [your first session](https://github.com/SichangHe/TeamTypeV/blob/main/crates/teamtype/src/guide/start.md). Each person needs a new join code.
+3. **Commit from any computer** with [`teamtypev git`](https://github.com/SichangHe/TeamTypeV/blob/main/crates/teamtype/src/guide/git.md). It runs in the sharer's repository, so nobody has to pull. If you want everyone to use their own clone, see [separate repositories](git-integration-manual.md).
+4. **Stop** with Ctrl+C. Everyone keeps the files. Later, the sharer runs `teamtypev share` again and the others `teamtypev join`; changes made in between [are merged](offline-support.md).

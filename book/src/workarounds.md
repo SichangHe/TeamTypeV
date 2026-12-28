@@ -5,30 +5,22 @@ SPDX-FileCopyrightText: 2024 zormit <nt4u@kpvn.de>
 SPDX-License-Identifier: CC-BY-SA-4.0
 -->
 
-# Common pitfalls and workarounds
+# Known limits and workarounds
 (authored by agents unless marked 🧑)
 
-Some things about TeamTypeV are currently still a bit annoying.
-Let us show you how to work around them!
+## After TeamTypeV was started or restarted
 
-## Restarting the daemon requires restarting the editor
+A file that was open before `teamtypev share` or `join` started is not connected: close and reopen it (in Neovim, `:e`).
 
-A file opened before the daemon (`teamtypev share` or `join`) was started is not connected: close and reopen it once the daemon runs (in Neovim, `:e`).
-
-When the daemon stops while files are connected, the editors say so and stop sharing those files. Start the daemon again, then restart Neovim or reopen the files in Emacs. VS Code reconnects its shared tabs by itself, keeping what you typed meanwhile; no reload is needed.
+If TeamTypeV stops while files are connected, start it again. VS Code and Neovim then reconnect by themselves and keep what you typed meanwhile, so leave those files open. In Emacs, the shared files turn read-only: close and reopen them.
 
 ## Network folders (NFS) are refused
 
 `teamtypev share` and `join` stop with "cannot save files safely" when the file system cannot swap two files in one step, which TeamTypeV needs so that no change to a file is lost while it saves. Use a directory on a local disk.
 
-## Can't work on files from multiple projects in one editor session
+## Binary files cannot be edited together
 
-The editor plugins currently only connect to a single daemon, when the first file from a shared directory is opened.
-To work on files from another project, either use a second editor instance, or close the first one.
-
-## Opening binary files in editors converts them to UTF-8
-
-This happens because most editors are not well-equipped for editing binary data directly; see the [upstream Teamtype discussion](https://github.com/teamtype/teamtype/issues/360).
+Binary files are shared, but an editor can only share text in UTF-8.
 
 To edit a binary file together, first convert to a hexdump like this (`-R never` is to disable color output):
 

@@ -27,12 +27,12 @@ Think of `teamtypev client` as the LSP Server when looking at it from the editor
 
 ## File ownership
 
-TeamTypeV has the concept of file ownership.
-By default, the daemon has ownership, which means that, as external tools make changes to files, the daemon will pick up those changes.
+A file is *owned* by the editors that sent an "open" message for it, until each of them sends "close".
+The daemon sends edits only to those editors, and accepts edits and saves only from them.
 
-But when an editor sends an "open" message, it takes ownership; changes by external tools will be ignored.
-
-When the last editor gives up ownership by sending a "close" message, the daemon takes ownership again.
+The daemon is the only one that writes a shared file to disk, also while editors have it open.
+An editor must never write it itself; it sends "save" instead.
+Changes that other programs make to the file reach the editor as ordinary edits from the daemon.
 
 ## Editor revision and daemon revision
 
@@ -80,7 +80,12 @@ The protocol uses a couple of basic data types (we're using the same syntax to s
 
 These should be sent as JSON-RPC requests, so that the daemon can send back errors.
 
-#### `"open" {uri: DocumentUri, content: String, savesFile?: boolean}`
+#### `"daemonWriter" {}`
+
+- Send this once after connecting. A daemon that writes shared files itself, as this protocol requires, answers with success.
+  If the answer is an error, the daemon is too old: do not share any file with it.
+
+#### `"open" {uri: DocumentUri, content: String, daemonWrites: true}`
 
 - Sent when the editor opens a document.
   The daemon will respond either with a success, or with an error describing why the file could not be opened (for example, because it is an ignored file, or if it's not part of the daemons shared project).
@@ -88,9 +93,13 @@ These should be sent as JSON-RPC requests, so that the daemon can send back erro
 - The `content` parameter should be the editor's buffer content.
   If that content diverges from what the daemon thinks the content should be, it will send edits back.
 - The editor has to initialize its editor revision and daemon revision for that document to 0.
-- Set the optional `savesFile` to `true` if the editor saves the file to disk after each change.
-  The daemon then leaves writing that file to the editor while it is open; otherwise it writes the shared content to disk itself.
-  It defaults to `false`.
+- `daemonWrites` must be `true`: the plugin promises that it leaves writing the file to the daemon.
+  Without it, or with `savesFile: true` from older versions of the protocol, the daemon refuses to open the file.
+
+#### `"save" {uri: DocumentUri}`
+
+- Sent when the user saves an open document. The daemon merges what other programs wrote to the file, writes the shared text to disk, and then answers.
+- An error means that the file was not saved. Show it to the user.
 
 #### `"close" {uri: DocumentUri}`
 

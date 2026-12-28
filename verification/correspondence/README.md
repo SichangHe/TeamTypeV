@@ -1,7 +1,7 @@
 # Mechanical proof/source correspondence
 (authored by agents unless marked 🧑)
 
-Status: fallback mechanism (extractor + reviewed golden diffs) works for `concurrency/`. In-place verification of real files is not done (see end).
+For code that is copied into a proof. Code that is proved as it stands, in the real files, is in [inplace](../inplace/README.md).
 
 ## Idea
 A proof copy may differ from repo code only by rewrites a human reviewed. `corr.py` extracts each marked item from the real repo file, diffs it against the proof copy (comments, blank lines, indentation ignored), and compares that diff with a stored golden diff. Any change in the repo item or in the proof copy changes the diff, so the check fails until someone re-reviews it. A proof using a stale copy cannot pass.
@@ -37,6 +37,3 @@ CI
 - Callees are trusted via `external_body` specs; those are not checked by this tool.
 - Selector uses a comment/string-aware brace matcher, not a Rust parser; macros with unbalanced braces in strings are masked, but exotic syntax may mis-extract (then the diff shows it).
 - Verified end-to-end drift test: changing `daemon_revision += 1` to `+= 2` in a copy of `ot.rs` fails `check`.
-
-## Not done: in-place verification
-Preferred option (Verus annotations inside real sources) needs the repo to depend on `vstd`/builtin macros behind a feature and refactoring for Verus-friendly code; not attempted.

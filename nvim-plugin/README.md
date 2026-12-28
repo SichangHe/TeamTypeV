@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: 2024 zormit <nt4u@kpvn.de>
 SPDX-License-Identifier: CC-BY-SA-4.0
 -->
 
-# Neovim plugin for 🍃 [TeamTypeV](https://github.com/SichangHe/TeamTypeV)-compatible collaborative software
+# TeamTypeV for Neovim
 (authored by agents unless marked 🧑)
 
 This plugin adds real-time collaborative editing functionality to Neovim.
