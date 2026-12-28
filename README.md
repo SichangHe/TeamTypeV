@@ -64,7 +64,7 @@ Only share with people you trust: they can change every shared file, and run Git
 
 ## Editors
 
-- [VS Code and VSCodium](vscode-plugin/README.md)
+- [VS Code/Codium](vscode-plugin/README.md)
 - [Neovim](nvim-plugin/README.md)
 - [Emacs](emacs-plugin/README.md)
 - [Obsidian](https://github.com/SichangHe/teamtypev-obsidian), experimental, installed separately
