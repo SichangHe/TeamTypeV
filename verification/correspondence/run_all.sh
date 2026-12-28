@@ -5,8 +5,8 @@
 # Measured peak RSS is ~0.4 GB per Verus run when run serially; MIN_GB (default 4) is only a sanity guard.
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
-REPO=${1:-/ssd1/sichangheagent/teamtype--teamtype}
-V=${VERUS:-/hdd1/sichangheagent/vl_meeting_work/tools/verus-x86-linux/verus}
+REPO=${1:-$(cd ../.. && pwd)}
+V=${VERUS:-verus}
 [ -n "${ONLY:-}" ] || python3 -I corr.py check --repo "$REPO"
 [ "${SKIP_VERUS:-0}" = 1 ] && exit 0
 avail=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)

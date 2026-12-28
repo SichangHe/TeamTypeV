@@ -140,7 +140,7 @@ def make_diff(repo, proof, rel, sel, body):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('mode', choices=['check', 'update'])
-    ap.add_argument('--repo', default=os.environ.get('TEAMTYPE_REPO', '/ssd1/sichangheagent/teamtype--teamtype'))
+    ap.add_argument('--repo', default=os.environ.get('TEAMTYPE_REPO', os.path.join(HERE, '..', '..')))
     ap.add_argument('--proofs', nargs='*', help='proof .rs files (default: listed in proofs.txt)')
     ap.add_argument('--golden', default=os.path.join(HERE, 'golden'))
     a = ap.parse_args()

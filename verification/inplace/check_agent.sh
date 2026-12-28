@@ -4,7 +4,7 @@
 # Verifies crates/teamtype/src/agent_core.rs in place (the same file cargo compiles), then runs
 # mutants that must each fail verification. Needs Verus (VERUS=...).
 set -eu
-V=${VERUS:-/hdd1/sichangheagent/vl_meeting_work/tools/verus-x86-linux/verus}
+V=${VERUS:-verus}
 cd -- "$(dirname -- "$0")/../.."
 F=crates/teamtype/src/agent_core.rs
 res() { "$V" --crate-type=lib "$1" 2>&1 | grep 'verification results' || echo 'did not compile'; }

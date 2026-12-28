@@ -25,6 +25,7 @@ messages = {
         "params": {
             "uri": uri,
             "content": "initial content",
+            "daemonWrites": True,
         },
     },
     "edit": {

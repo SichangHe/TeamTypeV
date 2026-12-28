@@ -1,7 +1,7 @@
 #!/bin/sh
 # Verifies the proof, then runs each negative control and checks it fails on the INTENDED obligation
 # (file:line:col of the first error), not merely somewhere.
-V=${VERUS:-/hdd1/sichangheagent/vl_meeting_work/tools/verus-x86-linux/verus}
+V=${VERUS:-verus}
 cd "$(dirname "$0")" || exit 1
 MEM=$(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo)
 [ "$MEM" -ge "${MIN_GB:-4}" ] || { echo "need >=${MIN_GB:-4} GiB MemAvailable, have $MEM"; exit 2; }

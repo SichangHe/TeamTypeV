@@ -4,7 +4,7 @@
 # Verifies crates/teamtype/src/ot_core.rs in place (the same file cargo compiles), then runs
 # mutants that must each fail verification. Needs Verus (VERUS=...) and ~10 GiB free RAM.
 set -eu
-V=${VERUS:-/hdd1/sichangheagent/vl_meeting_work/tools/verus-x86-linux/verus}
+V=${VERUS:-verus}
 cd -- "$(dirname -- "$0")/../.."
 F=crates/teamtype/src/ot_core.rs
 res() { "$V" --crate-type=lib "$1" 2>&1 | grep 'verification results'; }

@@ -5,7 +5,7 @@
 # The mutants are made in a temporary copy of the directory layout (the proofs import
 # ../daemon_proof/*.rs by path). Needs Verus (VERUS=...); about 2 GiB of RAM per run.
 set -eu
-V=${VERUS:-/hdd1/sichangheagent/vl_meeting_work/tools/verus-x86-linux/verus}
+V=${VERUS:-verus}
 cd -- "$(dirname -- "$0")"
 here=$(pwd)
 res() { # the results line, else the first error (Verus can crash after reporting an error)

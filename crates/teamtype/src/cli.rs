@@ -234,8 +234,8 @@ A file or image missing here? The sharer's ignore rules decide what is shared. R
     ///
     /// The replacement goes through the running daemon.
     ///
-    /// Use this instead of writing a shared file directly: the daemon ignores disk writes to files
-    /// open in an editor, and a direct write can undo other people's edits.
+    /// Use this instead of writing a shared file directly: writing back a whole file that you read
+    /// earlier undoes what other people changed in between.
     ///
     /// How it works: teamtypev reads the file's current content itself, requires `--old` to occur
     /// in it exactly once, and replaces only that occurrence with `--new`. Text outside `--old` is
