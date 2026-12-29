@@ -1,7 +1,7 @@
 # TeamType concurrency proofs
 (authored by agents unless marked 🧑)
 
-Scope (🧑 "do concurrency proofs first, then consider sync convergence"): races between an editor, the daemon's `OTServer`, and CRDT changes. Automerge sync convergence is not proved; it is a trusted assumption.
+Scope: races between an editor, the daemon's `OTServer`, and CRDT changes. Automerge sync convergence is not proved; it is a trusted assumption.
 
 ## What is proved
 

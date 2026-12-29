@@ -412,7 +412,7 @@ async fn run(
     .await;
 }
 
-// 🧑 "Is there a way to get git working directly by having something like a virtual environment?"
+// Puts a `git` into `.teamtypev/bin`, so that plain `git` works in a shell that sourced `activate`.
 fn install_wrapper(root: &Path) -> Result<()> {
     let bin = root.join(".teamtypev/bin");
     std::fs::create_dir_all(&bin)?;
@@ -545,7 +545,7 @@ async fn serve(mut socket: UnixStream, handle: DocumentActorHandle) -> Result<()
     }
 }
 
-// 🧑 "Maybe we just intercept all the git stuff and forward them to the server?"
+// Runs a joiner's Git command here, on the sharer: only the sharer has the repository.
 async fn execute(handle: &DocumentActorHandle, job: &Job, group_pid: &AtomicU32) -> Result<()> {
     if let Err(error) = validate_args(&job.request.args) {
         job.response

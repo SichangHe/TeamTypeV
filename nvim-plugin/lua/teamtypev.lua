@@ -173,7 +173,7 @@ local function disable_writing(buf)
     })
 end
 
--- 🧑 "You should be able to merge them back. Once the edit is done and the connection is back."
+-- Merges what was typed while the connection was gone, once it is back.
 -- Opens the file again from `state.base`, a text the daemon knew, and replays what was typed since.
 local function resume(client, buf, state, rpc)
     local params = { uri = state.uri, content = table.concat(state.base, "\n"), daemonWrites = true }

@@ -355,8 +355,6 @@ fn first_difference(disk: &str, daemon: &str) -> String {
     )
 }
 
-// 🧑 "Does TeamTypeV give you a good way to see diffs from your last read/write? How should it be
-// best done if not already?"
 /// Where `agent`'s snapshot of `file` is kept: the content it last read or wrote.
 fn snapshot_root(directory: &Path, agent: &str) -> Result<PathBuf> {
     if !matches!(

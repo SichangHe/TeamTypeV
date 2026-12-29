@@ -84,7 +84,7 @@ case ":$PATH:" in
 *) echo "Note: $dir is not in your PATH; add it, for example: export PATH=\"$dir:\$PATH\"" ;;
 esac
 
-# 🧑 "Maybe the installation script not only installs the binary, but also interactively give editor setup"
+# Offer to set up editors, if a person is there to answer.
 if [ "$prompt" = 1 ]; then
     if [ -t 1 ] && ( : </dev/tty ) 2>/dev/null; then
         exec 3<>/dev/tty

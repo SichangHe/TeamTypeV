@@ -4,7 +4,7 @@
 User setup, direnv activation, and terminal behavior are documented in
 [forwarded Git commands](../book/src/git-integration-synchronized.md).
 
-- 🧑 "Maybe we just intercept all the git stuff and forward them to the server?"
+- every Git command typed at a joiner runs on the sharer
 - `git_forward` owns the local Unix socket and one command queue per daemon
   - only the sharer executes commands
   - joiners install `.teamtypev/bin/git`, forwarding to `teamtypev git`
