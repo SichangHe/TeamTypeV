@@ -151,7 +151,7 @@ RUST_LOG=teamtypev=debug teamtypev --directory playground share
 ```
 You can then start the client, in another terminal, but in the same directory:
 ```bash
-teamtypev client
+teamtypev --directory playground client
 ```
 This will already produce an output in the daemon which indicates that an Editor connected.
 This happens because the client connects to the daemon's socket.
@@ -167,7 +167,7 @@ python tools/dummy-jsonrpc.py playground/file
 You can send it to the daemon like this:
 
 ```bash
-python tools/dummy-jsonrpc.py playground/file | teamtypev client
+python tools/dummy-jsonrpc.py playground/file | teamtypev --directory playground client
 ```
 
 ### Seeing what an existing TeamTypeV plugin sends
