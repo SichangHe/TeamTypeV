@@ -132,12 +132,12 @@ pub fn may_commit(args: &[Vec<u8>]) -> bool {
     false
 }
 
-/// The identity from the local Git configuration: both name and email, else none.
+/// The identity from the local Git configuration: both name and email, else none. `git` is the
+/// path of the real Git: in an activated shell, `git` on the PATH is `teamtypev git`.
 #[must_use]
-pub fn from_local_git_config(cwd: &std::path::Path) -> Option<Identity> {
-    let git = crate::git_forward::git_program().ok()?;
+pub fn from_local_git_config(git: &std::path::Path, cwd: &std::path::Path) -> Option<Identity> {
     let get = |key: &str| {
-        let output = std::process::Command::new(&git)
+        let output = std::process::Command::new(git)
             .args(["config", "--get", key])
             .current_dir(cwd)
             .stdin(std::process::Stdio::null())

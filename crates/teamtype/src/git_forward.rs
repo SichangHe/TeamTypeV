@@ -221,7 +221,7 @@ pub fn excluded(path: &Path) -> bool {
 
 /// The real Git, never our wrapper: in an activated shell `git` on the PATH is `teamtypev git`, so
 /// running that from here would start itself without end.
-pub(crate) fn git_program() -> Result<PathBuf> {
+fn git_program() -> Result<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .filter(|path| !path.ends_with(".teamtypev/bin") && !path.ends_with(".teamtype/bin"))
         .map(|path| path.join("git"))
@@ -793,7 +793,9 @@ pub async fn client(directory: Option<&Path>, args: Vec<OsString>) -> Result<i32
         cwd: cwd.as_os_str().as_bytes().to_vec(),
         heads: vec![],
         terminal: Terminal::detect()?,
-        identity: crate::git_identity::from_local_git_config(&current),
+        identity: git_program()
+            .ok()
+            .and_then(|git| crate::git_identity::from_local_git_config(&git, &current)),
     };
     let (started, running) = tokio::sync::watch::channel(false);
     let mut terminal = request
@@ -1967,7 +1969,8 @@ mod tests {
     fn git_program_skips_both_projects_wrappers() -> Result<()> {
         if let Some(expected) = std::env::var_os("TEAMTYPEV_TEST_REAL_GIT") {
             assert_eq!(git_program()?, PathBuf::from(expected));
-            let identity = crate::git_identity::from_local_git_config(Path::new("/"));
+            let identity =
+                crate::git_identity::from_local_git_config(&git_program()?, Path::new("/"));
             assert_eq!(identity.context("identity")?.name, "Ada");
             return Ok(());
         }
