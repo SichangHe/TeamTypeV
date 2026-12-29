@@ -10,10 +10,11 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use automerge::ChangeHash;
@@ -303,15 +304,34 @@ impl Drop for Lock {
     }
 }
 
+/// The waits before it is believed that another TeamTypeV runs: 1.5 s in all.
+const RELEASE_WAITS_MS: [u64; 5] = [50, 100, 200, 400, 750];
+
+/// Whether `is_released` becomes true soon. A program that a killed daemon was starting has all its
+/// open files for a moment more, so that its lock and its socket seem in use.
+pub(crate) fn until_released(is_released: impl Fn() -> Result<bool>) -> Result<bool> {
+    for wait_ms in RELEASE_WAITS_MS {
+        if is_released()? {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(wait_ms));
+    }
+    is_released()
+}
+
 /// Only one program at a time uses the store in `dir`: the one that has this lock.
 pub fn lock(base_dir: &Path, dir: &Path) -> Result<Arc<Lock>> {
     let lock = File::create(dir.join(LOCK_FILE))?;
-    lock.try_lock().with_context(|| {
-        format!(
-            "Another TeamTypeV already shares '{}'. Only one at a time can",
-            base_dir.display()
-        )
+    let is_ours = until_released(|| match lock.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(error)) => Err(error.into()),
     })?;
+    ensure!(
+        is_ours,
+        "Another TeamTypeV already shares '{}'. Only one at a time can",
+        base_dir.display()
+    );
     Ok(Arc::new(Lock(lock)))
 }
 
@@ -357,7 +377,7 @@ pub fn read_document(base_dir: &Path) -> Result<Vec<u8>> {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let connection = Connection::open_with_flags(dir.join(STORE_FILE), flags)?;
-    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+    connection.busy_timeout(Duration::from_secs(5))?;
     let mut changes = connection.prepare("SELECT bytes FROM change ORDER BY id")?;
     let changes = changes.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
     Ok(changes.collect::<rusqlite::Result<Vec<_>>>()?.concat())
@@ -716,6 +736,20 @@ mod tests {
 
     fn folder() -> tempfile::TempDir {
         tempfile::tempdir().expect("a folder")
+    }
+
+    /// As for the socket, see `editor`: a child that does not run its program yet has the lock.
+    #[test]
+    fn a_lock_that_a_killed_daemon_leaves_for_a_moment_refuses_nobody() {
+        let dir = folder();
+        let left_locked = lock(dir.path(), dir.path()).expect("the first lock");
+        let released = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(left_locked);
+        });
+        let _lock = lock(dir.path(), dir.path()).expect("nobody shares the folder");
+        released.join().expect("released");
+        lock(dir.path(), dir.path()).expect_err("it is shared now");
     }
 
     fn entries() -> HashMap<RelativePath, Entry> {

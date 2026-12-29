@@ -31,7 +31,7 @@ use crate::daemon::{DocMessage, DocumentActorHandle};
 use crate::editor_protocol::{
     EditorProtocolMessageError, IncomingMessage, JSONRPCResponse, OutgoingMessage,
 };
-use crate::{config, sandbox};
+use crate::{config, sandbox, store};
 
 pub type EditorId = usize;
 
@@ -117,7 +117,7 @@ pub fn ensure_alone(base_dir: &Path) -> Result<()> {
     let socket_path = base_dir
         .join(config::CONFIG_DIR)
         .join(config::DEFAULT_SOCKET_NAME);
-    if is_answered(&socket_path)? {
+    if !store::until_released(|| Ok(!is_answered(&socket_path)?))? {
         bail!(
             "TeamTypeV already runs for this directory, in another `teamtypev share` or `teamtypev join`. Use that one, or stop it with Ctrl+C before starting again."
         );
@@ -358,6 +358,23 @@ mod tests {
         make_user_accessible_only(&dir.path().join("socket")).unwrap();
         let mode = fs::metadata(dir.path()).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
+    }
+
+    /// `kill -9` hits a daemon that is starting Git, and the user starts it again at once: the child
+    /// that does not run Git yet has the socket for a moment more.
+    #[test]
+    fn a_socket_that_a_killed_daemon_leaves_open_for_a_moment_refuses_nobody() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let config = dir.path().join(config::CONFIG_DIR);
+        fs::create_dir(&config).expect("a config folder");
+        let socket = config.join(config::DEFAULT_SOCKET_NAME);
+        let listener = std::os::unix::net::UnixListener::bind(socket).expect("a socket");
+        let left_open = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(listener);
+        });
+        ensure_alone(dir.path()).expect("nobody shares the folder");
+        left_open.join().expect("closed");
     }
 
     #[test]
