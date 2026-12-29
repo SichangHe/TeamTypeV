@@ -3,7 +3,8 @@
 
 - Publishing
     - pushing `main` publishes nothing; the Nightly workflow and a push to `live-multi-editor` publish builds, so both need the owner's yes each time
-    - `nightly` was last built from `06c41b3d`; later on `main`: Git in folders with long paths (`7f40a681`, needs `4e77c304`), build and test changes
+    - `nightly` was last built from `d968d5ba` (Dec 29, 2026)
+    - before announcing a build, install it into an empty home and run Git in a joined directory after `source .teamtypev/activate`, under a process limit (`systemd-run --user --scope -p TasksMax=100`)
     - push over SSH: the usual HTTPS token lacks the `workflow` scope
 - Known gaps, left on purpose
     - an open text file that turns binary on disk: the editor gets no notice. The daemon refuses later edits and saves from the old text. A notice needs a new message in the daemon, Neovim and VS Code, sent only to the editors that had the file open, and changes to the `send_disk_edits` proofs in `verification/editor_conn_proof` and `verification/daemon_proof`

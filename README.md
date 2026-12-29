@@ -16,8 +16,6 @@ TeamTypeV lets several people edit the files of one directory at the same time, 
 - **Git works for everyone.** One person has the repository; the others run `teamtypev git` in it from their own computer.
 - **Tools and coding agents can join in.** Edits by other programs are merged with what people type, and `teamtypev agent-edit` changes one piece of text without touching the rest.
 
-**Do not run `source .teamtypev/activate` with the build of Dec 24, 2026.** After it, any `git` command starts itself again without end and can fill the computer with processes. Use `teamtypev git ...` instead, which works. To stop it, run `rm .teamtypev/bin/git` in the shared folder. A fixed build is on its way.
-
 It runs on Linux and macOS, and on Windows inside WSL.
 
 ## Installation
@@ -28,7 +26,7 @@ curl -fsSL https://raw.githubusercontent.com/SichangHe/TeamTypeV/main/install.sh
 
 This puts the latest nightly build in `~/.local/bin`, asks which editor to set up, and says if you must add that directory to your `PATH`. Then restart your editor.
 
-**If you installed before Dec 24, 2026, run the installer again**: the older build can lose text, above all in Emacs. Everyone in a shared session should update.
+**If you installed before Dec 29, 2026, run the installer again**: older builds can lose text, or start processes without end when you use Git from a joined directory. Everyone in a shared session should update.
 
 <details>
 <summary>Installer options, and building from source</summary>
