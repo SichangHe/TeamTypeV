@@ -57,6 +57,8 @@ const MIN_KEEP: Duration = Duration::from_secs(5);
 const SWEEP: Duration = Duration::from_millis(200);
 /// Asking which files are open costs more than looking.
 const ASK_AGAIN: Duration = Duration::from_secs(10);
+/// Nor does it take more than 1 of so many parts of the time.
+const ASK_SHARE: u32 = 50;
 /// So many files are written before waiting for the disk: each is open until then.
 const MAX_UNSYNCED: usize = 256;
 /// An editor session without an edit for so long is forgotten at a start.
@@ -196,6 +198,7 @@ struct Watching {
     since: Instant,
     /// It was never in the place of a shared file: nobody has a reason to have it open.
     is_unused: bool,
+    /// Not earlier it is asked whether the file is open.
     ask_after: Instant,
 }
 
@@ -253,6 +256,9 @@ pub struct Files {
     /// The files that need a look, each with the time for it.
     pending: HashMap<RelativePath, Pending>,
     next_sweep: Option<Instant>,
+    /// Not earlier it is asked which files are open, but for the ones that were never used, which
+    /// failures leave: they would pile up.
+    ask_after: Instant,
     /// The last save failed, or moves of files may not be on the disk itself. Nothing else is done
     /// before that works.
     save_retry: Option<Retry>,
@@ -366,6 +372,7 @@ impl Files {
             now,
             pending: HashMap::new(),
             next_sweep: Some(now),
+            ask_after: now,
             save_retry: None,
             save_told: String::new(),
             saved_heads,
@@ -967,9 +974,9 @@ impl Files {
         };
         let n_bytes: u64 = self.displaced.values().map(size).sum();
         let is_full = self.displaced.len() > MAX_DISPLACED || n_bytes > MAX_DISPLACED_BYTES;
-        let mut newest_first: Vec<_> = self.displaced.iter_mut().collect();
+        let mut newest_first: Vec<_> = self.displaced.iter().collect();
         newest_first.sort_unstable_by_key(|(_, watching)| std::cmp::Reverse(watching.since));
-        let (mut due, mut n_newer_bytes) = (vec![], 0);
+        let (mut due, mut n_newer_bytes, mut has_unused) = (vec![], 0, false);
         for (n, (name, watching)) in newest_first.into_iter().enumerate() {
             n_newer_bytes += size(watching);
             let is_too_many = n >= MAX_DISPLACED / 2 || n_newer_bytes > MAX_DISPLACED_BYTES / 2;
@@ -980,17 +987,30 @@ impl Files {
             } else {
                 KEEP
             };
-            if now.duration_since(watching.since) >= keep && watching.ask_after <= now {
-                watching.ask_after = now + ASK_AGAIN;
-                due.push(*name);
+            let age = now.duration_since(watching.since);
+            if age >= keep && watching.ask_after <= now {
+                has_unused |= watching.is_unused;
+                due.push((*name, is_full && is_too_many && age >= KEEP));
             }
         }
-        if due.is_empty() {
+        if due.is_empty() || now < self.ask_after && !has_unused {
             return HashSet::new();
         }
-        let open = sandbox::staged_open_to_write(&self.base_dir, &due);
+        let names: Vec<_> = due.iter().map(|(name, _)| *name).collect();
+        let started = Instant::now();
+        let open = sandbox::staged_open_to_write(&self.base_dir, &names);
+        self.ask_after = now + ASK_AGAIN.max(ASK_SHARE * started.elapsed());
+        for name in &names {
+            let watching = self.displaced.get_mut(name).expect("listed");
+            watching.ask_after = self.ask_after;
+        }
+        let may_go = |(name, is_too_many): &(u64, bool)| {
+            open.as_ref()
+                .map_or(*is_too_many, |open| !open.contains(name))
+        };
         due.into_iter()
-            .filter(|name| !open.contains(name))
+            .filter(may_go)
+            .map(|(name, _)| name)
             .collect()
     }
 
@@ -2408,6 +2428,33 @@ mod tests {
         folder.now += 2 * KEEP;
         folder.settle();
         assert_eq!(folder.staged(), Vec::<PathBuf>::new());
+    }
+
+    /// Where the system does not tell which files are open, none goes, until there are too many.
+    #[test]
+    fn a_system_that_does_not_tell_what_is_open() {
+        let mut folder = Folder::with("0\n");
+        fault::tell_open(None);
+        let mut log = File::options()
+            .append(true)
+            .open(folder.file())
+            .expect("opened");
+        folder.shares("1\n0\n");
+        folder.reconcile(false).expect("works");
+        folder.now += 10 * KEEP;
+        folder.settle();
+        log.write_all(b"late\n").expect("written");
+        folder.settle();
+        folder.assert_has("1\n0\nlate\n", "nothing is lost");
+        for n in 0..MAX_DISPLACED {
+            folder.shares(&format!("{n}\n"));
+            folder.reconcile(false).expect("works");
+        }
+        folder.settle();
+        assert!(folder.staged().len() > MAX_DISPLACED);
+        folder.now += KEEP;
+        folder.settle();
+        assert!(folder.staged().len() <= MAX_DISPLACED);
     }
 
     /// Whenever the late write comes, also right before the deletion, it is merged.

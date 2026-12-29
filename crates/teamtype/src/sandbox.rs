@@ -104,16 +104,17 @@ pub mod fault {
     }
 
     thread_local! {
-        static HIDDEN: RefCell<Vec<u64>> = const { RefCell::new(vec![]) };
+        static OPEN: RefCell<Option<Option<Vec<u64>>>> = const { RefCell::new(None) };
     }
 
-    /// The files with these inode numbers are open in programs of another user: nobody can tell.
-    pub fn hide_open(inodes: Vec<u64>) {
-        HIDDEN.with(|hidden| hidden.replace(inodes));
+    /// The files with these inode numbers are the ones that the system tells to be open to write, or
+    /// it does not tell: it is not asked, which takes long.
+    pub fn tell_open(inodes: Option<Vec<u64>>) {
+        OPEN.set(Some(inodes));
     }
 
-    pub fn is_open_hidden(inode: u64) -> bool {
-        HIDDEN.with(|hidden| hidden.borrow().contains(&inode))
+    pub fn told_open() -> Option<Option<Vec<u64>>> {
+        OPEN.with_borrow(Clone::clone)
     }
 
     /// Whether the armed fault killed the process.
@@ -678,21 +679,41 @@ pub fn stamp_of_staged(base_dir: &Path, name: u64) -> Option<Stamp> {
     ))
 }
 
-/// Which of these staged files a program of this user has open to write, as far as the system tells:
-/// on Linux, without files that are only mapped into memory; elsewhere none. Reads the list of open
-/// files of every process, about 10 ms.
-pub fn staged_open_to_write(base_dir: &Path, names: &[u64]) -> Vec<u64> {
+/// Which of these staged files a program of this user has open to write; not told of files that are
+/// only mapped into memory. `None`: the system does not tell. Asks for the open files of every
+/// process: about 10 ms on Linux, more elsewhere.
+pub fn staged_open_to_write(base_dir: &Path, names: &[u64]) -> Option<Vec<u64>> {
+    let file = |name: &u64| base_dir.join(STAGED_DIR).join(staged_name(*name));
     let ids: Vec<_> = names
         .iter()
         .filter_map(|name| {
-            let found =
-                fs::symlink_metadata(base_dir.join(STAGED_DIR).join(staged_name(*name))).ok()?;
-            Some((found.dev(), found.ino(), *name))
+            let found = fs::symlink_metadata(file(name)).ok()?;
+            // Nobody can write to a link, and `lsof` would follow it.
+            found
+                .is_file()
+                .then(|| (found.dev(), found.ino(), *name))
         })
         .collect();
+    let ask = || {
+        #[cfg(test)]
+        if let Some(open) = fault::told_open() {
+            return open;
+        }
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            open_to_write_by_proc(&ids.iter().map(|id| id.0).collect::<Vec<_>>())
+        } else {
+            open_to_write_by_lsof(&ids.iter().map(|id| file(&id.2)).collect::<Vec<_>>())
+        }
+    };
+    let open = ask()?;
+    let is_open = |id: &(u64, u64, u64)| open.contains(&id.1);
+    Some(ids.into_iter().filter(is_open).map(|id| id.2).collect())
+}
+
+/// The inode numbers of the files on these devices that are open to write.
+fn open_to_write_by_proc(devices: &[u64]) -> Option<Vec<u64>> {
     let mut open = vec![];
-    let processes = fs::read_dir("/proc").into_iter().flatten().flatten();
-    for process in processes {
+    for process in fs::read_dir("/proc").ok()?.flatten() {
         // The tests' other programs are in this process, and there are many tests.
         let is_process = process.file_name().to_string_lossy().parse::<u32>();
         if !is_process.is_ok_and(|id| !cfg!(test) || id == std::process::id()) {
@@ -704,20 +725,71 @@ pub fn staged_open_to_write(base_dir: &Path, names: &[u64]) -> Vec<u64> {
             // The permissions of the link are how the file was opened.
             if fs::symlink_metadata(&handle).is_ok_and(|link| link.mode() & 0o200 != 0)
                 && let Ok(file) = fs::metadata(&handle)
+                && devices.contains(&file.dev())
             {
-                #[cfg(test)]
-                if fault::is_open_hidden(file.ino()) {
-                    continue;
-                }
-                open.extend(
-                    ids.iter()
-                        .filter(|id| (id.0, id.1) == (file.dev(), file.ino()))
-                        .map(|id| id.2),
-                );
+                open.push(file.ino());
             }
         }
     }
-    open
+    Some(open)
+}
+
+/// The inode numbers of those of these files that are open to write, as `lsof` says, which macOS
+/// has. It ends the same way when it fails as when no file is open; so this program has one of them
+/// open to read meanwhile, and `lsof` must say so.
+fn open_to_write_by_lsof(files: &[PathBuf]) -> Option<Vec<u64>> {
+    use std::process::{Command, Stdio};
+    const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+    if files.is_empty() {
+        return Some(vec![]);
+    }
+    let witness = files.iter().find_map(|file| File::open(file).ok())?;
+    let in_macos = Path::new("/usr/sbin/lsof");
+    let program = if in_macos.exists() {
+        in_macos
+    } else {
+        Path::new("lsof")
+    };
+    let id = std::process::id().to_string();
+    let mut command = Command::new(program);
+    // No names of users, hosts and ports, no warnings; process, access and inode, a line each.
+    command.args(["-lnPw", "-Fpai"]);
+    if cfg!(test) {
+        command.args(["-a", "-p", &id]);
+    }
+    let mut lsof = (command.arg("--").args(files))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut output = lsof.stdout.take().expect("piped");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = tx.send(output.read_to_string(&mut text).map(|_| text));
+    });
+    let text = rx.recv_timeout(TIME_LIMIT);
+    // It may wait for a disk that does not answer.
+    let _ = lsof.kill();
+    let _ = lsof.wait();
+    let text = text.ok()?.ok()?;
+    drop(witness);
+    let (mut open, mut is_us, mut has_witness, mut access) = (vec![], false, false, "");
+    for line in text.lines() {
+        match line.split_at_checked(1) {
+            Some(("p", process)) => is_us = process == id,
+            Some(("a", how)) => access = how,
+            Some(("i", inode)) => {
+                has_witness |= is_us && access == "r";
+                if matches!(access, "w" | "u") {
+                    open.push(inode.parse().ok()?);
+                }
+            }
+            _ => {}
+        }
+    }
+    has_witness.then_some(open)
 }
 
 /// Removes the staged file; if its bytes cannot be read, it may be the only copy of something,
@@ -1774,6 +1846,46 @@ mod walk_contract_tests {
 
     /// The trusted contract of the `ignore` walk used by the proof: it yields only paths below
     /// the base directory, built from directory entry names, and never descends into a symlink.
+    /// `lsof` tells the same as `/proc`; and that it cannot tell, if it does not see even us.
+    #[test]
+    fn lsof_tells_who_can_write() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let make = |name: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, name).expect("written");
+            path
+        };
+        let files = ["closed", "read", "write", "append", "both"].map(make);
+        let inode = |file: &PathBuf| fs::metadata(file).expect("is there").ino();
+        let _read = File::open(&files[1]).expect("opened");
+        let options = |set: fn(&mut fs::OpenOptions) -> &mut fs::OpenOptions, file| {
+            set(&mut File::options()).open(file).expect("opened")
+        };
+        let _write = options(|it| it.write(true), &files[2]);
+        let _append = options(|it| it.append(true), &files[3]);
+        let _both = options(|it| it.read(true).write(true), &files[4]);
+        let mut wanted: Vec<_> = files[2..].iter().map(inode).collect();
+        wanted.sort_unstable();
+        let sorted = |found: Option<Vec<u64>>| {
+            let mut found = found.expect("it can tell");
+            found.retain(|found| files.iter().map(inode).any(|inode| inode == *found));
+            found.sort_unstable();
+            found
+        };
+        if cfg!(target_os = "linux") {
+            let device = fs::metadata(dir.path()).expect("is there").dev();
+            assert_eq!(sorted(open_to_write_by_proc(&[device])), wanted);
+            if std::process::Command::new("lsof").output().is_err() {
+                return;
+            }
+        }
+        let started = std::time::Instant::now();
+        assert_eq!(sorted(open_to_write_by_lsof(&files)), wanted);
+        println!("lsof took {:?}", started.elapsed());
+        assert_eq!(open_to_write_by_lsof(&files[..1]), Some(vec![]));
+        assert_eq!(open_to_write_by_lsof(&[dir.path().join("none")]), None);
+    }
+
     #[test]
     fn walk_does_not_follow_symlinks() {
         let dir = tempfile::tempdir().unwrap();

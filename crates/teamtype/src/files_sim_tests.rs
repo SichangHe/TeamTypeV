@@ -189,13 +189,13 @@ impl Others {
         self.deleted.extend(gone);
     }
 
-    fn hide_unseen(&self) {
+    fn tell_open(&self) {
         let handles = self.jobs.values().filter_map(|job| match &job.step {
-            Step::Append(handle, _, true) => Some(handle),
+            Step::Append(handle, _, false) | Step::Fill(handle, _) => Some(handle),
             _ => None,
         });
         let inode = |handle: &File| handle.metadata().expect("open").ino();
-        fault::hide_open(handles.map(inode).collect());
+        fault::tell_open(Some(handles.map(inode).collect()));
     }
 
     /// The next step of what goes on with this file, or the first one of a new action.
@@ -313,7 +313,7 @@ impl Others {
                     // Within the time that the daemon watches.
                     job(Step::Append(handle, 2, is_unseen), wait, "");
                 }
-                self.hide_unseen();
+                self.tell_open();
             }
             Kind::MakeLink | Kind::MakeDirectory if old.is_some() => {
                 fs::remove_file(&file).expect("removed");
@@ -753,7 +753,7 @@ impl World {
                 .collect()
         };
         let before = texts(daemon.files.doc());
-        self.others.borrow().hide_unseen();
+        self.others.borrow().tell_open();
         if is_rescan {
             daemon.files.look_at_all();
         }

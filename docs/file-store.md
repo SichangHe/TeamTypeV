@@ -73,6 +73,8 @@ states
 - displaced file: `base`; watched like a shared one, for 2 minutes, and as long as a program has it open to write
   - so late writes through a handle are merged
   - more than 64 MB or 1000 of them: the oldest go after 5 s, if nobody has them open
+  - who has it open: `/proc` on Linux (10 ms), `lsof` on macOS (up to 1 s); asked every 10 s at most, and for at most 1/50 of the time
+  - it does not tell: none go until there are too many; then the oldest that are older than 2 minutes, and a program that still writes to one of these loses that. Cost: up to 64 MB or 1000 files, looked at 5 times per s
 
 look at the shared file (`Clean`)
 - the base, and the document has other text: stage, `Intent`, save, exchange; no wait, so typing is fast
