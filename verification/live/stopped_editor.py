@@ -15,8 +15,9 @@ from editors import settle, type_line_in_nvim
 
 NAME = OPEN_FILES[0]
 N_PASTES = 20
-N_PASTED_LINES = 400
-"""Together 0.8 MB, more than what the socket and the pipe to an editor hold, about 0.5 MB."""
+N_PASTED_LINES = 100
+"""Together 1.2 MB on the way to an editor, where the pasted character takes 6 bytes (`\\u0001`); the socket and the pipe hold about
+0.5 MB. In the document it is 0.2 MB: more is slow to delete there (`docs/past-problems`), and GitHub ran out of time."""
 LIMIT_S = 30
 
 
@@ -30,7 +31,7 @@ async def play(world: Chaos) -> None:
     for _ in range(N_PASTES):
         done = await world.lua("b", f"""
             local lines = {{}}
-            for i = 1, {N_PASTED_LINES} do lines[i] = string.rep("filler ", 14) end
+            for i = 1, {N_PASTED_LINES} do lines[i] = string.rep(string.char(1), 98) end
             vim.api.nvim_buf_set_lines(vim.fn.bufnr("{NAME}"), 0, 0, true, lines)
             return "ok" """.replace("\n", " "))
         assert done is not None
