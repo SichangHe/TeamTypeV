@@ -1141,6 +1141,16 @@ async fn a_stopped_editor_delays_nobody_and_is_disconnected() {
         .expect("connected")
         .expect("answered in time");
     assert!(answer.contains("success"), "{answer}");
+    // The file rests between writes; a save does not wait for that.
+    let save = serde_json::json!({"jsonrpc":"2.0", "id":"save", "method":"save", "params":{
+        "uri": uri
+    }});
+    writeln!(editor, "{save}").expect("save");
+    let answer = answers
+        .next()
+        .expect("connected")
+        .expect("answered in time");
+    assert!(answer.contains("success"), "{answer}");
     assert_eq!(
         std::fs::read_to_string(&file).expect("disk"),
         "x".repeat(N_EDITS)
