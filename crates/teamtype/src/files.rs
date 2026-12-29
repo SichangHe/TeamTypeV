@@ -2474,6 +2474,15 @@ mod tests {
             .edit(&none, &delta, Some(("s", 3)))
             .expect_err("no file");
         assert_eq!(edit(&mut folder, 3), (Some(true), 3), "the number is free");
+        for is_forgotten in [false, true] {
+            if is_forgotten {
+                folder.files().forget_session("s");
+            }
+            folder.files().saved().expect("saves");
+            folder.restart();
+            let last = (!is_forgotten).then_some(3);
+            assert_eq!(folder.files().applied("s"), last, "after a restart");
+        }
     }
 
     /// Prints what a merge asks: `cargo test -- --ignored cost_of_asking --nocapture`.

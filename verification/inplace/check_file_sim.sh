@@ -70,5 +70,6 @@ mut failed_save_forgotten files.rs 's/^        self\.store\.save(&changed)?;/   
 mut cursor_of_the_document files.rs 's/self\.doc\.save_after(&self\.saved_heads)/self.doc.save_incremental()/'
 mut entries_not_saved store.rs 's/for (path, entry) in &changed\.files {/for (path, entry) in changed.files.iter().take(0) {/'
 mut displaced_not_saved store.rs 's/for (name, displaced) in &changed\.displaced {/for (name, displaced) in changed.displaced.iter().take(0) {/'
-mut applied_not_saved files.rs 's/^            self\.changed_sessions\.insert.*$//'
+mut applied_not_saved files.rs 's/^        self\.changed_sessions\.insert.*$//'
+mut forgotten_not_saved files.rs 's/^            self\.changed_sessions\.insert.*$//'
 exit $bad
