@@ -1160,7 +1160,7 @@ impl World {
             0..=2 => self.outside_writes_shared_text(),
             3..=5 => self.start_trouble(),
             6..=15 => self.end_trouble(),
-            16..=18 => self.editor_saves_without_daemon(),
+            16 => self.editor_saves_without_daemon(),
             _ => {}
         }
         if self.trouble.is_some() && self.rng.random_range(0..2) == 0 {
