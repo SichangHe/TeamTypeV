@@ -293,6 +293,12 @@ impl Document {
         self.doc.save_after(heads)
     }
 
+    /// How many operations it has: about 1 for each character typed or deleted.
+    pub fn n_operations(&mut self) -> usize {
+        self.seal();
+        usize::try_from(self.doc.stats().num_ops).unwrap_or(usize::MAX)
+    }
+
     /// Makes the document's later changes come from the actor with this hexadecimal id.
     pub fn set_actor_from_hex(&mut self, hex: &str) {
         if let Ok(actor) = automerge::ActorId::try_from(hex) {

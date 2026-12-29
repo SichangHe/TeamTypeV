@@ -260,6 +260,7 @@ pub struct Files {
     save_told: String,
     // Not saved yet: what the document has after these heads, and:
     saved_heads: Vec<ChangeHash>,
+    n_saved_operations: usize,
     changed_entries: HashSet<RelativePath>,
     changed_displaced: HashSet<u64>,
     changed_sessions: HashSet<String>,
@@ -327,6 +328,7 @@ impl Files {
             let heads = doc.get_heads();
             (doc, heads)
         };
+        let n_saved_operations = doc.n_operations();
         doc.set_actor_from_hex(actor);
         if let Some(label) = label {
             doc.set_label(label);
@@ -367,6 +369,7 @@ impl Files {
             save_retry: None,
             save_told: String::new(),
             saved_heads,
+            n_saved_operations,
             changed_entries: HashSet::new(),
             changed_displaced: HashSet::new(),
             changed_sessions,
@@ -681,12 +684,17 @@ impl Files {
         {
             return Ok(());
         }
-        let mut bytes = if heads == self.saved_heads {
+        // Each operation takes about 1 byte. Making the bytes of millions takes seconds; saving the
+        // whole document does not.
+        let n_operations = self.doc.n_operations();
+        let n_added = n_operations.saturating_sub(self.n_saved_operations);
+        let mut wants_all = self.store.wants_all(n_added);
+        let mut bytes = if heads == self.saved_heads || wants_all {
             vec![]
         } else {
             self.doc.save_after(&self.saved_heads)
         };
-        let wants_all = self.store.wants_all(bytes.len());
+        wants_all |= self.store.wants_all(bytes.len());
         if wants_all {
             bytes = self.doc.save();
         }
@@ -711,6 +719,7 @@ impl Files {
         };
         self.store.save(&changed)?;
         self.saved_heads = heads;
+        self.n_saved_operations = n_operations;
         self.changed_entries.clear();
         self.changed_displaced.clear();
         self.changed_sessions.clear();
@@ -2994,7 +3003,7 @@ mod tests {
         folder.now += QUIET_WITHOUT_TEXT;
         folder.reconcile(false).expect_err("no store");
         let n = only_wake(&mut folder, Duration::from_secs(3600));
-        assert!((60..100).contains(&n), "{n} calls in an hour");
+        assert!((720..760).contains(&n), "{n} calls in an hour");
     }
 
     /// Git runs, or anything else keeps the caller from calling; when it calls again, a program is

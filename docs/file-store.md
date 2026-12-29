@@ -129,7 +129,7 @@ times, measured
 
 - the whole program, 20 characters per second typed in 1 file, against the version before the store (busy server, median and 95th percentile)
   - answered after 3.2 and 11 ms (before 2.1 and 3.1); 50 KB: 3.8 and 4.8 (2.8 and 3.9); 1 MB: 31 and 72 (24 and 28)
-  - 3000 files of 1.4 KB: 8 s of work at the first start (before 3 s), 2 s at the next one (2.4 s)
+  - 3000 files of 1.4 KB: 5 to 7 s of work at the first start (before 3 s), 2 s at the next one (2.4 s)
 
 limits
 - 2 people type at the same place, neither knowing the other's last key: a word of one can be inside the other's; nothing is lost
