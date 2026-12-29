@@ -16,11 +16,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
+use automerge::ChangeHash;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, params};
 
 use crate::file_core::{Content, Staged, State};
 use crate::path::RelativePath;
 use crate::sandbox;
+use crate::types::{TextDelta, TextOp};
 
 const STORE_FILE: &str = "store";
 const WAL_FILE: &str = "store-wal";
@@ -39,11 +41,13 @@ const SCHEMA: &str = "
         path TEXT PRIMARY KEY,
         base BLOB,               -- hash of the content; NULL: no file
         elsewhere INTEGER NOT NULL,
+        base_from TEXT,          -- see `Origin`
         new BLOB,                -- hash; NULL: the file is to go; meaningless without staged
+        new_from TEXT,
         staged INTEGER,          -- name of the staged file; NULL: the state is Clean
         id INTEGER               -- identity of the file that moves
     ) STRICT;
-    CREATE TABLE displaced (name INTEGER PRIMARY KEY, path TEXT NOT NULL, base BLOB) STRICT;
+    CREATE TABLE displaced (name INTEGER PRIMARY KEY, path TEXT NOT NULL, base BLOB, base_from TEXT) STRICT;
     CREATE TABLE applied (
         session TEXT PRIMARY KEY,
         n INTEGER NOT NULL,      -- last applied edit; 0: opened
@@ -51,10 +55,59 @@ const SCHEMA: &str = "
     ) STRICT, WITHOUT ROWID;
 ";
 
+/// How the document came from a content of a file: it had `changes` more when these were its heads. The
+/// changes since then it knows by itself. Two texts alone do not tell what was typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    pub heads: Vec<ChangeHash>,
+    pub changes: TextDelta,
+}
+
+impl Origin {
+    /// Of the document's own text.
+    pub fn text_at(heads: Vec<ChangeHash>) -> Self {
+        let changes = TextDelta::default();
+        Self { heads, changes }
+    }
+
+    /// The heads, then each change: characters that stay, or negative, that go, or text that comes.
+    fn to_json(&self) -> String {
+        let heads: Vec<_> = self.heads.iter().map(ToString::to_string).collect();
+        let changes = self.changes.0.iter().map(|op| match op {
+            TextOp::Retain(n) => n.cast_signed().into(),
+            TextOp::Delete(n) => (-n.cast_signed()).into(),
+            TextOp::Insert(text) => text.as_str().into(),
+        });
+        let changes: Vec<serde_json::Value> = changes.collect();
+        serde_json::json!([heads, changes]).to_string()
+    }
+
+    /// `None`: a comparison of the texts has to do.
+    fn from_json(json: &str) -> Option<Self> {
+        let (heads, ops) =
+            serde_json::from_str::<(Vec<String>, Vec<serde_json::Value>)>(json).ok()?;
+        let heads = heads.iter().map(|it| it.parse().ok());
+        let heads = heads.collect::<Option<Vec<ChangeHash>>>()?;
+        let mut changes = TextDelta::default();
+        for op in ops {
+            match (op.as_str(), op.as_i64()) {
+                (Some(text), _) => changes.insert(text),
+                (_, Some(n)) if n > 0 => changes.retain(usize::try_from(n).ok()?),
+                (_, Some(n)) => changes.delete(usize::try_from(n.unsigned_abs()).ok()?),
+                _ => return None,
+            }
+        }
+        Some(Self { heads, changes })
+    }
+}
+
 /// What is saved about a shared file.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Entry {
     pub state: State,
+    /// Of the base, and of what is to be written; `None`: not known.
+    pub base_from: Option<Origin>,
+    pub new_from: Option<Origin>,
     /// The file was on another disk than the shared directory. If that is not so for a missing
     /// file, its disk came or went, and the file is not deleted.
     pub elsewhere: bool,
@@ -64,6 +117,8 @@ impl Entry {
     /// A file never seen.
     pub const NEW: Self = Self {
         state: State::Clean { base: None },
+        base_from: None,
+        new_from: None,
         elsewhere: false,
     };
 }
@@ -74,6 +129,7 @@ impl Entry {
 pub struct Displaced {
     pub path: RelativePath,
     pub base: Content,
+    pub from: Option<Origin>,
 }
 
 /// How far the edits of one editor session are in the document.
@@ -329,6 +385,7 @@ impl Store {
             }
             saved.changes.extend_from_slice(bytes);
         }
+        let from = |json: Option<String>| json.and_then(|json| Origin::from_json(&json));
         // A missing content would read as a missing file: better no store than that.
         let mut find = self
             .connection
@@ -337,9 +394,9 @@ impl Store {
             hash.map(|hash| Ok(find.query_row([hash], |row| row.get(0))?))
                 .transpose()
         };
-        let mut files = self
-            .connection
-            .prepare("SELECT path, base, elsewhere, new, staged, id FROM file")?;
+        let mut files = self.connection.prepare(
+            "SELECT path, base, elsewhere, new, staged, id, base_from, new_from FROM file",
+        )?;
         let mut rows = files.query([])?;
         while let Some(row) = rows.next()? {
             let path = RelativePath::try_new(row.get_ref(0)?.as_str()?)?;
@@ -355,19 +412,25 @@ impl Store {
                     },
                 },
             };
-            let elsewhere = row.get(2)?;
-            saved.files.insert(path, Entry { state, elsewhere });
+            let entry = Entry {
+                state,
+                base_from: from(row.get(6)?),
+                new_from: from(row.get(7)?),
+                elsewhere: row.get(2)?,
+            };
+            saved.files.insert(path, entry);
         }
         let mut displaced = self
             .connection
-            .prepare("SELECT name, path, base FROM displaced")?;
+            .prepare("SELECT name, path, base, base_from FROM displaced")?;
         let mut rows = displaced.query([])?;
         while let Some(row) = rows.next()? {
             let path = RelativePath::try_new(row.get_ref(1)?.as_str()?)?;
             let base = content(row.get(2)?)?;
+            let from = from(row.get(3)?);
             saved.displaced.insert(
                 row.get::<_, i64>(0)?.cast_unsigned(),
-                Displaced { path, base },
+                Displaced { path, base, from },
             );
         }
         let mut applied = self
@@ -416,6 +479,7 @@ impl Store {
         if !bytes.is_empty() {
             transaction.execute("INSERT INTO change (bytes) VALUES (?)", [bytes])?;
         }
+        let json = |from: &Option<Origin>| from.as_ref().map(Origin::to_json);
         for (path, entry) in &changed.files {
             let path = path.display().to_string();
             let (base, new, staged) = match &entry.state {
@@ -427,12 +491,14 @@ impl Store {
                 State::Intent { base, new, staged } => (base, new, Some(staged)),
             };
             transaction.execute(
-                "INSERT OR REPLACE INTO file VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO file VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     path,
                     put(&transaction, base)?,
                     entry.elsewhere,
+                    json(&entry.base_from),
                     put(&transaction, new)?,
+                    json(&entry.new_from),
                     staged.map(|staged| staged.name.cast_signed()),
                     staged.map(|staged| staged.id.cast_signed()),
                 ],
@@ -440,10 +506,15 @@ impl Store {
         }
         for (name, displaced) in &changed.displaced {
             let name = name.cast_signed();
-            if let Some(Displaced { path, base }) = displaced {
+            if let Some(Displaced { path, base, from }) = displaced {
                 transaction.execute(
-                    "INSERT OR REPLACE INTO displaced VALUES (?, ?, ?)",
-                    params![name, path.display().to_string(), put(&transaction, base)?],
+                    "INSERT OR REPLACE INTO displaced VALUES (?, ?, ?, ?)",
+                    params![
+                        name,
+                        path.display().to_string(),
+                        put(&transaction, base)?,
+                        json(from)
+                    ],
                 )?;
             } else {
                 transaction.execute("DELETE FROM displaced WHERE name = ?", [name])?;
@@ -523,7 +594,23 @@ mod tests {
                 ("new", intent(None, Some(vec![]), staged), false),
                 ("gone", intent(Some(vec![1]), None, removal), false),
             ]
-            .map(|(path, state, elsewhere)| (RelativePath::new(path), Entry { state, elsewhere })),
+            .map(|(path, state, elsewhere)| {
+                let mut entry = Entry {
+                    state,
+                    elsewhere,
+                    ..Entry::NEW
+                };
+                if elsewhere {
+                    let mut changes = TextDelta::default();
+                    changes.retain(1);
+                    changes.insert("ü\"\n");
+                    changes.delete(2);
+                    let heads = vec![ChangeHash([7; 32]), ChangeHash([200; 32])];
+                    entry.base_from = Some(Origin { heads, changes });
+                    entry.new_from = Some(Origin::text_at(vec![]));
+                }
+                (RelativePath::new(path), entry)
+            }),
         )
     }
 
@@ -548,6 +635,7 @@ mod tests {
         let displaced = Displaced {
             path: RelativePath::new("d"),
             base: Some(vec![1]),
+            from: Some(Origin::text_at(vec![ChangeHash([1; 32])])),
         };
         {
             let (mut store, saved) = Store::open(dir.path()).expect("opens");
@@ -628,7 +716,7 @@ mod tests {
             RelativePath::new("big"),
             Entry {
                 state,
-                elsewhere: false,
+                ..Entry::NEW
             },
         );
         store

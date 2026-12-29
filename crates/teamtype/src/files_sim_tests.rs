@@ -195,7 +195,7 @@ impl Others {
             _ => None,
         });
         let inode = |handle: &File| handle.metadata().expect("open").ino();
-        fault::tell_open(Some(handles.map(inode).collect()));
+        fault::tell_open(fault::Open::Inodes(handles.map(inode).collect()));
     }
 
     /// The next step of what goes on with this file, or the first one of a new action.

@@ -63,6 +63,13 @@ fn git_variables() -> impl Iterator<Item = OsString> {
         .filter(|key| key.as_bytes().starts_with(b"GIT_"))
 }
 
+/// `lsof`, which tells who has a file open. The one of macOS, wherever the PATH leads.
+pub fn lsof() -> Command {
+    let in_macos = "/usr/sbin/lsof";
+    let is_there = std::path::Path::new(in_macos).exists();
+    Command::new(if is_there { in_macos } else { "lsof" })
+}
+
 /// `stty`, which reads and changes the terminal on its standard input.
 pub fn stty() -> Command {
     Command::new("stty")

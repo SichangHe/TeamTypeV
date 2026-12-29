@@ -17,6 +17,7 @@ Step 3 of the [robustness plan](robustness.md).
 6 rules
 - 1 saved base per file, shared or displaced: the saved document has all text up to it
   - any other content is a change made from the base; merge it, and it is the base
+  - saved with it: the document's heads then, and what it had more (`Origin`); so Automerge tells what was typed since. Two texts do not: a kept word between two edits looked new, and a program's deletion of it was undone
 - a content that differs from the base counts only when it is quiet: 2 looks, 200 ms apart, same content, nothing changed in between
   - 2 s apart if the file went, is empty, or is no UTF-8 text (half written, it may end inside a character); until it counts nothing changes, and nothing is written
   - a file with text that never rests counts after 2 s all the same; an empty, missing or half written one never does
@@ -93,8 +94,8 @@ was it exchanged? (`Intent` after a kill or an error; else the system said so)
 | event | effect |
 |---|---|
 | changed, created, renamed over, deleted | merged once quiet |
-| same text added at the same place on both sides | once; also whole lines after which one side goes on; else both stay |
-| the outside text at a place begins with what was typed here since the base (killed before it wrote the file, and the editor wrote it, with more) | once; Automerge knows author and order of the characters; text of others there stays |
+| same text added at the same place on both sides | once; also whole lines after which one side goes on, if they are not blank; else both stay |
+| the outside text at a place begins with what was typed here since the base (killed before it wrote the file, and the editor wrote it, with more) | once, if it is not blank; Automerge knows who typed what since the base; text of others there stays |
 | not UTF-8 | takes the place; text changed since the base goes to a conflict copy |
 | deleted here, changed there | the change wins |
 | exchange or staging fails, disk full, save fails | nothing leaves; memory goes on; tried again, saving first; at most 1 staged file for each shared one |

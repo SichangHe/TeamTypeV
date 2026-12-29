@@ -968,25 +968,53 @@ impl Document {
         }
     }
 
-    /// For each character of the text: a number that is higher than those of all characters its
-    /// author knew, and which author: 0 is this document's actor, for what its editors, or programs
-    /// here, typed. Looks at every character; 1 MB takes 150 ms (`cost_of_authors`).
-    pub fn authors(&self, file_path: &RelativePath) -> Result<Vec<(u64, usize)>> {
-        let mut actors = vec![self.doc.get_actor().clone()];
+    /// For each character of the text: whether this document's actor made it, for what its editors, or
+    /// programs here, typed. Looks at every character; 1 MB takes 150 ms (`cost_of_asking_the_document`).
+    pub fn typed_here(&self, file_path: &RelativePath) -> Result<Vec<bool>> {
+        let us = self.doc.get_actor();
         let characters = self.doc.list_range(self.text_obj(file_path)?, ..);
         Ok(characters
-            .map(|it| match it.id() {
-                ObjId::Id(n, actor, _) => {
-                    let known = actors.iter().position(|it| *it == actor);
-                    let author = known.unwrap_or_else(|| {
-                        actors.push(actor);
-                        actors.len() - 1
-                    });
-                    (n, author)
-                }
-                ObjId::Root => (0, usize::MAX),
-            })
+            .map(|it| matches!(it.id(), ObjId::Id(_, actor, _) if actor == *us))
             .collect())
+    }
+
+    /// What was typed and deleted since the document had these heads; `None` if it was no text then, or
+    /// another one of this name.
+    pub fn changes_since(
+        &mut self,
+        file_path: &RelativePath,
+        heads: &[ChangeHash],
+    ) -> Option<TextDelta> {
+        let now = self.get_heads();
+        let text = self.text_obj(file_path).ok()?;
+        if !self.has_changes(heads) || self.text_obj_at(file_path, heads).ok()? != text {
+            return None;
+        }
+        let patches = self.doc.diff_obj(&text, heads, &now, false).ok()?;
+        let mut changes = TextDelta::default();
+        // The place in the new text up to which `changes` reach.
+        let mut done = 0;
+        for patch in patches {
+            match patch.action {
+                PatchAction::SpliceText { index, value, .. } => {
+                    changes.retain(index.checked_sub(done)?);
+                    let value = value.make_string();
+                    changes.insert(&value);
+                    done = index + value.chars().count();
+                }
+                PatchAction::DeleteSeq { index, length } => {
+                    changes.retain(index.checked_sub(done)?);
+                    changes.delete(length);
+                    done = index;
+                }
+                _ => {}
+            }
+        }
+        let Some(Content::String(text)) = self.current_file_content(file_path) else {
+            return None;
+        };
+        changes.retain(text.chars().count().checked_sub(done)?);
+        Some(changes)
     }
 
     fn text_obj_at(&self, file_path: &RelativePath, heads: &[ChangeHash]) -> Result<ObjId> {

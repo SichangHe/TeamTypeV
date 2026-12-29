@@ -871,6 +871,9 @@ const SIMILAR_LINES_CELLS: usize = 64_000_000;
 /// Characters alone match letters of unrelated lines: the change from one set of lines to another
 /// becomes cuts in the middle of lines. Lines that a person typed at the same time (say before
 /// the daemon was back) then landed inside other lines.
+///
+/// But one change at one place, in lines of which most stays, is what happened: a line cut in two is not
+/// another line and a new one.
 fn exact_diff<'a>(a: &'a str, b: &'a str) -> Vec<Chunk<'a>> {
     let mut words = b.chars().filter(|c| !c.is_whitespace());
     let same_words = a
@@ -879,10 +882,62 @@ fn exact_diff<'a>(a: &'a str, b: &'a str) -> Vec<Chunk<'a>> {
         .all(|c| words.next() == Some(c))
         && words.next().is_none();
     if same_words {
-        space_diff(a, b)
-    } else {
-        line_diff(a, b)
+        return space_diff(a, b);
     }
+    let by_lines = line_diff(a, b);
+    let count = |chunks: &[Chunk], is_counted: fn(&Chunk) -> bool| -> usize {
+        let counted = chunks.iter().filter(|chunk| is_counted(chunk));
+        counted
+            .map(|chunk| match chunk {
+                Chunk::Equal(text) | Chunk::Delete(text) | Chunk::Insert(text) => text.len(),
+            })
+            .sum()
+    };
+    let is_change = |chunk: &Chunk| !matches!(chunk, Chunk::Equal(_));
+    let at_one_place = one_change(a, b);
+    let start = match at_one_place[..] {
+        [Chunk::Equal(start), ..] => start.rfind('\n').map_or(0, |at| at + 1),
+        _ => 0,
+    };
+    let end = match at_one_place[..] {
+        [.., Chunk::Equal(end)] => a.len() - end.len() + end.find('\n').unwrap_or(end.len()),
+        _ => a.len(),
+    };
+    let n_deleted = count(&at_one_place, |chunk| matches!(chunk, Chunk::Delete(_)));
+    let stays = 2 * n_deleted <= end - start;
+    let only_deletes = !at_one_place.iter().any(|it| matches!(it, Chunk::Insert(_)));
+    let size = |chunks: &[Chunk]| (count(chunks, is_change), chunks.len());
+    if (stays || only_deletes) && size(&at_one_place) < size(&by_lines) {
+        at_one_place
+    } else {
+        by_lines
+    }
+}
+
+/// The script that replaces what is between the common start and the common end.
+fn one_change<'a>(a: &'a str, b: &'a str) -> Vec<Chunk<'a>> {
+    let n_equal = |(x, _): (char, char)| x.len_utf8();
+    let is_equal = |(x, y): &(char, char)| x == y;
+    let start = a.chars().zip(b.chars()).take_while(is_equal);
+    let (start, a) = a.split_at(start.map(n_equal).sum());
+    let b = &b[start.len()..];
+    let end = a.chars().rev().zip(b.chars().rev()).take_while(is_equal);
+    let end: usize = end.map(n_equal).sum();
+    let (a, end) = a.split_at(a.len() - end);
+    let b = &b[..b.len() - end.len()];
+    let chunks = [
+        Chunk::Equal(start),
+        Chunk::Delete(a),
+        Chunk::Insert(b),
+        Chunk::Equal(end),
+    ];
+    let is_some = |chunk: &Chunk| {
+        !matches!(
+            chunk,
+            Chunk::Equal("") | Chunk::Delete("") | Chunk::Insert("")
+        )
+    };
+    chunks.into_iter().filter(is_some).collect()
 }
 
 /// The script between two texts that differ only in spaces and line breaks. It keeps as many line

@@ -104,16 +104,23 @@ pub mod fault {
     }
 
     thread_local! {
-        static OPEN: RefCell<Option<Option<Vec<u64>>>> = const { RefCell::new(None) };
+        static OPEN: RefCell<Open> = const { RefCell::new(Open::Ask) };
     }
 
-    /// The files with these inode numbers are the ones that the system tells to be open to write, or
-    /// it does not tell: it is not asked, which takes long.
-    pub fn tell_open(inodes: Option<Vec<u64>>) {
-        OPEN.set(Some(inodes));
+    /// What the system tells of the files that are open to write.
+    #[derive(Clone)]
+    pub enum Open {
+        /// Asks it, which takes long.
+        Ask,
+        CannotTell,
+        Inodes(Vec<u64>),
     }
 
-    pub fn told_open() -> Option<Option<Vec<u64>>> {
+    pub fn tell_open(open: Open) {
+        OPEN.set(open);
+    }
+
+    pub fn told_open() -> Open {
         OPEN.with_borrow(Clone::clone)
     }
 
@@ -689,15 +696,15 @@ pub fn staged_open_to_write(base_dir: &Path, names: &[u64]) -> Option<Vec<u64>> 
         .filter_map(|name| {
             let found = fs::symlink_metadata(file(name)).ok()?;
             // Nobody can write to a link, and `lsof` would follow it.
-            found
-                .is_file()
-                .then(|| (found.dev(), found.ino(), *name))
+            found.is_file().then(|| (found.dev(), found.ino(), *name))
         })
         .collect();
     let ask = || {
         #[cfg(test)]
-        if let Some(open) = fault::told_open() {
-            return open;
+        match fault::told_open() {
+            fault::Open::Ask => {}
+            fault::Open::CannotTell => return None,
+            fault::Open::Inodes(open) => return Some(open),
         }
         if cfg!(any(target_os = "linux", target_os = "android")) {
             open_to_write_by_proc(&ids.iter().map(|id| id.0).collect::<Vec<_>>())
@@ -738,20 +745,14 @@ fn open_to_write_by_proc(devices: &[u64]) -> Option<Vec<u64>> {
 /// has. It ends the same way when it fails as when no file is open; so this program has one of them
 /// open to read meanwhile, and `lsof` must say so.
 fn open_to_write_by_lsof(files: &[PathBuf]) -> Option<Vec<u64>> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
     if files.is_empty() {
         return Some(vec![]);
     }
     let witness = files.iter().find_map(|file| File::open(file).ok())?;
-    let in_macos = Path::new("/usr/sbin/lsof");
-    let program = if in_macos.exists() {
-        in_macos
-    } else {
-        Path::new("lsof")
-    };
     let id = std::process::id().to_string();
-    let mut command = Command::new(program);
+    let mut command = crate::exec::lsof();
     // No names of users, hosts and ports, no warnings; process, access and inode, a line each.
     command.args(["-lnPw", "-Fpai"]);
     if cfg!(test) {
@@ -1875,7 +1876,7 @@ mod walk_contract_tests {
         if cfg!(target_os = "linux") {
             let device = fs::metadata(dir.path()).expect("is there").dev();
             assert_eq!(sorted(open_to_write_by_proc(&[device])), wanted);
-            if std::process::Command::new("lsof").output().is_err() {
+            if crate::exec::lsof().output().is_err() {
                 return;
             }
         }

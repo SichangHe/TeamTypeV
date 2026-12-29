@@ -14,7 +14,7 @@
 //! - whatever is left to do is in `pending`, `save_retry` or `next_sweep`, each with a time later
 //!   than now, so [`Files::wake_at`] knows it
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, bail, ensure};
 use automerge::sync::{Message, State as SyncState};
 use automerge::{ChangeHash, Patch};
+use operational_transform::OperationSeq;
 use rand::RngExt;
 use tracing::{debug, error, warn};
 
@@ -32,7 +33,7 @@ use crate::file_core::{
 use crate::git_forward;
 use crate::path::RelativePath;
 use crate::sandbox::{self, Move, Stamp};
-use crate::store::{Applied, Changed, Changes, Damaged, Displaced, Entry, Store};
+use crate::store::{Applied, Changed, Changes, Damaged, Displaced, Entry, Origin, Store};
 use crate::trash;
 use crate::types::{PatchEffect, TextDelta, TextOp, checked_diff};
 
@@ -492,10 +493,12 @@ impl Files {
                 _ => None,
             });
             let base = Some(both.collect::<String>().into_bytes());
-            let state = State::Clean { base };
-            let elsewhere = at.is_elsewhere;
-            self.entries
-                .insert(path.clone(), Entry { state, elsewhere });
+            let entry = Entry {
+                state: State::Clean { base },
+                elsewhere: at.is_elsewhere,
+                ..Entry::NEW
+            };
+            self.entries.insert(path.clone(), entry);
             self.changed_entries.insert(path.clone());
         }
         self.put(path, Some(document::Content::String(text.to_string())));
@@ -951,7 +954,8 @@ impl Files {
                     watching.since = now;
                     let path = watching.displaced.path.clone();
                     self.changed_displaced.insert(name);
-                    self.take_in(&path, merge);
+                    let from = watching.displaced.from.take();
+                    watching.displaced.from = self.take_in(&path, merge, from);
                     self.mark(path);
                 }
                 Watched::Forget => {
@@ -1163,7 +1167,11 @@ impl Files {
             }
             let merged = merge.is_some();
             if let Some(merge) = merge {
-                self.take_in(path, merge);
+                let from = (self.entries.get_mut(path)).and_then(|entry| entry.base_from.take());
+                let from = self.take_in(path, merge, from);
+                if let Some(entry) = self.entries.get_mut(path) {
+                    entry.base_from = from;
+                }
             }
             match act {
                 Act::Nothing if merged => {}
@@ -1183,6 +1191,10 @@ impl Files {
                         .insert(self.base_dir.join(sandbox::STAGED_DIR));
                     let staged = Staged { name, id };
                     self.advance(path, Event::Staged { new, staged });
+                    let heads = self.doc.get_heads();
+                    if let Some(entry) = self.entries.get_mut(path) {
+                        entry.new_from = Some(Origin::text_at(heads));
+                    }
                     if self.unsynced_bytes.len() >= MAX_UNSYNCED {
                         self.sync_files()?;
                     }
@@ -1196,18 +1208,40 @@ impl Files {
 
     /// Takes one step in memory, and starts to watch what was taken out of its place.
     fn advance(&mut self, path: &RelativePath, event: Event) -> (Option<Merge>, bool, Act) {
-        let Entry { state, elsewhere } = self.entries.remove(path).unwrap_or(Entry::NEW);
+        let Entry {
+            state,
+            elsewhere,
+            base_from,
+            new_from,
+        } = self.entries.remove(path).unwrap_or(Entry::NEW);
         let is_look = matches!(event, Event::Place { .. });
-        let new = match (&state, &event) {
-            (State::Intent { new, .. }, Event::Both { .. }) => Some(new.clone()),
-            _ => None,
+        let is_both = matches!(event, Event::Both { .. });
+        let (old, new) = match &state {
+            State::Clean { base } => (base.clone(), None),
+            State::Intent { base, new, .. } => (base.clone(), Some(new.clone())),
+        };
+        // Where a content of the old state came from.
+        let from = |content: &Content| {
+            if new.as_ref().is_some_and(|new| same(new, content)) {
+                new_from.clone()
+            } else {
+                base_from.clone().filter(|_| same(&old, content))
+            }
         };
         let step = step(state, event);
         if !is_look && step.act != Act::Wait || step.merge.is_some() {
             self.changed_entries.insert(path.clone());
         }
         if step.state != (State::Clean { base: None }) {
+            let (State::Clean { base } | State::Intent { base, .. }) = &step.state;
             let entry = Entry {
+                // The merge that is due says where the new base came from, and needs this one.
+                base_from: if step.merge.is_some() {
+                    base_from.clone()
+                } else {
+                    from(base)
+                },
+                new_from: new_from.clone(),
                 state: step.state,
                 elsewhere,
             };
@@ -1216,11 +1250,13 @@ impl Files {
         let act = if let Act::Watch { name, base } = step.act {
             let displaced = Displaced {
                 path: path.clone(),
+                from: from(&base),
                 base,
             };
             let mut watching = Watching::new(displaced, self.now);
             // It has the text that was to be written: it was never exchanged.
-            watching.is_unused = new.is_some_and(|new| same(&new, &watching.displaced.base));
+            watching.is_unused =
+                is_both && new.is_some_and(|new| same(&new, &watching.displaced.base));
             let sweep = if watching.is_unused {
                 self.now
             } else {
@@ -1236,17 +1272,43 @@ impl Files {
         (step.merge, step.unsure, act)
     }
 
-    /// Merges an outside change into the document in memory.
-    fn take_in(&mut self, path: &RelativePath, outside: Merge) {
+    /// Merges an outside change into the document in memory. `from`: of the base. Returns the same for
+    /// the outside content, the next base.
+    fn take_in(
+        &mut self,
+        path: &RelativePath,
+        outside: Merge,
+        from: Option<Origin>,
+    ) -> Option<Origin> {
         let before = shared(&self.doc, path);
-        let authors = || self.doc.authors(path).unwrap_or_default();
-        let Merged { content, copy } = merge(outside, before.clone(), authors);
+        let since = from.and_then(|from| {
+            let since = self.doc.changes_since(path, &from.heads)?;
+            let mut all = OperationSeq::from(from.changes);
+            let since = OperationSeq::from(since);
+            // No changes at all have no length.
+            all.retain(since.base_len().saturating_sub(all.target_len()) as u64);
+            Some(all.compose(&since).ok()?.into())
+        });
+        let is_own = || self.doc.typed_here(path).unwrap_or_default();
+        let Merged {
+            content,
+            copy,
+            ours,
+        } = merge(outside, before.clone(), || since, is_own);
         if let Some(copy) = copy {
             self.add_copy(path, copy);
         }
-        if same(&content, &before) {
-            return;
+        if !same(&content, &before) {
+            self.replace(path, content);
         }
+        Some(Origin {
+            changes: ours?,
+            heads: self.doc.get_heads(),
+        })
+    }
+
+    /// Gives the document the content that a merge made.
+    fn replace(&mut self, path: &RelativePath, content: Content) {
         self.keep_text_before_loss(path, content.as_deref());
         let was_text = matches!(
             self.doc.current_file_content(path),
@@ -1390,6 +1452,8 @@ struct Merged {
     content: Content,
     /// The shared content, if it cannot be merged with the outside one: it gets a file of its own.
     copy: Content,
+    /// What makes `content` of the outside text.
+    ours: Option<TextDelta>,
 }
 
 /// Merges an outside change into the document's content `shared`, which was made from the same
@@ -1397,22 +1461,29 @@ struct Merged {
 /// the same, or whole lines that the other side has too and goes on after; when in doubt, twice. If
 /// one side deleted the file and the other changed it, the changed one stays.
 ///
-/// `authors`: see `Document::authors`, for the characters of `shared`.
+/// `ours`: what made `shared` of the base, if the document can tell: two texts cannot. If a person
+/// cuts what is before and after a word and types there, a comparison may take the word for a new
+/// one, and it came back when a program deleted it. `is_own`: see `Document::typed_here`.
 fn merge(
     Merge { base, outside }: Merge,
     shared: Content,
-    authors: impl FnOnce() -> Vec<(u64, usize)>,
+    ours: impl FnOnce() -> Option<TextDelta>,
+    is_own: impl FnOnce() -> Vec<bool>,
 ) -> Merged {
-    let only = |content| Merged {
-        content,
-        copy: None,
-    };
     // Both made the same change, for example Git took a peer's commit: it is one change.
     if same(&outside, &shared) || same(&base, &shared) {
-        return only(outside);
+        return Merged {
+            content: outside,
+            copy: None,
+            ours: Some(TextDelta::default()),
+        };
     }
     let (Some(outside), Some(shared)) = (&outside, &shared) else {
-        return only(outside.or(shared));
+        return Merged {
+            content: outside.or(shared),
+            copy: None,
+            ours: None,
+        };
     };
     let texts = (
         std::str::from_utf8(base.as_deref().unwrap_or_default()),
@@ -1420,161 +1491,193 @@ fn merge(
         std::str::from_utf8(shared),
     );
     if let (Ok(base), Ok(outside), Ok(shared)) = texts {
-        let base = &with_own_text(base, outside, shared, &authors());
-        let delta = |to| TextDelta::from(checked_diff(base, to));
-        let (mut ours, mut theirs) = (delta(shared), delta(outside));
-        drop_common(&mut theirs, &ours);
-        drop_common(&mut ours, &theirs);
-        let shared = ours.apply_to(base).expect("made from the base");
-        let (_, change) = operational_transform::OperationSeq::from(ours)
+        let ours = ours()
+            .filter(|ours| ours.apply_to(base).is_ok_and(|text| text == shared))
+            .unwrap_or_else(|| checked_diff(base, shared).into());
+        let base: Vec<char> = base.chars().collect();
+        let ours = without_retyped(&base, replacements(&ours));
+        let text: String = base.iter().collect();
+        let theirs = replacements(&checked_diff(&text, outside).into());
+        let (ours, theirs) = from_common_base(&base, &ours, &theirs, &is_own());
+        let (ours, change) = OperationSeq::from(ours)
             .transform(&theirs.into())
             .expect("both are made from the same base");
         let text = TextDelta::from(change)
-            .apply_to(&shared)
+            .apply_to(shared)
             .expect("the transformed change fits the shared text");
-        only(Some(text.into_bytes()))
+        Merged {
+            content: Some(text.into_bytes()),
+            copy: None,
+            ours: Some(ours.into()),
+        }
     } else {
         Merged {
             content: Some(outside.clone()),
             copy: Some(shared.clone()),
+            ours: None,
         }
     }
 }
 
-/// The base with the text that was typed here since, where the outside text has it too, and may go
-/// on after it: an editor that lost its daemon wrote the file itself. Text of others is never taken
-/// for text of the outside, except by `drop_common`.
-fn with_own_text(base: &str, outside: &str, shared: &str, authors: &[(u64, usize)]) -> String {
-    let theirs = replacements(&checked_diff(base, outside).into());
-    let ours = replacements(&checked_diff(base, shared).into());
-    let base_chars: Vec<char> = base.chars().collect();
-    let shared: Vec<Typed> = (shared.chars().zip(authors))
-        .map(|(c, (n, author))| (c, *n, *author))
+/// The same changes, but what was deleted and typed again, as when a whole text is replaced, stays.
+fn without_retyped(base: &[char], changes: Vec<Replacement>) -> Vec<Replacement> {
+    let mut all = vec![];
+    for change in changes {
+        if change.deleted == 0 || change.inserted.is_empty() {
+            all.push(change);
+            continue;
+        }
+        let old: String = base[change.at..][..change.deleted].iter().collect();
+        let new: String = change.inserted.iter().collect();
+        let parts = replacements(&checked_diff(&old, &new).into());
+        all.extend(parts.into_iter().map(|part| Replacement {
+            at: change.at + part.at,
+            ..part
+        }));
+    }
+    all
+}
+
+/// What both sides put at the same place.
+struct Common {
+    text: Vec<char>,
+    /// What only our side has there: before each character of `text`, and after the last.
+    ours: Vec<Vec<char>>,
+    /// What only the other side has there, after `text`.
+    theirs: Vec<char>,
+}
+
+/// Text that both sides put at the same place: the same, or whole lines after which one side goes
+/// on (Git brought a peer's lines, for example, and the peer typed more; a part of a line is no
+/// reason: `- a` may be another line than `- apple`). Also text that was typed here and with which the
+/// other text begins: an editor that lost its daemon wrote the file itself. Text of others is never
+/// taken for text of the outside for that reason, unless all is there. Spaces and line ends alone, with
+/// which one side goes on, say nothing: both people may start a new line there.
+fn common(ours: &[char], is_own: &[bool], theirs: &[char]) -> Option<Common> {
+    let has_word = |text: &[char]| text.iter().any(|c| !c.is_whitespace());
+    let goes_on = |long: &[char], short: &[char]| {
+        long.starts_with(short)
+            && (long.len() == short.len() || short.ends_with(&['\n']) && has_word(short))
+    };
+    let own: Vec<char> = (ours.iter().zip(is_own))
+        .filter_map(|(c, is_own)| is_own.then_some(*c))
         .collect();
-    // Where the insertions could be in the base, and with the text around them in the shared text.
-    let mut insertions = vec![];
+    // The first so many of both.
+    let first = |n: usize| {
+        let mut alone = vec![vec![]; n];
+        alone.push(ours[n..].to_vec());
+        Some(Common {
+            text: ours[..n].to_vec(),
+            ours: alone,
+            theirs: theirs[n..].to_vec(),
+        })
+    };
+    if goes_on(theirs, ours) || goes_on(ours, theirs) {
+        return first(ours.len().min(theirs.len()));
+    }
+    let last_own = is_own.iter().rposition(|is_own| *is_own)?;
+    if !has_word(&own) {
+        return None;
+    }
+    if theirs.starts_with(ours) {
+        return first(last_own + 1);
+    }
+    if !theirs.starts_with(&own) {
+        return None;
+    }
+    let mut alone = vec![vec![]];
+    for (c, is_own) in ours.iter().zip(is_own) {
+        if *is_own {
+            alone.push(vec![]);
+        } else {
+            alone.last_mut().expect("has one").push(*c);
+        }
+    }
+    let theirs = theirs[own.len()..].to_vec();
+    Some(Common {
+        text: own,
+        ours: alone,
+        theirs,
+    })
+}
+
+/// Both changes, made from a base that has what both sides put at the same place. `is_own`: for each
+/// character of our side's text, whether it was typed here.
+fn from_common_base(
+    base: &[char],
+    ours: &[Replacement],
+    theirs: &[Replacement],
+    is_own: &[bool],
+) -> (TextDelta, TextDelta) {
+    let mut is_used = vec![false; theirs.len()];
+    // By the number of the change of ours, and of theirs.
+    let (mut of_ours, mut of_theirs) = (HashMap::new(), HashMap::new());
     let mut shift = 0_isize;
     for (i, change) in ours.iter().enumerate() {
         let start = change.at.strict_add_signed(shift);
         shift += change.inserted.len().cast_signed() - change.deleted.cast_signed();
-        let places = places(&base_chars, &ours, i);
-        if let Some(n_old) = places.len().checked_sub(1) {
-            let start = start - (change.at - places.start);
-            insertions.push((places, start..start + change.inserted.len() + n_old));
-        }
-    }
-    // The last that seems to be of the base, by author.
-    let mut known: HashMap<usize, u64> = HashMap::new();
-    let mut at = 0;
-    for window in (insertions.iter().map(|(_, window)| window)).chain([&(shared.len()..usize::MAX)])
-    {
-        for (_, n, author) in shared.get(at..window.start).unwrap_or_default() {
-            let known = known.entry(*author).or_default();
-            *known = (*known).max(*n);
-        }
-        at = at.max(window.end);
-    }
-    let mut with_own = TextDelta::default();
-    let mut done = 0;
-    for (places, window) in insertions {
-        let Some(window) = shared.get(window) else {
+        if change.inserted.is_empty() {
             continue;
-        };
-        let old = &base_chars[places.start..places.end - 1];
-        // The text around an insertion can have a new character, too, where an equal one was.
-        let new = new_at_places(window, old, &known)
-            .or_else(|| new_at_places(window, old, &HashMap::new()))
-            .unwrap_or_default();
-        for (at, new) in places.zip(new) {
-            let text: Vec<char> = new.iter().map(|(c, ..)| *c).collect();
-            let typed = new.iter().filter(|(.., author)| *author == 0);
-            let typed: Vec<char> = typed.map(|(c, ..)| *c).collect();
-            let has_it = (0..theirs.len())
-                .filter(|i| self::places(&base_chars, &theirs, *i).contains(&at))
-                .map(|i| moved(&theirs[i], at))
-                .any(|theirs| theirs.starts_with(&typed) || theirs.starts_with(&text));
-            if has_it && !typed.is_empty() {
-                with_own.retain(at - done);
-                with_own.insert(&typed.iter().collect::<String>());
-                done = at;
-            }
+        }
+        let is_own: Vec<bool> = (start..start + change.inserted.len())
+            .map(|at| is_own.get(at).is_some_and(|is_own| *is_own))
+            .collect();
+        let found = (0..theirs.len())
+            .filter(|j| !is_used[*j] && !theirs[*j].inserted.is_empty())
+            .filter(|j| places(base, theirs, *j).contains(&change.at))
+            .find_map(|j| {
+                let theirs = moved(&theirs[j], change.at);
+                Some((j, common(&change.inserted, &is_own, &theirs)?))
+            });
+        if let Some((j, common)) = found {
+            is_used[j] = true;
+            of_theirs.insert(j, (change.at, i));
+            of_ours.insert(i, common);
         }
     }
-    with_own.apply_to(base).expect("made from the base")
-}
-
-/// A character, and what `Document::authors` says of it.
-type Typed = (char, u64, usize);
-
-/// `text` has the characters `old`, and new ones between them: gives the new ones before each old
-/// one, and after the last. `None` if that cannot be told.
-///
-/// Equal characters: whoever knew the old text knew all that its authors had typed until then, so of
-/// each author the old ones are the first, and at least those up to `known`. Not the first of all:
-/// what a peer typed without knowing what was typed here has lower numbers.
-fn new_at_places(
-    text: &[Typed],
-    old: &[char],
-    known: &HashMap<usize, u64>,
-) -> Option<Vec<Vec<Typed>>> {
-    const MAX_WORK: usize = 1_000_000;
-    let mut numbers: BTreeMap<usize, Vec<u64>> = BTreeMap::from([(0, vec![])]);
-    for (_, n, author) in text {
-        numbers.entry(*author).or_default().push(*n);
-    }
-    let authors: Vec<usize> = numbers.keys().copied().collect();
-    let mut numbers: Vec<Vec<u64>> = numbers.into_values().collect();
-    for numbers in &mut numbers {
-        numbers.sort_unstable();
-    }
-    let n_known: Vec<usize> = (authors.iter().zip(&numbers))
-        .map(|(author, numbers)| {
-            let last = known.get(author).copied().unwrap_or_default();
-            numbers.partition_point(|n| *n <= last)
-        })
-        .collect();
-    let split = |n_more: &[usize]| {
-        let is_old = |(_, n, author): &Typed| {
-            let i = authors.binary_search(author).expect("listed");
-            let n_old = n_known[i] + n_more[i];
-            n_old > 0 && *n <= numbers[i][n_old - 1]
-        };
-        let mut places = vec![vec![]];
-        for it in text {
-            if is_old(it) {
-                if old.get(places.len() - 1) != Some(&it.0) {
-                    return None;
-                }
-                places.push(vec![]);
-            } else {
-                places.last_mut().expect("has one").push(*it);
+    let insert = |delta: &mut TextDelta, text: &[char]| {
+        delta.insert(&text.iter().collect::<String>());
+    };
+    let mut from_ours = TextDelta::default();
+    let mut done = 0;
+    for (i, change) in ours.iter().enumerate() {
+        from_ours.retain(change.at - done);
+        if let Some(common) = of_ours.get(&i) {
+            for (n, text) in common.ours.iter().enumerate() {
+                from_ours.retain(usize::from(n > 0));
+                insert(&mut from_ours, text);
             }
+        } else {
+            insert(&mut from_ours, &change.inserted);
         }
-        (places.len() > old.len()).then_some(places)
-    };
-    let n_more = old.len().checked_sub(n_known.iter().sum())?;
-    let most: Vec<usize> = (numbers.iter().zip(&n_known))
-        .map(|(numbers, n_known)| numbers.len() - n_known)
-        .collect();
-    // When in doubt, what was typed here is old, so that it stays twice.
-    shares(n_more, &most)
-        .take(MAX_WORK / text.len().max(1) + 1)
-        .find_map(|n_more| split(&n_more))
-}
-
-/// All ways to take `n` things from piles of these sizes; first those with most from the first pile.
-fn shares(n: usize, piles: &[usize]) -> Box<dyn Iterator<Item = Vec<usize>> + '_> {
-    let Some((first, rest)) = piles.split_first() else {
-        return Box::new((n == 0).then(Vec::new).into_iter());
-    };
-    let least = n.saturating_sub(rest.iter().sum());
-    let counts = (least..=n.min(*first)).rev();
-    Box::new(counts.flat_map(move |count| {
-        shares(n - count, rest).map(move |mut others| {
-            others.insert(0, count);
-            others
-        })
-    }))
+        from_ours.delete(change.deleted);
+        done = change.at + change.deleted;
+    }
+    from_ours.retain(base.len() - done);
+    // An insertion may move away from the deletion.
+    let mut steps: Vec<(usize, usize, Option<usize>)> = vec![];
+    for (j, change) in theirs.iter().enumerate() {
+        steps.push((of_theirs.get(&j).map_or(change.at, |it| it.0), j, None));
+        steps.push((change.at, j, Some(change.deleted)));
+    }
+    steps.sort_by_key(|(at, ..)| *at);
+    let mut from_theirs = TextDelta::default();
+    let mut done = 0;
+    for (at, j, deleted) in steps {
+        from_theirs.retain(at - done);
+        done = at + deleted.unwrap_or(0);
+        if let Some(deleted) = deleted {
+            from_theirs.delete(deleted);
+        } else if let Some((_, i)) = of_theirs.get(&j) {
+            let common = &of_ours[i];
+            from_theirs.retain(common.text.len());
+            insert(&mut from_theirs, &common.theirs);
+        } else {
+            insert(&mut from_theirs, &theirs[j].inserted);
+        }
+    }
+    from_theirs.retain(base.len() - done);
+    (from_ours, from_theirs)
 }
 
 /// A change of a text: at a place, some characters go and others come.
@@ -1655,31 +1758,6 @@ fn moved(change: &Replacement, at: usize) -> Vec<char> {
         text.rotate_left((at - change.at) % n);
     }
     text
-}
-
-/// Drops from `delta` each insertion that `other` has too at the same place of the base: the same
-/// text, or one that goes on after these whole lines. Git brought a peer's lines, for example, and
-/// the peer typed more. (Two people who type the same there at the same time get it once.) A part of
-/// a line is no reason: `- a` may be another line than `- apple`.
-fn drop_common(delta: &mut TextDelta, other: &TextDelta) {
-    let mut others = HashMap::new();
-    let mut at = 0;
-    for op in &other.0 {
-        match op {
-            TextOp::Retain(n) | TextOp::Delete(n) => at += n,
-            TextOp::Insert(text) => drop(others.insert(at, text.as_str())),
-        }
-    }
-    let mut at = 0;
-    delta.0.retain(|op| match op {
-        TextOp::Retain(n) | TextOp::Delete(n) => {
-            at += n;
-            true
-        }
-        TextOp::Insert(text) => !others.get(&at).is_some_and(|whole| {
-            whole == text || text.ends_with('\n') && whole.starts_with(text.as_str())
-        }),
-    });
 }
 
 #[cfg(test)]
@@ -1833,10 +1911,7 @@ mod tests {
 
     #[test]
     fn merges() {
-        let same = |content| Merged {
-            content,
-            copy: None,
-        };
+        let same = |content| (content, None);
         for (base, outside, shared, merged) in [
             // One side changed.
             (text("a"), text("ab"), text("a"), same(text("ab"))),
@@ -1890,10 +1965,7 @@ mod tests {
                 text("a"),
                 Some(vec![0xff]),
                 text("ab"),
-                Merged {
-                    content: Some(vec![0xff]),
-                    copy: text("ab"),
-                },
+                (Some(vec![0xff]), text("ab")),
             ),
             (
                 text("a"),
@@ -1903,11 +1975,8 @@ mod tests {
             ),
         ] {
             let label = format!("{base:?} {outside:?} {shared:?}");
-            assert_eq!(
-                merge(Merge { base, outside }, shared, Vec::new),
-                merged,
-                "{label}"
-            );
+            let got = merge(Merge { base, outside }, shared, || None, Vec::new);
+            assert_eq!((got.content, got.copy), merged, "{label}");
         }
     }
 
@@ -1946,24 +2015,132 @@ mod tests {
             ("()", "(cab)", "[(]ab[)]", "(abcab)"),
             ("", "", "ab", "ab"),
         ] {
-            let mut authors = vec![];
-            let mut author = (2, 0);
+            let base_chars: Vec<char> = base.chars().collect();
+            let (mut is_own, mut ours, mut at) = (vec![], TextDelta::default(), 0);
+            let (mut is_old, mut is_others) = (false, false);
             for c in shared.chars() {
                 match c {
-                    '<' => author = (3, 1),
-                    '[' => author = (1, 0),
-                    '>' | ']' => author = (2, 0),
-                    _ => authors.push(author),
+                    '<' | '>' => is_others = c == '<',
+                    '[' | ']' => is_old = c == '[',
+                    _ if is_old => {
+                        let mut rest = base_chars[at..].iter();
+                        let n_gone = rest.position(|it| *it == c).expect("is old");
+                        ours.delete(n_gone);
+                        ours.retain(1);
+                        at += n_gone + 1;
+                        is_own.push(false);
+                    }
+                    _ => {
+                        ours.insert(&c.to_string());
+                        is_own.push(!is_others);
+                    }
                 }
             }
+            ours.delete(base_chars.len() - at);
             let plain = |marked: &str| marked.replace(['<', '>', '[', ']'], "");
             let change = Merge {
                 base: text(&plain(base)),
                 outside: text(&plain(outside)),
             };
-            let got = merge(change, text(&plain(shared)), || authors).content;
+            let got = merge(change, text(&plain(shared)), || Some(ours), || is_own).content;
             let got = String::from_utf8(got.expect("text")).expect("text");
             assert_eq!(got, plain(merged), "{base:?} {outside:?} {shared:?}");
+        }
+    }
+
+    /// An editor types and deletes while another program's change does not count yet, with a kill
+    /// or without. Each character is another one, but for line ends: so it is known what must be there.
+    /// Seen with the VS Code plugin: a deleted character came back, typed ones were there twice.
+    #[test]
+    fn an_editor_types_while_a_program_saves() {
+        let mut rng = StdRng::seed_from_u64(5);
+        for round in 0..400 {
+            let end = ["\n", "\r\n"][round % 2];
+            let mut folder = Folder::with(&"abcd\n\nefgh\nijkl\n".replace('\n', end));
+            let path = folder.path.clone();
+            let mut new = (0x4e00..).filter_map(char::from_u32);
+            let (mut typed, mut deleted) = (vec![], vec![]);
+            let mut n_ends = 4;
+            // Text as pieces: a character or a line end.
+            let pieces = |text: &str| -> Vec<String> {
+                let text = text.replace(end, "\n");
+                let pieces = text.chars().map(|c| match c {
+                    '\n' => end.to_string(),
+                    c => c.to_string(),
+                });
+                pieces.collect()
+            };
+            for _ in 0..3 {
+                let mut steps = [0; 6].map(|_| rng.random_range(0..8));
+                steps[rng.random_range(0..6)] = 9;
+                for step in steps {
+                    let now = if step == 9 {
+                        folder.on_disk().expect("is there")
+                    } else {
+                        let text = shared(folder.doc(), &path).expect("is there");
+                        String::from_utf8(text).expect("text")
+                    };
+                    let mut pieces = pieces(&now);
+                    let at = rng.random_range(0..=pieces.len());
+                    let before = pieces[..at].concat().chars().count();
+                    let mut delta = TextDelta::default();
+                    delta.retain(before);
+                    let is_old = |piece: &String| piece.as_str() < "z";
+                    // The program deletes no line end: the editor may do the same, and that is 1.
+                    let is_gone = pieces.get(at).is_some_and(|piece| {
+                        is_old(piece) && (step != 9 || piece != end) && rng.random_ratio(1, 2)
+                    });
+                    if is_gone {
+                        let gone = pieces.remove(at);
+                        delta.delete(gone.chars().count());
+                        if gone == end {
+                            n_ends -= 1;
+                        } else {
+                            deleted.push(gone);
+                        }
+                    }
+                    if !is_gone || rng.random_ratio(1, 2) {
+                        let c = new.next().expect("enough");
+                        let text = match rng.random_range(0..4) {
+                            0 => c.to_string(),
+                            // Both may add a line end at one place: the program's has more.
+                            3 if step != 9 => end.to_string(),
+                            1 => format!("{c}{end}"),
+                            _ => format!("{end}{c}"),
+                        };
+                        n_ends += text.matches(end).count();
+                        if text.contains(c) {
+                            typed.push(c.to_string());
+                        }
+                        delta.insert(&text);
+                        pieces.insert(at, text);
+                    }
+                    println!("{round} {step} {delta} -> {:?}", pieces.concat());
+                    if step == 9 {
+                        fs::write(folder.file(), pieces.concat()).expect("written");
+                    } else {
+                        folder.files().edit(&path, &delta, None).expect("fits");
+                    }
+                    folder.reconcile(false).expect("works");
+                    if rng.random_ratio(1, 6) {
+                        println!("restart");
+                        folder.restart();
+                    }
+                }
+                folder.settle();
+                let text = folder.on_disk().expect("is there");
+                folder.assert_has(&text, "settled");
+                let count = |it: &str| text.matches(it).count();
+                for old in 'a'..='l' {
+                    let n = usize::from(!deleted.contains(&old.to_string()));
+                    assert_eq!(count(&old.to_string()), n, "{round}: {old} in {text:?}");
+                }
+                for new in &typed {
+                    assert_eq!(count(new), 1, "{round}: {new} in {text:?}");
+                }
+                assert_eq!(count(end), n_ends, "{round}: line ends in {text:?}");
+                assert_eq!(text.matches('\n').count(), n_ends, "{round}: {text:?}");
+            }
         }
     }
 
@@ -2095,7 +2272,7 @@ mod tests {
     fn a_merge_never_drops_what_others_typed() {
         let mut rng = StdRng::seed_from_u64(3);
         let mut n_once = 0;
-        for round in 0..20_000 {
+        for _ in 0..20_000 {
             let mut some = |max: usize| -> String {
                 let n = rng.random_range(0..=max);
                 std::iter::repeat_with(|| ['a', 'b', ' '][rng.random_range(0..3)])
@@ -2106,29 +2283,17 @@ mod tests {
             let (mine, more, peers) = (some(3), some(3), some(3));
             let shared = format!("{before}{mine}{peers}{after}");
             let n = |text: &str| text.chars().count();
-            // Numbers grow per author; a peer that did not know what was typed here has lower ones.
-            let (own_at, peers_at) = [(100, 0), (0, 100)][round % 2];
-            let mut typed = |n: usize, at: u64, author: Option<usize>| -> Vec<(u64, usize)> {
-                let typed = (0..n as u64).map(|n| {
-                    let author = author.unwrap_or_else(|| rng.random_range(0..2));
-                    let first = if author == 0 { own_at } else { peers_at };
-                    (first + at + n, author)
-                });
-                typed.collect()
-            };
-            let authors = [
-                typed(n(&before), 0, None),
-                typed(n(&mine), 20, Some(0)),
-                typed(n(&peers), 20, Some(1)),
-                typed(n(&after), 10, None),
-            ]
-            .concat();
+            let mut ours = TextDelta::default();
+            ours.retain(n(&before));
+            ours.insert(&format!("{mine}{peers}"));
+            let is_own = [(&before, false), (&mine, true), (&peers, false)];
+            let is_own = is_own.map(|(text, is_own)| vec![is_own; n(text)]).concat();
             let change = Merge {
                 base: text(&format!("{before}{after}")),
                 outside: text(&format!("{before}{mine}{more}{after}")),
             };
             let label = format!("{before:?} {mine:?} {more:?} {peers:?} {after:?}");
-            let merged = merge(change, text(&shared), || authors)
+            let merged = merge(change, text(&shared), || Some(ours), || is_own)
                 .content
                 .expect("text");
             let merged = String::from_utf8(merged).expect("text");
@@ -2177,20 +2342,29 @@ mod tests {
         assert_eq!(edit(&mut folder, 3), (Some(true), 3), "the number is free");
     }
 
-    /// Prints what asking for the authors costs: `cargo test -- --ignored cost_of_authors --nocapture`.
+    /// Prints what a merge asks: `cargo test -- --ignored cost_of_asking --nocapture`.
     #[test]
     #[ignore = "a measurement"]
-    fn cost_of_authors() {
+    fn cost_of_asking_the_document() {
         let mut folder = Folder::with(&"Äll 🧑‍🌾 work and no play\n".repeat(50_000));
         let path = folder.path.clone();
         let start = Instant::now();
-        let own = folder.files().doc().authors(&path).expect("text");
+        let own = folder.files().doc().typed_here(&path).expect("text");
         println!("{} characters: {:?}", own.len(), start.elapsed());
+        let heads = folder.files().doc.get_heads();
+        let mut delta = TextDelta::default();
+        delta.retain(500_000);
+        delta.insert("new");
+        folder.files().edit(&path, &delta, None).expect("fits");
+        let start = Instant::now();
+        let changes = folder.files().doc.changes_since(&path, &heads);
+        println!("changes since: {:?}", start.elapsed());
+        assert_eq!(changes.expect("known").0[..2], delta.0[..]);
         assert_eq!(
             own.len(),
             50_000 * "Äll 🧑‍🌾 work and no play\n".chars().count()
         );
-        assert!(own.iter().all(|(_, author)| *author == 0));
+        assert!(own.iter().all(|is_own| *is_own));
     }
 
     /// Both sides add whole lines at one place; a line may be the beginning of another one.
@@ -2215,7 +2389,7 @@ mod tests {
                 base: text(&whole(&[])),
                 outside: text(&whole(&theirs)),
             };
-            let merged = merge(change, text(&whole(&ours)), Vec::new)
+            let merged = merge(change, text(&whole(&ours)), || None, Vec::new)
                 .content
                 .expect("a file");
             let merged = String::from_utf8(merged).expect("text");
@@ -2298,7 +2472,8 @@ mod tests {
                 base: text(&lines(&base)),
                 outside: text(&lines(&outside)),
             };
-            let Merged { content, copy } = merge(change, text(&lines(&shared)), Vec::new);
+            let Merged { content, copy, .. } =
+                merge(change, text(&lines(&shared)), || None, Vec::new);
             assert_eq!(copy, None);
             let merged = String::from_utf8(content.expect("text")).expect("text");
             let is_kept = |c: char| !n_deleted.0.contains(&c) && !n_deleted.1.contains(&c);
@@ -2434,7 +2609,7 @@ mod tests {
     #[test]
     fn a_system_that_does_not_tell_what_is_open() {
         let mut folder = Folder::with("0\n");
-        fault::tell_open(None);
+        fault::tell_open(fault::Open::CannotTell);
         let mut log = File::options()
             .append(true)
             .open(folder.file())

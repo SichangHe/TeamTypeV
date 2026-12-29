@@ -290,6 +290,7 @@ fn read_old(base_dir: &Path, mut doc: Document, id: &str) -> Result<Converted> {
         let entry = Entry {
             state: State::Clean { base },
             elsewhere: place.is_elsewhere,
+            ..Entry::NEW
         };
         files.insert(path.clone(), entry);
     }
@@ -328,7 +329,8 @@ fn read_old(base_dir: &Path, mut doc: Document, id: &str) -> Result<Converted> {
             Some(Some(base)) if base == bytes => {}
             Some(base) => {
                 let displaced_name = rand::rng().random();
-                displaced.push((displaced_name, Displaced { path, base }, bytes));
+                let from = None;
+                displaced.push((displaced_name, Displaced { path, base, from }, bytes));
             }
             None => lost.push((path, name.to_string(), bytes)),
         }
