@@ -218,8 +218,8 @@ pub struct DocumentActor {
     seen: Vec<RelativePath>,
     /// When to list the files on the disk and look at all.
     rescan_at: Option<Instant>,
-    /// When the files had what the document has.
-    files_at: Instant,
+    /// When the files had what the document has. The first look is never put off.
+    files_at: Option<Instant>,
     /// Requests that wait until every file counts, in the order in which they came.
     waiting: Vec<(Request, Instant)>,
     /// What the peers were told that they can ask for.
@@ -336,7 +336,7 @@ impl DocumentActor {
             joining,
             seen: vec![],
             rescan_at: Some(now),
-            files_at: now,
+            files_at: None,
             waiting: vec![],
             told_heads: vec![],
             owes_peers: false,
@@ -398,7 +398,8 @@ impl DocumentActor {
         if self.stop_if_base_is_gone() {
             return;
         }
-        if !self.doc_message_rx.is_empty() && self.now() < self.files_at + MAX_BEHIND {
+        let is_recent = |at| self.now() < at + MAX_BEHIND;
+        if !self.doc_message_rx.is_empty() && self.files_at.is_some_and(is_recent) {
             // With the next message. Otherwise each one costs a look and a write.
             return;
         }
@@ -441,7 +442,7 @@ impl DocumentActor {
         let timer = perf::timer("files.reconcile");
         let result = (self.files).reconcile(now, seen, self.joining != Joining::No);
         timer.done(&[("failed", u64::from(result.is_err()))]);
-        self.files_at = self.now();
+        self.files_at = Some(self.now());
         self.forward_changes();
     }
 
