@@ -54,9 +54,16 @@ debug = false
 [profile.test]
 opt-level = 3
 
+# Unoptimized, the document needs half a minute for a megabyte of pasted and deleted text, more
+# than the checks of the built program wait.
+[profile.dev.package.automerge]
+opt-level = 3
+debug = false
+
 # Hexane scans entire columns twice per splice in debug assertions.
 # Cargo's test profile inherits this override from dev.
 [profile.dev.package."hexane@0.2.1"]
+opt-level = 3
 debug-assertions = false
 
 [workspace.lints.clippy]
