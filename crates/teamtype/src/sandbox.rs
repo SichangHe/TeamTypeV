@@ -17,13 +17,14 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::bail;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use ignore::WalkBuilder;
 use path_clean::PathClean;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags};
 
 use crate::config::AppConfig;
 use crate::file_core::Look;
+use crate::written::Written;
 
 /// A point in the daemon's disk access where tests can inject a fault.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,6 +69,17 @@ pub mod fault {
 
     thread_local! {
         static ARMED: RefCell<Option<Armed>> = const { RefCell::new(None) };
+        static SYNCED: RefCell<Vec<(PathBuf, Option<Vec<u8>>)>> = const { RefCell::new(vec![]) };
+    }
+
+    /// The shared file went to the disk itself, with this content.
+    pub fn note_synced(path: &Path, content: Option<Vec<u8>>) {
+        SYNCED.with_borrow_mut(|synced| synced.push((path.to_path_buf(), content)));
+    }
+
+    /// What was noted since the last call.
+    pub fn take_synced() -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        SYNCED.take()
     }
 
     fn arm_with(dir: &Path, after: usize, action: Action, every_point: bool) {
@@ -321,20 +333,20 @@ pub struct Place {
 
 /// What is at `path` now. `Look::Nothing` only if its directory, or the last one on the way to it,
 /// was read and lacks it, below a base directory that is still the one that was pinned. Reads the
-/// whole file.
-pub fn look(base_dir: &Path, path: &Path) -> (Look, Place) {
+/// whole file, unless it is one that we wrote and nobody opened.
+pub fn look(base_dir: &Path, path: &Path, written: &mut Written) -> (Look, Place) {
     const N_TRIES: usize = 3;
     if look_point(base_dir).is_err() {
         return (Look::Unknown, Place::default());
     }
     // A file that is renamed at this very moment can be missing at one step and there at another.
-    std::iter::repeat_with(|| look_once(base_dir, path))
+    std::iter::repeat_with(|| look_once(base_dir, path, written))
         .take(N_TRIES)
         .find(|(look, _)| *look != Look::Unknown)
         .unwrap_or_default()
 }
 
-fn look_once(base_dir: &Path, path: &Path) -> (Look, Place) {
+fn look_once(base_dir: &Path, path: &Path, written: &mut Written) -> (Look, Place) {
     let unknown = (Look::Unknown, Place::default());
     let Ok((mut dir, relative)) = open_base_and_relative(base_dir, path) else {
         return unknown;
@@ -377,7 +389,8 @@ fn look_once(base_dir: &Path, path: &Path) -> (Look, Place) {
     let Some(mut place) = missing_in(&dir) else {
         return unknown;
     };
-    let (look, changed_ns) = look_at(&dir, name.as_os_str());
+    let name = name.as_os_str();
+    let (look, changed_ns) = unread(&dir, name, written).unwrap_or_else(|| look_at(&dir, name));
     if look != Look::Nothing {
         place.changed_ns = changed_ns;
     }
@@ -435,6 +448,23 @@ fn identity(dir: impl AsFd, name: &OsStr) -> Result<u64, rustix::io::Errno> {
     Ok(inode.rotate_left(40) ^ made_ns)
 }
 
+/// The same as `look_at`, of a file that has what we wrote.
+fn unread(dir: &OwnedFd, name: &OsStr, written: &mut Written) -> Option<(Look, i128)> {
+    let id = identity(dir, name).ok()?;
+    let stat = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    let bytes = written.content(id)?.clone();
+    Some((
+        Look::File { id, bytes },
+        ns(stat.st_ctime, stat.st_ctime_nsec),
+    ))
+}
+
+/// The identity of this staged file, as `Look` has it.
+pub fn identity_of_staged(base_dir: &Path, name: u64) -> Option<u64> {
+    let dir = open_staged_dir(base_dir).ok()?;
+    identity(&dir, OsStr::new(&staged_name(name))).ok()
+}
+
 /// What has this name, and when (ns) it last changed in any way.
 fn look_at(dir: &OwnedFd, name: &OsStr) -> (Look, i128) {
     use rustix::io::Errno;
@@ -472,10 +502,8 @@ fn look_at(dir: &OwnedFd, name: &OsStr) -> (Look, i128) {
 }
 
 /// Writes `content` as the staged file `name`, with the permissions of the file at `path`, or the
-/// usual ones (0666 less the umask) if there is none. Returns its identity and the open file: the
-/// bytes are on the disk itself once `sync_staged` was called for it, and its name is once
-/// `sync_directory(STAGED_DIR)` was.
-pub fn stage(base_dir: &Path, name: u64, content: &[u8], path: &Path) -> Result<(u64, File)> {
+/// usual ones (0666 less the umask) if there is none. Returns its identity.
+pub fn stage(base_dir: &Path, name: u64, content: &[u8], path: &Path) -> Result<u64> {
     io_point(base_dir)?;
     let staged = open_staged_dir(base_dir)?;
     let name = staged_name(name);
@@ -507,39 +535,7 @@ pub fn stage(base_dir: &Path, name: u64, content: &[u8], path: &Path) -> Result<
     if written.is_err() && mid_point(base_dir).is_ok() {
         let _ = rustix::fs::unlinkat(&staged, &name, AtFlags::empty());
     }
-    written.map(|id| (id, file))
-}
-
-/// Waits until the bytes of these staged files are on the disk itself: one `fsync` each, several at
-/// once, which file systems write together. Removes them all if one fails: the system may say that
-/// a second try works though the bytes are lost.
-pub fn sync_staged(base_dir: &Path, files: &[(u64, File)]) -> Result<()> {
-    const N_AT_ONCE: usize = 16;
-    let synced = mid_point(base_dir).and_then(|()| {
-        if let [(_, file)] = files {
-            return Ok(file.sync_all()?);
-        }
-        std::thread::scope(|scope| {
-            let mut threads = vec![];
-            for files in files.chunks(files.len().div_ceil(N_AT_ONCE).max(1)) {
-                threads
-                    .push(scope.spawn(|| files.iter().try_for_each(|(_, file)| file.sync_all())));
-            }
-            for thread in threads {
-                thread.join().expect("syncing does not panic")?;
-            }
-            Ok(())
-        })
-    });
-    if synced.is_err()
-        && mid_point(base_dir).is_ok()
-        && let Ok(staged) = open_staged_dir(base_dir)
-    {
-        for (name, _) in files {
-            let _ = rustix::fs::unlinkat(&staged, staged_name(*name), AtFlags::empty());
-        }
-    }
-    synced
+    written
 }
 
 /// How `exchange_staged` moves files.
@@ -554,8 +550,7 @@ pub enum Move {
 }
 
 /// Moves the files in one step. `false`: it did not happen, because a file is missing or in the way.
-/// After an error only a look at both names tells. On the disk itself once `sync_directory` was
-/// called for both directories.
+/// After an error only a look at both names tells.
 #[cfg(any(
     target_os = "linux",
     target_os = "android",
@@ -652,6 +647,18 @@ pub fn rename_to_free_name(base_dir: &Path, from: &Path, to: &Path) -> Result<bo
 )))]
 pub fn rename_to_free_name(_: &Path, _: &Path, _: &Path) -> Result<bool> {
     bail!("Renaming without replacing is unsupported on this platform")
+}
+
+/// Waits until the bytes of this file are on the disk itself.
+pub fn sync_file(base_dir: &Path, path: &Path) -> Result<()> {
+    let path = check_inside_base_dir_and_canonicalize(base_dir, path)?;
+    let file = open_beneath(base_dir, &path, OFlags::RDONLY | OFlags::NONBLOCK)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "'{}' is no file",
+        path.display()
+    );
+    Ok(file.sync_all()?)
 }
 
 /// Waits until the names in this directory are on the disk itself: file systems like Btrfs could
@@ -1665,8 +1672,7 @@ mod toctou_tests {
     /// What the store does to replace, make or remove `a`; then looks at what it took.
     fn replace(base: &Path, how: Move) -> Option<Look> {
         if how != Move::Remove {
-            let (_, file) = stage(base, 1, b"new", &base.join("a")).ok()?;
-            sync_staged(base, &[(1, file)]).ok()?;
+            stage(base, 1, b"new", &base.join("a")).ok()?;
         }
         exchange_staged(base, 1, &base.join("a"), how).ok()?;
         Some(look_staged(base, 1))

@@ -60,7 +60,6 @@ impl DocumentActor {
         self.handle_message(None);
         for _ in 0..60 {
             let is_busy = self.files.is_waiting()
-                || self.files.has_unwritten()
                 || self.files.is_save_failing()
                 || self.files.failures().next().is_some()
                 || !self.waiting.is_empty();
@@ -627,69 +626,62 @@ fn files_wait_for_waiting_messages_but_not_long() {
     actor.handle_message(None);
     assert_eq!(on_disk(&dir, "file1").as_deref(), Some("content1 3"));
     actor.put("file1", "content1 4");
-    actor.files.write_at_once(None);
     let _ = actor.doc_message_rx.try_recv().expect("waits");
     actor.handle_message(None);
     assert_eq!(on_disk(&dir, "file1").as_deref(), Some("content1 4"));
 }
 
-/// Typing does not write the whole file with each key; whoever is about to read it gets all.
+/// An editor that was away sends all that was typed at once, and others typed too. Each edit of its own
+/// outdates all that wait for it: only the last version of these is worth sending.
 #[tokio::test]
-async fn a_file_that_rests_is_written_for_whoever_reads_it() {
+async fn many_edits_that_cross_are_not_all_sent_each_time() {
+    const N: usize = 40;
     let dir = setup_filesystem_for_testing();
     let mut actor = started(&dir);
     let uri = uri_of(&actor, "file1");
     let mut reader = connect_test_editor(&mut actor, 1);
     request(&mut actor, 1, 0, open_with(&uri, "content1"));
-    let mut n = 0;
-    let mut types = |actor: &mut DocumentActor, is_written: bool| {
-        let old = on_disk(&dir, "file1");
-        n += 1;
-        request(actor, 1, n, insert_at_start(&uri, 0, "x"));
-        let there = if is_written {
-            actor.text("file1").map(str::to_string)
-        } else {
-            old
-        };
-        assert_eq!(on_disk(&dir, "file1"), there, "{n}");
+    received(&mut actor, &mut reader);
+    let mut other = connect_test_editor(&mut actor, 2);
+    request(&mut actor, 2, 0, open_with(&uri, "content1"));
+    received(&mut actor, &mut other);
+    let is_edit = |message: &OutgoingMessage| {
+        let edit = |it: &_| matches!(it, EditorProtocolMessageToEditor::Edit { .. });
+        matches!(message, OutgoingMessage::Notification(it) if edit(it))
     };
-    let is_written =
-        |actor: &DocumentActor| on_disk(&dir, "file1").as_deref() == actor.text("file1");
-    types(&mut actor, true);
-    types(&mut actor, false);
-    assert!(save(&mut actor, &mut reader, &uri));
-    assert!(is_written(&actor));
+    let mut n_sent = 0;
+    for n in 1..=N {
+        request(&mut actor, 2, n, insert_at_start(&uri, 0, "o"));
+        let messages = received(&mut actor, &mut reader);
+        n_sent += messages.iter().filter(|it| is_edit(it)).count();
+    }
+    assert_eq!(n_sent, N, "each once while nothing crosses");
 
-    types(&mut actor, false);
-    let git = ask(&mut actor, |response_tx| DocMessage::GitHeads {
-        response_tx,
-    });
-    actor.settle();
-    drop(git);
-    assert!(is_written(&actor));
-
-    // Nothing rests while Git waits.
-    types(&mut actor, true);
-    types(&mut actor, false);
-    actor.settle();
-    assert!(is_written(&actor));
-
-    types(&mut actor, false);
-    // More messages wait, so that nothing but the answer to this one could write it.
+    // The editor had seen none of them. Its edits wait together.
     let (tx, rx) = mpsc::channel(1);
     let old = std::mem::replace(&mut actor.doc_message_rx, rx);
     tx.try_send(DocMessage::RescanFiles).expect("has room");
-    let close = EditorProtocolMessageFromEditor::Close { uri: uri.clone() };
-    request(&mut actor, 1, 100, close);
-    assert!(is_written(&actor));
+    let mut messages = vec![];
+    for n in 1..=N {
+        if n == N {
+            let _ = actor.doc_message_rx.try_recv().expect("waits");
+        }
+        request(&mut actor, 1, n, insert_at_start(&uri, 0, "e"));
+        messages.extend(received(&mut actor, &mut reader));
+    }
     actor.doc_message_rx = old;
-
-    request(&mut actor, 1, 101, open_with(&uri, "xxxxcontent1"));
-    types(&mut actor, false);
-    let (stopped, _answer) = oneshot::channel();
-    actor.stopping = Some(stopped);
-    actor.handle_message(None);
-    assert!(is_written(&actor));
+    let n_sent = messages.iter().filter(|it| is_edit(it)).count();
+    // It would be N * N. A slow computer sends some more, 1 time per `MAX_BEHIND`.
+    assert!((N..N * N / 4).contains(&n_sent), "{n_sent} edits sent");
+    let last: Vec<_> = messages.iter().rev().take(N).collect();
+    assert!(
+        last.iter()
+            .all(|it| matches!(it, OutgoingMessage::Notification(
+            EditorProtocolMessageToEditor::Edit { revision, .. }) if *revision == N)),
+        "all of them for what the editor has now"
+    );
+    let n_answers = messages.len() - n_sent;
+    assert_eq!(n_answers, N, "every edit is answered");
 }
 
 /// On a Mac or a busy computer. In between a peer types, and the daemon may be killed: the next one

@@ -70,6 +70,11 @@ pub fn lsof() -> Command {
     Command::new(if is_there { in_macos } else { "lsof" })
 }
 
+/// `sysctl` of macOS, which tells about the system.
+pub fn sysctl() -> Command {
+    Command::new("/usr/sbin/sysctl")
+}
+
 /// `stty`, which reads and changes the terminal on its standard input.
 pub fn stty() -> Command {
     Command::new("stty")

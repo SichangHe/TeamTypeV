@@ -10,7 +10,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 ## Saving
 
-You do not need to save. The daemon, which is the running `teamtypev share` or `join`, writes everyone's edits to the files: at once, or while people go on typing every 1.5 seconds, and big files less often (1 MB: every 7 seconds; from 1.5 MB on every 10 seconds). The edits themselves are safe before that. Saving in your editor asks it to write the file now, and so does closing the file, a `teamtypev git` command, or stopping TeamTypeV. The daemon is the only one that writes a shared file: the editor plugins never do.
+You do not need to save. The daemon, which is the running `teamtypev share` or `join`, writes everyone's edits to the files as they arrive. Saving in your editor asks it to write the file now. The daemon is the only one that writes a shared file: the editor plugins never do.
 
 ## Changes by other programs
 

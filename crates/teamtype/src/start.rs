@@ -31,6 +31,7 @@ use crate::git_forward;
 use crate::path::RelativePath;
 use crate::sandbox;
 use crate::store::{self, Changed, Changes, Damaged, Displaced, Entry, Origin, Store};
+use crate::written::Written;
 
 const META_DIR: &str = ".teamtypev";
 const ANEW: &str = "TeamTypeV starts anew with the files as they are on the disk.";
@@ -257,6 +258,7 @@ fn convert(base_dir: &Path, id: &str) -> Result<()> {
             .map(|(name, displaced, _)| (*name, Some(displaced)))
             .collect(),
         applied: vec![],
+        ends_other_boot: true,
     })?;
     // Brings what is in the log into the store.
     drop(store);
@@ -303,7 +305,7 @@ fn read_old(base_dir: &Path, mut doc: Document, id: &str) -> Result<Converted> {
         }
     }
     let on_disk = |path: &RelativePath| {
-        let (look, place) = sandbox::look(base_dir, &base_dir.join(path));
+        let (look, place) = sandbox::look(base_dir, &base_dir.join(path), &mut Written::default());
         match look {
             Look::File { bytes, .. } => (Some(bytes), place),
             _ => (None, place),

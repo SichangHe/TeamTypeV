@@ -25,6 +25,8 @@
 //! - an [`Act`] runs only after the state and the document it belongs to are saved together
 //! - `Event::Place::shared` and `Event::Staged::new` are the text the document has then
 //! - what merging does with the texts (`files.rs`, compared there with an independent model)
+//! - the files have what programs wrote to them, as after any kill; a power cut can undo some of that:
+//!   then `Files::check_after_power_cut` comes first, of which nothing is proved
 // Verus takes neither closures in `map_or` nor `is_empty` here.
 #![expect(clippy::len_zero, clippy::option_if_let_else)]
 use vstd::prelude::*;

@@ -75,3 +75,5 @@ pub mod types;
 pub mod watcher;
 pub mod wire;
 pub mod wormhole;
+#[cfg(not(target_family = "wasm"))]
+mod written;

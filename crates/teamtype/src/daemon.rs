@@ -220,6 +220,8 @@ pub struct DocumentActor {
     rescan_at: Option<Instant>,
     /// When the files had what the document has. The first look is never put off.
     files_at: Option<Instant>,
+    /// When all editors last got what waited for them.
+    handed_over_at: Option<Instant>,
     /// Requests that wait until every file counts, in the order in which they came.
     waiting: Vec<(Request, Instant)>,
     /// What the peers were told that they can ask for.
@@ -256,7 +258,7 @@ enum Request {
 
 /// Longer than `files::QUIET_WITHOUT_TEXT`, shorter than the 10 s that Git's callers wait.
 const MAX_WAIT: Duration = Duration::from_secs(5);
-/// How long the files may be behind the document while messages wait.
+/// How long the files, and the editors, may be behind the document while messages wait.
 const MAX_BEHIND: Duration = Duration::from_millis(50);
 /// A directory could not be read: the files that are new in it are found later.
 const RELIST: Duration = Duration::from_secs(60);
@@ -337,6 +339,7 @@ impl DocumentActor {
             seen: vec![],
             rescan_at: Some(now),
             files_at: None,
+            handed_over_at: None,
             waiting: vec![],
             told_heads: vec![],
             owes_peers: false,
@@ -391,19 +394,22 @@ impl DocumentActor {
         }
         self.forward_changes();
         self.disconnect_stuck_editors();
-        // Before the files: an editor needs its answer sooner.
-        self.hand_over();
-        self.tell_peers();
+        let is_recent = |at| self.now() < at + MAX_BEHIND;
+        // Otherwise each message costs a look and a write.
+        let has_next = !self.doc_message_rx.is_empty() && self.files_at.is_some_and(is_recent);
+        if has_next || self.has_many_files_due() {
+            // An editor needs its answer sooner. Otherwise 1 save has the edit and what follows for
+            // the file.
+            self.hand_over();
+            self.tell_peers();
+        }
         // Also after the document was saved, the directory may be gone, and what is there another.
         if self.stop_if_base_is_gone() {
             return;
         }
-        let is_recent = |at| self.now() < at + MAX_BEHIND;
-        if !self.doc_message_rx.is_empty() && self.files_at.is_some_and(is_recent) {
-            // With the next message. Otherwise each one costs a look and a write.
+        if has_next {
             return;
         }
-        self.write_what_is_asked_for();
         self.reconcile();
         if self.joining == Joining::CaughtUp && !self.files.is_waiting() {
             self.finish_joining();
@@ -415,17 +421,9 @@ impl DocumentActor {
         self.peers.retain(|_, outbox| outbox.is_connected());
     }
 
-    /// Files that somebody waits for do not rest any longer.
-    fn write_what_is_asked_for(&mut self) {
-        let is_of_git = |(request, _): &(Request, _)| !matches!(request, Request::Save(..));
-        if self.stopping.is_some() || self.waiting.iter().any(is_of_git) {
-            self.files.write_at_once(None);
-        }
-        for (request, _) in &self.waiting {
-            if let Request::Save(_, _, path) = request {
-                self.files.write_at_once(Some(path));
-            }
-        }
+    fn has_many_files_due(&self) -> bool {
+        const FEW: usize = 10;
+        self.rescan_at.is_some() || self.seen.len() + self.files.n_waiting() > FEW
     }
 
     /// When to call `handle_message` if no message comes until then.
@@ -681,12 +679,23 @@ impl DocumentActor {
 
     /// Gives each editor that can take it what waits for it, after saving what that follows from.
     fn hand_over(&mut self) {
-        if self.editor_outboxes.values().any(EditorOutbox::has_taker) {
+        let now = self.now();
+        let is_recent = self.handed_over_at.is_some_and(|at| now < at + MAX_BEHIND);
+        // An edit of the editor's own may be next, and outdate what it would get.
+        let may_hold = is_recent && !self.doc_message_rx.is_empty();
+        let is_ready = |outbox: &EditorOutbox| !(may_hold && outbox.has_edit());
+        let has_taker = |outbox: &EditorOutbox| outbox.has_taker() && is_ready(outbox);
+        if self.editor_outboxes.values().any(has_taker) {
             let timer = perf::timer("persist");
             let saved = self.files.saved().ok();
             timer.done(&[("failed", u64::from(saved.is_none()))]);
             for outbox in self.editor_outboxes.values_mut() {
-                outbox.hand_over(saved.as_ref());
+                if is_ready(outbox) {
+                    outbox.hand_over(saved.as_ref());
+                }
+            }
+            if !may_hold {
+                self.handed_over_at = Some(now);
             }
         }
         self.editor_outboxes
@@ -937,7 +946,6 @@ impl DocumentActor {
                 let forgotten = self.named_edits.closed(file_path, editor_id);
                 self.forget_sessions(forgotten);
                 // `agent-edit` ends with the answer, and whoever called it reads the file.
-                self.files.write_at_once(Some(file_path));
                 if self.files.needs_look(file_path) {
                     self.reconcile();
                 }
@@ -1161,6 +1169,11 @@ impl DocumentActor {
                 } else {
                     outbox.put(response);
                 }
+                if let Some(EditorProtocolMessageToEditor::Edit { uri, revision, .. }) =
+                    messages.first()
+                {
+                    outbox.drop_outdated(uri, *revision);
+                }
                 for message in messages {
                     outbox.put(OutgoingMessage::Notification(message));
                 }
@@ -1370,12 +1383,11 @@ impl DocumentActor {
             }
         }
         if self.stopping.is_some() && !self.stop_if_base_is_gone() {
-            self.write_what_is_asked_for();
             self.reconcile();
         }
         if self.stopping.is_some() && !self.base_lost {
             // Failures are told and tried again elsewhere; here is no later.
-            let _ = self.files.saved();
+            let _ = self.files.sync_all();
         }
         debug!("The document's task ends (probably shutting down).");
     }

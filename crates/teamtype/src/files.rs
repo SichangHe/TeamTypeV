@@ -15,7 +15,6 @@
 //!   than now, so [`Files::wake_at`] knows it
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
@@ -37,6 +36,7 @@ use crate::sandbox::{self, Move, Stamp};
 use crate::store::{Applied, Changed, Changes, Damaged, Displaced, Entry, Origin, Store};
 use crate::trash;
 use crate::types::{PatchEffect, TextDelta, TextOp, checked_diff};
+use crate::written::Written;
 
 /// A content that stays the same for so long is one that somebody meant, not the middle of a save.
 /// Programs take less than 1 ms from one write to the next.
@@ -45,11 +45,15 @@ pub const QUIET: Duration = Duration::from_millis(200);
 /// program still writes. Neovim with a backup renames the file away, waits
 /// twice for the disk, and only then makes it anew: more than 150 ms were seen on a busy disk.
 pub const QUIET_WITHOUT_TEXT: Duration = Duration::from_secs(2);
-/// A file that changes all the time counts after so long, if it has any text. After a longer time
+/// A file that changes all the time counts after it had some text for so long. After a longer time
 /// without a look, nobody knows whether it changed all the time: it starts anew.
 const MAX_BUSY: Duration = Duration::from_secs(2);
 /// A file that was taken out of its place is kept for so long, and longer while a program has it open.
 const KEEP: Duration = Duration::from_secs(120);
+/// The same for one that surely nobody has open (`Written`): more than a program takes from finding a file
+/// by its name to having it open. Linux may write any file to the disk itself within a few seconds; one
+/// that is gone by then costs nothing, which counts while someone types.
+const KEEP_CLOSED: Duration = Duration::from_millis(50);
 /// With more of them than this, the oldest go earlier, until half as many are left: asking which
 /// files are open is slow, so it is done for many at once.
 const MAX_DISPLACED_BYTES: u64 = 16 * 1024 * 1024;
@@ -57,31 +61,21 @@ const MAX_DISPLACED: usize = 1000;
 const MIN_KEEP: Duration = Duration::from_secs(5);
 /// How often the files that were taken out of their place are looked at.
 const SWEEP: Duration = Duration::from_millis(200);
-/// Asking which files are open costs more than looking.
+/// Asking which files are open costs more than looking. For one that is open:
 const ASK_AGAIN: Duration = Duration::from_secs(10);
-/// Nor does it take more than 1 of so many parts of the time.
+/// Asking never takes more than 1 of so many parts of the time.
 const ASK_SHARE: u32 = 50;
-/// So many files are written before waiting for the disk: each is open until then.
-const MAX_UNSYNCED: usize = 256;
+/// A file goes to the disk itself once it stayed the same for so long: not for each key.
+const SYNC_AFTER: Duration = Duration::from_secs(10);
+/// After it failed. Until it works a power cut may cost more of what others wrote, nothing else.
+const SYNC_AGAIN: Duration = Duration::from_secs(600);
 /// An editor session without an edit for so long is forgotten at a start.
 const SESSION_SECS: i64 = 30 * 24 * 60 * 60;
-/// A file rests after the daemon wrote it: each write is of the whole file, and people type for hours.
-/// The shortest and the longest rest, and how many bytes per second are written to a big file. What was
-/// typed is safe before: it is in the store.
-const MIN_REST: Duration = Duration::from_millis(1500);
-const MAX_REST: Duration = Duration::from_secs(10);
-const BYTES_PER_SEC: u64 = 150_000;
 /// The shortest and the longest pause before what failed is tried again.
 const MIN_PAUSE: Duration = Duration::from_millis(200);
 const MAX_PAUSE: Duration = Duration::from_secs(60);
 /// The longest after a save of all: until one works, nobody gets anything.
 const MAX_SAVE_PAUSE: Duration = Duration::from_secs(5);
-
-/// How long a file of this size rests after it was written.
-fn rest_after(content: &Content) -> Duration {
-    let n_bytes = content.as_ref().map_or(0, Vec::len) as u64;
-    Duration::from_millis(n_bytes * 1000 / BYTES_PER_SEC).clamp(MIN_REST, MAX_REST)
-}
 
 /// When to do something again.
 #[derive(Debug, Clone, Copy)]
@@ -109,8 +103,6 @@ impl Retry {
 #[derive(Debug)]
 struct Pending {
     retry: Retry,
-    /// Nothing is left to do but to write the file, once it rested.
-    only_rests: bool,
     /// Its content does not count yet.
     sighting: Option<Sighting>,
     /// The last failure that the user was told.
@@ -122,8 +114,6 @@ enum Left {
     Nothing,
     /// The exchange, once all is saved.
     Exchange,
-    /// The write: the file was written a short time ago.
-    Rest(Instant),
     /// It may be quiet then.
     Until(Instant),
 }
@@ -172,6 +162,8 @@ fn is_quiet(
         let went = had_file || last.is_some_and(|last| last.look != Look::Nothing);
         // Nobody knows what happened in a pause between two looks.
         let last = last.filter(|last| now.duration_since(last.seen) <= MAX_BUSY);
+        // Written after it was empty for long: only the start of a save.
+        let last = last.filter(|last| has_text(&last.look));
         *sighting = Some(Sighting {
             look: copy_of(look),
             changed_ns,
@@ -214,6 +206,8 @@ struct Watching {
     /// When it had this stamp, it was its base.
     stamp: Option<Stamp>,
     since: Instant,
+    /// See `Staged::id`.
+    id: Option<u64>,
     /// It was never in the place of a shared file: nobody has a reason to have it open.
     is_unused: bool,
     /// Not earlier it is asked whether the file is open.
@@ -228,6 +222,7 @@ impl Watching {
             is_waiting: true,
             stamp: None,
             since: now,
+            id: None,
             is_unused: false,
             ask_after: now,
         }
@@ -263,6 +258,14 @@ struct Asking {
     answer: Receiver<(Option<Vec<u64>>, Duration)>,
 }
 
+/// These files go to the disk itself now; the answer says which are there. Each with what
+/// `Files::unsynced` had for it.
+#[derive(Debug)]
+struct Syncing {
+    files: Vec<(RelativePath, Instant)>,
+    answer: Receiver<Vec<bool>>,
+}
+
 /// The document and the files of one shared directory. Only `edit`, `put`, `receive` and
 /// `reconcile` change the document, and only this struct saves it.
 #[derive(Debug)]
@@ -282,13 +285,20 @@ pub struct Files {
     pending: HashMap<RelativePath, Pending>,
     next_sweep: Option<Instant>,
     asking: Option<Asking>,
-    /// Until when a file is not written again.
-    rests: HashMap<RelativePath, Instant>,
+    /// The files whose last change may not be on the disk itself, and when they go there.
+    unsynced: HashMap<RelativePath, Instant>,
+    syncing: Option<Syncing>,
+    next_sync: Option<Instant>,
+    /// When what is known of the files is saved, if nothing else is before.
+    save_files_at: Option<Instant>,
+    written: Written,
+    /// Files of which a power cut may have changed what is there, with what the store tells of the ones
+    /// taken out of their place. See `check_after_power_cut`.
+    suspects: HashMap<RelativePath, Vec<(u64, Displaced)>>,
     /// Not earlier it is asked which files are open, but for the ones that were never used, which
     /// failures leave: they would pile up.
     ask_after: Instant,
-    /// The last save failed, or moves of files may not be on the disk itself. Nothing else is done
-    /// before that works.
+    /// The last save failed. Nothing else is done before that works.
     save_retry: Option<Retry>,
     /// The last failure of a save that the user was told.
     save_told: String,
@@ -298,11 +308,6 @@ pub struct Files {
     changed_entries: HashSet<RelativePath>,
     changed_displaced: HashSet<u64>,
     changed_sessions: HashSet<String>,
-    /// Directories in which a file was moved that may not be on the disk itself. Nothing is saved
-    /// before they are.
-    unsynced: HashSet<PathBuf>,
-    /// Staged files whose bytes may not be on the disk itself. No save tells of them before they are.
-    unsynced_bytes: Vec<(u64, File)>,
     /// Staged files that nothing needs any more once this is saved.
     drops: Vec<u64>,
     /// For the editors.
@@ -387,6 +392,15 @@ impl Files {
         let oldest = unix_secs() - SESSION_SECS;
         let forgotten = saved.applied.extract_if(|_, applied| applied.at < oldest);
         let changed_sessions = forgotten.map(|(session, _)| session).collect();
+        let mut suspects: HashMap<_, Vec<_>> = HashMap::new();
+        if saved.is_other_boot {
+            let unsynced = saved.files.iter().filter(|(_, entry)| is_unsure(entry));
+            suspects.extend(unsynced.map(|(path, _)| (path.clone(), vec![])));
+            for (name, displaced) in saved.displaced.drain() {
+                let of_file = suspects.entry(displaced.path.clone()).or_default();
+                of_file.push((name, displaced));
+            }
+        }
         let displaced = saved.displaced.into_iter();
         let mut files = Self {
             base_dir: base_dir.to_path_buf(),
@@ -401,7 +415,12 @@ impl Files {
             now,
             pending: HashMap::new(),
             next_sweep: Some(now),
-            rests: HashMap::new(),
+            unsynced: HashMap::new(),
+            syncing: None,
+            next_sync: None,
+            save_files_at: None,
+            written: Written::default(),
+            suspects,
             asking: None,
             ask_after: now,
             save_retry: None,
@@ -411,8 +430,6 @@ impl Files {
             changed_entries: HashSet::new(),
             changed_displaced: HashSet::new(),
             changed_sessions,
-            unsynced: HashSet::new(),
-            unsynced_bytes: vec![],
             // Staged by a process that died before it saved what for.
             drops: unknown,
             changes: vec![],
@@ -422,6 +439,16 @@ impl Files {
         };
         files.drop_unneeded();
         files.look_at_all();
+        let suspects: Vec<_> = files.suspects.keys().cloned().collect();
+        let entries = files.entries.iter();
+        let unsynced = entries.filter(|(_, entry)| !entry.is_synced);
+        let unsynced: Vec<_> = unsynced.map(|(path, _)| path.clone()).collect();
+        for path in suspects {
+            files.mark(path);
+        }
+        for path in unsynced {
+            files.mark_unsynced(path);
+        }
         Ok(files)
     }
 
@@ -476,7 +503,7 @@ impl Files {
         if let Some(text) = text {
             self.keep_in_trash(path, &text);
         }
-        self.mark_changed(path.clone());
+        self.mark(path.clone());
         if let Some((session, n)) = from {
             self.set_applied(session, n);
         }
@@ -512,7 +539,8 @@ impl Files {
     /// written it since; the editor may have unsaved text), so what both have is the base. From an
     /// empty one, it would be there twice.
     pub fn open_text(&mut self, path: &RelativePath, text: &str) {
-        let (look, at) = sandbox::look(&self.base_dir, &self.base_dir.join(path));
+        let (look, at) =
+            sandbox::look(&self.base_dir, &self.base_dir.join(path), &mut self.written);
         if let Look::File { bytes, .. } = &look
             && let Ok(on_disk) = std::str::from_utf8(bytes)
             && !self.entries.contains_key(path)
@@ -530,6 +558,7 @@ impl Files {
             };
             self.entries.insert(path.clone(), entry);
             self.changed_entries.insert(path.clone());
+            self.mark_unsynced(path.clone());
         }
         self.put(path, Some(document::Content::String(text.to_string())));
     }
@@ -596,13 +625,19 @@ impl Files {
     }
 
     /// Whether anything waits until it is quiet, and nothing failed with it: the document may get
-    /// text that is on the disk already. A write that waits because the file rests does not count.
+    /// text that is on the disk already.
     #[must_use]
     pub fn is_waiting(&self) -> bool {
         let mut pending = self.pending.values();
         let mut displaced = self.displaced.values();
-        pending.any(|pending| pending.retry.failing_since.is_none() && !pending.only_rests)
+        pending.any(|pending| pending.retry.failing_since.is_none())
             || displaced.any(|watching| watching.is_waiting)
+    }
+
+    /// How many files need a look, now or later.
+    #[must_use]
+    pub fn n_waiting(&self) -> usize {
+        self.pending.len()
     }
 
     /// Whether there may be something to do for this file.
@@ -611,16 +646,10 @@ impl Files {
         self.pending.contains_key(path)
     }
 
-    /// Whether the document has text that waits for the write of its file.
-    #[cfg(test)]
-    pub fn has_unwritten(&self) -> bool {
-        self.pending.values().any(|pending| pending.only_rests)
-    }
-
     /// Makes `content` the shared content of the file; `None` removes it.
     pub fn put(&mut self, path: &RelativePath, content: Option<document::Content>) {
         put(&mut self.doc, path, content);
-        self.mark_changed(path.clone());
+        self.mark(path.clone());
     }
 
     /// Takes a peer's message. What it changed is in [`Saved::changes`].
@@ -647,7 +676,7 @@ impl Files {
         }
         for effect in PatchEffect::from_crdt_patches(&patches) {
             match effect {
-                PatchEffect::FileChange(delta) => self.mark_changed(delta.file_path),
+                PatchEffect::FileChange(delta) => self.mark(delta.file_path),
                 PatchEffect::FileRemoval(path) | PatchEffect::FileBytes(path, _) => self.mark(path),
                 PatchEffect::NoEffect => {}
             }
@@ -678,45 +707,10 @@ impl Files {
         let now = self.now;
         let pending = (self.pending.entry(path)).or_insert_with(|| Pending {
             retry: Retry::at(now),
-            only_rests: false,
             sighting: None,
             told: String::new(),
         });
         pending.retry.at = now;
-        pending.only_rests = false;
-    }
-
-    /// The document has another text for the file: it needs a write, once it rested.
-    fn mark_changed(&mut self, path: RelativePath) {
-        let Some(until) = self.rests_until(&path) else {
-            return self.mark(path);
-        };
-        self.pending.entry(path).or_insert_with(|| Pending {
-            retry: Retry::at(until),
-            only_rests: true,
-            sighting: None,
-            told: String::new(),
-        });
-    }
-
-    fn rests_until(&self, path: &RelativePath) -> Option<Instant> {
-        self.rests
-            .get(path)
-            .copied()
-            .filter(|until| *until > self.now)
-    }
-
-    /// Lets the next `reconcile` write this file, or all, without a rest: a program is about to read
-    /// it, or the daemon ends.
-    pub fn write_at_once(&mut self, path: Option<&RelativePath>) {
-        let is_asked = |it: &RelativePath| path.is_none_or(|path| path == it);
-        self.rests.retain(|path, _| !is_asked(path));
-        for (path, pending) in &mut self.pending {
-            if pending.only_rests && is_asked(path) {
-                pending.retry.at = self.now;
-                pending.only_rests = false;
-            }
-        }
     }
 
     /// When to call `reconcile` if nothing else happens until then: something waits, failed, or is
@@ -730,25 +724,37 @@ impl Files {
             return None;
         }
         let pending = self.pending.values().map(|pending| pending.retry.at);
-        pending.chain(self.next_sweep).min()
+        pending
+            .chain(self.next_sweep)
+            .chain(self.next_sync)
+            .chain(self.save_files_at)
+            .min()
     }
 
-    /// Saves everything that is not saved yet, in one transaction, and waits for the disk; does
-    /// nothing if there is nothing. What may leave the daemon comes from what this gives.
+    /// Saves the document and the applied edits, with all else, in one transaction, and waits for the
+    /// disk; does nothing if they are saved. What may leave the daemon comes from what this gives.
     ///
     /// # Errors
     ///
     /// When it cannot be saved; `wake_at` then asks for `reconcile`, which tries again.
     pub fn saved(&mut self) -> Result<Saved<'_>> {
-        self.save()?;
+        // Only what leaves counts. That a file is in its place now is saved with the next change: the
+        // store has that it was to go there.
+        if self.save_retry.is_some()
+            || self.doc.get_heads() != self.saved_heads
+            || !self.changed_sessions.is_empty()
+        {
+            self.save()?;
+        }
         Ok(Saved(self))
     }
 
     fn save(&mut self) -> Result<()> {
-        let result = self.sync().and_then(|()| self.save_all());
+        let result = self.save_all();
         if let Err(error) = &result {
             self.save_failed(error);
         } else {
+            self.save_files_at = None;
             self.save_retry = None;
             self.save_told.clear();
             self.drop_unneeded();
@@ -812,6 +818,7 @@ impl Files {
             applied: (self.changed_sessions.iter())
                 .map(|session| (session.as_str(), self.applied.get(session).copied()))
                 .collect(),
+            ends_other_boot: self.suspects.is_empty(),
         };
         self.store.save(&changed)?;
         self.saved_heads = heads;
@@ -822,31 +829,175 @@ impl Files {
         Ok(())
     }
 
-    /// Waits until the moves of files are on the disk itself: a save that tells of them, and
-    /// outlives them in a power cut, would undo text.
-    fn sync(&mut self) -> Result<()> {
-        self.sync_files()?;
-        while let Some(directory) = self.unsynced.iter().next().cloned() {
-            match sandbox::sync_directory(&self.base_dir, &directory) {
-                Ok(()) => {}
-                // Deleted since, with what was in it.
-                Err(error) if sandbox::is_not_found(&error) => {}
-                Err(error) => {
-                    return Err(error.context(format!("Could not save '{}'", directory.display())));
-                }
-            }
-            self.unsynced.remove(&directory);
-        }
-        Ok(())
+    /// The file changed, by the daemon or by another program: it goes to the disk itself later.
+    fn mark_unsynced(&mut self, path: RelativePath) {
+        let at = self.now + SYNC_AFTER;
+        self.unsynced.insert(path, at);
+        self.next_sync = Some(self.next_sync.map_or(at, |next| next.min(at)));
     }
 
-    /// If it fails, those files are gone: nothing is exchanged for them, and `settle` starts anew.
-    fn sync_files(&mut self) -> Result<()> {
-        let files = std::mem::take(&mut self.unsynced_bytes);
+    /// Sends the files that rest to the disk itself, on another thread, and notes which are there.
+    fn sync_rested(&mut self) {
+        let now = self.now;
+        if self.next_sync.is_none_or(|at| at > now) {
+            return;
+        }
+        if let Some(Syncing { answer, .. }) = &self.syncing {
+            let are_synced = match answer.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    self.next_sync = Some(now + SWEEP);
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => vec![],
+                Ok(answer) => answer,
+            };
+            let files = self.syncing.take().map(|it| it.files).unwrap_or_default();
+            let are_synced = are_synced.into_iter().chain(std::iter::repeat(false));
+            for ((path, at), is_synced) in files.into_iter().zip(are_synced) {
+                self.note_synced(&path, at, is_synced);
+            }
+        }
+        let due = self.unsynced.iter().filter(|(_, at)| **at <= now);
+        let files: Vec<_> = due.map(|(path, at)| (path.clone(), *at)).collect();
         if files.is_empty() {
+            self.next_sync = self.unsynced.values().min().copied();
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let base_dir = self.base_dir.clone();
+        let paths: Vec<_> = files.iter().map(|(path, _)| path.clone()).collect();
+        let sync = move || {
+            let _ = tx.send(sync_files(&base_dir, &paths));
+        };
+        // The tests need the answer at the same step each time.
+        #[cfg(test)]
+        sync();
+        #[cfg(not(test))]
+        std::thread::spawn(sync);
+        self.syncing = Some(Syncing { files, answer: rx });
+        self.next_sync = Some(now + SWEEP);
+    }
+
+    fn note_synced(&mut self, path: &RelativePath, at: Instant, is_synced: bool) {
+        if self.unsynced.get(path) != Some(&at) {
+            // It changed again.
+            return;
+        }
+        if !is_synced {
+            self.unsynced.insert(path.clone(), self.now + SYNC_AGAIN);
+            return;
+        }
+        self.unsynced.remove(path);
+        if !self.suspects.contains_key(path)
+            && let Some(entry) = self.entries.get_mut(path)
+        {
+            entry.is_synced = true;
+            self.changed_entries.insert(path.clone());
+        }
+    }
+
+    /// The daemon ends in order: the computer may be turned off next.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be saved that the files are on the disk itself.
+    pub fn sync_all(&mut self) -> Result<()> {
+        let files: Vec<_> = self.unsynced.clone().into_iter().collect();
+        let paths: Vec<_> = files.iter().map(|(path, _)| path.clone()).collect();
+        let are_synced = sync_files(&self.base_dir, &paths);
+        for ((path, at), is_synced) in files.into_iter().zip(are_synced) {
+            self.note_synced(&path, at, is_synced);
+        }
+        self.save()
+    }
+
+    /// The computer was started again, maybe after a power cut, and the last change of this file was
+    /// not surely on the disk itself: what is there may be an older content, a part of one, or nothing,
+    /// and a file taken out of its place may be back in it. None of that is a change that somebody
+    /// made. The document has all text up to the saved contents, so it is what the file gets.
+    ///
+    /// Anything else may be what the user wrote since: it is kept in `.teamtypev/lost-*`.
+    fn check_after_power_cut(&mut self, path: &RelativePath) -> Result<()> {
+        if !self.suspects.contains_key(path) {
             return Ok(());
         }
-        sandbox::sync_staged(&self.base_dir, &files).context("Could not write what is to be shared")
+        let (look, at) = self.look(path)?;
+        let displaced = &self.suspects[path];
+        let entry = self.entries.get(path);
+        let mut names: Vec<u64> = displaced.iter().map(|(name, _)| *name).collect();
+        let mut known: Vec<(Vec<u8>, Option<Origin>)> = vec![];
+        let mut know = |content: &Content, from: &Option<Origin>| {
+            known.extend(content.clone().map(|bytes| (bytes, from.clone())));
+        };
+        if let Some(entry) = entry {
+            let (State::Clean { base } | State::Intent { base, .. }) = &entry.state;
+            know(base, &entry.base_from);
+            if let State::Intent { new, staged, .. } = &entry.state {
+                know(new, &entry.new_from);
+                names.push(staged.name);
+            }
+        }
+        for (_, displaced) in displaced {
+            know(&displaced.base, &displaced.from);
+        }
+        let heads = self.doc.get_heads();
+        know(&shared(&self.doc, path), &Some(Origin::text_at(heads)));
+        // The blocks that did not reach the disk are missing at its end, or zeros.
+        let is_part = |bytes: &[u8]| {
+            let n_zeros = bytes.iter().rev().take_while(|byte| **byte == 0).count();
+            let written = &bytes[..bytes.len() - n_zeros];
+            known.iter().any(|(known, _)| known.starts_with(written))
+        };
+        let mut lost = vec![];
+        for &name in &names {
+            match sandbox::look_staged(&self.base_dir, name) {
+                Look::Unknown => bail!("cannot tell what is staged for it"),
+                Look::Nothing => {}
+                Look::File { bytes, .. } if is_part(&bytes) => self.drops.push(name),
+                Look::File { .. } | Look::Strange { .. } => {
+                    lost.push(sandbox::keep_staged(&self.base_dir, name)?);
+                }
+            }
+        }
+        let found = match look {
+            Look::File { bytes, .. } => Some(bytes),
+            _ => None,
+        };
+        let from = (known.iter()).find(|(known, _)| Some(known) == found.as_ref());
+        // Without an entry it may be a new file.
+        let is_ours = entry.map_or_else(|| from.is_some(), is_unsure);
+        if is_ours {
+            if let Some(bytes) = &found
+                && !is_part(bytes)
+            {
+                let name = rand::rng().random();
+                let place = self.base_dir.join(path);
+                sandbox::stage(&self.base_dir, name, bytes, &place)?;
+                lost.push(sandbox::keep_staged(&self.base_dir, name)?);
+            }
+            let entry = Entry {
+                base_from: from.and_then(|(_, from)| from.clone()),
+                state: State::Clean { base: found },
+                elsewhere: at.is_elsewhere,
+                ..Entry::NEW
+            };
+            if base_of(&entry).is_some() {
+                self.entries.insert(path.clone(), entry);
+            } else {
+                self.entries.remove(path);
+            }
+            self.changed_entries.insert(path.clone());
+        }
+        for lost in lost {
+            warn!(
+                "The computer was started again before {path} was surely on the disk, and it had a text that TeamTypeV does not know. The file gets the shared text; the other one is kept at {}",
+                lost.display()
+            );
+        }
+        self.changed_displaced.extend(names);
+        self.suspects.remove(path);
+        self.mark_unsynced(path.clone());
+        Ok(())
     }
 
     fn drop_unneeded(&mut self) {
@@ -872,7 +1023,7 @@ impl Files {
     /// gone. `joining`: see `Event::Place`.
     ///
     /// Reads every one of these files, and compares it with its base. One save for all files
-    /// together; one more `fsync` for each file it writes, and one for each directory with such files.
+    /// together, and no wait for the disk but for that save.
     ///
     /// # Errors
     ///
@@ -885,7 +1036,6 @@ impl Files {
         joining: bool,
     ) -> Result<()> {
         self.now = now;
-        self.rests.retain(|_, until| *until > now);
         self.mark_seen(seen);
         if self.is_paused {
             return self.save();
@@ -896,6 +1046,11 @@ impl Files {
         }
         let mut result = Ok(());
         for path in self.due() {
+            let checked = self.check_after_power_cut(&path);
+            if checked.is_err() {
+                self.note(&path, checked.map(|()| Left::Nothing), &mut result);
+                continue;
+            }
             if matches!(self.entries.get(&path), Some(entry) if matches!(entry.state, State::Intent { .. }))
             {
                 let left = self.settle(&path);
@@ -907,6 +1062,7 @@ impl Files {
         if self.next_sweep.is_some_and(|at| at <= now) {
             self.sweep();
         }
+        self.sync_rested();
         let mut staged = vec![];
         loop {
             let due = self.due();
@@ -921,14 +1077,18 @@ impl Files {
                 self.note(&path, left, &mut result);
             }
         }
-        self.save()?;
+        let is_due = self.save_files_at.is_some_and(|at| at <= now);
+        if is_due || !staged.is_empty() || !self.drops.is_empty() {
+            self.save()?;
+        } else {
+            self.saved()?;
+        }
         for path in staged {
             let left = self.exchange(&path);
             self.note(&path, left, &mut result);
         }
-        if let Err(error) = self.sync() {
-            self.save_failed(&error);
-            result = Err(error);
+        if !self.changed_entries.is_empty() || !self.changed_displaced.is_empty() {
+            self.save_files_at.get_or_insert(now + SWEEP);
         }
         result
     }
@@ -981,10 +1141,6 @@ impl Files {
         };
         match left {
             Ok(Left::Until(at)) => pending.retry = Retry::at(at),
-            Ok(Left::Rest(at)) => {
-                pending.retry = Retry::at(at);
-                pending.only_rests = true;
-            }
             // If it fails, or is not reached.
             Ok(Left::Nothing | Left::Exchange) => pending.retry.failed(self.now),
             Err(error) => {
@@ -1063,6 +1219,19 @@ impl Files {
     /// The files that were kept for long enough and that no program has open to write.
     fn may_go(&mut self) -> HashSet<u64> {
         let now = self.now;
+        let mut leaving = HashSet::new();
+        self.written.update();
+        for (&name, watching) in &mut self.displaced {
+            if now.duration_since(watching.since) < KEEP_CLOSED {
+                continue;
+            }
+            if watching.id.is_none() {
+                watching.id = sandbox::identity_of_staged(&self.base_dir, name);
+            }
+            if watching.id.is_some_and(|id| self.written.is_closed(id)) {
+                leaving.insert(name);
+            }
+        }
         let size = |watching: &Watching| {
             let bytes = watching.displaced.base.as_ref();
             bytes.map_or(0, |bytes| bytes.len() as u64)
@@ -1083,7 +1252,7 @@ impl Files {
                 KEEP
             };
             let age = now.duration_since(watching.since);
-            if age >= keep && watching.ask_after <= now {
+            if age >= keep && watching.ask_after <= now && !leaving.contains(name) {
                 has_unused |= watching.is_unused;
                 due.push((*name, is_full && is_too_many && age >= KEEP));
             }
@@ -1094,10 +1263,10 @@ impl Files {
             self.ask_what_is_open(due.keys().copied().collect());
         }
         let Some(Asking { names, answer }) = &self.asking else {
-            return HashSet::new();
+            return leaving;
         };
         let (open, took) = match answer.try_recv() {
-            Err(TryRecvError::Empty) => return HashSet::new(),
+            Err(TryRecvError::Empty) => return leaving,
             Ok(answer) => answer,
             Err(TryRecvError::Disconnected) => (None, Duration::ZERO),
         };
@@ -1109,15 +1278,15 @@ impl Files {
                 .map_or(is_too_many, |open| !open.contains(name))
                 .then_some(*name)
         };
-        let may_go = names.iter().filter_map(may_go).collect();
-        self.ask_after = now + ASK_AGAIN.max(ASK_SHARE * took);
+        leaving.extend(names.iter().filter_map(may_go));
+        self.ask_after = now + ASK_SHARE * took;
         for name in names {
             if let Some(watching) = self.displaced.get_mut(name) {
-                watching.ask_after = self.ask_after;
+                watching.ask_after = now + ASK_AGAIN;
             }
         }
         self.asking = None;
-        may_go
+        leaving
     }
 
     /// Asks on another thread: it can take seconds.
@@ -1154,9 +1323,6 @@ impl Files {
             (Some(_), Some(_)) => Move::Exchange,
         };
         let name = staged.name;
-        self.unsynced.extend(place.parent().map(Path::to_path_buf));
-        self.unsynced
-            .insert(self.base_dir.join(sandbox::STAGED_DIR));
         let done = sandbox::exchange_staged(&self.base_dir, name, &place, how);
         let is_done = done.map_err(|error| {
             let is_mounted = error.downcast_ref() == Some(&rustix::io::Errno::XDEV);
@@ -1169,8 +1335,6 @@ impl Files {
         if !is_done {
             return Ok(Left::Exchange);
         }
-        let rest = rest_after(new);
-        self.rests.insert(path.clone(), self.now + rest);
         self.advance(path, Event::Exchanged);
         Ok(Left::Nothing)
     }
@@ -1204,9 +1368,9 @@ impl Files {
     }
 
     /// What is there; an error unless it is a file that can be read, or surely nothing.
-    fn look(&self, path: &RelativePath) -> Result<(Look, sandbox::Place)> {
-        let entry = self.entries.get(path).unwrap_or(&Entry::NEW);
-        let (look, at) = sandbox::look(&self.base_dir, &self.base_dir.join(path));
+    fn look(&mut self, path: &RelativePath) -> Result<(Look, sandbox::Place)> {
+        let (look, at) =
+            sandbox::look(&self.base_dir, &self.base_dir.join(path), &mut self.written);
         match look {
             Look::Unknown => bail!("cannot tell what is there"),
             // A new directory or link: nothing to share.
@@ -1216,7 +1380,11 @@ impl Files {
                 Ok((Look::Nothing, at))
             }
             Look::Strange { .. } => bail!("what is there is no file that can be read"),
-            Look::Nothing if at.is_elsewhere != entry.elsewhere && base_of(entry).is_some() => {
+            Look::Nothing
+                if self.entries.get(path).is_some_and(|entry| {
+                    at.is_elsewhere != entry.elsewhere && base_of(entry).is_some()
+                }) =>
+            {
                 bail!("the disk it was on is not there")
             }
             _ => Ok((look, at)),
@@ -1248,6 +1416,10 @@ impl Files {
             // `settle` waits; a late write to a displaced file of the same name asked for a look.
             return Ok(Left::Until(self.now + QUIET));
         }
+        ensure!(
+            !self.suspects.contains_key(path),
+            "it is not known yet what a power cut left of it"
+        );
         let place = self.base_dir.join(path);
         for _ in 0..MAX_STEPS {
             let (look, at) = self.look(path)?;
@@ -1263,13 +1435,6 @@ impl Files {
                 (Look::Nothing, None) => !self.doc.file_exists(path),
                 _ => false,
             };
-            if is_base
-                && let Some(until) = self.rests_until(path)
-                && let text @ Some(_) = shared(&self.doc, path)
-                && text.as_ref() != base_of(entry)
-            {
-                return Ok(Left::Rest(until));
-            }
             let had_file = base_of(entry).is_some();
             let (quiet, counts_at) = if is_base {
                 (false, self.now)
@@ -1312,22 +1477,19 @@ impl Files {
                     let name = rand::rng().random();
                     let id = match &new {
                         Some(bytes) => {
-                            let (id, file) = sandbox::stage(&self.base_dir, name, bytes, &place)?;
-                            self.unsynced_bytes.push((name, file));
+                            let id = sandbox::stage(&self.base_dir, name, bytes, &place)?;
+                            let dir = self.base_dir.join(sandbox::STAGED_DIR);
+                            let staged = dir.join(sandbox::staged_name(name));
+                            self.written.add(id, &staged, &place, bytes);
                             id
                         }
                         None => id,
                     };
-                    self.unsynced
-                        .insert(self.base_dir.join(sandbox::STAGED_DIR));
                     let staged = Staged { name, id };
                     self.advance(path, Event::Staged { new, staged });
                     let heads = self.doc.get_heads();
                     if let Some(entry) = self.entries.get_mut(path) {
                         entry.new_from = Some(Origin::text_at(heads));
-                    }
-                    if self.unsynced_bytes.len() >= MAX_UNSYNCED {
-                        self.sync_files()?;
                     }
                     return Ok(Left::Exchange);
                 }
@@ -1344,6 +1506,7 @@ impl Files {
             elsewhere,
             base_from,
             new_from,
+            is_synced,
         } = self.entries.remove(path).unwrap_or(Entry::NEW);
         let is_look = matches!(event, Event::Place { .. });
         let is_both = matches!(event, Event::Both { .. });
@@ -1360,8 +1523,15 @@ impl Files {
             }
         };
         let step = step(state, event);
-        if !is_look && step.act != Act::Wait || step.merge.is_some() {
+        let is_changed = !is_look && step.act != Act::Wait || step.merge.is_some();
+        if is_changed {
             self.changed_entries.insert(path.clone());
+        }
+        // An exchange that did not happen leaves the file as it was.
+        let is_synced = is_synced
+            && matches!(&step.state, State::Clean { base } | State::Intent { base, .. } if same(base, &old));
+        if is_changed && !is_synced && matches!(step.state, State::Clean { .. }) {
+            self.mark_unsynced(path.clone());
         }
         if step.state != (State::Clean { base: None }) {
             let (State::Clean { base } | State::Intent { base, .. }) = &step.state;
@@ -1375,6 +1545,7 @@ impl Files {
                 new_from: new_from.clone(),
                 state: step.state,
                 elsewhere,
+                is_synced,
             };
             self.entries.insert(path.clone(), entry);
         }
@@ -1391,7 +1562,7 @@ impl Files {
             let sweep = if watching.is_unused {
                 self.now
             } else {
-                self.now + SWEEP
+                self.now + KEEP_CLOSED
             };
             self.next_sweep = Some(self.next_sweep.map_or(sweep, |at| at.min(sweep)));
             self.displaced.insert(name, watching);
@@ -1512,6 +1683,38 @@ impl Files {
     }
 }
 
+/// Waits until each of these files, or that it is gone, is on the disk itself. Tells which are.
+fn sync_files(base_dir: &Path, paths: &[RelativePath]) -> Vec<bool> {
+    let is_done = |result: Result<()>| match result {
+        Err(error) if !sandbox::is_not_found(&error) => {
+            debug!("Could not send a file to the disk: {error:#}");
+            false
+        }
+        _ => true,
+    };
+    let mut are_synced: Vec<bool> = (paths.iter())
+        .map(|path| is_done(sandbox::sync_file(base_dir, &base_dir.join(path))))
+        .collect();
+    #[cfg(test)]
+    for path in paths {
+        sandbox::fault::note_synced(path, std::fs::read(base_dir.join(path)).ok());
+    }
+    let mut directories: HashMap<PathBuf, bool> = HashMap::new();
+    for (path, is_synced) in paths.iter().zip(&mut are_synced) {
+        let Some(directory) = base_dir.join(path).parent().map(Path::to_path_buf) else {
+            continue;
+        };
+        *is_synced &= *(directories.entry(directory))
+            .or_insert_with_key(|directory| is_done(sandbox::sync_directory(base_dir, directory)));
+    }
+    are_synced
+}
+
+/// Whether a power cut may have changed what is in the place of the file.
+const fn is_unsure(entry: &Entry) -> bool {
+    !entry.is_synced || matches!(entry.state, State::Intent { .. })
+}
+
 const fn base_of(entry: &Entry) -> Option<&Vec<u8>> {
     match &entry.state {
         State::Clean { base } | State::Intent { base, .. } => base.as_ref(),
@@ -1539,7 +1742,7 @@ fn free_copy_names(
     (1..).map(|n| doc.conflict_copy(path, n)).filter(|copy| {
         !doc.file_exists(copy)
             && !matches!(
-                sandbox::look(base_dir, &base_dir.join(copy)).0,
+                sandbox::look(base_dir, &base_dir.join(copy), &mut Written::default()).0,
                 Look::File { .. } | Look::Strange { .. }
             )
     })
@@ -1896,9 +2099,10 @@ mod tests {
     use super::*;
     use crate::document::Content as Shared;
     use crate::sandbox::fault;
+    use crate::store;
     use rand::{SeedableRng, rngs::StdRng};
     use std::cell::RefCell;
-    use std::fs;
+    use std::fs::{self, File};
     use std::io::{Seek, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::rc::Rc;
@@ -1956,8 +2160,6 @@ mod tests {
 
         fn reconcile(&mut self, joining: bool) -> Result<()> {
             let files = self.files.as_mut().expect("runs");
-            // Most tests are not about the rest.
-            files.write_at_once(None);
             let result = files.reconcile(self.now, [self.path.clone()], joining);
             let wake_at = files.wake_at();
             assert!(wake_at.is_none_or(|at| at > self.now), "asks for the past");
@@ -1968,11 +2170,16 @@ mod tests {
         fn stage(&mut self) {
             let files = self.files.as_mut().expect("runs");
             files.now = self.now;
-            files.write_at_once(None);
             files.mark(self.path.clone());
             let left = files.prepare(&self.path, false);
             assert!(matches!(left, Ok(Left::Exchange)));
             files.saved().expect("works");
+        }
+
+        fn lost_texts(&self) -> Vec<String> {
+            let lost = self.lost().into_iter();
+            lost.map(|file| fs::read_to_string(file).expect("text"))
+                .collect()
         }
 
         /// Lets pass what the daemon waits for.
@@ -2764,15 +2971,54 @@ mod tests {
         log.write_all(b"late\n").expect("written");
         folder.settle();
         folder.assert_has("1\n0\nlate\n", "nothing is lost");
-        for n in 0..MAX_DISPLACED {
+        for n in 0..MAX_DISPLACED + 5 {
             folder.shares(&format!("{n}\n"));
             folder.reconcile(false).expect("works");
+            // A file that another program made, with the same text.
+            let copy = folder.dir().join(".teamtypev/copy");
+            fs::copy(folder.file(), &copy).expect("copied");
+            fs::rename(copy, folder.file()).expect("moved");
         }
         folder.settle();
         assert!(folder.staged().len() > MAX_DISPLACED);
         folder.now += KEEP;
         folder.settle();
         assert!(folder.staged().len() <= MAX_DISPLACED);
+    }
+
+    /// What we wrote and nobody has open goes at once, also where the system does not tell who has files
+    /// open; what somebody opened stays.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn files_that_nobody_has_open_go_at_once() {
+        let mut folder = Folder::with("0\n");
+        fault::tell_open(fault::Open::CannotTell);
+        folder.shares("1\n0\n");
+        folder.reconcile(false).expect("works");
+        folder.now += 2 * KEEP;
+        folder.settle();
+        // The one that the user wrote.
+        assert_eq!(folder.staged().len(), 1);
+        for n in 0..5 {
+            folder.shares(&format!("{n}\n1\n0\n"));
+            folder.reconcile(false).expect("works");
+            folder.on_disk().expect("somebody reads it");
+            folder.now += SWEEP;
+            folder.reconcile(false).expect("works");
+            assert_eq!(folder.staged().len(), 1, "write {n}");
+        }
+        let mut handle = File::options()
+            .append(true)
+            .open(folder.file())
+            .expect("opened");
+        folder.shares("5\n1\n0\n");
+        folder.reconcile(false).expect("works");
+        folder.now += 2 * KEEP;
+        folder.settle();
+        assert_eq!(folder.staged().len(), 2);
+        handle.write_all(b"late\n").expect("written");
+        folder.settle();
+        folder.assert_has("5\n1\n0\nlate\n", "nothing is lost");
     }
 
     /// Whenever the late write comes, also right before the deletion, it is merged.
@@ -2956,70 +3202,110 @@ mod tests {
         }
     }
 
-    /// The document has more than the file, and another program saves it, or the daemon is killed.
+    /// The computer loses power right after a write: what was not on the disk itself may be older, cut
+    /// off, or gone, and an exchange may be undone. Nobody meant that.
     #[test]
-    fn a_file_behind_the_document() {
-        for (is_killed, outside) in [
-            (false, None),
-            (true, None),
-            (false, Some("x\none\n")),
-            (true, Some("x\none\n")),
-        ] {
-            let mut folder = Folder::with("old\n");
-            let path = folder.path.clone();
-            // The watcher also names what the daemon wrote itself.
-            let reconcile = |folder: &mut Folder| {
-                let (now, seen) = (folder.now, [folder.path.clone()]);
-                folder.files().reconcile(now, seen, false).expect("works");
-            };
-            folder.shares("one\n");
-            reconcile(&mut folder);
-            assert_eq!(folder.on_disk().as_deref(), Some("one\n"), "at once");
-            for text in ["one\nt", "one\ntw", "one\ntwo\n"] {
-                folder.now += Duration::from_millis(200);
-                folder.shares(text);
-                reconcile(&mut folder);
-                assert_eq!(folder.on_disk().as_deref(), Some("one\n"), "it rests");
-                assert!(folder.files().changed_entries.is_empty());
-                let files = folder.files();
-                assert_eq!(files.saved_heads, files.doc.get_heads());
-            }
-            let at = folder.files().wake_at().expect("not forgotten");
-            assert!(at > folder.now && at <= folder.now + MIN_REST);
-            if let Some(text) = outside {
-                fs::write(folder.file(), text).expect("written");
-            }
-            if is_killed {
+    fn a_power_cut_after_a_write() {
+        const OLD: &str = "old text\n";
+        const NEW: &str = "old and new text\n";
+        let there = [
+            (Some(""), Some("")),
+            (None, None),
+            (Some(NEW), None),
+            (Some("old and\0\0\0"), Some(OLD)),
+            // The exchange did not reach the disk; nor did a part of it.
+            (Some(OLD), Some(NEW)),
+            (Some(OLD), Some("old an")),
+            (Some(NEW), Some(NEW)),
+            (Some(OLD), Some(OLD)),
+        ];
+        for is_done in [false, true] {
+            for (place, staged) in there {
+                let mut folder = Folder::with(OLD);
+                folder.now += SYNC_AFTER;
+                folder.settle();
+                folder.shares(NEW);
+                if is_done {
+                    folder.reconcile(false).expect("works");
+                } else {
+                    folder.stage();
+                }
+                folder.files = None;
+                let of_staged = folder.staged().remove(0);
+                for (file, text) in [(folder.file(), place), (of_staged, staged)] {
+                    match text {
+                        Some(text) => fs::write(file, text).expect("written"),
+                        None => fs::remove_file(file).expect("removed"),
+                    }
+                }
+                store::boot_again();
                 folder.restart();
+                folder.settle();
+                folder.now += 2 * KEEP;
+                folder.settle();
+                let when = format!("{is_done} {place:?} {staged:?}");
+                folder.assert_has(NEW, &when);
+                assert_eq!(folder.staged(), Vec::<PathBuf>::new(), "{when}");
+                assert_eq!(folder.lost_texts(), Vec::<String>::new(), "{when}");
             }
-            if outside.is_some() {
-                let now = folder.now;
-                let files = folder.files();
-                files.reconcile(now, [path], false).expect("works");
-            }
-            only_wake(&mut folder, Duration::from_secs(3));
-            let all = if outside.is_some() {
-                "x\none\ntwo\n"
-            } else {
-                "one\ntwo\n"
-            };
-            assert_eq!(
-                folder.on_disk().as_deref(),
-                Some(all),
-                "{is_killed} {outside:?}"
-            );
-            let shared = folder.shared();
-            assert_eq!(shared, Some(&Shared::String(all.into())));
         }
     }
 
+    /// Another program saved the file, the document has it, and then the power cut took it back.
     #[test]
-    fn a_big_file_rests_longer() {
-        let rest = |n| rest_after(&Some(vec![0; n])).as_millis();
-        assert_eq!(
-            [0, 200_000, 900_000, 9_000_000].map(rest),
-            [1500, 1500, 6000, 10_000]
-        );
+    fn a_power_cut_after_another_programs_save() {
+        let mut folder = Folder::with("one\ntwo\n");
+        fs::write(folder.file(), "one\ntwo\nthree\n").expect("written");
+        folder.reconcile(false).expect("works");
+        folder.now += QUIET;
+        folder.reconcile(false).expect("works");
+        folder.files = None;
+        fs::write(folder.file(), "").expect("written");
+        store::boot_again();
+        folder.restart();
+        folder.settle();
+        folder.assert_has("one\ntwo\nthree\n", "nobody deleted it");
+    }
+
+    /// What the user changed while no daemon ran: merged, if the file was on the disk itself before, or
+    /// the computer runs on; else nobody can tell it from what a power cut left, and it is kept.
+    #[test]
+    fn a_change_between_two_starts_of_the_computer() {
+        for (is_synced, is_same_boot) in [(true, false), (false, true), (false, false)] {
+            for ends_in_order in [false, true] {
+                let mut folder = Folder::with("one\ntwo\n");
+                folder.shares("zero\none\ntwo\n");
+                folder.reconcile(false).expect("works");
+                if is_synced && !ends_in_order {
+                    folder.now += SYNC_AFTER;
+                    folder.settle();
+                }
+                if is_synced && ends_in_order {
+                    folder.files().sync_all().expect("works");
+                }
+                folder.files = None;
+                fs::write(folder.file(), "zero\none\ntwo\nuser\n").expect("written");
+                if !is_same_boot {
+                    store::boot_again();
+                }
+                folder.restart();
+                folder.settle();
+                let when = format!("{is_synced} {is_same_boot} {ends_in_order}");
+                if is_synced || is_same_boot {
+                    folder.assert_has("zero\none\ntwo\nuser\n", &when);
+                    assert_eq!(folder.lost_texts(), Vec::<String>::new(), "{when}");
+                } else {
+                    folder.assert_has("zero\none\ntwo\n", &when);
+                    assert_eq!(folder.lost_texts(), ["zero\none\ntwo\nuser\n"], "{when}");
+                }
+                // Once it is known what is there, only the next power cut raises doubts.
+                folder.files = None;
+                fs::write(folder.file(), "later\n").expect("written");
+                folder.restart();
+                folder.settle();
+                folder.assert_has("later\n", &when);
+            }
+        }
     }
 
     /// Typing for long in a big file: neither the store nor what is written to it grows with the file.
@@ -3193,25 +3479,6 @@ mod tests {
         fs::rename(folder.root.path().join("store"), &store).expect("moved back");
         folder.settle();
         folder.assert_has("x\ny\n", "goes on");
-    }
-
-    /// A directory that cannot be synced: the exchange is not saved as done until it can.
-    #[test]
-    fn a_failed_sync_is_not_forgotten() {
-        let mut folder = Folder::with("x\n");
-        folder.shares("x\ny\n");
-        folder.reconcile(false).expect("works");
-        let elsewhere = folder.dir().join("no directory");
-        fs::write(&elsewhere, "").expect("written");
-        folder.files().unsynced.insert(elsewhere.clone());
-        for _ in 0..2 {
-            folder.reconcile(false).expect_err("cannot sync");
-            let files = folder.files.as_mut().expect("runs");
-            files.saved().expect_err("cannot sync");
-        }
-        fs::remove_file(elsewhere).expect("removed");
-        folder.settle();
-        assert!(folder.files().changed_entries.is_empty());
     }
 
     /// A first join: the shared file takes its place, and the user's own is kept next to it, also

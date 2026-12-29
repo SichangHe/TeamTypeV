@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use automerge::ChangeHash;
-use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, params};
 
 use crate::document::{self, Document};
 use crate::file_core::{Content, Staged, State};
@@ -34,7 +34,7 @@ the one that made it: update it.\n";
 /// `TTyV`, in the file's header: another program's SQLite file is not taken for a store.
 const APPLICATION_ID: i32 = 0x5454_7956;
 /// Counts up when an older program could no longer read the store correctly.
-const VERSION: i32 = 2;
+const VERSION: i32 = 3;
 /// Less than this is not worth to be written again, or removed.
 const MIN_ADDED_BYTES: usize = 256 * 1024;
 // The bytes of a content are there only if the saved document cannot give them (`Origin::is_text`).
@@ -49,8 +49,10 @@ const SCHEMA: &str = "
         new BLOB,                -- hash; NULL: the file is to go; meaningless without staged
         new_from TEXT,
         staged INTEGER,          -- name of the staged file; NULL: the state is Clean
-        id INTEGER               -- identity of the file that moves
+        id INTEGER,              -- identity of the file that moves
+        synced INTEGER NOT NULL
     ) STRICT;
+    CREATE TABLE boot (id TEXT NOT NULL) STRICT; -- since when what is not synced may be relied on
     CREATE TABLE displaced (name INTEGER PRIMARY KEY, path TEXT NOT NULL, base BLOB, base_from TEXT) STRICT;
     CREATE TABLE applied (
         session TEXT PRIMARY KEY,
@@ -121,6 +123,9 @@ pub struct Entry {
     /// The file was on another disk than the shared directory. If that is not so for a missing
     /// file, its disk came or went, and the file is not deleted.
     pub elsewhere: bool,
+    /// The file is on the disk itself as the base says; else a power cut may bring back an older one,
+    /// or a part of it, or none.
+    pub is_synced: bool,
 }
 
 impl Entry {
@@ -130,6 +135,7 @@ impl Entry {
         base_from: None,
         new_from: None,
         elsewhere: false,
+        is_synced: false,
     };
 }
 
@@ -156,6 +162,9 @@ pub struct Applied {
 pub struct Saved {
     /// The store was made just now.
     pub is_new: bool,
+    /// The computer was started again since the last save, or nobody can tell: what was not synced may
+    /// be lost.
+    pub is_other_boot: bool,
     /// For `Document::try_load`; empty in a new store.
     pub changes: Vec<u8>,
     pub files: HashMap<RelativePath, Entry>,
@@ -248,6 +257,8 @@ pub struct Changed<'a> {
     pub displaced: Vec<(u64, Option<&'a Displaced>)>,
     /// `None`: the session is forgotten.
     pub applied: Vec<(&'a str, Option<Applied>)>,
+    /// All files were looked at since the computer was started: [`Saved::is_other_boot`] is over.
+    pub ends_other_boot: bool,
 }
 
 /// The document's part of a save.
@@ -272,6 +283,8 @@ pub struct Store {
     n_added_bytes: usize,
     /// How many bytes of contents were saved since those that nobody needs were removed.
     n_unclean_bytes: usize,
+    /// The store names an older start of the computer.
+    is_other_boot: bool,
     /// Held while the store is open: one daemon at a time.
     _lock: Arc<Lock>,
 }
@@ -434,7 +447,7 @@ impl Store {
                 "'{}' is no TeamTypeV store",
                 file.display()
             );
-            // Version 1 was never published.
+            // Versions 1 and 2 were never published.
             ensure!(
                 version >= VERSION,
                 "'{}' was made by a test version of TeamTypeV, which this one cannot read. Move '{}' away: the files are then shared as they are on the disk",
@@ -480,12 +493,14 @@ impl Store {
             n_added_bytes: 0,
             // Cleans with the first save.
             n_unclean_bytes: usize::MAX,
+            is_other_boot: true,
             _lock: lock,
         };
         let saved = Saved {
             is_new,
             ..store.load()?
         };
+        store.is_other_boot = saved.is_other_boot;
         // Reading made SQLite open its log.
         store.open = open_files(&store.dir);
         Ok((store, saved))
@@ -493,6 +508,11 @@ impl Store {
 
     fn load(&mut self) -> Result<Saved> {
         let mut saved = Saved::default();
+        let boot = self
+            .connection
+            .query_row("SELECT id FROM boot", [], |row| row.get::<_, String>(0))
+            .optional()?;
+        saved.is_other_boot = boot.is_none() || boot != boot_id();
         let mut changes = self
             .connection
             .prepare("SELECT bytes FROM change ORDER BY id")?;
@@ -527,7 +547,7 @@ impl Store {
                 Ok(Some(find.query_row([hash], |row| row.get(0))?))
             };
         let mut files = self.connection.prepare(
-            "SELECT path, base, elsewhere, new, staged, id, base_from, new_from FROM file",
+            "SELECT path, base, elsewhere, new, staged, id, base_from, new_from, synced FROM file",
         )?;
         let mut rows = files.query([])?;
         while let Some(row) = rows.next()? {
@@ -550,6 +570,7 @@ impl Store {
                 base_from,
                 new_from,
                 elsewhere: row.get(2)?,
+                is_synced: row.get(8)?,
             };
             saved.files.insert(path, entry);
         }
@@ -622,7 +643,13 @@ impl Store {
                 State::Intent { base, new, staged } => (base, new, Some(staged)),
             };
             transaction.execute(
-                "INSERT OR REPLACE INTO file VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                // Not `OR REPLACE`: that writes the index too, for each key that somebody types.
+                "INSERT INTO file VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (path) DO UPDATE SET
+                    base = excluded.base, elsewhere = excluded.elsewhere,
+                    base_from = excluded.base_from, new = excluded.new,
+                    new_from = excluded.new_from, staged = excluded.staged, id = excluded.id,
+                    synced = excluded.synced",
                 params![
                     path,
                     put(&transaction, base, entry.base_from.as_ref(), &mut n_unclean)?,
@@ -632,6 +659,7 @@ impl Store {
                     json(&entry.new_from),
                     staged.map(|staged| staged.name.cast_signed()),
                     staged.map(|staged| staged.id.cast_signed()),
+                    entry.is_synced,
                 ],
             )?;
         }
@@ -661,6 +689,11 @@ impl Store {
                 transaction.execute("DELETE FROM applied WHERE session = ?", [session])?;
             }
         }
+        let ends_other_boot = self.is_other_boot && changed.ends_other_boot;
+        if ends_other_boot && let Some(id) = boot_id() {
+            transaction.execute("DELETE FROM boot", [])?;
+            transaction.execute("INSERT INTO boot VALUES (?)", [id])?;
+        }
         let cleans = n_unclean > MIN_ADDED_BYTES;
         if cleans {
             n_unclean = 0;
@@ -679,6 +712,7 @@ impl Store {
         // Also afterwards: only what is in the files with these names is saved.
         self.check_is_open()?;
         self.n_unclean_bytes = n_unclean;
+        self.is_other_boot &= !ends_other_boot;
         (self.n_full_bytes, self.n_added_bytes) = (n_full_bytes, n_added_bytes);
         sandbox::mid_point(&self.base_dir)
     }
@@ -692,6 +726,36 @@ impl Store {
         );
         Ok(())
     }
+}
+
+/// Another one after each start of the computer. `None`: the system does not tell.
+#[cfg(not(test))]
+fn boot_id() -> Option<String> {
+    let id = if cfg!(target_vendor = "apple") {
+        let mut ask = crate::exec::sysctl();
+        let output = ask.args(["-n", "kern.bootsessionuuid"]).output().ok()?;
+        String::from_utf8(output.stdout).ok()?
+    } else {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?
+    };
+    Some(id.trim().to_string()).filter(|id| !id.is_empty())
+}
+
+#[cfg(test)]
+thread_local! {
+    static N_BOOTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[expect(clippy::unnecessary_wraps, reason = "as the real one")]
+fn boot_id() -> Option<String> {
+    Some(N_BOOTS.get().to_string())
+}
+
+/// As if the computer was started again.
+#[cfg(test)]
+pub fn boot_again() {
+    N_BOOTS.set(N_BOOTS.get() + 1);
 }
 
 /// Gives the hash of the content, and saves its bytes if the document cannot give them. `n_bytes`: how
@@ -798,6 +862,7 @@ mod tests {
             files: vec![],
             displaced: vec![],
             applied: vec![],
+            ends_other_boot: true,
         }
     }
 
@@ -969,7 +1034,7 @@ mod tests {
         let dir = folder();
         let file = dir.path().join(sandbox::STORE_DIR).join(STORE_FILE);
         drop(Store::open(dir.path()).expect("opens"));
-        let set = |sql| {
+        let set = |sql: &str| {
             Connection::open(&file)
                 .expect("opens")
                 .execute_batch(sql)
@@ -979,7 +1044,7 @@ mod tests {
             assert_eq!(before, std::fs::read(&file).expect("there"));
             error
         };
-        assert!(set("PRAGMA user_version = 3").contains("newer"));
+        assert!(set(&format!("PRAGMA user_version = {}", VERSION + 1)).contains("newer"));
         assert!(set("PRAGMA user_version = 1").contains("test version"));
         assert!(set("PRAGMA application_id = 1").contains("no TeamTypeV store"));
         std::fs::write(&file, vec![b'x'; 5000]).expect("written");
@@ -991,16 +1056,6 @@ mod tests {
             .expect_err("to be converted")
             .to_string();
         assert!(error.contains("older"), "{error}");
-    }
-
-    #[test]
-    fn a_second_daemon_is_refused() {
-        let dir = folder();
-        let (store, _) = Store::open(dir.path()).expect("opens");
-        let error = Store::open(dir.path()).expect_err("is open").to_string();
-        assert!(error.contains("already shares"), "{error}");
-        drop(store);
-        Store::open(dir.path()).expect("opens");
     }
 
     /// Without its log, or with another store in its place, SQLite would say that it saved.

@@ -39,6 +39,7 @@ use crate::document::{Content, Document};
 use crate::files::Files;
 use crate::path::RelativePath;
 use crate::sandbox::{self, fault};
+use crate::store;
 use crate::types::TextDelta;
 
 const ACTOR: &str = "00112233445566778899aabbccddeeff";
@@ -310,7 +311,11 @@ impl Others {
                 if old.is_some() && String::from_utf8(bytes).is_ok() {
                     let handle = File::options().append(true).open(&file).expect("open");
                     let is_unseen = kind == Kind::AppendUnseen;
-                    // Within the time that the daemon watches.
+                    let wait = if is_unseen {
+                        wait.min(Duration::from_secs(5))
+                    } else {
+                        wait
+                    };
                     job(Step::Append(handle, 2, is_unseen), wait, "");
                 }
                 self.tell_open();
@@ -403,7 +408,13 @@ impl Others {
                 if n > 0 && !at.is_multiple_of(5) {
                     let job = Job {
                         step: Step::Append(handle, n - 1, is_unseen),
-                        due: self.now + gap * 4,
+                        // Within the time that the daemon watches a file that was just written.
+                        due: self.now
+                            + if is_unseen {
+                                gap.min(Duration::from_secs(5))
+                            } else {
+                                gap * 4
+                            },
                         ..job
                     };
                     self.jobs.insert(path.clone(), job);
@@ -504,8 +515,17 @@ struct World {
     events: Vec<(Instant, RelativePath)>,
     /// When all files are looked at: after a start, Git, or lost events.
     rescan_at: Option<Instant>,
+    /// What a power cut may bring back at each name in the folder: first what was there when it last
+    /// went to the disk itself, if it did, then all since.
+    history: BTreeMap<PathBuf, History>,
     begun: Instant,
     now: Instant,
+}
+
+#[derive(Default)]
+struct History {
+    is_first_synced: bool,
+    contents: Vec<Option<Vec<u8>>>,
 }
 
 fn text_of(doc: &Document, path: &RelativePath) -> Option<String> {
@@ -547,6 +567,7 @@ impl World {
             n_staged_allowed: 0,
             events: vec![],
             rescan_at: Some(now),
+            history: BTreeMap::new(),
             begun: now,
             now,
         };
@@ -578,15 +599,6 @@ impl World {
 
     fn note(&self, kind: &str, detail: &str) {
         self.others.borrow_mut().note(kind, detail);
-    }
-
-    /// The document has text that waits for the write of its file.
-    fn note_behind(&self, what: &str) {
-        if let Some(daemon) = &self.daemon
-            && daemon.files.has_unwritten()
-        {
-            self.note(&format!("{what} while a file is behind"), "");
-        }
     }
 
     fn path(&mut self) -> RelativePath {
@@ -661,7 +673,6 @@ impl World {
             .into_iter()
             .filter_map(|file| Some((fs::read(&file).ok()?, file)))
             .collect();
-        self.note_behind("kill");
         if self.daemon.take().is_some() {
             for name in ["store", "store-wal", "store-shm"] {
                 let _ = fs::remove_file(store.join(name));
@@ -676,6 +687,108 @@ impl World {
         // News of before may still come to the next one.
         let later = Duration::from_millis(self.rng.random_range(0..5000));
         self.rescan_at = Some(self.now + later);
+    }
+
+    fn remember_contents(&mut self) {
+        for (path, content) in fault::take_synced() {
+            let history = self.history.entry(path).or_default();
+            history.is_first_synced = true;
+            history.contents = vec![content];
+        }
+        let staged = sandbox::staged_names(&self.dir()).unwrap_or_default();
+        let staged = staged.into_iter().map(sandbox::staged_name);
+        let staged = staged.map(|name| Path::new(sandbox::STAGED_DIR).join(name));
+        let mut names: HashSet<PathBuf> = self.history.keys().cloned().collect();
+        names.extend(PATHS.map(PathBuf::from));
+        names.extend(staged);
+        if self.others.borrow().is_sub_closed {
+            names.retain(|name| !name.starts_with("sub"));
+        }
+        for name in names {
+            let content = fs::read(self.dir().join(&name)).ok();
+            let contents = &mut self.history.entry(name).or_default().contents;
+            if contents.last() != Some(&content) {
+                contents.push(content);
+            }
+        }
+    }
+
+    /// The power fails while the daemon writes: of the files nothing is sure but what was synced, each
+    /// name for itself; the store is as it was saved last.
+    fn power_cut(&mut self) {
+        let is_restless = |world: &Self| {
+            let files = world.daemon.as_ref().map(|daemon| &daemon.files);
+            files.is_none_or(Files::is_waiting)
+                || world.git_runs
+                || world.joining
+                || world.trouble.is_some()
+                || world.rescan_at.is_some()
+                || !world.events.is_empty()
+                || !world.others.borrow().jobs.is_empty()
+                || !world.others.borrow().events.is_empty()
+        };
+        // What the daemon has not seen of others' changes is theirs to save.
+        fault::disarm();
+        self.pass(Duration::from_secs(3));
+        if is_restless(self) {
+            return;
+        }
+        for _ in 0..self.rng.random_range(1..4) {
+            self.editor_types();
+            self.send_edits();
+            if self.rng.random_range(0..2) == 0 {
+                let after = self.rng.random_range(0..12);
+                fault::arm_at_any_point(&self.dir(), after, fault::Action::Crash);
+            }
+            self.reconcile();
+            if self.daemon.is_none() {
+                break;
+            }
+        }
+        fault::disarm();
+        self.remember_contents();
+        self.kill();
+        for (name, history) in std::mem::take(&mut self.history) {
+            let n = history.contents.len();
+            let which = match self.rng.random_range(0..3) {
+                0 => n - 1,
+                1 => n.saturating_sub(2),
+                _ => self.rng.random_range(0..n),
+            };
+            let mut content = history.contents[which].clone();
+            if (which > 0 || !history.is_first_synced)
+                && let Some(bytes) = &mut content
+            {
+                let at = self.rng.random_range(0..=bytes.len());
+                match self.rng.random_range(0..5) {
+                    0 => bytes.clear(),
+                    1 => bytes.truncate(at),
+                    2 => bytes[at..].fill(0),
+                    _ => {}
+                }
+            }
+            let file = self.dir().join(&name);
+            match content {
+                Some(bytes) => {
+                    fs::create_dir_all(file.parent().expect("has a parent")).expect("a directory");
+                    let new = self.root.join("other-program");
+                    fs::write(&new, bytes).expect("written");
+                    fs::rename(new, file).expect("renamed");
+                }
+                None => {
+                    let _ = fs::remove_file(file);
+                }
+            }
+        }
+        self.note("power cut", "");
+        // What the computer finds is on the disk itself.
+        self.remember_contents();
+        for history in self.history.values_mut() {
+            history.is_first_synced = true;
+        }
+        store::boot_again();
+        self.rescan_at = Some(self.now);
+        self.reconcile();
     }
 
     /// Whether the daemon runs afterwards.
@@ -804,6 +917,7 @@ impl World {
             others.log.push(format!("  {error:#}"));
         }
         drop(others);
+        self.remember_contents();
         if fault::fired_crash() {
             self.after_fault();
             return;
@@ -1188,6 +1302,7 @@ impl World {
             3..=5 => self.start_trouble(),
             6..=15 => self.end_trouble(),
             16 => self.editor_saves_without_daemon(),
+            17..=19 => self.power_cut(),
             _ => {}
         }
         if self.trouble.is_some() && self.rng.random_range(0..2) == 0 {
@@ -1204,7 +1319,6 @@ impl World {
         match self.rng.random_range(0..12) {
             0..=4 => {
                 let action = self.action();
-                self.note_behind("outside");
                 self.others.borrow_mut().act(&self.root, action);
             }
             5..=7 => self.peer_edits(),
@@ -1229,12 +1343,6 @@ impl World {
                 self.is_busy = false;
             }
             _ => {}
-        }
-        if self.rng.random_range(0..6) == 0
-            && let Some(daemon) = &mut self.daemon
-        {
-            // Someone is about to read the files.
-            daemon.files.write_at_once(None);
         }
         if self.rng.random_range(0..4) != 0 {
             // Something else wakes the daemon.
@@ -1399,8 +1507,7 @@ fn everything_typed_is_there_exactly_once() {
     println!("{seen:#?}");
     for kind in [
         "kill",
-        "kill while a file is behind",
-        "outside while a file is behind",
+        "power cut",
         "fault went off",
         "edit sent again",
         "editor saves without daemon",

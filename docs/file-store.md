@@ -20,23 +20,14 @@ Step 3 of the [robustness plan](robustness.md).
   - saved with it: the document's heads then, and what it had more (`Origin`); so Automerge tells what was typed since. Two texts do not: a kept word between two edits looked new, and a program's deletion of it was undone
 - a content that differs from the base counts only when it is quiet: 2 looks, 200 ms apart, same content, nothing changed in between
   - 2 s apart if the file went, is empty, or is no UTF-8 text (half written, it may end inside a character); until it counts nothing changes, and nothing is written
-  - a file with text that never rests counts after 2 s all the same; an empty, missing or half written one never does
+  - a file that has text but never rests counts after 2 s all the same; an empty, missing or half written one never does
   - after more than 2 s without a look, these 2 s start anew: 1 look never counts
 - save, then act: document, file states and applied edits in 1 transaction, before a file, answer or message leaves
-  - moves of files are on the disk itself (`fsync` of their directories) before a save tells of them
+  - only the store waits for the disk itself; a shared file is a copy that the store can restore (see "power cut")
 - a file is replaced only by an exchange, which keeps the old one; whether it happened is told by what is there, never by what is missing
 - if you cannot tell, keep every version and undo nothing
 - whatever is left to do is known with a time for it, later than now: files to look at, failed saves, displaced files
   - after a failure the pause grows, from 0.2 s up to 1 minute, or 5 s for a save; the user is told once
-
-a file rests after the daemon wrote it: 1.5 s, big ones longer (size / 150 KB per s, at most 10 s)
-- each write is of the whole file; before, each key was one
-- the first write after a rest comes at once; what comes while it rests is saved, answered and sent as always, and 1 write later has it all
-- at once all the same: Git asks (its command waits), an orderly stop, an editor saves or closes the file (`agent-edit` does), a start
-- until then the file is behind the document, which is nothing new to the rules: the base is what the file has
-  - another program's save is merged from that base, and killed or not, the next look writes the rest
-- it is decided before `file_core.rs` is asked (`Files::prepare`): the proof is the same, since it says nothing about when
-- `wake_at` knows the end of each rest
 
 what the store has of a file: hashes, and the heads at which the document has that text
 - the bytes only of a content that the document never had as it is (`Origin::is_text`): merged from other programs, or binary; until the next write
@@ -87,8 +78,11 @@ states
 - shared file: `Clean(base)`, or `Intent(base, new, name, identity)` while it may be exchanged
 - displaced file: `base`; watched like a shared one, for 2 minutes, and as long as a program has it open to write
   - so late writes through a handle are merged
+  - after 50 ms one that the daemon wrote and surely nobody has open: Linux tells of all who open and close it (`inotify`, `written.rs`)
+    - so nearly none reach the disk while someone types; Linux may write a file there within seconds
+    - not told: a file that others wrote, the daemon's before the last 100, network disks, macOS
   - more than 16 MB or 1000 of them: the oldest go after 5 s, if nobody has them open
-  - who has it open: `/proc` on Linux (10 ms), `lsof` on macOS (seconds); asked only when one is about to go, on a thread of its own, every 10 s at most, and for at most 1/50 of the time; the next look takes the answer
+  - who has it open: `/proc` on Linux (10 ms), `lsof` on macOS (seconds); asked only when one is about to go, on a thread of its own, every 10 s at most for the same one, and for at most 1/50 of the time; the next look takes the answer
   - it does not tell: none go until there are too many; then the oldest that are older than 2 minutes, and a program that still writes to one of these loses that. Cost: up to 16 MB or 1000 files, looked at 5 times per s
 
 look at the shared file (`Clean`)
@@ -130,9 +124,18 @@ killed
 - between the save of `Intent` and the next save: see above
 - after a merge, before its save: neither is saved; done again from the same base
 
-power cut
-- WAL, `synchronous=FULL` (macOS also `fullfsync`): a finished save stays
-- not tested: no power was cut
+power cut, system crash (a kill loses none of this: what a program wrote is there for all others)
+- store: WAL, `synchronous=FULL` (macOS also `fullfsync`): a finished save stays
+- shared files: not waited for, so afterwards one may be empty, cut off, old or new, and a move or removal done or not
+  - the store notes each file whose last content, the daemon's or another program's, is not surely on the disk (`file.synced`), and which start of the computer it is (`boot`)
+  - a file goes there (`fsync`, with its directory) once it stayed the same for 10 s, and at an orderly stop; that clears the note
+- first start of the daemon after the computer started: each noted file is judged before the rules above, once
+  - a content that the store knows (base, intended, displaced, the document's): it is the base, goes on as always
+  - missing, or the beginning of a known one, also with zeros after it: never written; the document's text is written
+  - else a torn write or the user's own since, nobody can tell: kept as `.teamtypev/lost-*`, the user is told, the document's text is written
+  - staged and displaced files: never merged, since an undone exchange swaps them; known ones go, others are kept as `lost-*`
+- not noted: as after a kill; a change is another program's
+- tested by simulation only: no power was cut
 
 times, measured
 - from emptying a file to its new text: Vim, Neovim, Emacs, shells under 1 ms (`strace`)
@@ -141,6 +144,9 @@ times, measured
   - can be answered after 0.5 ms; 50 KB: 0.6 ms; 1 MB: 1.7 ms
   - is in the file after 2.2 ms; 50 KB: 2.8 ms; 1 MB: 24 ms
 - estimate, not measured: 5 ms per `fsync` make that 25 ms, a hard disk 60 ms or more
+- bytes that reach the disk while 1 person types 5 characters per second (MB per minute; ext4, by `/proc/PID/io`); main waits for no `fsync`
+  - 50 KB: 5 (main 1), nearly all of it the store's log, of which each of the 2 saves per write takes 4 KB or more
+  - 1 MB: 26 to 39 (main 8 to 23); the rest is what Linux writes back before it is replaced
 - 3000 new files of 1.4 KB: written in 1.1 to 2.0 s (today 1.0 s); first look at all 0.12 s; later looks at all 0.6 s, then 0.2 s (today 0.4 s)
 - who typed each character, asked only when both sides changed a file: 0.15 s for 1 MB
 - another program's change reaches the document 0.2 s later than today, a deletion 2 s; a peer's new file is on the disk 0.2 s later
@@ -154,8 +160,11 @@ limits
 - a program that has read the file, and writes it whole after a peer's text came: takes that text away
   - Neovim without the plugin does (1 line every 3 to 10 saves, while a peer types 30 per second); Vim refuses, Emacs and VS Code should too (not tried)
 - a save that leaves the file missing or empty for over 2 s: it is so for others too, for a moment; a peer's change to a file missing for so long makes it there twice
-- a program that reads a file while someone types sees it as it was up to 1.5 s ago, a file of over 1.5 MB up to 10 s; after a kill, until the next start
-- a late write by a program of another user, or through memory-mapped files, or on macOS, after 2 minutes: lost
+- power cut
+  - what another program saved in the last 10 s, and the daemon has not merged yet: may be lost or torn, as without TeamTypeV; torn after the daemon noted it synced, it is taken for a deletion
+  - a file deleted just before may be back
+  - the disk was pulled or its image restored, while the computer went on: not noticed
+- a late write by a program of another user, or through memory-mapped files, or on macOS, after 2 minutes: lost; at once if 2 programs opened the file in the same microsecond, which Linux may tell once
 - 2 people type the same at the same place at the same moment: it is there once
 - both sides have the same change, and one typed on in its last line: that line is there twice (losing `- a` because of `- apple` would be worse)
 - after a kill, the editor wrote the file itself: text typed here is there twice if the editor also changed something before or inside it, and so is a peer's text right after it that the editor already had
@@ -191,9 +200,9 @@ conversion, once (`start.rs`)
 checks
 - `verification/inplace/check_file.sh`: proof, and 16 broken versions that it rejects
   - each change merged once, from its base, in shared and displaced files; nothing deleted that is unmerged or open; from any kill 1 quiet look ends in `Clean`
-  - assumes: a quiet look is no half save; `files.rs` keeps the order; merging, which is tested against a model
+  - assumes: a quiet look is no half save; files as the programs left them, so kills only: after a power cut `files.rs` first makes that true (`check_after_power_cut`); `files.rs` keeps the order; merging, which is tested against a model
 - `files_sim_tests.rs`: real files, store, document; the daemon is called only for what a watcher names, late or not at all, and at `wake_at`
-  - other programs, kills, failures that pass or last, pauses, Git, links, a first join, a second daemon between any 2 disk accesses
+  - other programs, kills, power cuts (unsynced files empty, cut off, old or new, moves done or not), failures that pass or last, pauses, Git, links, a first join, a second daemon between any 2 disk accesses
   - in the end, without help: each typed character is there once unless deleted, on the disk and at the peer
   - after each call: `wake_at` is later; no save shorter than the wait counted half done; staged files do not pile up
 - `check_file_mount.sh`: a subfolder on another disk, then without it
