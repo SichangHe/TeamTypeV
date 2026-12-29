@@ -29,6 +29,7 @@ Step 3 of the [robustness plan](robustness.md).
   - after a failure the pause grows, from 0.2 s up to 1 minute; the user is told once
 
 1 procedure, `Files::reconcile`, for every cause: watcher, peer, editor, rescan, end of Git, retry, timer, restart
+- not after each message while others wait, but every 50 ms: answers and peers come first
 
 interface for `daemon.rs`: `Files` owns the document
 | call | when |
@@ -126,7 +127,12 @@ times, measured
 - who typed each character, asked only when both sides changed a file: 0.15 s for 1 MB
 - another program's change reaches the document 0.2 s later than today, a deletion 2 s; a peer's new file is on the disk 0.2 s later
 
+- the whole program, 20 characters per second typed in 1 file, against the version before the store (busy server, median and 95th percentile)
+  - answered after 3.2 and 11 ms (before 2.1 and 3.1); 50 KB: 3.8 and 4.8 (2.8 and 3.9); 1 MB: 31 and 72 (24 and 28)
+  - 3000 files of 1.4 KB: 8 s of work at the first start (before 3 s), 2 s at the next one (2.4 s)
+
 limits
+- 2 people type at the same place, neither knowing the other's last key: a word of one can be inside the other's; nothing is lost
 - a program that has read the file, and writes it whole after a peer's text came: takes that text away
   - Neovim without the plugin does (1 line every 3 to 10 saves, while a peer types 30 per second); Vim refuses, Emacs and VS Code should too (not tried)
 - a save that leaves the file missing or empty for over 2 s: it is so for others too, for a moment; a peer's change to a file missing for so long makes it there twice

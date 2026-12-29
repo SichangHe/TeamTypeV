@@ -16,7 +16,7 @@ parts, all at the same time, each in its own folders
     - `chaos` and `killed` are random: the seed fixes their choices, not the timing
 - `stopped editor`: a Neovim that stops reading must not stop anybody else
 - `moves`: files and folders that other programs move, make or delete reach the other person, though nothing else changes afterwards
-- `killed`: daemons killed at random moments, 25 times, while 2 people type in Neovim and shells append to the same files
+- `killed`: daemons killed at random moments, 25 times, while 2 people type, in Neovim and in an editor that names its edits, also at the same place of 1 line, and shells append to the same files
     - `killed.py --kills 200` in an empty folder with `TEAMTYPEV_BINARY` set: longer
 - `full disk`: while a daemon cannot save, nobody gets what it could not save; Emacs shares a file that it opened meanwhile
 
