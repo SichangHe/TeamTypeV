@@ -427,6 +427,8 @@ impl Others {
                 } else if is_strange {
                     self.delete_all(&bytes);
                 } else {
+                    // Nor does anyone put back what was there; a joining daemon never saw it.
+                    self.delete_all(&bytes);
                     return;
                 }
             }
@@ -981,6 +983,9 @@ impl World {
                 .collect()
         };
         let (mine, more) = (type_some(self.rng.random_range(1..4)), type_some(2));
+        // Until the editor has written the file, below, nobody has to have it.
+        let typed = format!("{mine}{more}");
+        self.others.borrow_mut().delete_all(typed.as_bytes());
         for (i, c) in mine.chars().enumerate() {
             self.n_edits += 1;
             let mut delta = TextDelta::default();
@@ -997,7 +1002,9 @@ impl World {
             if !self.sync() {
                 return;
             }
-            let text = text_of(&self.peer, &path).expect("is there");
+            let Some(text) = text_of(&self.peer, &path) else {
+                return;
+            };
             let place = match self.rng.random_range(0..3) {
                 0 => self.rng.random_range(0..=n_base),
                 _ => at + self.rng.random_range(0..=mine.chars().count()),
@@ -1018,7 +1025,10 @@ impl World {
         if daemon.files.saved().is_err() {
             return;
         }
-        let whole = text_of(daemon.files.doc(), &path).expect("is there");
+        // A peer's deletion may just have come.
+        let Some(whole) = text_of(daemon.files.doc(), &path) else {
+            return;
+        };
         self.kill();
         let last = mine.chars().last().expect("typed");
         let text = if is_told {
@@ -1035,6 +1045,9 @@ impl World {
             &format!("{path}: {whole:?}, {text:?}"),
         );
         fs::write(file, text).expect("written");
+        let mut others = self.others.borrow_mut();
+        others.deleted.retain(|c| !typed.contains(*c));
+        drop(others);
         self.rescan_at = Some(self.now);
         self.pass(Duration::from_secs(10));
     }
