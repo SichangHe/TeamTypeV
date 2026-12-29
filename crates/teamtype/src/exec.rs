@@ -68,6 +68,20 @@ pub fn stty() -> Command {
     Command::new("stty")
 }
 
+/// Whether we were started to outlive the terminal, as by `nohup`: a handler would undo that.
+/// Reading our own signal settings needs unsafe code, but a child inherits an ignored signal, so
+/// a shell that sends itself one survives only then.
+pub async fn hangup_is_ignored() -> bool {
+    tokio::process::Command::new("/bin/sh")
+        .args(["-c", "kill -HUP $$"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|status| status.success())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

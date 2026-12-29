@@ -100,9 +100,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "build-$GITHUB_RUN_ID" teamtypev-nvim.tar.gz emacs-plugin/teamtypev.el teamtypev.vsix --clobber
 
+  check-linux:
+    needs: upload-assets
+    uses: ./.github/workflows/whole-product.yml
+    with:
+      release: build-${{ github.run_id }}
+
   publish:
     if: ${{ !inputs.stage_only }}
-    needs: [upload-assets, upload-editor-assets]
+    needs: [upload-assets, upload-editor-assets, check-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6

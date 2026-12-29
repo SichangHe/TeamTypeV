@@ -29,6 +29,7 @@ When the connection is bad (read in the code)
 
 - `crates/teamtype/build.rs` writes the completions and manuals into the workspace, also with another target directory
 - development and test builds switch off the debug assertions of Hexane 0.2.1, which made large deletions 100 times slower; look at this again when updating Hexane
+- `verification/live/whole_product.py`: about 40 s, up to 1 minute; 3 CPU cores on average; no internet but for the first download of the mailbox server (2026-12-29)
 - `verification/live/chaos.py` with 4 people: about 4 busy cores, 75 MB per daemon, 5 MB of disk; uses public relays (4f8345a, 2026-12-24)
 - `sync_liveness_tests`: 604 simulations of 2 to 4 peers in memory; `SYNC_SEEDS` raises the number
 - `verification/correspondence/run_all.sh`: about 0.4 GB of memory per proof, one at a time

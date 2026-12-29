@@ -1,0 +1,74 @@
+# SPDX-FileCopyrightText: 2026 Sichang He
+#
+# SPDX-License-Identifier: CC0-1.0
+
+name: Whole product
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_call:
+    inputs:
+      release:
+        description: Check the Linux program of this release instead of building one
+        type: string
+        required: true
+
+jobs:
+  use_it:
+    name: Use the built program with real editors and shells
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      IROH_RELAY: 1.0.2
+    steps:
+      - uses: actions/checkout@v6
+      - name: Get the released program
+        if: inputs.release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          mkdir -p target/debug
+          gh release download "$RELEASE" --pattern teamtypev-x86_64-linux-static.tar.gz --output - |
+            tar -xzO teamtypev >target/debug/teamtypev
+          chmod +x target/debug/teamtypev
+      - name: Set up Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ !inputs.release }}
+      - name: Build TeamTypeV
+        if: ${{ !inputs.release }}
+        run: cargo build --locked --profile test -p teamtypev
+      - uses: actions/cache@v4
+        id: relay
+        with:
+          path: ~/iroh-relay
+          key: iroh-relay-${{ env.IROH_RELAY }}-ubuntu-24.04
+      - name: Build the relay that the test runs
+        if: steps.relay.outputs.cache-hit != 'true'
+        run: cargo install --locked "iroh-relay@$IROH_RELAY" --features server --root ~/iroh-relay
+      - name: Install Neovim
+        uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: v0.12.2
+      - name: Install Emacs, shells and uv
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends emacs-nox zsh fish
+          pipx install uv
+      - name: Check
+        run: >-
+          python3 -B verification/live/whole_product.py target/debug/teamtypev
+          --relay ~/iroh-relay/bin/iroh-relay --limit-s 180
+      - name: Pack what a failure left
+        if: failure()
+        run: tar --create --gzip --file whole-product.tar.gz --ignore-failed-read /tmp/ttv-check.*
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: whole-product
+          path: whole-product.tar.gz

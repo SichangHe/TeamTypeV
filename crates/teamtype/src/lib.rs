@@ -24,7 +24,7 @@ pub mod editor_connection;
 #[cfg(not(target_family = "wasm"))]
 pub mod editor_protocol;
 #[cfg(not(target_family = "wasm"))]
-mod exec;
+pub mod exec;
 #[cfg(not(target_family = "wasm"))]
 pub mod git_forward;
 pub mod git_identity;

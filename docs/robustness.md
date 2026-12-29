@@ -33,6 +33,7 @@ steps, each a working product
   - `exec.rs`: the only place that starts a program; Clippy refuses others
   - the built program, real shells and editors, every documented command, under a process limit
   - faults: kill, full disk, stopped editor, delayed and reordered delivery
+  - built: `exec.rs` and [the whole product](../verification/live/whole_product.md), without a full disk and delayed delivery
 - 3 store
   - SQLite in `.teamtypev/`, for the document's changes, bases, open writes, applied edits
     - chosen over an own journal: torn and half-finished writes are its solved problem; ours had them (`f4f6100a`)

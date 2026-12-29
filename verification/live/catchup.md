@@ -75,5 +75,4 @@ limits
   - stalled peers retry independently and periodically omit direct address hints
 
 acceptance
-- `bash verification/live/catchup_checks.sh` builds the debug binary needed by the editor tests, then runs the workspace tests, clippy, and both required live scripts sequentially
-- `CATCHUP_CHECK_LOG_DIR` selects retained logs; successful checks print nothing
+- `cargo test --workspace`, `cargo clippy --all-targets`, and [the whole product](whole_product.md)

@@ -11,8 +11,8 @@ commands
   - see [installer tests](install-tests.md)
 - `python3 verification/test_nightly.py`
   - execute the workflow's release-creation shell against local release state twice
-- `verification/live/people.sh` and `verification/live/history.sh`
-- `verification/live/chaos.py`: random interruptions, see `verification/live/chaos.md`
+- `python3 verification/live/whole_product.py target/debug/teamtypev`: the built program with real editors and shells, see [whole_product.md](live/whole_product.md)
+- `verification/live/chaos.py`: random interruptions for longer, see `verification/live/chaos.md`
 
 coverage
 - peer and sync tests use loopback Iroh endpoints without discovery or relays

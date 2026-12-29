@@ -352,7 +352,7 @@ async fn trap_shutdown() {
     // edit and answering it, and the editor then sends that edit again after a restart.
     #[cfg(unix)]
     let hangup = async {
-        if hangup_is_ignored().await {
+        if teamtypev::exec::hangup_is_ignored().await {
             std::future::pending::<()>().await;
         }
         signal::unix::signal(signal::unix::SignalKind::hangup())
@@ -377,21 +377,6 @@ async fn trap_shutdown() {
             info!("Got SIGHUP (terminal closed), shutting down");
         }
     }
-}
-
-/// Whether we were started to outlive the terminal, as by `nohup`: a handler would undo that.
-/// Reading our own signal settings needs unsafe code, but a child inherits an ignored signal, so
-/// a shell that sends itself one survives only then.
-#[cfg(unix)]
-async fn hangup_is_ignored() -> bool {
-    tokio::process::Command::new("/bin/sh")
-        .args(["-c", "kill -HUP $$"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await
-        .is_ok_and(|status| status.success())
 }
 
 fn get_temporary_directory(cli: &Cli) -> Result<Option<TempDir>> {

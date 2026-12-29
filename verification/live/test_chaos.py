@@ -21,7 +21,7 @@ class JudgeTest(IsolatedAsyncioTestCase):
 
     async def test_wrong_file(self) -> None:
         c = self.run_state
-        await c.edit_from_outside("a")
+        await c.edit_from_outside("a", CLOSED_FILES[0])
         marker, target = next(iter(c.present.items()))
         c.present.clear()
         c.uncertain.add(marker)

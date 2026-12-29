@@ -43,12 +43,12 @@ Look for `TeamTypeV: tracking` followed by the filename in `*Messages*`. Type in
 
 ## Automated test
 
-To test against live daemons and a Neovim typing at the same time (needs `docker`, `nvim`, and a built `teamtypev`):
+To test against live daemons and people typing in Neovim at the same time, from the repository root (see [what it needs](../verification/live/whole_product.md)):
 
 ```bash
-emacs-plugin/test.sh target/release/teamtypev
+python3 verification/live/whole_product.py target/debug/teamtypev --part editors
 ```
 
-Run this from the repository root. The test uses Emacs 29 in Docker.
+`TEAMTYPEV_EMACS_BINARY` names an Emacs that is not on the PATH.
 
 See [implementation design](DESIGN.md) for connection and synchronization behavior.

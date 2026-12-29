@@ -66,7 +66,9 @@ class TerminalGit(unittest.TestCase):
         address = re.search(r"peer=\S+", host_log.read_text())[0]
         (cls.join / ".teamtypev/config").write_text(address + "\n")
         cls.start(cls.join, "join")
+        cls.preserve_logs = True  # until the joiner has the file
         eventually(lambda: (cls.join / "file").exists())
+        cls.preserve_logs = False
         cls.editor = cls.work / "editor"
         cls.editor.write_text(
             "#!/bin/sh\ntest -t 0 && test -t 1 && test -t 2 || exit 91\n"

@@ -5,6 +5,7 @@
 //! Stopping the daemon while an editor sends edits.
 
 #![cfg(feature = "cli")]
+#![expect(clippy::disallowed_methods, reason = "a test starts programs itself")]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;

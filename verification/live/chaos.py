@@ -30,7 +30,9 @@ BINARY = Path(os.environ.get("TEAMTYPEV_BINARY", ROOT / "target/debug/teamtypev"
 PLUGIN = Path(os.environ.get("TEAMTYPEV_NVIM_PLUGIN", ROOT / "nvim-plugin"))
 OPEN_FILES = ["open0.txt", "open1.txt"]
 CLOSED_FILES = ["closed0.txt", "closed1.txt"]
-MARKER = re.compile(r"^[a-h]-(?:nvim|agent|echo)-\d+-[a-z]{24}$")
+COPIES_AFTER_S = 20
+"""Edits held back while offline are sent again within 15 s after the daemon is back."""
+MARKER = re.compile(r"^[a-h]-(?:nvim|emacs|agent|echo)-\d+-[a-z]{24}$")
 
 # Recovery buffers have no name. Only the plugin's warning identifies their source.
 TRACK_COPIES = """lua
@@ -118,7 +120,8 @@ class Chaos:
             f"luaeval('(function() {quoted} end)()')")
         return text if status == 0 else None
 
-    async def setup(self) -> None:
+    async def setup_folders(self) -> None:
+        """All folders are shared and have the same files."""
         for person in self.people:
             (self.work / person / ".teamtypev").mkdir(parents=True)
         anchors = "".join(f"anchor-{person}\n" for person in self.people)
@@ -135,6 +138,9 @@ class Chaos:
         await self.until("the first sync", lambda: all(
             (self.work / person / name).exists() and self.text(person, name) == f"top\n{anchors}"
             for person in self.people for name in OPEN_FILES + CLOSED_FILES))
+
+    async def setup(self) -> None:
+        await self.setup_folders()
         for person in self.people:
             await self.start_editor(person)
         await asyncio.sleep(2)
@@ -194,8 +200,7 @@ class Chaos:
             self.refused.add(marker)
         self.log(f"{person} types {marker} into {name}: {done}")
 
-    async def edit_as_agent(self, person: str) -> None:
-        name = self.rng.choice(OPEN_FILES + CLOSED_FILES)
+    async def edit_as_agent(self, person: str, name: str) -> None:
         marker = self.new_marker(person, "agent", name)
         self.uncertain.add(marker)
         status, text = await self.output(
@@ -209,8 +214,7 @@ class Chaos:
             self.present[marker] = name
         self.log(f"{person} agent-edit {marker} in {name}: {status} {text.strip()[-200:]}")
 
-    async def edit_from_outside(self, person: str) -> None:
-        name = self.rng.choice(CLOSED_FILES)
+    async def edit_from_outside(self, person: str, name: str) -> None:
         marker = self.new_marker(person, "echo", name)
         with (self.work / person / name).open("a") as out:
             _ = out.write(f"{marker}\n")
@@ -219,9 +223,13 @@ class Chaos:
 
     async def edit(self, person: str, stop: asyncio.Event) -> None:
         while not stop.is_set():
-            action = self.rng.choice([self.edit_in_nvim, self.edit_in_nvim, self.edit_in_nvim,
-                                      self.edit_as_agent, self.edit_from_outside])
-            await action(person)
+            action = self.rng.choice(["nvim", "nvim", "nvim", "agent", "outside"])
+            if action == "nvim":
+                await self.edit_in_nvim(person)
+            elif action == "agent":
+                await self.edit_as_agent(person, self.rng.choice(OPEN_FILES + CLOSED_FILES))
+            else:
+                await self.edit_from_outside(person, self.rng.choice(CLOSED_FILES))
             await asyncio.sleep(self.rng.uniform(0, 0.3))
 
     async def interrupt(self, person: str) -> None:
@@ -336,8 +344,8 @@ class Chaos:
             return found
         buffers = await asyncio.gather(*(self.lua(person, f'''
             return table.concat(vim.api.nvim_buf_get_lines(vim.fn.bufnr("{name}"), 0, -1, true),
-            "\\n")'''.replace("\n            ", " ")) for person in self.people for name in OPEN_FILES))
-        where = [(person, name) for person in self.people for name in OPEN_FILES]
+            "\\n")'''.replace("\n            ", " ")) for person in self.editors for name in OPEN_FILES))
+        where = [(person, name) for person in self.editors for name in OPEN_FILES]
         return [f"{name} in the Neovim of {person} differs from the file"
                 for (person, name), buffer in zip(where, buffers)
                 if buffer is None or buffer.rstrip("\n") != self.text(person, name).rstrip("\n")]
@@ -378,8 +386,7 @@ class Chaos:
             waited_s = time.monotonic() - began
             if waited_s > self.settle_limit_s:
                 break
-            # Edits held back while offline are sent again within 15 s after the daemon is back.
-            tried_copies = waited_s > self.settle_limit_s / 2
+            tried_copies = waited_s > COPIES_AFTER_S
             await asyncio.sleep(0.5)
         if not found:
             self.confirm_round()

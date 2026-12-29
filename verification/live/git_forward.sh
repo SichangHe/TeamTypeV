@@ -4,6 +4,8 @@
 # Real daemons: Git runs on the sharer, with no .git at either joiner.
 # Needs a built teamtypev and Git. Prints only failures.
 set -eu
+# No Git command is stopped for taking long; the default is longer than a former limit of 2 minutes.
+long_s=${LONG_S:-121}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 export TEAMTYPEV_BINARY=${TEAMTYPEV_BINARY:-$root/target/debug/teamtypev}
 work=$(mktemp -d "${TMPDIR:-/tmp}/teamtypev-git-forward.XXXXXX")
@@ -144,7 +146,8 @@ set -e
 [ "$signal_status" = 143 ] || fail "signal exit status was $signal_status"
 in_dir a git config alias.prompts '!test "$GIT_ASKPASS" = false && test "$SSH_ASKPASS" = false && test "$GIT_SSH_COMMAND" = "ssh -o BatchMode=yes"'
 remote b prompts || fail 'prompt suppression environment is missing'
-in_dir a git config alias.hang '!trap "sleep 1; rm -f .git/index.lock; exit 0" TERM INT; touch .git/index.lock; echo $$ > .teamtypev/hang.pid; sleep 180 & wait'
+# Git also passes the signal on to its alias, which thus gets it twice.
+in_dir a git config alias.hang '!trap "trap : TERM INT; sleep 1; rm -f .git/index.lock; exit 0" TERM INT; touch .git/index.lock; echo $$ > .teamtypev/hang.pid; sleep 180 & wait'
 (cd "$work/b" && exec "$TEAMTYPEV_BINARY" git hang </dev/null >"$work/hang.out" 2>&1) &
 cancel_pid=$!
 pids+=("$cancel_pid")
@@ -153,10 +156,10 @@ kill "$cancel_pid"
 wait "$cancel_pid" 2>/dev/null || true
 eventually test ! -e "$work/a/.git/index.lock" || fail 'cancel skipped graceful cleanup'
 timeout 5s bash -c 'cd "$1" && "$2" git status </dev/null' _ "$work/b" "$TEAMTYPEV_BINARY" >"$work/after-cancel" || fail 'cancelled command blocked queue'
-in_dir a git config alias.background '!sleep 180 &'
+in_dir a git config alias.background '!sleep 8 &'
 timeout 5s bash -c 'cd "$1" && "$2" git background </dev/null' _ "$work/b" "$TEAMTYPEV_BINARY" || fail 'inherited pipes blocked completion'
-in_dir a git config alias.long '!sleep 121'
-timeout 140s bash -c 'cd "$1" && "$2" git long </dev/null' _ "$work/b" "$TEAMTYPEV_BINARY" >"$work/long.out" 2>&1 || fail 'long command was cancelled'
+in_dir a git config alias.long "!sleep $long_s"
+timeout $((long_s + 19))s bash -c 'cd "$1" && "$2" git long </dev/null' _ "$work/b" "$TEAMTYPEV_BINARY" >"$work/long.out" 2>&1 || fail 'long command was cancelled'
 printf -v log_format '%65536s' ''
 set +e
 (set -o pipefail; remote b log --all --format="format:$log_format%H" | head -n 1 >/dev/null) 2>"$work/broken.err"
