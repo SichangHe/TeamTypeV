@@ -218,6 +218,8 @@ pub struct DocumentActor {
     seen: Vec<RelativePath>,
     /// When to list the files on the disk and look at all.
     rescan_at: Option<Instant>,
+    /// When the files had what the document has.
+    files_at: Instant,
     /// Requests that wait until every file counts, in the order in which they came.
     waiting: Vec<(Request, Instant)>,
     /// What the peers were told that they can ask for.
@@ -254,6 +256,8 @@ enum Request {
 
 /// Longer than `files::QUIET_WITHOUT_TEXT`, shorter than the 10 s that Git's callers wait.
 const MAX_WAIT: Duration = Duration::from_secs(5);
+/// How long the files may be behind the document while messages wait.
+const MAX_BEHIND: Duration = Duration::from_millis(50);
 /// A directory could not be read: the files that are new in it are found later.
 const RELIST: Duration = Duration::from_secs(60);
 
@@ -332,6 +336,7 @@ impl DocumentActor {
             joining,
             seen: vec![],
             rescan_at: Some(now),
+            files_at: now,
             waiting: vec![],
             told_heads: vec![],
             owes_peers: false,
@@ -393,6 +398,10 @@ impl DocumentActor {
         if self.stop_if_base_is_gone() {
             return;
         }
+        if !self.doc_message_rx.is_empty() && self.now() < self.files_at + MAX_BEHIND {
+            // With the next message. Otherwise each one costs a look and a write.
+            return;
+        }
         self.reconcile();
         if self.joining == Joining::CaughtUp && !self.files.is_waiting() {
             self.finish_joining();
@@ -432,6 +441,7 @@ impl DocumentActor {
         let timer = perf::timer("files.reconcile");
         let result = (self.files).reconcile(now, seen, self.joining != Joining::No);
         timer.done(&[("failed", u64::from(result.is_err()))]);
+        self.files_at = self.now();
         self.forward_changes();
     }
 

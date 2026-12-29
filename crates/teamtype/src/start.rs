@@ -547,7 +547,8 @@ mod tests {
         }
         // Newer than the record; and one that is left from an older write.
         let marker = |path: &str| format!("{BASE_DIR}{ID}/{}", hex(&RelativePath::new(path)));
-        set(&mut doc, "merged, not written", "outside\none\npeer\n");
+        // A peer changed the merged text, which the record does not have.
+        set(&mut doc, "merged, not written", "outer side\none\npeer\n");
         fs::write(dir.path().join("merged, not written"), "outside\none\n").expect("written");
         pending.push(("merged, not written".into(), Some(b"one\n".to_vec())));
         set(&mut doc, &marker("merged, not written"), "outside\none\n");
@@ -592,7 +593,7 @@ mod tests {
 
     fn assert_ends(files: &Files, dir: &Path, when: &str) {
         let mut ends: Vec<_> = cases().iter().map(|case| (case.path, case.end)).collect();
-        ends.push(("merged, not written", Some("outside\none\npeer\n")));
+        ends.push(("merged, not written", Some("outer side\none\npeer\n")));
         for (path, end) in &ends {
             let disk = fs::read_to_string(dir.join(path)).ok();
             assert_eq!(disk.as_deref(), *end, "{path} on the disk, {when}");
@@ -673,6 +674,9 @@ mod tests {
             let mut files = start(dir.path()).expect("starts");
             settle(&mut files, dir.path()).expect("works");
             assert_ends(&files, dir.path(), &format!("after a kill at {first}"));
+            drop(files);
+            remove_backup(dir.path());
+            assert_eq!(tree(&meta), Tree::new(), "after a kill at {first}");
         }
         assert!(n_kept.iter().all(|n| *n > 0), "{n_kept:?}");
     }

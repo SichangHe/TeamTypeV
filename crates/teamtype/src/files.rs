@@ -39,7 +39,8 @@ use crate::types::{PatchEffect, TextDelta, TextOp, checked_diff};
 /// A content that stays the same for so long is one that somebody meant, not the middle of a save.
 /// Programs take less than 1 ms from one write to the next.
 pub const QUIET: Duration = Duration::from_millis(200);
-/// The same for a file that is gone or empty. Neovim with a backup renames the file away, waits
+/// The same for a file that is gone or empty, or is no text: it may end inside a character, because a
+/// program still writes. Neovim with a backup renames the file away, waits
 /// twice for the disk, and only then makes it anew: more than 150 ms were seen on a busy disk.
 pub const QUIET_WITHOUT_TEXT: Duration = Duration::from_secs(2);
 /// A file that changes all the time counts after so long, if it has any text. After a longer time
@@ -131,7 +132,7 @@ impl Sighting {
 }
 
 fn has_text(look: &Look) -> bool {
-    matches!(look, Look::File { bytes, .. } if !bytes.is_empty())
+    matches!(look, Look::File { bytes, .. } if !bytes.is_empty() && std::str::from_utf8(bytes).is_ok())
 }
 
 /// Whether what was found counts: see `QUIET` and `MAX_BUSY`. Remembers it otherwise. `had_file`:
@@ -1657,7 +1658,7 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
     use std::cell::RefCell;
     use std::fs;
-    use std::io::Write;
+    use std::io::{Seek, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::rc::Rc;
 
@@ -2434,6 +2435,39 @@ mod tests {
         fs::write(folder.file(), new).expect("written");
         folder.settle();
         folder.assert_has("peer\n一二三四\n", "once whole");
+    }
+
+    /// A program writes slowly into the file that it opened before the exchange. What the daemon
+    /// reads on the way, also when it ends inside a character, neither counts nor makes it binary.
+    #[test]
+    fn a_displaced_file_half_written() {
+        // It never rests, for longer than `MAX_BUSY`; or it rests on the way.
+        for (pause, n_looks) in [(QUIET / 2, 1), (QUIET, 4)] {
+            let mut folder = Folder::with("一二\n");
+            let mut handle = File::options()
+                .write(true)
+                .open(folder.file())
+                .expect("opened");
+            folder.shares("peer\n一二\n");
+            folder.reconcile(false).expect("works");
+            // Most pieces end inside a character.
+            let new = format!("{}\n", "一二三四".repeat(20));
+            for piece in new.as_bytes().chunks(5) {
+                handle.write_all(piece).expect("written");
+                let so_far = handle.stream_position().expect("known");
+                handle.set_len(so_far).expect("cut");
+                for _ in 0..n_looks {
+                    folder.now += pause;
+                    folder.reconcile(false).expect("works");
+                }
+                let shared = folder.shared().cloned();
+                assert!(matches!(shared, Some(Shared::String(_))), "{shared:?}");
+            }
+            drop(handle);
+            folder.settle();
+            folder.assert_has(&format!("peer\n{new}"), "once whole");
+            assert_eq!(folder.files().doc().files().len(), 1, "no copy");
+        }
     }
 
     /// A slow writer that never rests is merged all the same, and so is what comes after.

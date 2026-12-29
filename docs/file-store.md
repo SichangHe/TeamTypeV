@@ -18,8 +18,8 @@ Step 3 of the [robustness plan](robustness.md).
 - 1 saved base per file, shared or displaced: the saved document has all text up to it
   - any other content is a change made from the base; merge it, and it is the base
 - a content that differs from the base counts only when it is quiet: 2 looks, 200 ms apart, same content, nothing changed in between
-  - 2 s apart if the file went or is empty; until it counts nothing changes, and nothing is written
-  - a file with text that never rests counts after 2 s all the same; an empty or missing one never does
+  - 2 s apart if the file went, is empty, or is no UTF-8 text (half written, it may end inside a character); until it counts nothing changes, and nothing is written
+  - a file with text that never rests counts after 2 s all the same; an empty, missing or half written one never does
   - after more than 2 s without a look, these 2 s start anew: 1 look never counts
 - save, then act: document, file states and applied edits in 1 transaction, before a file, answer or message leaves
   - moves of files are on the disk itself (`fsync` of their directories) before a save tells of them

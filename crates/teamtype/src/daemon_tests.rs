@@ -608,6 +608,71 @@ async fn three_editors_keep_their_own_sessions() {
 
 /// The file is deleted while editors have it open, by a peer or on the disk: it stays deleted, and
 /// their text goes. Typing or saving makes it anew, for all of them; so does another program.
+/// A look and a write for each of many messages would take longer than the messages.
+#[test]
+fn files_wait_for_waiting_messages_but_not_long() {
+    let dir = setup_filesystem_for_testing();
+    let mut actor = started(&dir);
+    let (tx, rx) = mpsc::channel(1);
+    actor.doc_message_rx = rx;
+    tx.try_send(DocMessage::RescanFiles).expect("has room");
+    for n in 1..=3 {
+        actor.put("file1", &format!("content1 {n}"));
+        actor.handle_message(None);
+        assert_eq!(on_disk(&dir, "file1").as_deref(), Some("content1"));
+        actor.ahead += MAX_BEHIND / 4;
+    }
+    actor.ahead += MAX_BEHIND / 4;
+    actor.handle_message(None);
+    assert_eq!(on_disk(&dir, "file1").as_deref(), Some("content1 3"));
+    actor.put("file1", "content1 4");
+    let _ = actor.doc_message_rx.try_recv().expect("waits");
+    actor.handle_message(None);
+    assert_eq!(on_disk(&dir, "file1").as_deref(), Some("content1 4"));
+}
+
+/// On a Mac or a busy computer. In between a peer types, and the daemon may be killed: the next one
+/// looks at all files itself, and still gets the old news.
+#[test]
+fn news_of_a_changed_file_comes_6_s_late() {
+    for (peer_types, is_killed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let label = format!("peer types: {peer_types}, killed: {is_killed}");
+        let dir = tempdir().unwrap();
+        set_actor_id(&dir, "0123456789abcdef");
+        std::fs::write(dir.path().join("f"), "one\n").unwrap();
+        let mut actor = started(&dir);
+        let news = || {
+            DocMessage::FromWatcher(WatcherEvent {
+                file_path: dir.path().join("f"),
+                event_type: WatcherEventType::Changed,
+            })
+        };
+        std::fs::write(dir.path().join("f"), "outside\none\n").unwrap();
+        let mut wanted = String::from("outside\none\n");
+        if peer_types {
+            actor.put("f", "one\npeer\n");
+            wanted += "peer\n";
+        }
+        for _ in 0..3 {
+            actor.pass(Duration::from_secs(1));
+        }
+        if is_killed {
+            drop(actor);
+            actor = try_actor(dir.path(), true, false).expect("starts");
+        }
+        for _ in 0..3 {
+            actor.pass(Duration::from_secs(1));
+        }
+        // It names what was true then, and comes twice.
+        for _ in 0..2 {
+            actor.handle(news());
+            actor.settle();
+            assert_eq!(actor.text("f"), Some(&*wanted), "{label}");
+            assert_eq!(on_disk(&dir, "f").as_ref(), Some(&wanted), "{label}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_file_deleted_under_open_editors_comes_back_only_by_their_doing() {
     for by_peer in [false, true] {

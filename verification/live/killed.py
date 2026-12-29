@@ -9,6 +9,9 @@ append to the same files. They start again at once or after some seconds. Run by
 What must hold in the end
 - all files and editors agree, and no line is lost
 - `CLOSED_FILES`, where only `Editor` and shells write: each line is there once, and nothing else
+- `SAME_FILE`, where both people type at the same place of 1 line, key by key: so is each word, but a
+  word of the other one can be inside it. Automerge puts what one person typed there, not knowing
+  the next key of the other one, right after the key that it knew
 - `OPEN_FILES`, with Neovim: its plugin does not ask yet which edits arrived before a kill, and sends
   those without an answer again, with what the daemon had sent since (docs/robustness.md, step 4).
   Text can be there twice, at most once for each kill
@@ -32,13 +35,16 @@ from chaos import CLOSED_FILES, OPEN_FILES, Chaos
 from editors import press_in_nvim
 
 SETTLE_LIMIT_S = 60
-FILES = OPEN_FILES + CLOSED_FILES
-PLACES = ["top", "anchor-a", "anchor-b", "here-a", "here-b"]
+SAME_FILE = "same.txt"
+NAMED_FILES = [*CLOSED_FILES, SAME_FILE]
+FILES = OPEN_FILES + NAMED_FILES
+PLACES = ["top", "anchor-a", "anchor-b", "here-a", "here-b", "here"]
 
 
 class Editor:
     """An editor that names its edits, as docs of the editor protocol say, in 1 file. The user types
-    only right before the line `here-<person>`, so that it is clear where text goes again."""
+    only right before the line `here-<person>`, so that it is clear where text goes again. In
+    `SAME_FILE` each word begins right before `here`, and goes on where its last key was."""
 
     def __init__(self, world: Chaos, person: str, name: str) -> None:
         self.world = world
@@ -47,9 +53,11 @@ class Editor:
         self.name = name
         self.uri = f"file://{self.path}"
         self.buffer = self.path.read_text()
-        self.unanswered: list[tuple[int, str, str]] = []
-        """Number of the edit, the buffer right before it, what was typed."""
+        self.cursor = 0
+        self.unanswered: list[tuple[int, str, int, str]] = []
+        """Number of the edit, the buffer and the cursor right before it, what was typed."""
         self.unsent: list[str] = []
+        """Keys; an empty one begins a word."""
         self.session = ""
         self.has_asked = False
         self.last_n = 0
@@ -111,13 +119,13 @@ class Editor:
             self.has_asked = True
         self.last_n = max(self.last_n, n)
         self.unanswered = [edit for edit in self.unanswered if edit[0] > n]
-        text = self.unanswered[0][1] if self.unanswered else self.buffer
-        again = [typed for _, _, typed in self.unanswered]
+        text, cursor = self.unanswered[0][1:3] if self.unanswered else (self.buffer, self.cursor)
+        again = [typed for *_, typed in self.unanswered]
         self.n_again += len(again)
         session = f"{random.randrange(1 << 64):x}" if can_name else ""
         await self.ask("open", {"uri": self.uri, "content": text, "daemonWrites": True,
                                 **({"session": session} if can_name else {})})
-        self.buffer = text
+        self.buffer, self.cursor = text, cursor
         self.session = session
         self.has_asked = False
         self.unanswered = []
@@ -125,15 +133,24 @@ class Editor:
         self.unsent = again + self.unsent
 
     def send(self) -> None:
-        typed = "".join(self.unsent)
-        self.unsent = []
-        at = self.buffer.index(f"here-{self.person}\n")
+        if self.name != SAME_FILE:
+            self.cursor = self.buffer.index(f"here-{self.person}\n")
+        elif not self.unsent[0]:
+            self.cursor = self.buffer.index("here\n")
+        keys = itertools.takewhile(bool, self.unsent[1:]) if self.name == SAME_FILE else self.unsent[1:]
+        keys = [self.unsent[0], *keys]
+        self.unsent = self.unsent[len(keys):]
+        typed = "".join(keys)
+        if not typed:
+            return
+        at = self.cursor
         line = self.buffer.count("\n", 0, at)
         character = at - (self.buffer.rfind("\n", 0, at) + 1)
         place = {"line": line, "character": character}
         self.last_n += 1
-        self.unanswered.append((self.last_n, self.buffer, typed))
+        self.unanswered.append((self.last_n, self.buffer, at, typed))
         self.buffer = self.buffer[:at] + typed + self.buffer[at:]
+        self.cursor += len(typed)
         name = {"session": self.session, "n": self.last_n} if self.session else {}
         self.n_asked += 1
         self.write(self.n_asked, "edit", {
@@ -171,6 +188,9 @@ class Editor:
         ops = sorted((offset(op["range"]["start"]), offset(op["range"]["end"]), op["replacement"]) for op in delta)
         for start, end, text in reversed(ops):
             self.buffer = self.buffer[:start] + text + self.buffer[end:]
+            # What comes right at the cursor goes after it: the word stays whole.
+            if start < self.cursor:
+                self.cursor = start + len(text) + max(self.cursor - end, 0)
 
 
 async def type_in_nvim(world: Chaos, person: str, rng: random.Random) -> None:
@@ -208,14 +228,20 @@ async def problems(world: Chaos, editors: list[Editor]) -> tuple[list[str], int]
         found += [f"{name} differs in the editor of {editor.person}" for editor in editors
                   if editor.name == name and (editor.buffer != text or editor.unanswered or editor.unsent)]
         rest = text
+        if name == SAME_FILE:
+            ends = {"named": " ", "echo": "\n"}
+            typed = "here\n" + "".join(line + ends[line.split("-")[1]] for line, of in world.present.items() if of == name)
+            difference = {char: count for char in set(typed + text)
+                          if (count := text.count(char) - typed.count(char))}
+            found += [f"{name}: too many or too few of {difference}"] if difference else []
         for line, of in world.present.items():
             is_lost = of == name and line not in rest
             if is_lost and (name in CLOSED_FILES or not is_garbled(line, text)):
                 found.append(f"{name}: lost {line}")
             rest = rest.replace(line, "", 1)
-        odd = [line for line in rest.split("\n") if line and line not in PLACES]
+        odd = [word for word in rest.split() if word not in PLACES]
         found += [f"{name}: twice, or nobody wrote it: {line}" for line in odd if name in CLOSED_FILES]
-        n_twice += len(odd)
+        n_twice += len(odd) if name in OPEN_FILES else 0
     if found:
         return found, n_twice
     for person, name in itertools.product(world.editors, OPEN_FILES):
@@ -228,13 +254,16 @@ async def problems(world: Chaos, editors: list[Editor]) -> tuple[list[str], int]
 
 async def play(world: Chaos, rng: random.Random, n_kills: int) -> str:
     await world.setup_folders()
-    for name in FILES:
+    _ = (world.work / "a" / SAME_FILE).write_text("here\n")
+    for name in OPEN_FILES + CLOSED_FILES:
         with (world.work / "a" / name).open("a") as out:
             _ = out.write("here-a\nhere-b\n")
-    await world.until("the places to type", lambda: all(world.text("b", name).endswith("here-b\n") for name in FILES))
+    await world.until("the places to type", lambda: all(
+        world.text("b", name).endswith("here-b\n") for name in OPEN_FILES + CLOSED_FILES))
+    await world.until("the same place to type", lambda: world.text("b", SAME_FILE) == "here\n")
     for person in world.people:
         await world.start_editor(person)
-    editors = [Editor(world, person, name) for person in world.people for name in CLOSED_FILES]
+    editors = [Editor(world, person, name) for person in world.people for name in NAMED_FILES]
     running = [asyncio.create_task(editor.run()) for editor in editors]
     is_over = asyncio.Event()
 
@@ -243,8 +272,10 @@ async def play(world: Chaos, rng: random.Random, n_kills: int) -> str:
         line = world.new_marker(person, "named", editor.name)
         n_keys = rng.choice([1, 3, 100])
         world.present[line] = editor.name
+        editor.unsent.append("")
+        end = " " if editor.name == SAME_FILE else "\n"
         for at in range(0, len(line) + 1, n_keys):
-            editor.unsent.append(f"{line}\n"[at:at + n_keys])
+            editor.unsent.append(f"{line}{end}"[at:at + n_keys])
             await asyncio.sleep(rng.choice([0, 0.002, 0.02]))
 
     async def keep(act, person: str, pause_s: float) -> None:

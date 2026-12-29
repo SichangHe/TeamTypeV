@@ -663,7 +663,7 @@ impl World {
             self.others.borrow_mut().daemon_runs = false;
         }
         self.git_runs = false;
-        self.events.clear();
+        // News of before may still come to the next one.
         let later = Duration::from_millis(self.rng.random_range(0..5000));
         self.rescan_at = Some(self.now + later);
     }
@@ -825,7 +825,8 @@ impl World {
             let named = std::mem::take(&mut self.others.borrow_mut().events);
             for path in named {
                 // Late, or lost, which the system tells later.
-                let later = Duration::from_millis([0, 5, 100, 1000][self.rng.random_range(0..4)]);
+                let later =
+                    Duration::from_millis([0, 5, 100, 1000, 6000][self.rng.random_range(0..5)]);
                 if self.rng.random_range(0..15) == 0 {
                     self.note("event lost", "");
                     self.rescan_at.get_or_insert(self.now + later * 10);
