@@ -21,6 +21,11 @@ crash and restart
     - a repeated cause: the order of saving, writing, sending and clearing a record was off by one step
     - a new state file or step: add the kill point to the simulation (`daemon_race_tests.rs`, "the daemon killed at every point of a removal"), also a second kill right after the restart (`f50a834c`, `a73e1fa7`, `b88b6ea3`)
 
+memory
+- a test of big pastes ran out of memory on GitHub, though it passed locally
+    - a daemon takes about 1 GB while 1.6 MB of pasted text arrives, since long before; the cause is not known yet
+    - keep pastes in tests small, and measure the peak before you blame a change
+
 lints and toolchains
 - CI turned red without a code change
     - workflows install `stable` Rust; each new release brings new Clippy lints

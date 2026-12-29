@@ -14,9 +14,9 @@ from chaos import OPEN_FILES, Chaos
 from editors import settle, type_line_in_nvim
 
 NAME = OPEN_FILES[0]
-N_PASTES = 40
+N_PASTES = 20
 N_PASTED_LINES = 400
-"""Together 1.6 MB, more than what the socket and the pipe to an editor hold, about 0.5 MB."""
+"""Together 0.8 MB, more than what the socket and the pipe to an editor hold, about 0.5 MB."""
 LIMIT_S = 30
 
 

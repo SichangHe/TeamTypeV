@@ -9,6 +9,7 @@ use std::io::Write;
 use std::io::{stdin, stdout};
 use std::path::{Path, PathBuf};
 use std::process::exit;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, panic};
 
 use anyhow::bail;
@@ -38,10 +39,19 @@ fn has_teamtypev_directory(dir: &Path) -> bool {
     sandbox::exists(dir, &teamtypev_dir).expect("Failed to check") && teamtypev_dir.is_dir()
 }
 
+/// Everything is saved and answered, and only background tasks are still being cancelled.
+static HAS_STOPPED: AtomicBool = AtomicBool::new(false);
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let default_panic = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
+        if HAS_STOPPED.load(Ordering::Relaxed) {
+            // Iroh waits for its relay tasks with `join_all`, which panics when the runtime
+            // cancels one of them first. That ends only its own task.
+            debug!("A background task panicked while the program ended: {info}");
+            return;
+        }
         default_panic(info);
         exit(1);
     }));
@@ -196,6 +206,7 @@ async fn main() -> Result<()> {
     trap_shutdown().await;
     daemon.stop().await;
     teamtypev::perf::flush();
+    HAS_STOPPED.store(true, Ordering::Relaxed);
 
     Ok(())
 }
