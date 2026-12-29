@@ -104,7 +104,7 @@ These should be sent as JSON-RPC requests, so that the daemon can send back erro
 #### `"applied" {uri: DocumentUri, session: String}`
 
 - Ask this after a connection ended while an `edit` had no answer, before you open the file again. The answer `{"n": number | null}` comes once those edits are saved.
-- `n` is the last edit of that session that the daemon has: open the file with your text right after that edit as `content`, and send only what was typed since. Sending an edit again that the daemon has would insert it twice.
+- `n` is the last edit of that session that the daemon has. Open the file with your text just before edit `n + 1` as `content`: it includes the daemon's edits that you had received by then, which would otherwise go back as typed by the user. Without an edit `n + 1`, it is your present text, less what was typed and not sent yet. Then send only what was typed since. Sending an edit again that the daemon has would insert it twice.
 - With `null` the daemon does not know the session, for example because it started anew: open the file from the last confirmed text.
 - After this question the daemon takes nothing more of that session, even if the old connection still had something on its way.
 
