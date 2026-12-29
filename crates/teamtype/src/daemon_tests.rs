@@ -631,57 +631,60 @@ fn files_wait_for_waiting_messages_but_not_long() {
     assert_eq!(on_disk(&dir, "file1").as_deref(), Some("content1 4"));
 }
 
-/// An editor that was away sends all that was typed at once, and others typed too. Each edit of its own
-/// outdates all that wait for it: only the last version of these is worth sending.
+/// An editor that was away sends all that was typed at once, and others typed too. It ignores all that
+/// crosses its edits and gets it again, each time as one edit.
 #[tokio::test]
-async fn many_edits_that_cross_are_not_all_sent_each_time() {
+async fn edits_that_cross_are_sent_again_as_one() {
     const N: usize = 40;
     let dir = setup_filesystem_for_testing();
     let mut actor = started(&dir);
     let uri = uri_of(&actor, "file1");
-    let mut reader = connect_test_editor(&mut actor, 1);
+    let mut editor = connect_test_editor(&mut actor, 1);
     request(&mut actor, 1, 0, open_with(&uri, "content1"));
-    received(&mut actor, &mut reader);
     let mut other = connect_test_editor(&mut actor, 2);
     request(&mut actor, 2, 0, open_with(&uri, "content1"));
-    received(&mut actor, &mut other);
-    let is_edit = |message: &OutgoingMessage| {
-        let edit = |it: &_| matches!(it, EditorProtocolMessageToEditor::Edit { .. });
-        matches!(message, OutgoingMessage::Notification(it) if edit(it))
-    };
-    let mut n_sent = 0;
     for n in 1..=N {
         request(&mut actor, 2, n, insert_at_start(&uri, 0, "o"));
-        let messages = received(&mut actor, &mut reader);
-        n_sent += messages.iter().filter(|it| is_edit(it)).count();
+        received(&mut actor, &mut other);
     }
-    assert_eq!(n_sent, N, "each once while nothing crosses");
+    received(&mut actor, &mut editor);
 
-    // The editor had seen none of them. Its edits wait together.
-    let (tx, rx) = mpsc::channel(1);
-    let old = std::mem::replace(&mut actor.doc_message_rx, rx);
-    tx.try_send(DocMessage::RescanFiles).expect("has room");
-    let mut messages = vec![];
+    let mut edits = vec![];
     for n in 1..=N {
-        if n == N {
-            let _ = actor.doc_message_rx.try_recv().expect("waits");
-        }
         request(&mut actor, 1, n, insert_at_start(&uri, 0, "e"));
-        messages.extend(received(&mut actor, &mut reader));
+        edits.extend(
+            received(&mut actor, &mut editor)
+                .into_iter()
+                .filter_map(|message| match message {
+                    OutgoingMessage::Notification(EditorProtocolMessageToEditor::Edit {
+                        revision,
+                        delta,
+                        ..
+                    }) => Some((revision, delta)),
+                    _ => None,
+                }),
+        );
     }
-    actor.doc_message_rx = old;
-    let n_sent = messages.iter().filter(|it| is_edit(it)).count();
-    // It would be N * N. A slow computer sends some more, 1 time per `MAX_BEHIND`.
-    assert!((N..N * N / 4).contains(&n_sent), "{n_sent} edits sent");
-    let last: Vec<_> = messages.iter().rev().take(N).collect();
-    assert!(
-        last.iter()
-            .all(|it| matches!(it, OutgoingMessage::Notification(
-            EditorProtocolMessageToEditor::Edit { revision, .. }) if *revision == N)),
-        "all of them for what the editor has now"
+    assert_eq!(edits.len(), N, "one for each edit of the editor");
+    let (revision, delta) = edits.pop().expect("the last one");
+    assert_eq!(revision, N);
+    assert_eq!(delta.0.len(), 1);
+    assert_eq!(delta.0[0].replacement, "o".repeat(N));
+
+    // It counts as one edit that the editor now has.
+    request(&mut actor, 1, N + 1, insert_at_start(&uri, 1, "e"));
+    let text = format!("e{}{}content1", "o".repeat(N), "e".repeat(N));
+    assert_eq!(
+        actor.current_file_content(&RelativePath::new("file1")),
+        Some(&document::Content::String(text))
     );
-    let n_answers = messages.len() - n_sent;
-    assert_eq!(n_answers, N, "every edit is answered");
+    let edits = received(&mut actor, &mut editor);
+    assert!(
+        edits
+            .iter()
+            .all(|it| matches!(it, OutgoingMessage::Response(_))),
+        "nothing crossed: {edits:?}"
+    );
 }
 
 /// On a Mac or a busy computer. In between a peer types, and the daemon may be killed: the next one

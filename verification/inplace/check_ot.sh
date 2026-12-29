@@ -28,3 +28,5 @@ mut bases_off_by_one 's/r.push(copy_string(\&d));/r.push(O::apply(\&d, \&self.ed
 mut crdt_skips_fit_check 's/if !O::fits_in(\&self.current_content, \&o) {/if false {/'
 mut edit_skips_fit_check 's/if !O::fits_in(\&base, o) {/if false {/'
 mut stale_reported_as_future 's/return Err(Reject::Stale);/return Err(Reject::Future);/'
+mut join_counts_all_ops 's/self.daemon_revision = self.daemon_revision - self.editor_queue.len() + 1;/self.daemon_revision = self.daemon_revision;/'
+mut join_to_another_text 's/if !is_same_text(\&text, \&self.current_content) {/if false {/'

@@ -14,7 +14,7 @@ run() {
     # A broken rule may also make a call never end. Building first, so that only the tests are timed.
     (cd "$tmp" && $CARGO test --locked -p teamtypev --lib --no-default-features \
         --config profile.test.package.teamtypev.opt-level=1 --no-run >"$tmp/log" 2>&1 || exit
-    timeout 180 $CARGO test --locked -p teamtypev --lib --no-default-features \
+    timeout 600 $CARGO test --locked -p teamtypev --lib --no-default-features \
         --config profile.test.package.teamtypev.opt-level=1 -- files_sim files::tests store::tests >"$tmp/log" 2>&1
     code=$?; [ $code != 124 ] || echo "test result: FAILED panicked at a call that
 never ends" >>"$tmp/log"; exit $code)

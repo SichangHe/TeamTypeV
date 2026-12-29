@@ -83,6 +83,13 @@ fn copy_string(s: &str) -> (r: String)
     s.to_string()
 }
 
+#[verifier::external_body]
+fn is_same_text(a: &str, b: &str) -> (r: bool)
+    ensures r == (a@ == b@),
+{
+    a == b
+}
+
 pub open spec fn fold(d: Seq<char>, q: Seq<int>) -> Seq<char>
     decreases q.len(),
 {
@@ -271,6 +278,28 @@ pub open spec fn srv_edit(s: Srv, rev: nat, o: int) -> (Srv, Seq<Msg>) {
     let r = tt(o, q1);
     (Srv { er: s.er + 1, dr: s.dr, q: r.1, lc: ap(lc1, o), cur: ap(s.cur, r.0) },
      batch(r.1, s.er + 1, rev))
+}
+
+/// Whether op `o` alone does what the whole queue does.
+pub open spec fn joins(s: Srv, o: int) -> bool {
+    s.q.len() > 0 && fits(o, s.lc) && ap(s.lc, o) == s.cur
+}
+
+/// The queue replaced by the one op `o`, which counts as one revision.
+pub open spec fn srv_join(s: Srv, o: int) -> Srv {
+    Srv { er: s.er, dr: (confirmed(s) + 1) as nat, q: seq![o], lc: s.lc, cur: s.cur }
+}
+
+pub proof fn lemma_srv_join_wf(s: Srv, o: int)
+    requires swf(s), joins(s, o),
+    ensures swf(srv_join(s, o)), confirmed(srv_join(s, o)) == confirmed(s),
+{
+    let q = seq![o];
+    assert(q.drop_first() =~= Seq::<int>::empty());
+    assert(q[0] == o);
+    assert(fold(ap(s.lc, o), q.drop_first()) == ap(s.lc, o));
+    assert(fold(s.lc, q) == fold(ap(s.lc, o), q.drop_first()));
+    assert(chain_ok(ap(s.lc, o), q.drop_first()));
 }
 
 pub proof fn lemma_srv_edit_wf(s: Srv, rev: nat, o: int)
@@ -520,6 +549,34 @@ impl<O: OtOp> OtCore<O> {
         Ok(their)
     }
 
+    /// Replaces the queue by `joined` if that does the same; else changes nothing. Only right after
+    /// `editor_op`, before the queue is sent: the editor ignores all that it was sent before, so it
+    /// cannot have counted any op of this queue.
+    pub fn join_queue(&mut self, joined: O) -> (r: bool)
+        requires old(self).wf(),
+        ensures
+            final(self).wf(),
+            r <==> joins(old(self).view(), joined.id()),
+            !r ==> *final(self) == *old(self),
+            r ==> final(self).view() == srv_join(old(self).view(), joined.id()),
+    {
+        if self.editor_queue.len() == 0 || !O::fits_in(&self.last_confirmed_editor_content, &joined) {
+            return false;
+        }
+        let text = O::apply(&self.last_confirmed_editor_content, &joined);
+        if !is_same_text(&text, &self.current_content) {
+            return false;
+        }
+        proof { lemma_srv_join_wf(self.view(), joined.id()); }
+        let ghost o = joined.id();
+        self.daemon_revision = self.daemon_revision - self.editor_queue.len() + 1;
+        let mut queue: Vec<O> = Vec::new();
+        queue.push(joined);
+        self.editor_queue = queue;
+        assert(ids(self.editor_queue@) =~= seq![o]);
+        true
+    }
+
     /// For `deltas_for_editor`: the text each queued op applies to, in order
     /// (`r[i]` = last confirmed text with `q[..i]` applied), and the op fits it.
     pub fn queue_bases(&self) -> (r: Vec<String>)
@@ -601,10 +658,12 @@ pub open spec fn ed_local(w: W, o: int) -> W {
         ed: Ed { buf: ap(w.ed.buf, o), rd: w.ed.rd, re: w.ed.re + 1 },
         up: w.up.push(Up { rev: w.ed.rd, op: o }), down: w.down }
 }
-pub open spec fn srv_recv(w: W) -> W {
+/// The daemon takes the editor's edit in and sends its queue: as it is, or joined into `joined`.
+pub open spec fn srv_recv(w: W, joined: Option<int>) -> W {
     let u = w.up[0];
-    let r = srv_edit(w.srv, u.rev, u.op);
-    W { srv: r.0, ed: w.ed, up: w.up.drop_first(), down: w.down.add(r.1) }
+    let edited = srv_edit(w.srv, u.rev, u.op).0;
+    let s = match joined { Some(o) => srv_join(edited, o), None => edited };
+    W { srv: s, ed: w.ed, up: w.up.drop_first(), down: w.down.add(batch(s.q, s.er, u.rev)) }
 }
 /// The editor applies a daemon message iff its revision equals the editor's edit count
 /// (as `vscode-plugin/src/extension.ts` does), else ignores it.
@@ -727,16 +786,19 @@ pub proof fn lemma_ed_local(w: W, o: int)
     }
 }
 
-pub proof fn lemma_srv_recv(w: W)
-    requires inv(w), w.up.len() > 0,
-    ensures inv(srv_recv(w)),
+pub proof fn lemma_srv_recv(w: W, joined: Option<int>)
+    requires
+        inv(w),
+        w.up.len() > 0,
+        joined matches Some(o) ==> joins(srv_edit(w.srv, w.up[0].rev, w.up[0].op).0, o),
+    ensures inv(srv_recv(w, joined)),
 {
     let s = w.srv; let e = w.ed; let c = confirmed(s);
     let u = w.up[0];
     assert(u.rev == e.rd);
-    let r = srv_edit(s, u.rev, u.op);
-    let s2 = r.0;
-    let w2 = srv_recv(w);
+    let edited = srv_edit(s, u.rev, u.op).0;
+    let w2 = srv_recv(w, joined);
+    let s2 = w2.srv;
     let k = (e.rd - c) as int;
     let lc1 = fold(s.lc, s.q.subrange(0, k));
     let q1 = s.q.subrange(k, s.q.len() as int);
@@ -744,8 +806,9 @@ pub proof fn lemma_srv_recv(w: W)
     lemma_srv_edit_wf(s, u.rev, u.op);
     lemma_chain_split(s.lc, s.q, k);
     lemma_tt(lc1, u.op, q1);
-    let q2 = tt(u.op, q1).1;
-    assert(s2.q == q2);
+    assert(edited.q == tt(u.op, q1).1);
+    if let Some(o) = joined { lemma_srv_join_wf(edited, o); }
+    let q2 = s2.q;
     assert(confirmed(s2) == e.rd);
     assert(q2.subrange(0, 0) =~= Seq::<int>::empty());
     let ops = up_ops(w.up);
@@ -827,22 +890,27 @@ pub proof fn theorem_quiescent_agreement(w: W)
     assert(up_ops(w.up) =~= Seq::<int>::empty());
 }
 
-/// The real calls drive the world: a successful `crdt_change`/`editor_op` on the server in
-/// `w` yields exactly `crdt_step`/`srv_recv`, so `inv` (and hence quiescent agreement)
+/// The real calls drive the world: a successful `crdt_change`, or `editor_op` and `join_queue`, on
+/// the server in `w` yields exactly `crdt_step`/`srv_recv`, so `inv` (and hence quiescent agreement)
 /// holds for every run made of real daemon calls and modeled editor steps.
-pub proof fn theorem_real_steps_preserve_inv<O: OtOp>(w: W, before: OtCore<O>, after: OtCore<O>, o: O, rev: nat, crdt: bool)
+pub proof fn theorem_real_steps_preserve_inv<O: OtOp>(w: W, before: OtCore<O>, after: OtCore<O>, o: O, rev: nat, joined: Option<int>, crdt: bool)
     requires
         inv(w),
         w.srv == before.view(),
         crdt ==> fits(o.id(), before.view().cur)
             && after.view() == srv_crdt(before.view(), o.id()).0,
-        !crdt ==> w.up.len() > 0 && rev == w.up[0].rev && o.id() == w.up[0].op
-            && after.view() == srv_edit(before.view(), rev, o.id()).0,
+        !crdt ==> w.up.len() > 0 && rev == w.up[0].rev && o.id() == w.up[0].op && ({
+            let edited = srv_edit(before.view(), rev, o.id()).0;
+            match joined {
+                Some(j) => joins(edited, j) && after.view() == srv_join(edited, j),
+                None => after.view() == edited,
+            }
+        }),
     ensures
         crdt ==> inv(crdt_step(w, o.id())) && crdt_step(w, o.id()).srv == after.view(),
-        !crdt ==> inv(srv_recv(w)) && srv_recv(w).srv == after.view(),
+        !crdt ==> inv(srv_recv(w, joined)) && srv_recv(w, joined).srv == after.view(),
 {
-    if crdt { lemma_crdt_step(w, o.id()); } else { lemma_srv_recv(w); }
+    if crdt { lemma_crdt_step(w, o.id()); } else { lemma_srv_recv(w, joined); }
 }
 
 } // verus!

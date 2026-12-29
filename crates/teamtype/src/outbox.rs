@@ -50,28 +50,6 @@ impl EditorOutbox {
         self.waiting.push(message);
     }
 
-    /// The editor sent an edit of its own: it ignores every edit of this file that says a smaller
-    /// revision, and gets each of them anew. With a long queue and many edits that come at once, as after
-    /// a reconnect, sending all would be the product of both.
-    pub fn drop_outdated(&mut self, file: &str, before: usize) {
-        self.waiting.retain(|message| {
-            !matches!(
-                message,
-                OutgoingMessage::Notification(EditorProtocolMessageToEditor::Edit { uri, revision, .. })
-                    if uri == file && *revision < before
-            )
-        });
-        self.waiting_bytes = self.all_waiting_bytes();
-    }
-
-    fn all_waiting_bytes(&self) -> usize {
-        self.waiting
-            .iter()
-            .chain(&self.at_once)
-            .map(size_bytes)
-            .sum()
-    }
-
     /// Queues `message` for sending also while the document cannot be saved. It must not tell the
     /// editor anything about its edits.
     pub fn put_at_once(&mut self, message: OutgoingMessage) {
@@ -88,17 +66,6 @@ impl EditorOutbox {
         self.asked.is_some() && !(self.waiting.is_empty() && self.at_once.is_empty())
     }
 
-    /// Whether an edit waits, which the editor's next one can outdate.
-    pub fn has_edit(&self) -> bool {
-        let is_edit = |message: &OutgoingMessage| {
-            matches!(
-                message,
-                OutgoingMessage::Notification(EditorProtocolMessageToEditor::Edit { .. })
-            )
-        };
-        self.waiting.iter().any(is_edit)
-    }
-
     /// Gives the writer, if it asked, what waits; only what goes at once while the document cannot
     /// be saved.
     pub fn hand_over(&mut self, saved: Option<&Saved<'_>>) {
@@ -112,7 +79,7 @@ impl EditorOutbox {
         if saved.is_some() {
             batch.append(&mut self.waiting);
         }
-        self.waiting_bytes = self.all_waiting_bytes();
+        self.waiting_bytes = self.waiting.iter().map(size_bytes).sum();
         // A writer that is gone reports nothing: the editor's connection is broken.
         let _ = writer.send(batch);
     }

@@ -220,8 +220,6 @@ pub struct DocumentActor {
     rescan_at: Option<Instant>,
     /// When the files had what the document has. The first look is never put off.
     files_at: Option<Instant>,
-    /// When all editors last got what waited for them.
-    handed_over_at: Option<Instant>,
     /// Requests that wait until every file counts, in the order in which they came.
     waiting: Vec<(Request, Instant)>,
     /// What the peers were told that they can ask for.
@@ -258,7 +256,7 @@ enum Request {
 
 /// Longer than `files::QUIET_WITHOUT_TEXT`, shorter than the 10 s that Git's callers wait.
 const MAX_WAIT: Duration = Duration::from_secs(5);
-/// How long the files, and the editors, may be behind the document while messages wait.
+/// How long the files may be behind the document while messages wait.
 const MAX_BEHIND: Duration = Duration::from_millis(50);
 /// A directory could not be read: the files that are new in it are found later.
 const RELIST: Duration = Duration::from_secs(60);
@@ -339,7 +337,6 @@ impl DocumentActor {
             seen: vec![],
             rescan_at: Some(now),
             files_at: None,
-            handed_over_at: None,
             waiting: vec![],
             told_heads: vec![],
             owes_peers: false,
@@ -679,23 +676,12 @@ impl DocumentActor {
 
     /// Gives each editor that can take it what waits for it, after saving what that follows from.
     fn hand_over(&mut self) {
-        let now = self.now();
-        let is_recent = self.handed_over_at.is_some_and(|at| now < at + MAX_BEHIND);
-        // An edit of the editor's own may be next, and outdate what it would get.
-        let may_hold = is_recent && !self.doc_message_rx.is_empty();
-        let is_ready = |outbox: &EditorOutbox| !(may_hold && outbox.has_edit());
-        let has_taker = |outbox: &EditorOutbox| outbox.has_taker() && is_ready(outbox);
-        if self.editor_outboxes.values().any(has_taker) {
+        if self.editor_outboxes.values().any(EditorOutbox::has_taker) {
             let timer = perf::timer("persist");
             let saved = self.files.saved().ok();
             timer.done(&[("failed", u64::from(saved.is_none()))]);
             for outbox in self.editor_outboxes.values_mut() {
-                if is_ready(outbox) {
-                    outbox.hand_over(saved.as_ref());
-                }
-            }
-            if !may_hold {
-                self.handed_over_at = Some(now);
+                outbox.hand_over(saved.as_ref());
             }
         }
         self.editor_outboxes
@@ -1168,11 +1154,6 @@ impl DocumentActor {
                     outbox.put_at_once(response);
                 } else {
                     outbox.put(response);
-                }
-                if let Some(EditorProtocolMessageToEditor::Edit { uri, revision, .. }) =
-                    messages.first()
-                {
-                    outbox.drop_outdated(uri, *revision);
                 }
                 for message in messages {
                     outbox.put(OutgoingMessage::Notification(message));

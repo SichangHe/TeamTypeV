@@ -148,7 +148,7 @@ These should be sent as notifications, there is no need to reply to them.
 
 - `revision` is the last revision the daemon has seen from the editor.
 - If this is not the editor revision stored in the editor, the editor must ignore the edit.
-  The daemon will send an updated version later.
+  The daemon will send an updated version later: one edit for all that the editor does not have yet.
 - After applying the received edit, the editor must increase its daemon revision.
 
 #### `"cursor" {userid: string, name?: string, uri: DocumentUri, ranges: Range[]}`
