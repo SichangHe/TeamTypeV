@@ -675,8 +675,7 @@ proof fn drop_loses_nothing(w: World, name: u64)
 
 /// After a kill anywhere: the state as saved, one look at the staged file, one at the file.
 /// Ends with the text of the file as the base, everything of it and of the displaced file merged.
-#[cfg(verus_only)]
-fn recovers(saved: State, stage: Look, place: Look, shared: Content, Ghost(w): Ghost<World>) -> (r: Step)
+proof fn recovers(saved: State, stage: Look, first: Step, place: Look, shared: Content, second: Step, w: World)
     requires
         inv(w),
         w.mem == w.saved,
@@ -685,26 +684,19 @@ fn recovers(saved: State, stage: Look, place: Look, shared: Content, Ghost(w): G
         tells(place, w.place),
         stage is Nothing || stage is File,
         place is Nothing || place is File,
+        call_ensures(step, (saved, Event::Stage(stage)), first),
+        call_ensures(step, (first.state, Event::Place { look: place, shared, joining: false }), second),
     ensures
-        claim(r.state) == (Claim::Clean { base: w.place.texts.last() }),
+        claim(second.state) == (Claim::Clean { base: w.place.texts.last() }),
         exists|v: World| #![trigger inv(v)] inv(v) && v.place == w.place && v.staged == w.staged && v.mem.state
-            == claim(r.state) && all_merged(v.mem, v.place) && forall|n: u64| #[trigger]
+            == claim(second.state) && all_merged(v.mem, v.place) && forall|n: u64| #[trigger]
             v.staged.dom().contains(n) ==> v.staged[n].strange || all_merged(v.mem, v.staged[n]),
 {
-    let event = Event::Stage(stage);
-    let ghost e1 = event;
-    let first = step(saved, event);
-    let ghost w1 = decided(e1, w, first);
-    let event = Event::Place { look: place, shared, joining: false };
-    let ghost e2 = event;
-    let second = step(first.state, event);
-    proof {
-        let w2 = decided(e2, w1, second);
-        assert(inv(w1));
-        assert(inv(w2));
-        assert(all_merged(w2.mem, w2.place));
-    }
-    second
+    let w1 = decided(Event::Stage(stage), w, first);
+    assert(inv(w1));
+    let w2 = decided(Event::Place { look: place, shared, joining: false }, w1, second);
+    assert(inv(w2));
+    assert(all_merged(w2.mem, w2.place));
 }
 
 } // verus!

@@ -85,8 +85,6 @@ too_long_first_doc_paragraph = "allow"
 too_many_lines = "allow"
 
 [workspace.lints.rust]
-# Set by Verus only: code that exists for a proof.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
 unsafe_code = "forbid"
 unused_qualifications = "warn"
 

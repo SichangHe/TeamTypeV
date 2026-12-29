@@ -38,6 +38,6 @@ s/^        self\.save(doc)?;$/        let _ = self.save(doc);/'
 mut drop_before_save files.rs 's/Act::Drop(name) => self.drops.push(name),/Act::Drop(name) => drop(sandbox::drop_staged(\&self.base_dir, name)),/'
 # one save has all that belongs together
 mut failed_save_forgotten files.rs 's/^            self\.store\.save(changes, files, applied)?;/            let saved = self.store.save(changes, files, applied); self.changes.clear(); saved?;/'
-mut states_not_saved files.rs '/fn save(/,/^    }/s/\.changed_states$/.changed_states.iter().take(0).collect::<Vec<_>>()/'
+mut states_not_saved store.rs 's/for (path, state) in files {/for (path, state) in files.into_iter().take(0) {/'
 mut applied_not_saved files.rs 's/^        self\.changed_sessions\.insert.*$//'
 exit $bad
