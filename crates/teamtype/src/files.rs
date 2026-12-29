@@ -633,6 +633,18 @@ impl Files {
             .doc
             .try_receive_sync_message_log_patches(message, peer)?;
         let copies = self.doc.take_conflict_copies();
+        for (path, text) in self.doc.take_lost_texts() {
+            self.n_trashed += 1;
+            match trash::keep_whole(&self.base_dir, &path, &text, self.n_trashed) {
+                Ok(file) => warn!(
+                    "Someone deleted {path} while it was changed here, so it is gone for everyone. Its whole text is kept in {}",
+                    file.display()
+                ),
+                Err(error) => warn!(
+                    "Someone deleted {path} while it was changed here, so it is gone for everyone. Its text could not be kept in the trash: {error:#}. `teamtypev history` has it"
+                ),
+            }
+        }
         for effect in PatchEffect::from_crdt_patches(&patches) {
             match effect {
                 PatchEffect::FileChange(delta) => self.mark_changed(delta.file_path),
@@ -3321,6 +3333,30 @@ mod tests {
         assert_eq!(folder.shared(), Some(&Shared::String(String::new())));
         let trash = fs::read_dir(folder.dir().join(".teamtypev/trash")).expect("there");
         assert_eq!(trash.count(), 1);
+    }
+
+    /// Someone deletes a file while it changes here, however little it is: the text goes for all, but
+    /// for the trash. A deletion by someone who knew all of it leaves nothing there.
+    #[test]
+    fn text_typed_while_someone_deletes_its_file_is_kept_in_the_trash() {
+        for is_changed in [true, false] {
+            let mut folder = Folder::with("a\n");
+            let (mut peer, mut states) = (Document::default(), Default::default());
+            sync(folder.files(), &mut peer, &mut states);
+            peer.remove_file(&folder.path);
+            if is_changed {
+                folder.shares("a\nb\n");
+            }
+            sync(folder.files(), &mut peer, &mut states);
+            folder.settle();
+            assert_eq!((folder.shared(), folder.on_disk()), (None, None));
+            let trash = sandbox::list_dir(&folder.dir(), &folder.dir().join(".teamtypev/trash"));
+            let trash = trash
+                .iter()
+                .map(|file| fs::read_to_string(file).expect("text"));
+            let expected = if is_changed { vec!["a\nb\n"] } else { vec![] };
+            assert_eq!(trash.collect::<Vec<_>>(), expected);
+        }
     }
 
     #[test]

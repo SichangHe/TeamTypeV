@@ -111,7 +111,7 @@ was it exchanged? (`Intent` after a kill or an error; else the system said so)
 | same text added at the same place on both sides | once; also whole lines after which one side goes on, if they are not blank; else both stay |
 | the outside text at a place begins with what was typed here since the base (killed before it wrote the file, and the editor wrote it, with more) | once, if it is not blank; Automerge knows who typed what since the base; text of others there stays |
 | not UTF-8 | takes the place; text changed since the base goes to a conflict copy |
-| deleted here, changed there | the change wins |
+| deleted here, changed there: a program and the document | the change wins; 2 people: see below |
 | exchange or staging fails, disk full, save fails | nothing leaves; memory goes on; tried again, saving first; at most 1 staged file for each shared one |
 | Git runs | do not call; afterwards all files |
 | subfolder on another disk | outside changes arrive; writing there fails as it does today, and the user is told once |
@@ -166,7 +166,12 @@ limits
 kept beside it: `trash`, `.teamtypev/joining`, `marker-id`, merging same-name files of 2 peers (`document.rs`)
 
 changed on purpose
-- deleted on one side, changed on the other: the whole changed text stays
+- deleted by another program, changed in the document, or the other way: the whole changed text stays
+
+deleted by one person while another changes it, neither knowing (both documents have it before they meet)
+- it is gone for both, as before: Automerge drops what is in a deleted text; not redesigned now
+- the computer that has the change, puts the whole text in `.teamtypev/trash`, whatever its length, and tells its user where (`Document::take_lost_texts`)
+- a program of before does not
 
 conversion, once (`start.rs`)
 - an older program refuses: `.teamtypev/doc` is a directory with `store`, `staged/` and a `README`

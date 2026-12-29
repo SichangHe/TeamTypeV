@@ -86,19 +86,31 @@ pub fn keep(base_dir: &Path, path: &RelativePath, text: &str, sequence: u64) {
         );
         return;
     }
+    match keep_whole(base_dir, path, text, sequence) {
+        Ok(file) => tracing::info!(
+            "An edit removed most of {path}; its text is in {}.",
+            file.display()
+        ),
+        Err(error) => {
+            tracing::warn!("Could not keep the text of {path} in the trash: {error:#}");
+        }
+    }
+}
+
+/// The same, whatever the length of the text. Returns the file that has it.
+pub fn keep_whole(
+    base_dir: &Path,
+    path: &RelativePath,
+    text: &str,
+    sequence: u64,
+) -> anyhow::Result<PathBuf> {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     let file = folder(base_dir).join(entry_name(now_ms, sequence, path));
-    if let Err(error) = sandbox::write_file(base_dir, &file, text.as_bytes()) {
-        tracing::warn!("Could not keep the text of {path} in the trash: {error:#}");
-        return;
-    }
-    tracing::info!(
-        "An edit removed most of {path}; its text is in {}.",
-        file.display()
-    );
+    sandbox::write_file(base_dir, &file, text.as_bytes())?;
     prune(base_dir);
+    Ok(file)
 }
 
 /// Deletes the oldest entries beyond the bounds.

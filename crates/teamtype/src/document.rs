@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 use automerge::{
     AutoCommit, ChangeHash, ConcreteTextValue, ObjId, ObjType, Patch, PatchAction, PatchLog, Prop,
     ReadDoc, ScalarValue, TextEncoding, Value,
+    legacy::{Key, OpType},
     sync::{Message as AutomergeSyncMessage, State as AutomergeSyncState, SyncDoc},
     transaction::Transactable,
 };
@@ -97,6 +98,8 @@ pub struct Document {
     doc: AutoCommit,
     /// Files made or changed by `save_displaced_text`, not yet reported to the daemon.
     conflict_copies: Vec<RelativePath>,
+    /// See `take_lost_texts`.
+    lost_texts: Vec<(RelativePath, String)>,
     /// Who the changes made here are recorded as (change message); the time is recorded too.
     label: Option<String>,
     /// The heads when it was last saved, once known.
@@ -170,6 +173,7 @@ impl Document {
             files: HashMap::default(),
             doc,
             conflict_copies: vec![],
+            lost_texts: vec![],
             label: None,
             saved_heads: None,
         };
@@ -184,6 +188,7 @@ impl Document {
             files: HashMap::default(),
             doc,
             conflict_copies: vec![],
+            lost_texts: vec![],
             label: None,
             saved_heads: None,
         };
@@ -335,6 +340,7 @@ impl Document {
         let before = self.visible_text_objects();
         timer.done(&[("files", self.files.len() as u64)]);
         let mut patch_log = PatchLog::active();
+        let heads_before = self.doc.get_heads();
         let state_before = peer_state.clone();
         let timer = perf::timer("doc.sync.automerge");
         let received =
@@ -350,6 +356,8 @@ impl Document {
         let patches =
             self.replaced_text_objects_as_puts(self.doc.make_patches(&mut patch_log), &before);
         timer.done(&[("patches", patches.len() as u64)]);
+
+        self.find_lost_texts(&patches, &before, &heads_before);
 
         // Update files cache.
         let cache_timer = perf::timer("doc.sync.cache");
@@ -469,6 +477,57 @@ impl Document {
                 Some((obj, RelativePath::try_new(copy).ok()?, copied.to_owned()))
             })
             .collect()
+    }
+
+    /// Files that peers deleted since the last call without knowing all of their text here: what
+    /// was typed meanwhile went with them. Each with its whole text.
+    pub fn take_lost_texts(&mut self) -> Vec<(RelativePath, String)> {
+        std::mem::take(&mut self.lost_texts)
+    }
+
+    /// To call before the files cache is updated. `before`: the text object shown for each file
+    /// before the sync message, and the heads then.
+    fn find_lost_texts(
+        &mut self,
+        patches: &[Patch],
+        before: &HashMap<RelativePath, ObjId>,
+        heads_before: &[ChangeHash],
+    ) {
+        let mut removed: HashMap<RelativePath, &ObjId> = HashMap::new();
+        for patch in patches {
+            if let PatchEffect::FileRemoval(path) = PatchEffect::from_patch(patch)
+                && let Some(object) = before.get(&path)
+                && self.text_obj(&path).is_err()
+            {
+                removed.insert(path, object);
+            }
+        }
+        if removed.is_empty() {
+            return;
+        }
+        let mut lost: HashMap<&RelativePath, bool> = HashMap::new();
+        for change in self.doc.get_changes(heads_before) {
+            for op in change.decode().operations {
+                if op.action == OpType::Delete
+                    && let Key::Map(key) = &op.key
+                    && let Some((path, object)) = removed.get_key_value(&RelativePath::new(key))
+                    && let Some(Content::String(text)) = self.files.get(path)
+                {
+                    let known = self.doc.text_at(object, change.deps());
+                    let is_lost = known.ok().as_ref() != Some(text);
+                    // Someone else may have deleted it with all of its text.
+                    *lost.entry(path).or_insert(true) &= is_lost;
+                }
+            }
+        }
+        for (path, is_lost) in lost {
+            if is_lost
+                && let Some(Content::String(text)) = self.files.get(path)
+                && !text.trim().is_empty()
+            {
+                self.lost_texts.push((path.clone(), text.clone()));
+            }
+        }
     }
 
     /// Files made since the last call by `save_displaced_text`.
@@ -1282,6 +1341,37 @@ mod tests {
             if let Some(m) = mb {
                 let _ = a.receive_sync_message_log_patches(m, &mut sa);
             }
+        }
+    }
+
+    /// Automerge drops what was typed into a text that someone else deletes at the same time.
+    #[test]
+    fn a_text_that_was_deleted_elsewhere_while_it_changed_is_told() {
+        let file = RelativePath::new("file");
+        // Who deletes it, whether it changes elsewhere, whether the deleter hears of that later,
+        // but before it tells of the deletion.
+        for (changes, is_heard_first) in [(false, false), (true, false), (true, true)] {
+            let (mut a, mut b) = (Document::default(), Document::default());
+            a.set_file(Content::String("one\n".into()), &file);
+            sync(&mut a, &mut b);
+            assert!(b.file_exists(&file));
+            a.remove_file(&file);
+            if changes {
+                b.update_text("one\ntwo\n", &file);
+            }
+            if is_heard_first {
+                let mut third = Document::default();
+                sync(&mut b, &mut third);
+                sync(&mut third, &mut a);
+            }
+            sync(&mut a, &mut b);
+            assert!(!a.file_exists(&file) && !b.file_exists(&file));
+            let mut lost = b.take_lost_texts();
+            if changes {
+                assert_eq!(lost.pop(), Some((file.clone(), "one\ntwo\n".into())));
+            }
+            assert_eq!(lost, []);
+            assert_eq!(a.take_lost_texts(), []);
         }
     }
 
