@@ -37,7 +37,7 @@ pub enum WatcherEventType {
     Created,
     Removed,
     Changed,
-    /// The system lost events, the watcher failed, or a folder was moved here: any file may have
+    /// The system lost events, the watcher failed, or a folder was made or moved here: any file may have
     /// changed. The path is that folder, or the shared directory.
     Lost,
 }
@@ -183,6 +183,9 @@ impl Watcher {
                 WatcherEvent{ file_path, event_type } = Self::await_timeout(timeout_maybe) => {
                     // Remove triggered pending event.
                     self.pending_events.remove(&file_path);
+                    if event_type == WatcherEventType::Lost && !self.has_shared_file(&file_path) {
+                        continue;
+                    }
 
                     let event = WatcherEvent { file_path, event_type };
                     if self.event_tx.send(event).await.is_err() {
@@ -217,6 +220,12 @@ impl Watcher {
                     self.maybe_created(path);
                 }
             }
+            // Files made in it before the system watched it have no events.
+            EventKind::Create(CreateKind::Folder) => {
+                for path in &event.paths {
+                    self.add_pending(path, WatcherEventType::Lost);
+                }
+            }
             EventKind::Remove(RemoveKind::File) => {
                 for path in &event.paths {
                     self.maybe_removed(path);
@@ -244,6 +253,14 @@ impl Watcher {
                 debug!("Unhandled event in {:?}: {e:?}", event.paths);
             }
         }
+    }
+
+    /// Whether a look at all files can find one in this folder. A build makes many folders that
+    /// Git ignores.
+    fn has_shared_file(&self, folder: &Path) -> bool {
+        sandbox::enumerate_non_ignored_files(&self.app_config)
+            .iter()
+            .any(|file| file.starts_with(folder))
     }
 
     /// A file was moved to this path or away from it: which of the two, the disk tells.
@@ -722,6 +739,41 @@ mod tests {
                 })
             );
         }
+    }
+
+    /// Files made in a new folder before the system watched it were not noticed. Here the system
+    /// watches nothing, and tells only of the folders.
+    #[tokio::test]
+    async fn files_made_together_with_their_folder() {
+        let (_dir, dir_path, app_config) = create_temp_dir_and_app_config();
+        let (event_tx, mut event_rx) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(1);
+        let mut watcher = Watcher::new(
+            notify::recommended_watcher(|_: NotifyResult<Event>| {}).expect("a watcher"),
+            rx,
+            event_tx,
+            app_config,
+        );
+        let task = tokio::spawn(async move { watcher.run().await });
+        std::fs::write(dir_path.join(".ignore"), "build").expect("written");
+        for name in ["build", "empty", "new"] {
+            let folder = dir_path.join(name);
+            std::fs::create_dir(&folder).expect("made");
+            if name != "empty" {
+                std::fs::write(folder.join("file"), "hi").expect("written");
+            }
+            let event = Event::new(EventKind::Create(CreateKind::Folder)).add_path(folder);
+            tx.send(Ok(event)).await.expect("sent");
+        }
+        let event = tokio::time::timeout(Duration::from_secs(10), event_rx.recv()).await;
+        assert_eq!(
+            event.expect("noticed"),
+            Some(WatcherEvent {
+                file_path: dir_path.join("new"),
+                event_type: WatcherEventType::Lost,
+            })
+        );
+        task.abort();
     }
 
     #[tokio::test]
