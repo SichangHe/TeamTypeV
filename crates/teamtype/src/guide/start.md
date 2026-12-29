@@ -9,7 +9,7 @@ Install TeamTypeV and the plugin for your editor as described at https://github.
 
 ## 2. One person: share
 
-In a terminal, go to the directory you want to share, and run:
+In a terminal, go to the directory you want to share, and run the command below. The directory must be on a local disk: most network folders (NFS) are refused.
 
 ```
 teamtypev share
@@ -37,7 +37,7 @@ In VS Code, steps 2 and 3 work without a separate terminal: open the folder, pre
 
 ## 4. Everyone: edit
 
-Open a file from your own copy of the directory in your editor. The plugin connects by itself; there is nothing to click. Type: the others see your text, and your cursor with your name, without anyone saving. People can use different editors. To try it alone, share one directory and join from another on the same machine. Keep backups of important work.
+Open a file from your own copy of the directory in your editor. The plugin connects by itself; there is nothing to click. Type: the others see your text, and your cursor with your name, without anyone saving. The name is that of your Git configuration; choose another with `--username NAME` after `share` or `join`. People can use different editors. To try it alone, share one directory and join from another on the same machine. Keep backups of important work.
 
 In Neovim, undo (`u`) can take back someone else's latest edit. That undo reaches everyone. To reverse just your own change, edit the affected text directly. If you accidentally undo a collaborator's change, redo it at once with Ctrl-R. In Emacs, and in VS Code with Ctrl+Z (Cmd+Z on a Mac), undo takes back only your own edits; Undo in VS Code's Edit menu and `u` in its Vim extensions can still take back those of others.
 

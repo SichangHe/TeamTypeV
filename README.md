@@ -44,12 +44,26 @@ To build from source, run `cargo build --locked --release` in a clone of this re
 
 </details>
 
+<details>
+<summary>Uninstalling</summary>
+
+Stop TeamTypeV, then remove what the installer added:
+
+- the program: `rm ~/.local/bin/teamtypev`
+- Neovim: `rm -r ~/.local/share/nvim/site/pack/plugins/start/teamtypev`, and with lazy.nvim `rm ~/.config/nvim/lua/plugins/teamtypev-installer.lua`
+- Emacs: `rm -r ~/.local/share/teamtypev`, and the line that loads `teamtypev/emacs/setup.el` at the end of your init file
+- VS Code: `code --uninstall-extension SichangHe.teamtypev` (Codium: `codium`)
+
+A shared directory keeps its history and settings in `.teamtypev`. Deleting that leaves your files alone, but the history is gone, and you need a new code to join again.
+
+</details>
+
 ## Share or join
 
-One person shares a directory:
+One person goes to the directory to share and runs this. It asks whether to share that directory, then prints a join code:
 
 ```bash
-teamtypev share                      # prints a join code
+teamtypev share
 ```
 
 The other person joins from an empty directory:
@@ -57,6 +71,8 @@ The other person joins from an empty directory:
 ```bash
 teamtypev join 5-paragraph-bedlamp   # the code works for one person, once
 ```
+
+A new code is printed after each join, for the next person. Use directories on a local disk: most network folders (NFS) are refused.
 
 Leave both commands running, open a file from your own copy of the directory in your editor, and type. Ctrl+C stops. To continue later, run `teamtypev share` again, and `teamtypev join` without a code.
 

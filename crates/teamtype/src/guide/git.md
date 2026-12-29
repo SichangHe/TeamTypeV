@@ -14,8 +14,6 @@ These commands run on the sharer after your preceding edits arrive there. All pa
 
 ## Typing plain `git`
 
-**Do not run `source .teamtypev/activate` with the build of Dec 24, 2026.** After it, any `git` command starts itself again without end and can fill the computer with processes. Use `teamtypev git ...` instead, which works. To stop it, run `rm .teamtypev/bin/git` in the shared folder. A fixed build is on its way.
-
 Joining creates `.teamtypev/activate`. Run it in a terminal before starting an editor or another tool that runs Git, and `git` in that terminal means `teamtypev git`:
 
 ```sh

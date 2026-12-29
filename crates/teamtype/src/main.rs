@@ -108,7 +108,10 @@ async fn main() -> Result<()> {
 
     if matches!(cli.command, Commands::Share { .. } | Commands::Join { .. }) {
         // Before the join code, which works once, is used.
-        sandbox::check_can_exchange(&directory)?;
+        sandbox::check_can_exchange(&directory).inspect_err(|_| {
+            // Leaves no trace of a first try: this removes it only if it is still empty.
+            let _ = std::fs::remove_dir(directory.join(config::CONFIG_DIR));
+        })?;
     }
 
     // TODO: If the result of this joined future handles were to go out of scope and hence be
@@ -486,9 +489,9 @@ fn confirm_overwrite(directory: &Path) -> Result<bool> {
         }
         return Ok(true);
     }
-    info!(
-        "Joining keeps the working files here identical to the sharer's, overwriting local changes."
-    );
+    if marker.exists() {
+        info!("What you changed here since the last time is merged with the sharer's files.");
+    }
     Ok(false)
 }
 
