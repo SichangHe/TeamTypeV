@@ -78,7 +78,7 @@ grep -aq 'started a new history' "$work/b.log" || fail "the joiner did not say w
 b_has stale || fail "the refusing joiner overwrote its own file"
 start b join
 eventually grep -aq 'Join from this directory anyway?' "$work/b.log" || fail "joining again did not ask before overwriting"
-(cd "$work/b" && echo y | exec "$TEAMTYPEV_BINARY" join >>"$work/b.log" 2>&1) &
+(cd "$work/b" && exec "$TEAMTYPEV_BINARY" join <<<y >>"$work/b.log" 2>&1) &
 pids+=($!)
 eventually b_has three || fail "joining again did not take the sharer's file"
 
