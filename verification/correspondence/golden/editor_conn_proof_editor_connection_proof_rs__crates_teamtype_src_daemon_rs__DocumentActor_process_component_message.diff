@@ -1,6 +1,6 @@
 --- repo
 +++ proof
--async fn process_component_message(
+-fn process_component_message(
 -    &mut self,
 -    from_editor: Option<EditorId>,
 -    message: &ComponentMessage,
@@ -108,11 +108,11 @@
 -            };
 -            self.ephemeral_states
 -                .insert(cursor_id.clone(), new_cursor_state.clone());
--            let _ = self.ephemeral_message_tx.send(new_cursor_state);
+-            self.put_for_peers(&new_cursor_state);
 +        None => {
 +            self.crdt_doc.set_file_text(clone_str(content), p);
          }
      }
--    self.broadcast_to_editors(from_editor, message).await;
+-    self.broadcast_to_editors(from_editor, message);
      to_editor
  }

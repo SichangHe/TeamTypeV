@@ -179,8 +179,7 @@ HIDES = re.compile(r'\bcfg(?!\s*\(\s*test\s*\))\w*|\b(debug_assert\w*|include\w*
 # What Verus believes without a proof: `axiom_tp1`, and that `copy_string` copies.
 EXTERNAL = re.compile(r'\bexternal\w*')
 EXTERNAL_ALLOWED = {'crates/teamtype/src/ot_core.rs': 2}
-# The loop of `send_disk_edits` ends only when no send queues new edits; no proof claims that it does.
-ESCAPES_ALLOWED = {'daemon_proof/panic_wired.rs': 1, 'editor_conn_proof/editor_connection_proof.rs': 1}
+ESCAPES_ALLOWED = {}
 
 
 def rust_files(top):

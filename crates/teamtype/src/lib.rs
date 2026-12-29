@@ -42,6 +42,8 @@ pub mod logging;
 pub mod ot;
 #[cfg(not(target_family = "wasm"))]
 mod ot_core;
+#[cfg(not(target_family = "wasm"))]
+pub mod outbox;
 #[cfg(test)]
 mod patch_shape_tests;
 pub mod path;

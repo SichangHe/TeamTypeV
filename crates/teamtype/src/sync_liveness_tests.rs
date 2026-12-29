@@ -10,7 +10,7 @@
 // is fixed, because both go into the change hashes that the protocol's filters are built from.
 // With random ones the test failed about once in a hundred runs, each time on another seed.
 // Each seed runs twice: with every generated message sent, and with a message equal to the last
-// one sent on its connection left out, as `SyncActor::generate_sync_message` leaves it out.
+// one sent on its connection left out, as `SyncActor::sync_peer` leaves it out.
 
 use std::collections::VecDeque;
 
@@ -35,7 +35,7 @@ struct Net {
     edges: Vec<Edge>,
     sent: usize,
     /// Whether a message equal to the last one sent on its connection is left out, as
-    /// `SyncActor::generate_sync_message` does.
+    /// `SyncActor::sync_peer` does.
     skips_repeats: bool,
 }
 
@@ -74,7 +74,7 @@ impl Net {
         net
     }
 
-    /// `SyncActor::generate_sync_message` on one edge (run on every document change ping).
+    /// `SyncActor::sync_peer` on one edge (run on every document change ping).
     fn generate(&mut self, e: usize) {
         let from = self.edges[e].from;
         let mut state = std::mem::take(&mut self.edges[e].state);

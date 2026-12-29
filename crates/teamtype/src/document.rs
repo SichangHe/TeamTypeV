@@ -687,6 +687,21 @@ impl Document {
         message
     }
 
+    /// Whether the peer has, or was sent on this connection, every change of the document. Walks
+    /// only the changes that the peer is not known to have.
+    #[must_use]
+    pub fn all_sent(&mut self, peer_state: &AutomergeSyncState) -> bool {
+        self.seal();
+        let Some(their_heads) = &peer_state.their_heads else {
+            return false;
+        };
+        let known = [their_heads.as_slice(), &peer_state.shared_heads].concat();
+        self.doc
+            .get_changes_meta(&known)
+            .iter()
+            .all(|change| peer_state.sent_hashes.contains(&change.hash))
+    }
+
     pub fn apply_delta_to_doc(
         &mut self,
         delta: &TextDelta,

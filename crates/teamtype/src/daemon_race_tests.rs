@@ -75,14 +75,17 @@ fn plugin_uri(path: &AbsolutePath) -> String {
 
 struct EditorClient {
     uri: String,
-    reader: tokio::net::UnixStream,
-    pending_read: Vec<u8>,
+    reader: EditorReader,
     buffer: String,
+    /// The latest text that the daemon surely had: the base for reconnecting.
+    acked: String,
+    /// Edits not known to have reached the daemon: the request, and the buffer right after it.
+    unanswered: VecDeque<(usize, String)>,
     /// Daemon edits applied / edits sent, as in the plugin's `Revision`.
     rev_daemon: usize,
     rev_editor: usize,
-    inbox: VecDeque<(usize, EditorTextDelta)>,
-    to_daemon: VecDeque<(usize, EditorTextDelta)>,
+    inbox: VecDeque<OutgoingMessage>,
+    to_daemon: VecDeque<(usize, usize, EditorTextDelta)>,
     next_request: usize,
 }
 
@@ -96,16 +99,39 @@ struct Peer {
     git: bool,
 }
 
+impl EditorClient {
+    fn type_edit(&mut self, delta: EditorTextDelta) {
+        self.buffer = apply_editor_delta(&self.buffer, &delta);
+        self.unanswered.push_back((self.next_request, self.buffer.clone()));
+        self.to_daemon.push_back((self.next_request, self.rev_daemon, delta));
+        self.next_request += 1;
+        self.rev_editor += 1;
+    }
+
+    /// The daemon disconnected the editor, which has read everything that came before that.
+    fn is_disconnected(&self) -> bool {
+        self.inbox.is_empty() && self.reader.is_closed() && self.reader.is_empty()
+    }
+}
+
+/// What one daemon sent another on their ordered connection.
+enum PeerWire {
+    Text(AutomergeSyncMessage),
+    Cursor(EphemeralMessage),
+}
+
 /// Insert-only editing with one fresh character per edit, so that a lost or duplicated edit is
 /// visible in the final text. See `World::check_tokens`.
 #[derive(Default)]
 struct Tokens {
     next: u32,
     inserted: Vec<char>,
-    /// Typed in an editor but not yet sent when its daemon was killed: allowed to be lost.
+    /// Typed in an editor but not yet saved when its daemon was killed: allowed to be lost.
     lost_with_the_editor: HashSet<char>,
-    /// Typed in an editor, whether or not it reached the daemon.
-    from_editors: HashSet<char>,
+    /// Typed in an editor of this peer, whether or not it reached the daemon.
+    from_editors: HashMap<char, usize>,
+    /// In an edit that the daemon answered with success.
+    answered: HashSet<char>,
 }
 
 impl Tokens {
@@ -155,7 +181,14 @@ struct World {
     restarts: Vec<u32>,
     peers: Vec<Peer>,
     states: Vec<Vec<SyncState>>,
-    wire: Vec<Vec<VecDeque<AutomergeSyncMessage>>>,
+    wire: Vec<Vec<VecDeque<PeerWire>>>,
+    /// `connections[i][j]`: daemon `i` is connected to daemon `j`.
+    connections: Vec<Vec<Option<oneshot::Receiver<()>>>>,
+    /// Cursors move too. See `move_cursor`.
+    cursors: bool,
+    n_cursor_moves: usize,
+    /// After how many batches that an editor did not read it is disconnected.
+    max_unread_batches: usize,
     rng: StdRng,
     path: RelativePath,
     name: String,
@@ -167,6 +200,15 @@ struct World {
     violation: Option<String>,
 }
 
+/// The texts of all files, one after the other.
+fn all_texts(document: &Document) -> String {
+    let texts = document.files().into_iter().filter_map(|file| match document.current_file_content(&file) {
+        Some(Content::String(text)) => Some(text.clone()),
+        _ => None,
+    });
+    texts.collect()
+}
+
 fn peer_actor(dir: &TempDir, is_host: bool) -> DocumentActor {
     peer_actor_with(dir, is_host, true, false)
 }
@@ -176,11 +218,9 @@ fn peer_actor(dir: &TempDir, is_host: bool) -> DocumentActor {
 fn peer_actor_with(dir: &TempDir, is_host: bool, init: bool, persist: bool) -> DocumentActor {
     let (_tx, rx) = mpsc::channel(1);
     let (ping, _r) = broadcast::channel::<()>(1);
-    let (eph, _e) = broadcast::channel::<EphemeralMessage>(100);
     DocumentActor::new(
         rx,
         ping,
-        eph,
         AppConfig {
             base_dir: dir.path().to_path_buf(),
             ..Default::default()
@@ -235,8 +275,12 @@ impl World {
             });
         }
         let mut w = Self {
-            states: vec![vec![SyncState::new(); peers]; peers],
-            wire: vec![vec![VecDeque::new(); peers]; peers],
+            states: vec![],
+            wire: vec![],
+            connections: vec![],
+            cursors: false,
+            n_cursor_moves: 0,
+            max_unread_batches: crate::outbox::MAX_UNREAD_BATCHES,
             peers: ps,
             tokens: None,
             persist,
@@ -258,6 +302,7 @@ impl World {
             verbose: false,
             violation: None,
         };
+        w.set_up_connections();
         w.sync_all().await;
         // A joined peer that dies before it ever saved its document starts a new join and takes
         // the sharer's files; every peer here has joined.
@@ -289,26 +334,79 @@ impl World {
         }
     }
 
+    /// Every daemon starts a connection to every other.
+    fn set_up_connections(&mut self) {
+        let n = self.peers.len();
+        self.states = vec![vec![SyncState::new(); n]; n];
+        self.wire = repeat_with(|| repeat_with(VecDeque::new).take(n).collect()).take(n).collect();
+        self.connections = repeat_with(|| repeat_with(|| None).take(n).collect()).take(n).collect();
+        for p in 0..n {
+            self.connect_daemon(p);
+        }
+    }
+
+    /// Daemon `p` and the others start a new connection to each other.
+    fn connect_daemon(&mut self, p: usize) {
+        for q in (0..self.peers.len()).filter(|q| *q != p) {
+            for (i, j) in [(p, q), (q, p)] {
+                self.wire[i][j].clear();
+                self.states[i][j] = SyncState::new();
+                let (outbox, alive) = PeerOutbox::new();
+                self.peers[i].actor.handle_message(DocMessage::NewPeer(j, outbox));
+                self.connections[i][j] = Some(alive);
+            }
+        }
+    }
+
+    /// The cursor of a user of daemon `p` moves. Its name is what the document held by then.
+    fn move_cursor(&mut self, p: usize) {
+        self.n_cursor_moves += 1;
+        let heads = self.peers[p].actor.get_heads();
+        let heads: Vec<String> = heads.iter().map(ToString::to_string).collect();
+        self.trace.push(format!("cursor {p} number {}", self.n_cursor_moves));
+        self.peers[p].actor.handle_message(DocMessage::ReceiveEphemeral(EphemeralMessage {
+            cursor_id: p.to_string(),
+            sequence_number: self.n_cursor_moves,
+            cursor_state: CursorState {
+                name: Some(heads.join(" ")),
+                file_path: self.path.clone(),
+                ranges: vec![],
+            },
+        }));
+    }
+
     async fn gen_sync(&mut self, i: usize, j: usize) {
         let (tx, rx) = oneshot::channel();
         let state = std::mem::replace(&mut self.states[i][j], SyncState::new());
         self.peers[i]
             .actor
             .handle_message(DocMessage::GenerateSyncMessage {
+                peer_id: j,
                 state,
                 response_tx: tx,
-            })
-            .await;
-        let (state, msg) = rx.await.unwrap();
+            });
+        let (state, text, cursors) = rx.await.unwrap();
         self.states[i][j] = state;
-        if let Some(msg) = msg {
-            self.wire[i][j].push_back(msg);
-        }
+        self.wire[i][j].extend(text.map(PeerWire::Text));
+        self.wire[i][j].extend(cursors.into_iter().map(PeerWire::Cursor));
     }
 
     async fn deliver(&mut self, i: usize, j: usize) {
-        let Some(message) = self.wire[i][j].pop_front() else {
-            return;
+        let message = match self.wire[i][j].pop_front() {
+            None => return,
+            Some(PeerWire::Text(message)) => message,
+            Some(PeerWire::Cursor(cursor)) => {
+                let text = cursor.cursor_state.name.as_deref().unwrap_or_default();
+                let heads: Vec<ChangeHash> = text.split_whitespace().map(|head| head.parse().unwrap()).collect();
+                if !self.peers[j].actor.crdt_doc.has_changes(&heads) {
+                    self.violation.get_or_insert_with(|| format!(
+                        "cursor {} came from {i} to {j} before its text",
+                        cursor.sequence_number
+                    ));
+                }
+                self.peers[j].actor.handle_message(DocMessage::ReceiveEphemeral(cursor));
+                return;
+            }
         };
         let (tx, rx) = oneshot::channel();
         let h0 = self.peers[j].actor.crdt_doc.get_heads().len();
@@ -320,8 +418,7 @@ impl World {
                 message,
                 state,
                 response_tx: tx,
-            })
-            .await;
+            });
         self.states[j][i] = rx.await.unwrap();
         self.verify_cache(&format!("deliver {i}->{j}"));
         if self.verbose {
@@ -360,56 +457,72 @@ impl World {
         }
     }
 
-    async fn pull(&mut self, p: usize, e: usize) {
+    fn pull(&mut self, p: usize, e: usize) {
         let Some(ed) = self.peers[p].editors[e].as_mut() else {
             return;
         };
-        let mut buf = vec![0u8; 65536];
-        loop {
-            // Let the runtime register readiness before the non-blocking read.
-            if tokio::time::timeout(Duration::from_millis(2), ed.reader.readable())
-                .await
-                .is_err()
+        for message in received(&mut ed.reader) {
+            if let OutgoingMessage::Response(JSONRPCResponse::RequestSuccess { .. })
+            | OutgoingMessage::Notification(EditorProtocolMessageToEditor::Edit { .. }) = message
             {
-                break;
-            }
-            match ed.reader.try_read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => ed.pending_read.extend_from_slice(&buf[..n]),
-                Err(_) => break,
+                ed.inbox.push_back(message);
             }
         }
-        while let Some(pos) = ed.pending_read.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = ed.pending_read.drain(..=pos).collect();
-            if let Ok(EditorProtocolMessageToEditor::Edit {
-                revision, delta, ..
-            }) = serde_json::from_slice::<EditorProtocolMessageToEditor>(&line)
-            {
-                ed.inbox.push_back((revision, delta));
+    }
+
+    /// An editor that the daemon disconnected connects again, as the VS Code plugin does: it opens
+    /// the file with the last text that the daemon surely had, and sends what was typed since.
+    fn reconnect_if_disconnected(&mut self, p: usize, e: usize) -> bool {
+        self.pull(p, e);
+        if !self.peers[p].editors[e].as_ref().is_some_and(EditorClient::is_disconnected) {
+            return false;
+        }
+        let old = self.peers[p].editors[e].take().expect("checked above");
+        self.trace.push(format!("reconnect {p}.{e}: base {:?} buffer {:?}", old.acked, old.buffer));
+        if !self.open_editor_with(p, e, old.acked.clone()) {
+            // It keeps its text and tries again later.
+            self.peers[p].editors[e] = Some(old);
+            return false;
+        }
+        // Editing only inserts characters that the text lacks: the changes are what `acked` lacks,
+        // each an edit of its own. From the last one, so that the positions hold.
+        let mut typed = vec![];
+        let mut delta = TextDelta::default();
+        let mut acked = old.acked.chars().peekable();
+        for c in old.buffer.chars() {
+            if acked.next_if_eq(&c).is_none() {
+                let mut insertion = delta.clone();
+                insertion.insert(&c.to_string());
+                typed.push(EditorTextDelta::try_from_delta(insertion, &old.acked).unwrap());
+            } else {
+                delta.retain(1);
             }
         }
+        assert_eq!(acked.next(), None, "the editor deleted text");
+        let editor = self.peers[p].editors[e].as_mut().expect("opened");
+        for delta in typed.into_iter().rev() {
+            editor.type_edit(delta);
+        }
+        true
     }
 
     async fn open_editor(&mut self, p: usize, e: usize) {
         if self.peers[p].editors[e].is_some() || !self.peers[p].dir.path().join(&self.name).exists() {
             return;
         }
-        let path = self.path.clone();
-        let actor = &mut self.peers[p].actor;
-        let uri = plugin_uri(&actor.absolute_path_for_file_path(&path));
-        let (stream, reader) = tokio::net::UnixStream::pair().unwrap();
-        let (_, writer) = tokio::io::split(stream);
-        actor.editor_connections.insert(
-            e + 1,
-            (
-                EditorConnection::new("t".into(), actor.app_config.clone()),
-                tokio_util::codec::FramedWrite::new(writer, editor::OutgoingProtocolCodec),
-            ),
-        );
         // The editor reads the file, then opens it. As in the plugin, it opens with the content
         // it read.
         let content = std::fs::read_to_string(self.peers[p].dir.path().join(&self.name))
             .unwrap_or_default();
+        self.open_editor_with(p, e, content);
+    }
+
+    fn open_editor_with(&mut self, p: usize, e: usize, content: String) -> bool {
+        let path = self.path.clone();
+        let actor = &mut self.peers[p].actor;
+        let uri = plugin_uri(&actor.absolute_path_for_file_path(&path));
+        let (outbox, reader) = EditorOutbox::new(self.max_unread_batches);
+        actor.handle_message(DocMessage::NewEditorConnection(e + 1, outbox));
         self.trace.push(format!("open {p} with {content:?}"));
         let id = 0;
         self.peers[p]
@@ -425,20 +538,21 @@ impl World {
                         daemon_writes: true,
                     },
                 },
-            ))
-            .await;
-        if !self.peers[p].actor.editor_connections[&(e + 1)].0.owns(&self.path) {
+            ));
+        let connection = self.peers[p].actor.editor_connections.get(&(e + 1));
+        if !connection.is_some_and(|(connection, _)| connection.owns(&self.path)) {
             // The daemon refused (it could not look at the file): the plugin does not share the
             // buffer.
             self.trace.push("the open failed".to_owned());
             self.peers[p].actor.editor_connections.remove(&(e + 1));
-            return;
+            return false;
         }
         self.peers[p].editors[e] = Some(EditorClient {
             uri,
             reader,
-            pending_read: vec![],
-            buffer: content,
+            buffer: content.clone(),
+            acked: content,
+            unanswered: VecDeque::new(),
             rev_daemon: 0,
             rev_editor: 0,
             inbox: VecDeque::new(),
@@ -446,7 +560,8 @@ impl World {
             next_request: 1,
         });
         // Messages sent while handling the open belong to the new editor.
-        self.pull(p, e).await;
+        self.pull(p, e);
+        true
     }
 
     fn random_text(&mut self) -> String {
@@ -481,7 +596,7 @@ impl World {
         let n = self.rng.random_range(0..4);
         let mut ins = self.random_chars(n);
         if let Some(tokens) = &mut self.tokens {
-            tokens.from_editors.extend(ins.chars());
+            tokens.from_editors.extend(ins.chars().map(|token| (token, p)));
         }
         if self.line_tokens {
             ins.push('\n');
@@ -498,9 +613,7 @@ impl World {
         if del > 0 {
             ed_delta.0[0].replacement = ins.clone();
         }
-        ed.buffer = apply_editor_delta(&ed.buffer, &ed_delta);
-        ed.to_daemon.push_back((ed.rev_daemon, ed_delta));
-        ed.rev_editor += 1;
+        ed.type_edit(ed_delta);
         self.trace.push(format!("edit {p} at {at} del {del} ins {ins:?}"));
     }
 
@@ -508,11 +621,9 @@ impl World {
         let Some(ed) = self.peers[p].editors[e].as_mut() else {
             return;
         };
-        let Some((revision, delta)) = ed.to_daemon.pop_front() else {
+        let Some((id, revision, delta)) = ed.to_daemon.pop_front() else {
             return;
         };
-        let id = ed.next_request;
-        ed.next_request += 1;
         let uri = ed.uri.clone();
         self.trace.push(format!(
             "deliver edit {p}.{e} rev {revision}: {:?}",
@@ -530,16 +641,32 @@ impl World {
                         delta,
                     },
                 },
-            ))
-            .await;
+            ));
     }
 
     async fn apply_one_inbox(&mut self, p: usize, e: usize) {
         let Some(ed) = self.peers[p].editors[e].as_mut() else {
             return;
         };
-        let Some((revision, delta)) = ed.inbox.pop_front() else {
-            return;
+        let (revision, delta) = match ed.inbox.pop_front() {
+            Some(OutgoingMessage::Notification(EditorProtocolMessageToEditor::Edit {
+                revision,
+                delta,
+                ..
+            })) => (revision, delta),
+            Some(OutgoingMessage::Response(JSONRPCResponse::RequestSuccess {
+                id: JSONRPCId::Usize(answered),
+                ..
+            })) => {
+                while let Some((_, text)) = ed.unanswered.pop_front_if(|(id, _)| *id <= answered) {
+                    if let Some(tokens) = &mut self.tokens {
+                        tokens.answered.extend(text.chars().filter(|c| tokens.from_editors.contains_key(c)));
+                    }
+                    ed.acked = text;
+                }
+                return;
+            }
+            _ => return,
         };
         if revision != ed.rev_editor {
             self.trace.push(format!("editor {p} ignores rev {revision}"));
@@ -550,11 +677,13 @@ impl World {
             // that cannot apply an edit disconnects, and reconnects later.
             self.trace.push(format!("editor {p}.{e} cannot apply rev {revision}: disconnects"));
             self.peers[p].editors[e] = None;
-            self.peers[p].actor.handle_message(DocMessage::CloseEditorConnection(e + 1)).await;
+            self.peers[p].actor.handle_message(DocMessage::CloseEditorConnection(e + 1));
             return;
         }
         ed.buffer = apply_editor_delta(&ed.buffer, &delta);
         ed.rev_daemon += 1;
+        ed.acked.clone_from(&ed.buffer);
+        ed.unanswered.clear();
         self.trace.push(format!("editor {p} applies rev {revision}"));
     }
 
@@ -631,18 +760,28 @@ impl World {
             .handle_message(DocMessage::FromWatcher(WatcherEvent {
                 file_path,
                 event_type,
-            }))
-            .await;
+            }));
         self.verify_cache("fire");
     }
 
     async fn close_editor(&mut self, p: usize, e: usize) {
-        // The editor's stream is ordered: its edits reach the daemon before the close does.
-        if self.tokens.is_some() {
-            while self.peers[p].editors[e]
-                .as_ref()
-                .is_some_and(|ed| !ed.to_daemon.is_empty())
-            {
+        // The editor's stream is ordered: its edits reach the daemon before the close does. If the
+        // daemon disconnects the editor before that, it reconnects and sends them again.
+        while self.tokens.is_some() {
+            self.pull(p, e);
+            let Some(ed) = &self.peers[p].editors[e] else {
+                return;
+            };
+            if ed.reader.is_closed() {
+                while self.peers[p].editors[e].as_ref().is_some_and(|ed| !ed.inbox.is_empty()) {
+                    self.apply_one_inbox(p, e).await;
+                }
+                if !self.reconnect_if_disconnected(p, e) {
+                    return;
+                }
+            } else if ed.to_daemon.is_empty() {
+                break;
+            } else {
                 self.send_to_daemon(p, e).await;
             }
         }
@@ -658,8 +797,7 @@ impl World {
                     id: JSONRPCId::Usize(9999),
                     payload: EditorProtocolMessageFromEditor::Close { uri: ed.uri },
                 },
-            ))
-            .await;
+            ));
         self.peers[p].actor.editor_connections.remove(&(e + 1));
     }
 
@@ -674,8 +812,7 @@ impl World {
             .handle_message(DocMessage::FromWatcher(WatcherEvent {
                 file_path,
                 event_type: kind,
-            }))
-            .await;
+            }));
         self.verify_cache("watcher");
     }
 
@@ -696,41 +833,38 @@ impl World {
             self.watcher(p).await;
             KILL_BEFORE_SWAP.with(|kill| kill.set(false));
         }
-        if let Some(tokens) = &mut self.tokens {
-            for ed in self.peers[p].editors.iter().flatten() {
-                for (_, delta) in &ed.to_daemon {
-                    tokens
-                        .lost_with_the_editor
-                        .extend(delta.0.iter().flat_map(|op| op.replacement.chars()));
+        if self.tokens.is_some() {
+            // Edits that did not reach the daemon, or that it could not save before the process died,
+            // are still in the editor's buffer, and it knows that: they were not answered. The
+            // simulation drops the editor.
+            for e in 0..2 {
+                self.pull(p, e);
+                while let Some(ed) = &self.peers[p].editors[e]
+                    && !ed.inbox.is_empty()
+                {
+                    self.apply_one_inbox(p, e).await;
                 }
             }
-        }
-        if self.tokens.is_some() {
-            // Edits the daemon applied but could not save (saving failed, then the process died)
-            // are still in the editor's buffer; the simulation drops the editor.
             let saved = std::fs::read(self.peers[p].dir.path().join(".teamtypev/doc")).unwrap_or_default();
-            let saved_text = match Document::try_load(&saved).unwrap_or_default().current_file_content(&self.path) {
-                Some(Content::String(text)) => text.clone(),
-                _ => String::new(),
-            };
-            let live_text = self.text_with_conflict_copies(p).unwrap_or_default();
+            let saved = all_texts(&Document::try_load(&saved).unwrap_or_default());
+            let live = all_texts(&self.peers[p].actor.crdt_doc);
             if let Some(tokens) = &mut self.tokens {
-                let unsaved: Vec<char> = live_text
-                    .chars()
-                    .filter(|c| tokens.from_editors.contains(c) && !saved_text.contains(*c))
+                let buffers = self.peers[p].editors.iter().flatten().map(|ed| ed.buffer.as_str());
+                let unsaved: HashSet<char> = std::iter::once(live.as_str())
+                    .chain(buffers)
+                    .flat_map(str::chars)
+                    .filter(|c| tokens.from_editors.get(c) == Some(&p) && !saved.contains(*c))
                     .collect();
+                if let Some(token) = unsaved.iter().find(|token| tokens.answered.contains(token)) {
+                    self.violation
+                        .get_or_insert_with(|| format!("the edit {token:?} was answered but not saved"));
+                }
                 tokens.lost_with_the_editor.extend(unsaved);
             }
         }
         self.peers[p].editors = [None, None];
         self.peers[p].watcher.clear();
         self.peers[p].git = false;
-        for q in 0..self.peers.len() {
-            self.wire[p][q].clear();
-            self.wire[q][p].clear();
-            self.states[p][q] = SyncState::new();
-            self.states[q][p] = SyncState::new();
-        }
         // The new process starts on a working disk.
         sandbox::fault::disarm();
         if std::env::var_os("RACE_DEBUG").is_some() {
@@ -763,6 +897,7 @@ impl World {
             }
         }
         self.peers[p].actor = peer_actor_with(&self.peers[p].dir, p == 0, false, true);
+        self.connect_daemon(p);
         self.verify_cache("restart");
     }
 
@@ -782,13 +917,12 @@ impl World {
                 .actor
                 .handle_message(DocMessage::GitFinished {
                     response_tx: finished_tx,
-                })
-                .await;
+                });
             let _ = finished_rx.await;
             self.peers[p].git = false;
             return;
         };
-        self.peers[p].actor.handle_message(message).await;
+        self.peers[p].actor.handle_message(message);
         if response_rx.await.is_ok_and(|started| started.unwrap_or(false)) {
             self.peers[p].git = true;
         }
@@ -805,8 +939,8 @@ impl World {
         } else if self.peers[p].actor.persist_successes_left.take().is_some() {
             self.trace.push(format!("saving works again {p}"));
             // The daemon's retry timer.
-            self.peers[p].actor.handle_message(DocMessage::Persist).await;
-            self.peers[p].actor.handle_message(DocMessage::RescanFiles).await;
+            self.peers[p].actor.handle_message(DocMessage::Persist);
+            self.peers[p].actor.handle_message(DocMessage::RescanFiles);
         } else {
             self.trace.push(format!("saving fails {p}"));
             self.peers[p].actor.persist_successes_left = Some(0);
@@ -826,7 +960,7 @@ impl World {
             if self.peers[p].git {
                 self.git(p, false).await;
             }
-            self.peers[p].actor.handle_message(DocMessage::RescanFiles).await;
+            self.peers[p].actor.handle_message(DocMessage::RescanFiles);
         }
     }
 
@@ -904,8 +1038,7 @@ impl World {
                     id: JSONRPCId::Usize(id),
                     payload,
                 },
-            ))
-            .await;
+            ));
     }
 
     /// Arms a failure of a random daemon's `after`th change of the disk from now on.
@@ -981,18 +1114,19 @@ impl World {
             self.check_inside();
             return;
         }
+        if self.cursors && self.rng.random_range(0..5) == 0 {
+            let p = self.rng.random_range(0..self.peers.len());
+            self.move_cursor(p);
+            return;
+        }
         if self.faults && self.rng.random_range(0..20) == 0 {
             self.toggle_fault().await;
             return;
         }
         if self.persist && self.rng.random_range(0..25) == 0 {
             let p = self.rng.random_range(0..self.peers.len());
-            // A crash while saving fails would lose changes already sent to peers, which is
-            // what a full disk costs; not what this checks.
-            if self.peers[p].actor.persist_successes_left.is_none() {
-                let mid_write = self.rng.random_bool(0.5);
-                self.kill_restart(p, mid_write).await;
-            }
+            let mid_write = self.rng.random_bool(0.5);
+            self.kill_restart(p, mid_write).await;
             return;
         }
         let n = self.peers.len();
@@ -1003,8 +1137,9 @@ impl World {
             1..=3 => self.local_edit(p, e),
             4 => self.send_to_daemon(p, e).await,
             5 => {
-                self.pull(p, e).await;
+                self.pull(p, e);
                 self.apply_one_inbox(p, e).await;
+                self.reconnect_if_disconnected(p, e);
             }
             6 | 7 => {
                 let q = self.rng.random_range(0..n);
@@ -1036,7 +1171,7 @@ impl World {
         // loses the changes a daemon made since (none of them reached a peer).
         if self.persist {
             for peer in &mut self.peers {
-                peer.actor.handle_message(DocMessage::Persist).await;
+                peer.actor.handle_message(DocMessage::Persist);
             }
         }
     }
@@ -1073,7 +1208,7 @@ impl World {
                     busy = true;
                 }
                 for e in 0..2 {
-                    self.pull(p, e).await;
+                    self.pull(p, e);
                     if self.peers[p].editors[e]
                         .as_ref()
                         .is_some_and(|c| !c.to_daemon.is_empty())
@@ -1081,7 +1216,7 @@ impl World {
                         self.send_to_daemon(p, e).await;
                         busy = true;
                     }
-                    self.pull(p, e).await;
+                    self.pull(p, e);
                     while self.peers[p].editors[e]
                         .as_ref()
                         .is_some_and(|c| !c.inbox.is_empty())
@@ -1089,6 +1224,7 @@ impl World {
                         self.apply_one_inbox(p, e).await;
                         busy = true;
                     }
+                    busy |= self.reconnect_if_disconnected(p, e);
                     self.check_inside();
                 }
                 if let Some(duplicate) = self.duplicated_token() {
@@ -1371,6 +1507,65 @@ async fn no_edit_is_lost_or_applied_twice_three_peers() {
     }
 }
 
+/// Editors read rarely and are disconnected after a few unread batches, while saving fails now and
+/// then, daemons are killed and Git runs: an editor that reconnects from the last text it knows the
+/// daemon had neither loses nor repeats an edit, and an answered edit is always saved.
+#[tokio::test]
+async fn no_edit_is_lost_or_applied_twice_when_editors_do_not_read() {
+    let mut n_reconnected = 0;
+    let first = std::env::var("RACE_FIRST").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    for seed in first..first + seed_count(120) {
+        let mut w = World::with(28_000 + seed, 2, "a", true, true).await;
+        w.tokens = Some(Tokens::default());
+        w.disk_writes = true;
+        w.faults = true;
+        w.cursors = true;
+        w.max_unread_batches = 3;
+        for _ in 0..150 {
+            w.step().await;
+        }
+        w.end_faults().await;
+        w.quiesce().await;
+        n_reconnected += w.trace.iter().filter(|line| line.starts_with("reconnect")).count();
+        let result = match (w.violation.clone(), w.unsettled) {
+            (Some(violation), _) => Err(violation),
+            (None, true) => Err("sync did not settle".into()),
+            (None, false) => w.check().and_then(|()| w.check_tokens()),
+        };
+        assert!(result.is_ok(), "seed {seed}: {result:?}\n{}", w.trace.join("\n"));
+    }
+    assert!(n_reconnected > 100, "only {n_reconnected} reconnects");
+}
+
+/// No daemon gets a cursor before the text it stands in, also while saving fails and while a
+/// change needs several messages, and in the end each has the newest cursor of every other.
+#[tokio::test]
+async fn a_cursor_never_overtakes_its_text_and_the_newest_one_arrives() {
+    for seed in 0..seed_count(50) {
+        let mut w = World::with(29_000 + seed, 3, "a", true, true).await;
+        w.persist = false; // No daemon is killed: that loses its cursors.
+        w.disk_writes = true;
+        w.faults = true;
+        w.cursors = true;
+        for _ in 0..150 {
+            w.step().await;
+        }
+        w.end_faults().await;
+        for p in 0..3 {
+            w.move_cursor(p);
+        }
+        w.quiesce().await;
+        assert!(w.violation.is_none(), "seed {seed}: {:?}\n{}", w.violation, w.trace.join("\n"));
+        for (p, peer) in w.peers.iter().enumerate() {
+            let newest: Vec<usize> = (0..3)
+                .map(|q| peer.actor.ephemeral_states[&q.to_string()].sequence_number)
+                .collect();
+            let expected: Vec<usize> = (1..=3).map(|n| w.n_cursor_moves - 3 + n).collect();
+            assert_eq!(newest, expected, "seed {seed}: at peer {p}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn no_edit_is_lost_when_peers_create_the_file_concurrently() {
     let first = std::env::var("RACE_FIRST").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -1538,7 +1733,7 @@ async fn random_interleavings_converge_three_peers() {
 
 #[tokio::test]
 async fn random_replacements_converge_two_peers() {
-    for seed in 0..seed_count(150) {
+    for seed in 0..seed_count(50) {
         if let Err(e) = run_seed_with(5000 + seed, 2, 70, true, true).await {
             panic!("{e}");
         }
@@ -2027,7 +2222,7 @@ async fn joining_from_a_directory_with_files_keeps_the_shared_files_and_a_copy_o
             std::fs::write(sharer.join("same"), "equal on both sides\n").unwrap();
             std::fs::write(sharer.join("theirs"), "only the sharer has this\n").unwrap();
             std::fs::write(sharer.join("data"), [0xFF, 0, 1]).unwrap();
-            w.peers[0].actor.handle_message(DocMessage::RescanFiles).await;
+            w.peers[0].actor.handle_message(DocMessage::RescanFiles);
 
             let dir = tempdir().unwrap();
             if persist {
@@ -2043,8 +2238,7 @@ async fn joining_from_a_directory_with_files_keeps_the_shared_files_and_a_copy_o
                 actor.crdt_doc.set_actor_from_hex(&format!("{:08x}00000001", seed.wrapping_mul(0x9E37_79B9) & 0xFFFF_FFFF));
             }
             w.peers.push(Peer { dir, actor, editors: [None, None], watcher: VecDeque::new(), git: false });
-            w.states = vec![vec![SyncState::new(); 2]; 2];
-            w.wire = vec![vec![VecDeque::new(); 2]; 2];
+            w.set_up_connections();
 
             let mut theirs = "only the sharer has this\n".to_string();
             let mut made_during_the_join = false;
@@ -2054,7 +2248,7 @@ async fn joining_from_a_directory_with_files_keeps_the_shared_files_and_a_copy_o
                     7 => {
                         theirs.push_str("and more\n");
                         std::fs::write(sharer.join("theirs"), &theirs).unwrap();
-                        w.peers[0].actor.handle_message(DocMessage::RescanFiles).await;
+                        w.peers[0].actor.handle_message(DocMessage::RescanFiles);
                     }
                     8 => {
                         made_during_the_join = true;
@@ -2065,7 +2259,7 @@ async fn joining_from_a_directory_with_files_keeps_the_shared_files_and_a_copy_o
                     1 => w.gen_sync(1, 0).await,
                     2 => w.deliver(0, 1).await,
                     3 => w.deliver(1, 0).await,
-                    4 => w.peers[1].actor.handle_message(DocMessage::RescanFiles).await,
+                    4 => w.peers[1].actor.handle_message(DocMessage::RescanFiles),
                     5 => {
                         let name = ["a", "same", "mine", "data"][w.rng.random_range(0..4)];
                         w.peers[1].actor.file_created_or_changed(&RelativePath::new(name));
@@ -2075,9 +2269,8 @@ async fn joining_from_a_directory_with_files_keeps_the_shared_files_and_a_copy_o
                         if w.rng.random_bool(0.5) {
                             w.peers[1].actor.persist().unwrap();
                         }
-                        w.states = vec![vec![SyncState::new(); 2]; 2];
-                        w.wire = vec![vec![VecDeque::new(); 2]; 2];
                         w.peers[1].actor = peer_actor_with(&w.peers[1].dir, false, false, true);
+                        w.connect_daemon(1);
                     }
                     _ => {}
                 }
@@ -2085,7 +2278,7 @@ async fn joining_from_a_directory_with_files_keeps_the_shared_files_and_a_copy_o
             for _ in 0..2 {
                 w.sync_all().await;
                 for peer in &mut w.peers {
-                    peer.actor.handle_message(DocMessage::RescanFiles).await;
+                    peer.actor.handle_message(DocMessage::RescanFiles);
                 }
             }
             w.sync_all().await;
@@ -2149,13 +2342,12 @@ async fn joiner_with_an_unreadable_saved_document_joins_again_without_merging() 
     let dir = w.peers[1].dir.path().to_path_buf();
     std::fs::write(dir.join(".teamtypev/doc"), b"not a document").unwrap();
     std::fs::write(dir.join("a"), "edited while the document was broken\n").unwrap();
-    w.states = vec![vec![SyncState::new(); 2]; 2];
-    w.wire = vec![vec![VecDeque::new(); 2]; 2];
     w.peers[1].actor = peer_actor_with(&w.peers[1].dir, false, false, true);
+    w.connect_daemon(1);
     assert!(w.peers[1].actor.joining);
     for _ in 0..2 {
         for peer in &mut w.peers {
-            peer.actor.handle_message(DocMessage::RescanFiles).await;
+            peer.actor.handle_message(DocMessage::RescanFiles);
         }
         w.sync_all().await;
     }

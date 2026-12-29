@@ -2166,9 +2166,8 @@ pub proof fn example_disk_edit_then_peer_removal(st: DState, f: int, o3: int)
 // =====================================================================================
 // REFINEMENT OF daemon.rs `send_disk_edits` (corr-marked) + queue-discipline skeleton of handle_message /
 // react_to_message_from_editor (hand-written, NOT corr-marked; guarded by the runtime `debug_assert`s in daemon.rs).
-// Proves: (a) `send_disk_edits` returns only with nothing queued, even though broadcasting to a dead editor can queue
-// more edits (the bug fixed in edb933d); partial correctness only: termination depends on the environment
-// (each pass needs an outside write to refill the queue) and is NOT proved. (b) in the skeleton, `message_from_editor`
+// Proves: (a) `send_disk_edits` returns only with nothing queued: broadcasting only puts messages in the editors'
+// outboxes, so it queues no further edit (a failed send once dropped the editor there, which did). (b) in the skeleton, `message_from_editor`
 // is only reachable with an empty queue, and a message handler ends with an empty queue, hence the next one starts empty.
 // =====================================================================================
 pub type EditorId = u64;
@@ -2183,27 +2182,25 @@ pub fn take_edits(v: &mut Vec<ComponentMessage>) -> (r: Vec<ComponentMessage>)
 { unimplemented!() }
 
 impl DocumentActor {
-    // `broadcast_to_editors`: sends to every editor; a failed send drops the editor and runs `release_files`, which can
-    // merge a new outside write, so it may queue ANY number of new disk edits (ASSUMED: no other field matters here)
+    // `broadcast_to_editors`: puts the message in the outbox of every editor; it touches only `editor_connections`
+    // (ASSUMED: read from its body)
     #[verifier::external_body]
     pub fn broadcast_to_editors(&mut self, exclude_id: Option<EditorId>, message: &ComponentMessage)
+        ensures final(self).disk_edits@ == old(self).disk_edits@,
     { unimplemented!() }
 
     // corr: crates/teamtype/src/daemon.rs :: DocumentActor::send_disk_edits
-    #[verifier::exec_allows_no_decreases_clause]
     pub fn send_disk_edits(&mut self)
         ensures final(self).disk_edits@.len() == 0,
     {
-        while self.disk_edits.len() != 0 {
-            let messages = take_edits(&mut self.disk_edits);
-            let mut i: usize = 0;
-            while i < messages.len()
-                invariant i <= messages@.len(),
-                decreases messages@.len() - i,
-            {
-                self.broadcast_to_editors(None, &messages[i]);
-                i += 1;
-            }
+        let messages = take_edits(&mut self.disk_edits);
+        let mut i: usize = 0;
+        while i < messages.len()
+            invariant i <= messages@.len(), self.disk_edits@.len() == 0,
+            decreases messages@.len() - i,
+        {
+            self.broadcast_to_editors(None, &messages[i]);
+            i += 1;
         }
     }
     // corr-end
@@ -2218,7 +2215,8 @@ impl DocumentActor {
         requires old(self).disk_edits@.len() == 0,
     { unimplemented!() }
 
-    // skeleton of `handle_message`: dispatch, then `self.send_disk_edits().await;` as its last statement
+    // skeleton of `handle_message`: dispatch, then `hand_over_to_editors`, which runs `self.send_disk_edits();`
+    // last (it repeats while it disconnects editors, which can queue edits)
     pub fn handle_message_skeleton(&mut self)
         ensures final(self).disk_edits@.len() == 0,
     {
@@ -2227,7 +2225,7 @@ impl DocumentActor {
     }
 
     // skeleton of `react_to_message_from_editor`: the pre-`message_from_editor` code (`file_created_or_changed` may queue
-    // edits), then `self.send_disk_edits().await;`, then `message_from_editor`
+    // edits), then `self.send_disk_edits();`, then `message_from_editor`
     pub fn react_skeleton(&mut self) {
         self.handler_body();
         self.send_disk_edits();

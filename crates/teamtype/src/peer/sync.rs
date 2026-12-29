@@ -12,8 +12,9 @@ use automerge::sync::{Message as AutomergeSyncMessage, State as AutomergeSyncSta
 use tokio::sync::{broadcast::error::RecvError, oneshot};
 use tracing::{debug, error};
 
-use crate::daemon::{DocMessage, DocumentActorHandle};
+use crate::daemon::{DocMessage, DocumentActorHandle, PeerId};
 use crate::git_forward::Response;
+use crate::outbox::PeerOutbox;
 use crate::perf;
 pub use crate::wire::{PeerMessage, repeats};
 
@@ -27,6 +28,7 @@ pub trait Connection<T>: Send + Sync {
 /// Exchanges [`PeerMessage`]s with the connection, and communicates with the document on the other side.
 /// Maintains the sync state.
 pub struct SyncActor {
+    peer_id: PeerId,
     peer_state: AutomergeSyncState,
     /// The last sync message sent: repeating it on this reliable connection changes nothing.
     last_sync_message: Option<Vec<u8>>,
@@ -71,6 +73,7 @@ impl SyncActor {
         let (git_ack, git_ack_rx) = tokio::sync::mpsc::channel(8);
         let (git_input_tx, git_input_rx) = tokio::sync::mpsc::channel(1);
         Self {
+            peer_id: document_handle.next_connection_id(),
             git_inputs: HashMap::new(),
             git_input_tx,
             git_input_rx,
@@ -251,16 +254,18 @@ impl SyncActor {
         std::process::exit(1);
     }
 
-    async fn generate_sync_message(&mut self) -> Result<()> {
+    /// Sends the text that the peer lacks, then the cursors that wait for it.
+    async fn sync_peer(&mut self) -> Result<()> {
         let timer = perf::timer("sync.generate");
         let (response_tx, response_rx) = oneshot::channel();
         self.document_handle
             .send_message(DocMessage::GenerateSyncMessage {
+                peer_id: self.peer_id,
                 state: mem::take(&mut self.peer_state),
                 response_tx,
             })
             .await;
-        let (ps, message) = response_rx.await.map_err(|_| DocumentGone)?;
+        let (ps, message, cursors) = response_rx.await.map_err(|_| DocumentGone)?;
         self.peer_state = ps;
         if let Some(message) = message {
             let encoded = message.encode();
@@ -270,13 +275,16 @@ impl SyncActor {
             // on an ordered, reliable connection cannot help.
             if repeats(&mut self.last_sync_message, &encoded) {
                 perf::event("sync.repeat_skipped", &[]);
-                return Ok(());
+            } else {
+                let bytes = encoded.len() as u64;
+                timer.done(&[("bytes", bytes)]);
+                let send_timer = perf::timer("sync.send");
+                self.connection.send(PeerMessage::Sync(encoded)).await?;
+                send_timer.done(&[("bytes", bytes)]);
             }
-            let bytes = encoded.len() as u64;
-            timer.done(&[("bytes", bytes)]);
-            let send_timer = perf::timer("sync.send");
-            self.connection.send(PeerMessage::Sync(encoded)).await?;
-            send_timer.done(&[("bytes", bytes)]);
+        }
+        for cursor in cursors {
+            self.connection.send(PeerMessage::Ephemeral(cursor)).await?;
         }
         Ok(())
     }
@@ -285,7 +293,10 @@ impl SyncActor {
     // On other errors, it returns an Err.
     pub async fn run(mut self) -> Result<()> {
         let mut doc_changed_ping_rx = self.document_handle.subscribe_document_changes();
-        let mut ephemeral_messages_rx = self.document_handle.subscribe_ephemeral_messages();
+        let (outbox, _alive) = PeerOutbox::new();
+        self.document_handle
+            .send_message(DocMessage::NewPeer(self.peer_id, outbox))
+            .await;
         let mut git_requests = self.document_handle.git.outgoing.subscribe();
 
         let (history, _) = self.document_handle.history_id().await;
@@ -294,7 +305,7 @@ impl SyncActor {
             .await?;
 
         // Kick off initial synchronization with peer.
-        self.generate_sync_message().await?;
+        self.sync_peer().await?;
 
         let mut git_cleanup = tokio::time::interval(std::time::Duration::from_millis(50));
         loop {
@@ -320,7 +331,7 @@ impl SyncActor {
                 // and TCPActor (e.g. when TCPWriteActor.send blocks).
                 doc_ping = doc_changed_ping_rx.recv() => {
                     match doc_ping {
-                        Ok(()) => { self.generate_sync_message().await?; }
+                        Ok(()) => { self.sync_peer().await?; }
                         Err(RecvError::Closed) => {
                             panic!("Doc changed channel has been closed");
                         }
@@ -331,30 +342,10 @@ impl SyncActor {
                         }
                     }
                 }
-                ephemeral_message = ephemeral_messages_rx.recv() => {
-                    match ephemeral_message {
-                        Ok(ephemeral_message) => {
-                            // The text this cursor stands in goes first. Otherwise the peer
-                            // draws the cursor in the older text, and it stays there.
-                            if !doc_changed_ping_rx.is_empty() {
-                                self.generate_sync_message().await?;
-                            }
-                            self.connection.send(PeerMessage::Ephemeral(ephemeral_message)).await?;
-                        }
-                        Err(RecvError::Closed) => {
-                            panic!("Ephemeral message channel has been closed");
-                        }
-                        Err(RecvError::Lagged(_)) => {
-                            // We missed some cursor states, because of the limited
-                            // capacity of the channel.
-                            debug!("Ephemeral message channel lagged (this is unfortunate, but okay).");
-                        }
-                    }
-                }
                 request = git_requests.recv(), if !self.document_handle.is_host() => {
                     let job = request.context("Git request channel lagged; reconnect")?;
                     self.pending_git.insert(job.request.id, job.response.clone());
-                    self.generate_sync_message().await?;
+                    self.sync_peer().await?;
                     let sender = self.git_input_tx.clone();
                     let (ack, mut acknowledgements) = tokio::sync::mpsc::channel(1);
                     self.git_input_acks.insert(job.request.id, ack);
@@ -479,10 +470,7 @@ mod tests {
             .await
             .expect_err("nobody answers");
         assert!(err.is::<DocumentGone>(), "{err:#}");
-        let err = syncer
-            .generate_sync_message()
-            .await
-            .expect_err("nobody answers");
+        let err = syncer.sync_peer().await.expect_err("nobody answers");
         assert!(err.is::<DocumentGone>(), "{err:#}");
         Ok(())
     }
@@ -522,64 +510,92 @@ mod tests {
         )
     }
 
-    /// Hands over each message with a way to let its sending finish, and never receives anything.
-    struct SlowSender(tokio::sync::mpsc::UnboundedSender<(PeerMessage, oneshot::Sender<()>)>);
+    /// A connection to a peer that holds `document`. Reports each cursor it gets, and whether the
+    /// peer had the changes that the cursor names by then.
+    struct PeerWithDocument {
+        document: Document,
+        state: AutomergeSyncState,
+        replies: std::collections::VecDeque<PeerMessage>,
+        cursors: tokio::sync::mpsc::UnboundedSender<(usize, bool)>,
+    }
 
     #[async_trait]
-    impl Connection<PeerMessage> for SlowSender {
+    impl Connection<PeerMessage> for PeerWithDocument {
         async fn send(&mut self, message: PeerMessage) -> Result<()> {
-            let (finish, finished) = oneshot::channel();
-            self.0.send((message, finish))?;
-            Ok(finished.await?)
+            // Lets edits and cursors queue up meanwhile.
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            match message {
+                PeerMessage::Sync(bytes) => {
+                    let message = AutomergeSyncMessage::decode(&bytes)?;
+                    self.document
+                        .try_receive_sync_message_log_patches(message, &mut self.state)?;
+                    let reply = self.document.generate_sync_message(&mut self.state);
+                    self.replies
+                        .extend(reply.map(|reply| PeerMessage::Sync(reply.encode())));
+                }
+                PeerMessage::Ephemeral(cursor) => {
+                    let heads = cursor.cursor_state.name.context("the heads")?;
+                    let heads = heads
+                        .split(' ')
+                        .map(str::parse)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    self.cursors
+                        .send((cursor.sequence_number, self.document.has_changes(&heads)))?;
+                }
+                _ => {}
+            }
+            Ok(())
         }
 
         async fn next(&mut self) -> Result<PeerMessage> {
-            std::future::pending().await
+            match self.replies.pop_front() {
+                Some(reply) => Ok(reply),
+                None => std::future::pending().await,
+            }
         }
     }
 
     /// A cursor that arrived before the last typed letters stayed inside the finished word.
     #[tokio::test]
     async fn the_text_is_sent_before_the_cursor_that_stands_in_it() -> Result<()> {
+        const N_MOVES: usize = 200;
         let directory = tempfile::tempdir()?;
         fixture(directory.path(), Some("history"), true)?;
         std::fs::write(directory.path().join("text"), "text")?;
         let mut syncer = actor(directory.path(), true);
-        let (sending_tx, mut sending) = tokio::sync::mpsc::unbounded_channel();
-        syncer.connection = Box::new(SlowSender(sending_tx));
+        let (cursors, mut received) = tokio::sync::mpsc::unbounded_channel();
+        syncer.connection = Box::new(PeerWithDocument {
+            document: Document::default(),
+            state: AutomergeSyncState::new(),
+            replies: std::collections::VecDeque::new(),
+            cursors,
+        });
         let document = syncer.document_handle.clone();
         let sync = tokio::spawn(syncer.run());
-        for _hello_and_first_sync in 0..2 {
-            let (_, finish) = sending.recv().await.context("sync ended")?;
-            let _ = finish.send(());
-        }
-        for n in 1..=30 {
+        for n in 1..=N_MOVES {
             document.send_message(DocMessage::RandomEdit).await;
-            let (_, finish) = sending.recv().await.context("sync ended")?;
-            // While that edit is being sent, another edit and its cursor queue up.
-            document.send_message(DocMessage::RandomEdit).await;
+            let heads = document.git_heads().await;
+            let heads: Vec<String> = heads.iter().map(ToString::to_string).collect();
             document
                 .send_message(DocMessage::ReceiveEphemeral(EphemeralMessage {
                     cursor_id: "typist".into(),
                     sequence_number: n,
                     cursor_state: CursorState {
-                        name: None,
+                        name: Some(heads.join(" ")),
                         file_path: RelativePath::new("text"),
                         ranges: vec![],
                     },
                 }))
                 .await;
-            document.history_id().await; // Both were handled.
-            let _ = finish.send(());
-            let (first, finish) = sending.recv().await.context("sync ended")?;
-            assert!(
-                matches!(first, PeerMessage::Sync(_)),
-                "edit {n}: the cursor was sent before the text"
-            );
-            let _ = finish.send(());
-            let (second, finish) = sending.recv().await.context("sync ended")?;
-            assert!(matches!(second, PeerMessage::Ephemeral(_)));
-            let _ = finish.send(());
+        }
+        let timeout = std::time::Duration::from_secs(20);
+        loop {
+            let cursor = tokio::time::timeout(timeout, received.recv()).await?;
+            let (n, had_text) = cursor.context("sync ended")?;
+            assert!(had_text, "cursor {n} was sent before its text");
+            if n == N_MOVES {
+                break;
+            }
         }
         sync.abort();
         Ok(())

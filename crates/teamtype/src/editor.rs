@@ -13,12 +13,12 @@ use std::{env, fs};
 
 use anyhow::bail;
 use anyhow::{Context, Result};
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use nix::sys::resource::{Resource, getrlimit};
 use tokio::{
     io::WriteHalf,
     net::{UnixListener, UnixStream},
-    sync::Semaphore,
+    sync::{Semaphore, mpsc},
 };
 use tokio_util::{
     bytes::BytesMut,
@@ -30,11 +30,10 @@ use crate::daemon::{DocMessage, DocumentActorHandle};
 use crate::editor_protocol::{
     EditorProtocolMessageError, IncomingMessage, JSONRPCResponse, OutgoingMessage,
 };
+use crate::outbox::{EditorOutbox, MAX_UNREAD_BATCHES};
 use crate::sandbox;
 
 pub type EditorId = usize;
-
-pub type EditorWriter = FramedWrite<WriteHalf<UnixStream>, OutgoingProtocolCodec>;
 
 #[derive(Debug)]
 pub struct OutgoingProtocolCodec;
@@ -182,7 +181,7 @@ pub fn spawn_socket_listener(
                         info!("Editors can connect again.");
                         failing = false;
                     }
-                    let id = document_handle.clone().next_editor_id();
+                    let id = document_handle.clone().next_connection_id();
                     let document_handle_clone = document_handle.clone();
                     tokio::spawn(async move {
                         handle_editor_connection(stream, document_handle_clone.clone(), id).await;
@@ -224,6 +223,35 @@ fn most_editor_connections() -> usize {
         .clamp(1, Semaphore::MAX_PERMITS)
 }
 
+/// Writes to an editor what its outbox hands over, at the editor's own pace. When the outbox is gone
+/// and everything is written, closes this direction: the editor then sees the end of the stream.
+async fn write_to_editor(
+    stream: WriteHalf<UnixStream>,
+    mut batches: mpsc::Receiver<Vec<OutgoingMessage>>,
+) -> Result<()> {
+    let mut writer = FramedWrite::new(stream, OutgoingProtocolCodec);
+    while let Some(batch) = batches.recv().await {
+        for message in batch {
+            writer.feed(message).await?;
+        }
+        writer.flush().await?;
+    }
+    writer.close().await
+}
+
+/// The queue of an editor, written to `stream` by a task of its own.
+pub fn spawn_writer(editor_id: EditorId, stream: WriteHalf<UnixStream>) -> EditorOutbox {
+    let (outbox, batches) = EditorOutbox::new(MAX_UNREAD_BATCHES);
+    tokio::spawn(async move {
+        if let Err(error) = write_to_editor(stream, batches).await {
+            debug!("Could not write to editor #{editor_id}: {error:#}");
+        }
+    });
+    outbox
+}
+
+/// Also goes on reading after the document actor disconnected the editor: closing that direction
+/// too would make `teamtypev client` fail before it passed on the last answers.
 async fn handle_editor_connection(
     stream: UnixStream,
     document_handle: DocumentActorHandle,
@@ -231,10 +259,10 @@ async fn handle_editor_connection(
 ) {
     let (stream_read, stream_write) = tokio::io::split(stream);
     let mut reader = FramedRead::new(stream_read, IncomingProtocolCodec);
-    let writer = FramedWrite::new(stream_write, OutgoingProtocolCodec);
+    let outbox = spawn_writer(editor_id, stream_write);
 
     document_handle
-        .send_message(DocMessage::NewEditorConnection(editor_id, writer))
+        .send_message(DocMessage::NewEditorConnection(editor_id, outbox))
         .await;
     info!("Editor #{editor_id} connected.");
 

@@ -52,7 +52,7 @@ fn a_read_only_git_command_does_not_defer_file_writes() -> Result<()> {
 async fn opening_missing_file_during_git_requires_retry_without_creating_it() -> Result<()> {
     let dir = setup_filesystem_for_testing();
     let mut actor = DocumentActor::setup_for_testing(&dir);
-    let (_uri, _reader) = open_test_editor(&mut actor, &RelativePath::new("file1")).await;
+    let (_uri, _reader) = open_test_editor(&mut actor, &RelativePath::new("file1"));
     assert!(actor.start_git(&[], true)?);
     let path = RelativePath::new("new-file");
     let request = EditorProtocolMessageFromEditor::Open {
@@ -66,14 +66,12 @@ async fn opening_missing_file_during_git_requires_retry_without_creating_it() ->
     };
     let error = actor
         .react_to_message_from_editor(1, &request)
-        .await
         .expect_err("Git owns disk writes");
     assert!(error.message.contains("retry opening"));
     assert!(!dir.path().join("new-file").exists());
     actor.finish_git()?;
     actor
         .react_to_message_from_editor(1, &request)
-        .await
         .expect("retry open after Git");
     assert_eq!(
         std::fs::read_to_string(dir.path().join("new-file"))?,
@@ -82,23 +80,29 @@ async fn opening_missing_file_during_git_requires_retry_without_creating_it() ->
     Ok(())
 }
 
-async fn open_test_editor(
+/// The editor's end of its queue.
+type EditorReader = mpsc::Receiver<Vec<OutgoingMessage>>;
+
+fn connect_test_editor(actor: &mut DocumentActor, id: EditorId) -> EditorReader {
+    let (outbox, reader) = EditorOutbox::new(crate::outbox::MAX_UNREAD_BATCHES);
+    actor.handle_message(DocMessage::NewEditorConnection(id, outbox));
+    reader
+}
+
+/// Everything that an editor can read now.
+fn received(reader: &mut EditorReader) -> Vec<OutgoingMessage> {
+    std::iter::from_fn(|| reader.try_recv().ok()).flatten().collect()
+}
+
+fn open_test_editor(
     actor: &mut DocumentActor,
     path: &RelativePath,
-) -> (String, tokio::net::UnixStream) {
+) -> (String, EditorReader) {
     let uri = actor
         .absolute_path_for_file_path(path)
         .to_file_uri()
         .to_string();
-    let (stream, reader) = tokio::net::UnixStream::pair().expect("editor socket");
-    let (_, writer) = tokio::io::split(stream);
-    actor.editor_connections.insert(
-        1,
-        (
-            EditorConnection::new("test".into(), actor.app_config.clone()),
-            tokio_util::codec::FramedWrite::new(writer, editor::OutgoingProtocolCodec),
-        ),
-    );
+    let reader = connect_test_editor(actor, 1);
     actor
         .react_to_message_from_editor(
             1,
@@ -109,7 +113,6 @@ async fn open_test_editor(
                 daemon_writes: true,
             },
         )
-        .await
         .expect("open");
     (uri, reader)
 }
@@ -119,7 +122,7 @@ async fn binary_round_trip_requires_editor_reopen() -> Result<()> {
     let dir = setup_filesystem_for_testing();
     let mut actor = DocumentActor::setup_for_testing(&dir);
     let path = RelativePath::new("file1");
-    let (uri, _reader) = open_test_editor(&mut actor, &path).await;
+    let (uri, _reader) = open_test_editor(&mut actor, &path);
     std::fs::write(dir.path().join("file1"), [0xff])?;
     actor.file_created_or_changed(&path);
     std::fs::write(dir.path().join("file1"), b"different text")?;
@@ -135,7 +138,6 @@ async fn binary_round_trip_requires_editor_reopen() -> Result<()> {
                     delta: crate::types::EditorTextDelta::try_from_delta(edit, "content1")?,
                 }
             )
-            .await
             .is_err(),
         "stale buffer must not edit replacement text"
     );
@@ -145,7 +147,6 @@ async fn binary_round_trip_requires_editor_reopen() -> Result<()> {
                 1,
                 &EditorProtocolMessageFromEditor::Save { uri: uri.clone() }
             )
-            .await
             .is_err(),
         "stale buffer must not report a successful save"
     );
@@ -161,11 +162,9 @@ async fn binary_round_trip_requires_editor_reopen() -> Result<()> {
                 daemon_writes: true,
             },
         )
-        .await
         .expect("reopen replacement");
     actor
         .react_to_message_from_editor(1, &EditorProtocolMessageFromEditor::Save { uri })
-        .await
         .expect("save after reopen");
     Ok(())
 }
@@ -175,21 +174,20 @@ async fn failed_save_returns_error_and_can_be_retried() -> Result<()> {
     let dir = setup_filesystem_for_testing();
     let mut actor = DocumentActor::setup_for_testing(&dir);
     let path = RelativePath::new("file1");
-    let (uri, _reader) = open_test_editor(&mut actor, &path).await;
+    let (uri, _reader) = open_test_editor(&mut actor, &path);
     actor.persist = true;
     let _ = actor.persist();
     actor.crdt_doc.update_text("unsaved typing", &path);
     std::fs::remove_dir_all(dir.path().join(".teamtypev"))?;
     std::fs::write(dir.path().join(".teamtypev"), b"occupied")?;
     let save = EditorProtocolMessageFromEditor::Save { uri };
-    assert!(actor.react_to_message_from_editor(1, &save).await.is_err());
+    assert!(actor.react_to_message_from_editor(1, &save).is_err());
     assert!(actor.flush_git_files().is_err());
     actor.assert_file_content(&path, "unsaved typing");
     assert_eq!(std::fs::read(dir.path().join("file1"))?, b"content1");
     std::fs::remove_file(dir.path().join(".teamtypev"))?;
     actor
         .react_to_message_from_editor(1, &save)
-        .await
         .expect("retry save");
     assert_eq!(std::fs::read(dir.path().join("file1"))?, b"unsaved typing");
     let recovered = Document::load(&std::fs::read(dir.path().join(".teamtypev/doc"))?);
@@ -223,11 +221,9 @@ fn displaced_binary_bytes_are_reconciled() -> Result<()> {
 fn restarted_actor(dir: &TempDir) -> DocumentActor {
     let (_doc_message_tx, doc_message_rx) = mpsc::channel(1);
     let (doc_changed_ping_tx, _doc_changed_ping_rx) = broadcast::channel::<()>(1);
-    let (ephemeral_message_tx, _ephemeral_message_rx) = broadcast::channel::<EphemeralMessage>(100);
     DocumentActor::new(
         doc_message_rx,
         doc_changed_ping_tx,
-        ephemeral_message_tx,
         AppConfig {
             base_dir: dir.path().to_path_buf(),
             ..Default::default()
@@ -348,7 +344,7 @@ async fn failed_write_of_a_peers_file_does_not_delete_it_on_rescan() -> Result<(
         actor.crdt_doc.file_exists(&path),
         "rescan deleted the peer's file from the shared document"
     );
-    actor.handle_message(DocMessage::RescanFiles).await;
+    actor.handle_message(DocMessage::RescanFiles);
     assert_eq!(std::fs::read_to_string(dir.path().join("from_peer"))?, "peer text");
     Ok(())
 }
@@ -451,7 +447,7 @@ async fn removal_event_during_a_failed_write_does_not_delete_the_file() -> Resul
     });
     assert!(actor.crdt_doc.file_exists(&path));
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))?;
-    actor.handle_message(DocMessage::RescanFiles).await;
+    actor.handle_message(DocMessage::RescanFiles);
     assert_eq!(std::fs::read_to_string(dir.path().join("from_peer"))?, "peer text");
     Ok(())
 }
@@ -464,11 +460,9 @@ async fn failed_write_is_retried_without_any_event() -> Result<()> {
     let dir = tempdir()?;
     let (_tx, doc_message_rx) = mpsc::channel(1);
     let (doc_changed_ping_tx, _rx) = broadcast::channel::<()>(1);
-    let (ephemeral_message_tx, _erx) = broadcast::channel::<EphemeralMessage>(100);
     let mut actor = DocumentActor::new(
         doc_message_rx,
         doc_changed_ping_tx,
-        ephemeral_message_tx,
         AppConfig {
             base_dir: dir.path().to_path_buf(),
             ..Default::default()
@@ -743,7 +737,7 @@ async fn open_of_an_already_open_file_restarts_its_session() -> Result<()> {
     let dir = setup_filesystem_for_testing();
     let mut actor = DocumentActor::setup_for_testing(&dir);
     let path = RelativePath::new("file1");
-    let (uri, _reader) = open_test_editor(&mut actor, &path).await;
+    let (uri, _reader) = open_test_editor(&mut actor, &path);
     let edit = |old: &str, new: &str, revision| EditorProtocolMessageFromEditor::Edit {
         uri: uri.clone(),
         revision,
@@ -755,7 +749,6 @@ async fn open_of_an_already_open_file_restarts_its_session() -> Result<()> {
     };
     actor
         .react_to_message_from_editor(1, &edit("content1", "Xcontent1", 0))
-        .await
         .expect("edit");
     actor.assert_file_content(&path, "Xcontent1");
     // Open again with a stale buffer: the new session starts at that buffer and revision 0.
@@ -769,13 +762,11 @@ async fn open_of_an_already_open_file_restarts_its_session() -> Result<()> {
                 daemon_writes: true,
             },
         )
-        .await
         .expect("second open");
     actor.assert_file_content(&path, "Xcontent1");
     // An edit made before the editor received the catch-up edit is transformed against it.
     actor
         .react_to_message_from_editor(1, &edit("content1", "content1Y", 0))
-        .await
         .expect("edit in the new session");
     actor.assert_file_content(&path, "Xcontent1Y");
     assert_eq!(
@@ -877,4 +868,168 @@ fn records_left_beside_an_unreadable_document_are_void() -> Result<()> {
     let restarted = restarted_actor(&dir);
     restarted.assert_file_content(&path, "old\n");
     Ok(())
+}
+
+/// The number of the request that `message` answers, and whether with success.
+fn answered(message: &OutgoingMessage) -> Option<(usize, bool)> {
+    use crate::editor_protocol::JSONRPCId;
+    match message {
+        OutgoingMessage::Response(JSONRPCResponse::RequestSuccess {
+            id: JSONRPCId::Usize(id),
+            ..
+        }) => Some((*id, true)),
+        OutgoingMessage::Response(JSONRPCResponse::RequestError {
+            id: Some(JSONRPCId::Usize(id)),
+            ..
+        }) => Some((*id, false)),
+        _ => None,
+    }
+}
+
+fn request(actor: &mut DocumentActor, editor_id: EditorId, id: usize, payload: EditorProtocolMessageFromEditor) {
+    let id = crate::editor_protocol::JSONRPCId::Usize(id);
+    actor.handle_message(DocMessage::FromEditor(editor_id, IncomingMessage::Request { id, payload }));
+}
+
+fn insert_at_start(uri: &str, revision: usize, text: &str) -> EditorProtocolMessageFromEditor {
+    EditorProtocolMessageFromEditor::Edit {
+        uri: uri.into(),
+        revision,
+        delta: crate::types::factories::ed_delta_single((0, 0), (0, 0), text),
+    }
+}
+
+fn saved_text(dir: &TempDir, path: &RelativePath) -> Option<document::Content> {
+    let saved = std::fs::read(dir.path().join(".teamtypev/doc")).expect("a saved document");
+    Document::load(&saved).current_file_content(path).cloned()
+}
+
+/// While the document cannot be saved, an edit is not answered, nor does a later message confirm
+/// it silently (an editor takes a daemon's edit for the confirmation of its own); only the user's
+/// own save is refused at once. When saving works again, everything arrives in its order.
+#[tokio::test]
+async fn an_edit_is_answered_once_it_is_saved() {
+    let dir = setup_filesystem_for_testing();
+    let mut actor = DocumentActor::setup_for_testing(&dir);
+    actor.persist = true;
+    let path = RelativePath::new("file1");
+    let (uri, mut reader) = open_test_editor(&mut actor, &path);
+    actor.persist_successes_left = Some(0);
+    request(&mut actor, 1, 7, insert_at_start(&uri, 0, "typed "));
+    std::fs::write(dir.path().join("file1"), "content1 outside").expect("outside write");
+    actor.handle_message(DocMessage::RescanFiles);
+    assert_eq!(received(&mut reader), vec![]);
+    let save = EditorProtocolMessageFromEditor::Save { uri };
+    request(&mut actor, 1, 8, save);
+    let refused = received(&mut reader);
+    assert_eq!(refused.iter().map(answered).collect::<Vec<_>>(), [Some((8, false))]);
+
+    actor.persist_successes_left = None;
+    // As the retry timer does.
+    actor.handle_message(DocMessage::Persist);
+    let messages = received(&mut reader);
+    assert_eq!(answered(&messages[0]), Some((7, true)), "{messages:?}");
+    assert!(
+        matches!(
+            &messages[1..],
+            [OutgoingMessage::Notification(EditorProtocolMessageToEditor::Edit { revision: 1, .. })]
+        ),
+        "{messages:?}"
+    );
+    let expected = document::Content::String("typed content1 outside".into());
+    assert_eq!(saved_text(&dir, &path), Some(expected));
+}
+
+/// An editor that does not read is disconnected, and only it: it can still read the answer to each
+/// of its edits that the document has, and what it sends afterwards is neither applied nor answered.
+#[tokio::test]
+async fn an_editor_that_does_not_read_is_disconnected_with_all_its_answers() {
+    let dir = setup_filesystem_for_testing();
+    let mut actor = DocumentActor::setup_for_testing(&dir);
+    actor.persist = true;
+    let path = RelativePath::new("file1");
+    let (uri, mut other) = open_test_editor(&mut actor, &path);
+    let (outbox, mut stopped) = EditorOutbox::new(10);
+    actor.handle_message(DocMessage::NewEditorConnection(2, outbox));
+    let open = EditorProtocolMessageFromEditor::Open {
+        uri: uri.clone(),
+        content: "content1".into(),
+        saves_file: false,
+        daemon_writes: true,
+    };
+    request(&mut actor, 2, 0, open);
+    for n in 1..=20 {
+        request(&mut actor, 2, n, insert_at_start(&uri, 0, "x"));
+        assert!(!received(&mut other).is_empty() || n > 9, "edit {n}");
+    }
+    assert!(!actor.editor_connections.contains_key(&2));
+    assert!(actor.editor_connections.contains_key(&1));
+    let answers: Vec<_> = received(&mut stopped).iter().filter_map(answered).collect();
+    assert_eq!(answers, (0..10).map(|n| (n, true)).collect::<Vec<_>>());
+    assert!(stopped.is_closed());
+    actor.assert_file_content(&path, &format!("{}content1", "x".repeat(9)));
+    request(&mut actor, 1, 1, insert_at_start(&uri, 9, "y"));
+    assert!(received(&mut other).iter().any(|message| answered(message) == Some((1, true))));
+}
+
+/// A peer is given the newest cursor of each person, and only once the text it stands in is saved
+/// and on the way.
+#[tokio::test]
+async fn a_cursor_waits_until_its_text_could_be_saved() {
+    let dir = setup_filesystem_for_testing();
+    let mut actor = DocumentActor::setup_for_testing(&dir);
+    actor.persist = true;
+    let path = RelativePath::new("file1");
+    let (outbox, _alive) = PeerOutbox::new();
+    actor.handle_message(DocMessage::NewPeer(1, outbox));
+    let mut peer = Document::default();
+    let (mut state, mut peer_state) = (SyncState::new(), SyncState::new());
+    let mut ask = |actor: &mut DocumentActor| {
+        let (response_tx, mut response) = oneshot::channel();
+        actor.handle_message(DocMessage::GenerateSyncMessage {
+            peer_id: 1,
+            state: std::mem::replace(&mut state, SyncState::new()),
+            response_tx,
+        });
+        let (new_state, text, cursors) = response.try_recv().expect("answered");
+        state = new_state;
+        let cursors: Vec<usize> = cursors.iter().map(|c| c.sequence_number).collect();
+        let sent = text.is_some();
+        if let Some(text) = text {
+            let _ = peer.receive_sync_message_log_patches(text, &mut peer_state);
+        }
+        if let Some(reply) = peer.generate_sync_message(&mut peer_state) {
+            let (response_tx, mut response) = oneshot::channel();
+            actor.handle_message(DocMessage::ReceiveSyncMessage {
+                message: reply,
+                state: std::mem::replace(&mut state, SyncState::new()),
+                response_tx,
+            });
+            state = response.try_recv().expect("answered");
+        }
+        (sent, cursors)
+    };
+    while ask(&mut actor).0 {}
+
+    let mut ping = actor.doc_changed_ping_tx.subscribe();
+    actor.persist_successes_left = Some(0);
+    actor.crdt_doc.update_text("content1 and more", &path);
+    for sequence_number in 1..=3 {
+        actor.handle_message(DocMessage::ReceiveEphemeral(EphemeralMessage {
+            cursor_id: "typist".into(),
+            sequence_number,
+            cursor_state: CursorState {
+                name: None,
+                file_path: path.clone(),
+                ranges: vec![],
+            },
+        }));
+        assert_eq!(ask(&mut actor), (false, vec![]));
+    }
+    actor.persist_successes_left = None;
+    while ping.try_recv() != Err(broadcast::error::TryRecvError::Empty) {}
+    actor.handle_message(DocMessage::Persist);
+    assert!(ping.try_recv().is_ok(), "nobody asks for the text once it is saved");
+    assert_eq!(ask(&mut actor), (true, vec![3]));
+    assert_eq!(ask(&mut actor).1, Vec::<usize>::new());
 }

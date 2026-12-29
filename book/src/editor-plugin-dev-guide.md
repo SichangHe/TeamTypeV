@@ -115,6 +115,8 @@ These should be sent as JSON-RPC requests, so that the daemon can send back erro
   You have to find a way to filter out the edits you cause as a plugin, for example, by setting a temporary ignore flag while the edit is being made, or by remembering which edits you perform, and checking against them when the editor notifies you of a buffer change.
 - `delta` holds at most one operation; the daemon answers more with an error and forgets the file for this editor.
   Send a change at several places (several cursors, replace-all, a formatter) as one `edit` per place, each with ranges that fit the text the previous ones left (for example, from the end of the file to the start), and raise the editor revision for each.
+- The answer comes once the edit is saved. While the daemon cannot save (for example on a full disk), the answer and everything after it wait; only an error to `save` still arrives.
+- The daemon disconnects an editor that does not read what it is sent.
 - When the daemon answers an `edit` with an error, the editor is no longer in sync with it and has to `open` the file again.
 - The `revision` is the last revision seen from the daemon.
   This means that this edit is *intended for* that daemon revision.

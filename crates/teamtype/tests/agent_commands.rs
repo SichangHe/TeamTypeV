@@ -1050,6 +1050,107 @@ async fn edit_through_document_daemon_persists_and_refreshes_snapshot() {
     assert!(!diff.contains("before"), "{diff}");
 }
 
+/// An editor whose process is stopped (SIGSTOP) takes nothing from its socket. The others go on, and
+/// once it runs again it reads everything up to the moment it was disconnected, then the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_editor_delays_nobody_and_is_disconnected() {
+    const N_EDITS: usize = 4000;
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = tempfile::tempdir().expect("project");
+    std::fs::create_dir(dir.path().join(".teamtypev")).expect("metadata");
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, "").expect("initial text");
+    let config = teamtypev::config::AppConfig {
+        base_dir: dir.path().into(),
+        ..teamtypev::config::AppConfig::default()
+    };
+    let document = teamtypev::daemon::DocumentActorHandle::new(&config, true, true, true);
+    let socket = dir.path().join(".teamtypev/socket");
+    spawn_editor_listener(&socket, document);
+    let uri = format!("file://{}", file.display());
+    let open = serde_json::json!({"jsonrpc":"2.0", "id":0, "method":"open", "params":{
+        "uri": uri, "content":"", "daemonWrites":true
+    }})
+    .to_string();
+
+    let mut stopped = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_teamtypev"))
+            .arg("client")
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("teamtypev client"),
+    );
+    let mut to_client = stopped.0.stdin.take().expect("stdin");
+    write!(to_client, "Content-Length: {}\r\n\r\n{open}", open.len()).expect("open file");
+    let mut from_client = BufReader::new(stopped.0.stdout.take().expect("stdout"));
+    let mut next_message = || {
+        let mut header = String::new();
+        if from_client.read_line(&mut header).expect("header") == 0 {
+            return None;
+        }
+        let length = header.trim().strip_prefix("Content-Length: ");
+        let length: usize = length.expect("length").parse().expect("number");
+        let mut message = vec![0; "\r\n".len() + length];
+        from_client.read_exact(&mut message).expect("message");
+        Some(serde_json::from_slice::<serde_json::Value>(&message).expect("JSON"))
+    };
+    assert_eq!(next_message().expect("open answer")["result"], "success");
+    let signal = |name: &str| {
+        let pid = stopped.0.id().to_string();
+        let sent = Command::new("kill").args([name, &pid]).status();
+        assert!(sent.expect("kill").success());
+    };
+    signal("-STOP");
+
+    let mut editor = std::os::unix::net::UnixStream::connect(socket).expect("editor connection");
+    editor
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("editor timeout");
+    let answers = BufReader::new(editor.try_clone().expect("editor reader"));
+    let mut answers = answers.lines();
+    writeln!(editor, "{open}").expect("open file");
+    for n in 1..=N_EDITS {
+        let answer = answers
+            .next()
+            .expect("connected")
+            .expect("answered in time");
+        assert!(answer.contains("success"), "before edit {n}: {answer}");
+        let edit = serde_json::json!({"jsonrpc":"2.0", "id":n, "method":"edit", "params":{
+            "uri": uri, "revision":0, "delta":[{"replacement":"x", "range":{
+                "start":{"line":0, "character":0}, "end":{"line":0, "character":0}
+            }}]
+        }});
+        writeln!(editor, "{edit}").expect("edit");
+    }
+    let answer = answers
+        .next()
+        .expect("connected")
+        .expect("answered in time");
+    assert!(answer.contains("success"), "{answer}");
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("disk"),
+        "x".repeat(N_EDITS)
+    );
+
+    signal("-CONT");
+    let n_received = std::iter::from_fn(&mut next_message)
+        .inspect(|message| assert_eq!(message["method"], "edit", "{message}"))
+        .count();
+    assert!(
+        (1024..N_EDITS).contains(&n_received),
+        "{n_received} edits received"
+    );
+    assert!(stopped.0.wait().expect("client exit").success());
+}
+
 /// `teamtypev perf` prints the latest session's timeline and totals from the bounded log in
 /// `.teamtypev`, and a command that starts the daemon-free paths records itself there.
 #[test]

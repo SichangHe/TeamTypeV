@@ -205,7 +205,7 @@ impl GitWorld {
         message: impl FnOnce(oneshot::Sender<T>) -> DocMessage,
     ) -> Option<T> {
         let (tx, rx) = oneshot::channel();
-        self.world.peers[p].actor.handle_message(message(tx)).await;
+        self.world.peers[p].actor.handle_message(message(tx));
         rx.await.ok()
     }
 

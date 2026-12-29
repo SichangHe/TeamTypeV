@@ -20,7 +20,6 @@ use automerge::{
     sync::{Message as AutomergeSyncMessage, State as SyncState},
 };
 use docstr::docstr;
-use futures::SinkExt;
 use rand::RngExt;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::{
@@ -37,13 +36,14 @@ use crate::disk_core::{
     merge_marks_pending, merge_plan, pending_recovery, removed_action, same_opt,
 };
 use crate::document::{self, Document, HISTORY_ID};
-use crate::editor::{self, EditorId, EditorWriter};
+use crate::editor::{self, EditorId};
 use crate::editor_connection::EditorConnection;
 use crate::editor_protocol::{
     EditorProtocolMessageError, EditorProtocolMessageFromEditor, EditorProtocolMessageToEditor,
     IncomingMessage, JSONRPCResponse, OutgoingMessage,
 };
 use crate::git_forward;
+use crate::outbox::{EditorOutbox, PeerOutbox};
 use crate::path::{AbsolutePath, FileUri, RelativePath};
 use crate::peer;
 use crate::pending_core;
@@ -162,6 +162,14 @@ impl fmt::Display for DocumentNotSaved {
     }
 }
 
+fn could_not_save(error: &anyhow::Error) -> EditorProtocolMessageError {
+    EditorProtocolMessageError {
+        code: -1,
+        message: format!("Could not save shared file: {error:#}"),
+        data: None,
+    }
+}
+
 /// Markers of older versions had no owner, so every daemon shared them.
 fn is_ownerless_base_marker(path: &RelativePath) -> bool {
     path.display().to_string().starts_with(BASE_DIR) && path.components().count() == 3
@@ -259,11 +267,18 @@ pub enum DocMessage {
         state: SyncState,
         response_tx: oneshot::Sender<SyncState>,
     },
+    NewPeer(PeerId, PeerOutbox),
+    /// Asks for what to send to a peer next: the text, then the cursors that stand in it.
     GenerateSyncMessage {
+        peer_id: PeerId,
         state: SyncState,
-        response_tx: oneshot::Sender<(SyncState, Option<AutomergeSyncMessage>)>,
+        response_tx: oneshot::Sender<(
+            SyncState,
+            Option<AutomergeSyncMessage>,
+            Vec<EphemeralMessage>,
+        )>,
     },
-    NewEditorConnection(EditorId, EditorWriter),
+    NewEditorConnection(EditorId, EditorOutbox),
     CloseEditorConnection(EditorId),
     ReceiveEphemeral(EphemeralMessage),
 }
@@ -285,6 +300,7 @@ impl DocMessage {
             Self::Persist => "doc.Persist",
             Self::RandomEdit => "doc.RandomEdit",
             Self::ReceiveSyncMessage { .. } => "doc.ReceiveSyncMessage",
+            Self::NewPeer(..) => "doc.NewPeer",
             Self::GenerateSyncMessage { .. } => "doc.GenerateSyncMessage",
             Self::NewEditorConnection(..) => "doc.NewEditorConnection",
             Self::CloseEditorConnection(_) => "doc.CloseEditorConnection",
@@ -309,6 +325,7 @@ impl fmt::Debug for DocMessage {
             Self::Persist => "Persist".to_string(),
             Self::RandomEdit => "RandomEdit".to_string(),
             Self::ReceiveSyncMessage { .. } => "ReceiveSyncMessage".to_string(),
+            Self::NewPeer(id, _) => format!("NewPeer({id})"),
             Self::GenerateSyncMessage { .. } => "GenerateSyncMessage".to_string(),
             Self::NewEditorConnection(id, _) => format!("NewEditorConnection({id})"),
             Self::CloseEditorConnection(id) => format!("CloseEditorConnection({id})"),
@@ -321,8 +338,8 @@ impl fmt::Debug for DocMessage {
 type DocMessageSender = mpsc::Sender<DocMessage>;
 type DocChangedSender = broadcast::Sender<()>;
 type DocChangedReceiver = broadcast::Receiver<()>;
-type EphemeralMessageSender = broadcast::Sender<EphemeralMessage>;
-type EphemeralMessageReceiver = broadcast::Receiver<EphemeralMessage>;
+/// One connection to a peer.
+pub type PeerId = usize;
 
 /// The files the shared document changed but the disk may not reflect yet (see
 /// `DocumentActor::mark_pending`). The daemon decides from the in-memory list; the file
@@ -340,8 +357,8 @@ type PendingWrites = pending_core::Pending<RelativePath, Vec<u8>>;
 pub struct DocumentActor {
     doc_message_rx: mpsc::Receiver<DocMessage>,
     doc_changed_ping_tx: DocChangedSender,
-    ephemeral_message_tx: EphemeralMessageSender,
-    editor_connections: HashMap<EditorId, (EditorConnection, EditorWriter)>,
+    editor_connections: HashMap<EditorId, (EditorConnection, EditorOutbox)>,
+    peers: HashMap<PeerId, PeerOutbox>,
     ephemeral_states: HashMap<CursorId, EphemeralMessage>,
     /// The Document is the main I/O managed resource of this actor.
     crdt_doc: Document,
@@ -404,7 +421,6 @@ impl DocumentActor {
     fn new(
         doc_message_rx: mpsc::Receiver<DocMessage>,
         doc_changed_ping_tx: DocChangedSender,
-        ephemeral_message_tx: EphemeralMessageSender,
         app_config: AppConfig,
         init: bool,
         is_host: bool,
@@ -467,8 +483,8 @@ impl DocumentActor {
         let mut s = Self {
             doc_message_rx,
             doc_changed_ping_tx,
-            ephemeral_message_tx,
             editor_connections: HashMap::default(),
+            peers: HashMap::default(),
             ephemeral_states: HashMap::default(),
             base_id: sandbox::pin_base_dir(&app_config.base_dir),
             base_lost: false,
@@ -586,22 +602,22 @@ impl DocumentActor {
         self.base_lost
     }
 
-    async fn handle_message(&mut self, message: DocMessage) {
+    fn handle_message(&mut self, message: DocMessage) {
         if self.stop_if_base_is_gone() {
             return;
         }
-        self.handle_checked_message(message).await;
+        self.handle_checked_message(message);
         // The directory may have gone while the message was handled: the next message, which
         // could send or save what this one made of it, is not handled then.
         self.stop_if_base_is_gone();
     }
 
-    async fn handle_checked_message(&mut self, message: DocMessage) {
+    fn handle_checked_message(&mut self, message: DocMessage) {
         debug!("Handling doc message: {message:?}");
         // Proof assumption (verification/editor_conn_proof): nothing is queued when a message is
         // handled, so deltas reach editors in the order the document changed. Startup (loading,
         // crash recovery) can leave edits queued before the first message, so flush them first.
-        self.send_disk_edits().await;
+        self.send_disk_edits();
         match message {
             DocMessage::GetContent { response_tx } => {
                 response_tx
@@ -617,13 +633,13 @@ impl DocumentActor {
                     file_path: RelativePath::new(TEST_FILE_PATH),
                     delta,
                 };
-                self.process_component_message(None, &message).await;
+                self.process_component_message(None, &message);
             }
             DocMessage::FromEditor(editor_id, message) => {
-                self.handle_message_from_editor(editor_id, message).await;
+                self.handle_message_from_editor(editor_id, message);
             }
             DocMessage::ToEditor(editor_id, message) => {
-                self.send_to_editor_client(&editor_id, message).await;
+                self.put_for_editor(editor_id, message);
             }
             DocMessage::FromWatcher(watcher_event) => {
                 self.handle_watcher_event(&watcher_event);
@@ -816,7 +832,7 @@ impl DocumentActor {
                         file_path: file_text_delta.file_path.clone(),
                         delta: file_text_delta.delta.clone(),
                     };
-                    self.broadcast_to_editors(None, &message).await;
+                    self.broadcast_to_editors(None, &message);
                 }
                 timer.done(&[("editors", self.editor_connections.len() as u64)]);
 
@@ -827,7 +843,11 @@ impl DocumentActor {
                     warn!("Failed to send peer state in response to ReceiveSyncMessage.");
                 }
             }
+            DocMessage::NewPeer(peer_id, outbox) => {
+                self.peers.insert(peer_id, outbox);
+            }
             DocMessage::GenerateSyncMessage {
+                peer_id,
                 state: mut peer_state,
                 response_tx,
             } => {
@@ -835,7 +855,7 @@ impl DocumentActor {
                 // the change here while the peer keeps it, and the restart reads the same text
                 // from the file as a new change: both then survive and the text is doubled.
                 // When saving fails nothing is sent: the peer would have changes this daemon
-                // loses with a crash.
+                // loses with a crash. The save that works again pings the peers.
                 let saved = !self.persist
                     || self
                         .persist()
@@ -850,46 +870,93 @@ impl DocumentActor {
                 } else {
                     None
                 };
+                // A cursor waits until the text it stands in is on the way: Automerge may need
+                // several messages for it. Otherwise the peer draws it in the older text, where
+                // it stays until its owner moves it again.
+                let cursors = match self.peers.get_mut(&peer_id) {
+                    Some(outbox)
+                        if saved && !outbox.is_empty() && self.crdt_doc.all_sent(&peer_state) =>
+                    {
+                        outbox.take()
+                    }
+                    _ => vec![],
+                };
 
-                if response_tx.send((peer_state, message)).is_err() {
+                if response_tx.send((peer_state, message, cursors)).is_err() {
                     warn!(
                         "Failed to send peer state and sync message in response to GenerateSyncMessage."
                     );
                 }
             }
-            DocMessage::NewEditorConnection(id, editor_writer) => {
+            DocMessage::NewEditorConnection(id, outbox) => {
                 let editor_connection_id = self.cursor_id(id);
                 self.editor_connections.insert(
                     id,
                     (
                         EditorConnection::new(editor_connection_id, self.app_config.clone()),
-                        editor_writer,
+                        outbox,
                     ),
                 );
 
                 // Send all known cursor states to editor.
                 for (cursor_id, ephemeral_message) in self.ephemeral_states.clone() {
                     let message = ComponentMessage::Cursor {
-                        cursor_id: cursor_id.clone(),
-                        cursor_state: ephemeral_message.cursor_state.clone(),
+                        cursor_id,
+                        cursor_state: ephemeral_message.cursor_state,
                     };
-                    self.send_to_editor(id, &message).await;
+                    self.send_to_editor(id, &message);
                 }
             }
             DocMessage::CloseEditorConnection(editor_id) => {
-                self.editor_connections.remove(&editor_id);
-                self.release_files();
-
-                let cursor_id = self.cursor_id(editor_id);
-                debug!("Deleting cursor {cursor_id}.");
-                self.maybe_delete_cursor_position(&cursor_id).await;
+                self.close_editor(editor_id);
             }
             DocMessage::ReceiveEphemeral(ephemeral_message) => {
-                self.react_to_ephemeral_message(ephemeral_message).await;
+                self.react_to_ephemeral_message(ephemeral_message);
             }
         }
-        self.send_disk_edits().await;
+        self.hand_over_to_editors();
         debug_assert_eq!(self.disk_edits.len(), 0);
+    }
+
+    fn close_editor(&mut self, editor_id: EditorId) {
+        self.editor_connections.remove(&editor_id);
+        self.release_files();
+
+        let cursor_id = self.cursor_id(editor_id);
+        debug!("Deleting cursor {cursor_id}.");
+        self.maybe_delete_cursor_position(&cursor_id);
+    }
+
+    /// Hands each editor what the message just handled made for it, and disconnects the editors
+    /// that are gone or do not read. The only place that disconnects one, so that an editor stays
+    /// connected while a message is handled. Saves the document first if an answer needs that;
+    /// while saving fails, the answer waits (`run` tries again every few seconds).
+    fn hand_over_to_editors(&mut self) {
+        loop {
+            self.send_disk_edits();
+            let needs_save = self
+                .editor_connections
+                .values()
+                .any(|(_, outbox)| outbox.needs_save());
+            let saved = !(self.persist && needs_save)
+                || self
+                    .persist()
+                    .inspect_err(|error| debug!("Holding back answers to editors: {error:#}"))
+                    .is_ok();
+            let to_disconnect: Vec<EditorId> = self
+                .editor_connections
+                .iter_mut()
+                .filter_map(|(id, (_, outbox))| (!outbox.hand_over(saved)).then_some(*id))
+                .collect();
+            if to_disconnect.is_empty() {
+                return;
+            }
+            for id in to_disconnect {
+                warn!("Editor #{id} is gone or does not read what it is sent. Disconnecting it.");
+                // Can leave messages for the others.
+                self.close_editor(id);
+            }
+        }
     }
 
     // 🧑 "make it work for three or more people reliably"
@@ -900,6 +967,7 @@ impl DocumentActor {
         #[cfg(test)]
         if let Some(left) = &mut self.persist_successes_left {
             if *left == 0 {
+                self.save_fully = true;
                 anyhow::bail!("injected persist failure");
             }
             *left -= 1;
@@ -935,6 +1003,10 @@ impl DocumentActor {
             )
         };
         timer.done(&[("bytes", saved_bytes), ("full", full)]);
+        if self.save_fully && result.is_ok() {
+            // Peers were sent nothing while saving failed.
+            let _ = self.doc_changed_ping_tx.send(());
+        }
         // Saving advances Automerge's incremental cursor even when disk I/O fails.
         self.save_fully = result.is_err();
         if result.is_err() {
@@ -1227,7 +1299,7 @@ impl DocumentActor {
     }
 
     // Returns the messages to send back to the editor which made the request.
-    async fn react_to_message_from_editor(
+    fn react_to_message_from_editor(
         &mut self,
         editor_id: EditorId,
         message: &EditorProtocolMessageFromEditor,
@@ -1272,12 +1344,8 @@ impl DocumentActor {
                 });
             }
             let saved = self.try_write_file(&path);
-            self.send_disk_edits().await;
-            saved.map_err(|error| EditorProtocolMessageError {
-                code: -1,
-                message: format!("Could not save shared file: {error:#}"),
-                data: None,
-            })?;
+            self.send_disk_edits();
+            saved.map_err(|error| could_not_save(&error))?;
             return Ok(vec![]);
         }
         if let EditorProtocolMessageFromEditor::Open { uri, .. }
@@ -1302,7 +1370,7 @@ impl DocumentActor {
                 });
             }
         }
-        self.send_disk_edits().await;
+        self.send_disk_edits();
         // Proof assumption: an editor's message sees every document change already broadcast.
         debug_assert_eq!(self.disk_edits.len(), 0);
         // First, convert the editor message into a component message (+ transformed edits from the
@@ -1317,9 +1385,8 @@ impl DocumentActor {
         // Then, forward them to the "core", and get back component messages that should be
         // returned to the editor (because, for example, it opened a file with a not up-to-date
         // content.)
-        let component_messages_to_editor = self
-            .process_component_message(Some(editor_id), &inside_message)
-            .await;
+        let component_messages_to_editor =
+            self.process_component_message(Some(editor_id), &inside_message);
 
         // And finally, send these component messages back to the editor connection (pass them
         // through the OT server), to retrieve raw messages for the editor.
@@ -1336,61 +1403,63 @@ impl DocumentActor {
         self.crdt_doc.actor_id() + "-" + editor_id.to_string().as_str()
     }
 
-    async fn handle_message_from_editor(&mut self, editor_id: EditorId, message: IncomingMessage) {
-        // A failed send removes the editor while its later messages may still be queued; a live
-        // trial crashed the daemon this way when a client disconnected right after its requests.
+    fn handle_message_from_editor(&mut self, editor_id: EditorId, message: IncomingMessage) {
+        // An editor that was disconnected may have sent more before it noticed. Nothing of that is
+        // applied or answered, so it sends it again when it reconnects.
         if !self.editor_connections.contains_key(&editor_id) {
             debug!("Ignoring message from removed editor #{editor_id}.");
             return;
         }
         match message {
             IncomingMessage::Request { id, payload } => {
-                let result = self.react_to_message_from_editor(editor_id, &payload).await;
-                match result {
+                // Told at once, ahead of the answers that wait for the save that fails.
+                if self.persist
+                    && matches!(payload, EditorProtocolMessageFromEditor::Save { .. })
+                    && let Err(error) = self.persist()
+                    && let Some((_, outbox)) = self.editor_connections.get_mut(&editor_id)
+                {
+                    let error = could_not_save(&error);
+                    error!("Error for JSON-RPC request: {error:?}");
+                    let id = Some(id);
+                    outbox.overtake(OutgoingMessage::Response(JSONRPCResponse::RequestError {
+                        id,
+                        error,
+                    }));
+                    return;
+                }
+                let result = self.react_to_message_from_editor(editor_id, &payload);
+                let (response, messages) = match result {
                     Err(error) => {
                         error!("Error for JSON-RPC request: {:?}", error);
                         // A rejected edit makes this editor's connection forget the file, so the
                         // daemon owns it again and must write what it was holding back.
                         self.release_files();
-                        self.send_to_editor_client(
-                            &editor_id,
-                            OutgoingMessage::Response(JSONRPCResponse::RequestError {
-                                id: Some(id),
-                                error,
-                            }),
-                        )
-                        .await;
+                        let id = Some(id);
+                        (JSONRPCResponse::RequestError { id, error }, vec![])
                     }
                     Ok(messages) => {
-                        // An edit the editor is told about is saved first: after a crash the
-                        // editor reopens the file, and the daemon's text, which would lack the
-                        // edit, wins over its buffer.
-                        if self.persist
-                            && matches!(payload, EditorProtocolMessageFromEditor::Edit { .. })
-                            && let Err(error) = self.persist()
-                        {
-                            error!("Could not save an edit before acknowledging it: {error:#}");
-                        }
-                        self.send_to_editor_client(
-                            &editor_id,
-                            OutgoingMessage::Response(JSONRPCResponse::RequestSuccess {
-                                id,
-                                result: "success".into(),
-                            }),
-                        )
-                        .await;
-                        for message in messages {
-                            self.send_to_editor_client(
-                                &editor_id,
-                                OutgoingMessage::Notification(message),
-                            )
-                            .await;
-                        }
+                        let result = "success".into();
+                        (JSONRPCResponse::RequestSuccess { id, result }, messages)
                     }
+                };
+                let Some((_, outbox)) = self.editor_connections.get_mut(&editor_id) else {
+                    return;
+                };
+                outbox.put(OutgoingMessage::Response(response));
+                for message in messages {
+                    outbox.put(OutgoingMessage::Notification(message));
+                }
+                // The answer says that the daemon has the change: a crash must not take it back.
+                if matches!(
+                    payload,
+                    EditorProtocolMessageFromEditor::Edit { .. }
+                        | EditorProtocolMessageFromEditor::Open { .. }
+                ) {
+                    outbox.hold_until_saved();
                 }
             }
             IncomingMessage::Notification { payload } => {
-                let _ = self.react_to_message_from_editor(editor_id, &payload).await;
+                let _ = self.react_to_message_from_editor(editor_id, &payload);
             }
         }
     }
@@ -1672,13 +1741,9 @@ impl DocumentActor {
         }
     }
 
-    async fn send_disk_edits(&mut self) {
-        // Dropping an editor whose send failed releases files, which can merge another outside
-        // write and queue more edits; leaving them queued would let a later broadcast overtake them.
-        while !self.disk_edits.is_empty() {
-            for message in std::mem::take(&mut self.disk_edits) {
-                self.broadcast_to_editors(None, &message).await;
-            }
+    fn send_disk_edits(&mut self) {
+        for message in std::mem::take(&mut self.disk_edits) {
+            self.broadcast_to_editors(None, &message);
         }
     }
 
@@ -1740,16 +1805,10 @@ impl DocumentActor {
         delta
     }
 
-    async fn send_to_editor_client(&mut self, editor_id: &EditorId, message: OutgoingMessage) {
-        let Some(connection) = self.editor_connections.get_mut(editor_id) else {
-            return;
-        };
-
-        connection.1.send(message).await.unwrap_or_else(|err| {
-            error!("Failed to send message to editor: {err} Removing editor.");
-            self.editor_connections.remove(editor_id);
-            self.release_files();
-        });
+    fn put_for_editor(&mut self, editor_id: EditorId, message: OutgoingMessage) {
+        if let Some((_, outbox)) = self.editor_connections.get_mut(&editor_id) {
+            outbox.put(message);
+        }
     }
 
     fn write_files_changed_in_file_deltas(
@@ -2404,7 +2463,7 @@ impl DocumentActor {
     /// Called when a component message is sent "into the core".
     /// Returns the component messages to send back to the editor that sent the component message.
     /// `from_editor` must be `None` if the component message originates from the "CRDT component".
-    async fn process_component_message(
+    fn process_component_message(
         &mut self,
         from_editor: Option<EditorId>,
         message: &ComponentMessage,
@@ -2484,28 +2543,24 @@ impl DocumentActor {
                 self.ephemeral_states
                     .insert(cursor_id.clone(), new_cursor_state.clone());
 
-                let _ = self.ephemeral_message_tx.send(new_cursor_state);
+                self.put_for_peers(&new_cursor_state);
             }
         }
 
-        self.broadcast_to_editors(from_editor, message).await;
+        self.broadcast_to_editors(from_editor, message);
 
         to_editor
     }
 
     // Send component message to all editors, excluding `exclude_id`.
-    async fn broadcast_to_editors(
-        &mut self,
-        exclude_id: Option<EditorId>,
-        message: &ComponentMessage,
-    ) {
+    fn broadcast_to_editors(&mut self, exclude_id: Option<EditorId>, message: &ComponentMessage) {
         let editor_ids: Vec<EditorId> = self.editor_connections.keys().copied().collect();
         for editor_id in editor_ids {
             if Some(editor_id) == exclude_id {
                 continue;
             }
 
-            self.send_to_editor(editor_id, message).await;
+            self.send_to_editor(editor_id, message);
         }
     }
 
@@ -2517,7 +2572,6 @@ impl DocumentActor {
         messages: Vec<ComponentMessage>,
     ) -> Vec<EditorProtocolMessageToEditor> {
         let mut all_responses = vec![];
-        // A failed send while handling this editor's message may have removed it.
         let Some((connection, _)) = self.editor_connections.get_mut(&editor_id) else {
             return all_responses;
         };
@@ -2530,47 +2584,43 @@ impl DocumentActor {
         all_responses
     }
 
-    async fn send_to_editor(&mut self, editor_id: EditorId, message: &ComponentMessage) {
+    fn send_to_editor(&mut self, editor_id: EditorId, message: &ComponentMessage) {
         let messages_to_editor = self.process_in_editor(editor_id, vec![message.clone()]);
 
         for message_to_editor in messages_to_editor {
-            self.send_to_editor_client(
-                &editor_id,
-                OutgoingMessage::Notification(message_to_editor),
-            )
-            .await;
+            self.put_for_editor(editor_id, OutgoingMessage::Notification(message_to_editor));
         }
     }
 
-    async fn react_to_ephemeral_message(&mut self, new_ephemeral_message: EphemeralMessage) {
-        let cursor_id = new_ephemeral_message.cursor_id.clone();
-        let cursor_state = new_ephemeral_message.cursor_state.clone();
+    fn put_for_peers(&mut self, cursor: &EphemeralMessage) {
+        self.peers.retain(|_, outbox| outbox.is_connected());
+        for outbox in self.peers.values_mut() {
+            outbox.put(cursor.clone());
+        }
+        let _ = self.doc_changed_ping_tx.send(());
+    }
 
-        if let Some(existing_state) = self.ephemeral_states.get_mut(&cursor_id)
-            && new_ephemeral_message.sequence_number <= existing_state.sequence_number
+    fn react_to_ephemeral_message(&mut self, cursor: EphemeralMessage) {
+        if let Some(existing_state) = self.ephemeral_states.get(&cursor.cursor_id)
+            && cursor.sequence_number <= existing_state.sequence_number
         {
             // We've already seen a newer ephemeral message for this cursor_id, thus ignoring
             // this older one.
             return;
         }
-        self.ephemeral_states
-            .insert(cursor_id.clone(), new_ephemeral_message.clone());
-
-        // Broadcast to peers.
-        let _ = self.ephemeral_message_tx.send(new_ephemeral_message);
-
-        // Broadcast to editors.
+        self.put_for_peers(&cursor);
         self.broadcast_to_editors(
             None,
             &ComponentMessage::Cursor {
-                cursor_id,
-                cursor_state,
+                cursor_id: cursor.cursor_id.clone(),
+                cursor_state: cursor.cursor_state.clone(),
             },
-        )
-        .await;
+        );
+        self.ephemeral_states
+            .insert(cursor.cursor_id.clone(), cursor);
     }
 
-    async fn maybe_delete_cursor_position(&mut self, cursor_id: &CursorId) {
+    fn maybe_delete_cursor_position(&mut self, cursor_id: &CursorId) {
         let Some(previous) = self.ephemeral_states.get(cursor_id) else {
             return;
         };
@@ -2584,7 +2634,7 @@ impl DocumentActor {
             },
         };
 
-        self.process_component_message(None, &message).await;
+        self.process_component_message(None, &message);
 
         self.ephemeral_states.remove(cursor_id);
     }
@@ -2603,16 +2653,16 @@ impl DocumentActor {
                     let kind = message.kind();
                     let queued = self.doc_message_rx.len() as u64;
                     let timer = perf::timer(kind);
-                    self.handle_message(message).await;
+                    self.handle_message(message);
                     timer.done(&[("queued", queued)]);
                 }
                 () = sleep(WRITE_RETRY_INTERVAL), if retry_pending => {
                     // A save that failed (a full disk, say) is retried without waiting for the
                     // next change; until it works, changes since the last save are only in memory.
                     if self.persist && self.save_fully {
-                        self.handle_message(DocMessage::Persist).await;
+                        self.handle_message(DocMessage::Persist);
                     }
-                    self.handle_message(DocMessage::RescanFiles).await;
+                    self.handle_message(DocMessage::RescanFiles);
                 }
             }
         }
@@ -2636,7 +2686,6 @@ const WRITE_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 pub struct DocumentActorHandle {
     doc_message_tx: DocMessageSender,
     doc_changed_ping_tx: DocChangedSender,
-    ephemeral_message_tx: EphemeralMessageSender,
     pub git: git_forward::GitHandle,
     is_host: bool,
     base_dir: PathBuf,
@@ -2652,15 +2701,10 @@ impl DocumentActorHandle {
         // The sync tasks will subscribe to it, and react to it by syncing with the peers.
         let (doc_changed_ping_tx, _doc_changed_ping_rx) = broadcast::channel::<()>(1);
 
-        // The document actor will send ephemeral messages for other peers to this channel.
-        let (ephemeral_message_tx, _ephemeral_message_rx) =
-            broadcast::channel::<EphemeralMessage>(100);
-
         let timer = perf::timer("doc.startup");
         let mut actor = DocumentActor::new(
             doc_message_rx,
             doc_changed_ping_tx.clone(),
-            ephemeral_message_tx.clone(),
             app_config.clone(),
             init,
             is_host,
@@ -2674,7 +2718,6 @@ impl DocumentActorHandle {
         Self {
             doc_message_tx,
             doc_changed_ping_tx,
-            ephemeral_message_tx,
             git,
             is_host,
             base_dir: app_config.base_dir.clone(),
@@ -2687,11 +2730,9 @@ impl DocumentActorHandle {
     pub(crate) fn stopped(app_config: &AppConfig) -> Self {
         let (doc_message_tx, _) = mpsc::channel(1);
         let (doc_changed_ping_tx, _) = broadcast::channel::<()>(1);
-        let (ephemeral_message_tx, _) = broadcast::channel::<EphemeralMessage>(1);
         Self {
             doc_message_tx,
             doc_changed_ping_tx,
-            ephemeral_message_tx,
             git: git_forward::GitHandle::with_policy(app_config.git_identities.clone()),
             is_host: false,
             base_dir: app_config.base_dir.clone(),
@@ -2711,11 +2752,6 @@ impl DocumentActorHandle {
     #[must_use]
     pub fn subscribe_document_changes(&self) -> DocChangedReceiver {
         self.doc_changed_ping_tx.subscribe()
-    }
-
-    #[must_use]
-    pub fn subscribe_ephemeral_messages(&self) -> EphemeralMessageReceiver {
-        self.ephemeral_message_tx.subscribe()
     }
 
     #[must_use]
@@ -2791,7 +2827,8 @@ impl DocumentActorHandle {
     }
 
     #[must_use]
-    pub fn next_editor_id(&self) -> EditorId {
+    /// Numbers a connection of an editor or a peer.
+    pub fn next_connection_id(&self) -> usize {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 }
@@ -3072,7 +3109,7 @@ mod tests {
 
         use super::*;
 
-        #[expect(clippy::unused_async, clippy::match_same_arms)]
+        #[expect(clippy::unused_async)]
         mod races {
             use tempfile::{TempDir, tempdir};
 
@@ -3091,14 +3128,9 @@ mod tests {
                 // The sync tasks will subscribe to it, and react to it by syncing with the peers.
                 let (doc_changed_ping_tx, _doc_changed_ping_rx) = broadcast::channel::<()>(1);
 
-                // The document actor will send ephemeral messages for other peers to this channel.
-                let (ephemeral_message_tx, _ephemeral_message_rx) =
-                    broadcast::channel::<EphemeralMessage>(100);
-
                 Self::new(
                     doc_message_rx,
                     doc_changed_ping_tx,
-                    ephemeral_message_tx,
                     AppConfig {
                         base_dir: directory.path().to_path_buf(),
                         ..Default::default()
@@ -3148,8 +3180,8 @@ mod tests {
             actor.read_current_content_from_dir(true);
             replace_with_an_empty_directory(dir.path(), away.path());
 
-            actor.handle_message(DocMessage::RescanFiles).await;
-            actor.handle_message(DocMessage::Persist).await;
+            actor.handle_message(DocMessage::RescanFiles);
+            actor.handle_message(DocMessage::Persist);
 
             actor.assert_file_content(&RelativePath::new("file1"), "content1");
             actor.assert_file_content(&RelativePath::new("sub/file3"), "content3");
@@ -3175,16 +3207,15 @@ mod tests {
                     })),
                 );
 
-                actor.handle_message(DocMessage::RescanFiles).await;
+                actor.handle_message(DocMessage::RescanFiles);
                 assert!(sandbox::fault::disarm(), "point {point} was not reached");
 
                 let (response_tx, response_rx) = oneshot::channel();
-                actor
-                    .handle_message(DocMessage::GenerateSyncMessage {
-                        state: SyncState::new(),
-                        response_tx,
-                    })
-                    .await;
+                actor.handle_message(DocMessage::GenerateSyncMessage {
+                    peer_id: 0,
+                    state: SyncState::new(),
+                    response_tx,
+                });
                 assert!(
                     response_rx.await.is_err(),
                     "point {point}: a message was made"
@@ -3207,11 +3238,9 @@ mod tests {
         fn restart(dir: &TempDir) -> DocumentActor {
             let (_tx, rx) = mpsc::channel(1);
             let (ping, _ping_rx) = broadcast::channel::<()>(1);
-            let (eph, _eph_rx) = broadcast::channel::<EphemeralMessage>(100);
             DocumentActor::new(
                 rx,
                 ping,
-                eph,
                 AppConfig {
                     base_dir: dir.path().to_path_buf(),
                     ..Default::default()
@@ -3241,13 +3270,11 @@ mod tests {
             for _ in 0..6 {
                 if let Some(message) = peer.generate_sync_message(&mut peer_state) {
                     let (tx, rx) = oneshot::channel();
-                    actor
-                        .handle_message(DocMessage::ReceiveSyncMessage {
-                            message,
-                            state: own_state,
-                            response_tx: tx,
-                        })
-                        .await;
+                    actor.handle_message(DocMessage::ReceiveSyncMessage {
+                        message,
+                        state: own_state,
+                        response_tx: tx,
+                    });
                     own_state = rx.await.unwrap();
                 }
                 if let Some(message) = actor.crdt_doc.generate_sync_message(&mut own_state) {
@@ -3284,10 +3311,10 @@ mod tests {
             set_mode(0o555);
             actor.finish_git().unwrap();
             assert!(dir.path().join("file1").exists());
-            actor.handle_message(DocMessage::RescanFiles).await;
+            actor.handle_message(DocMessage::RescanFiles);
             assert!(!actor.crdt_doc.file_exists(&file1));
             set_mode(0o755);
-            actor.handle_message(DocMessage::RescanFiles).await;
+            actor.handle_message(DocMessage::RescanFiles);
             assert!(!actor.crdt_doc.file_exists(&file1));
             assert!(!dir.path().join("file1").exists());
         }
@@ -3501,9 +3528,7 @@ mod tests {
                 &RelativePath::new(HISTORY_ID),
             );
             let (response_tx, response_rx) = oneshot::channel();
-            actor
-                .handle_message(DocMessage::HistoryId { response_tx })
-                .await;
+            actor.handle_message(DocMessage::HistoryId { response_tx });
             assert!(response_rx.await.is_ok());
         }
 
@@ -3546,7 +3571,8 @@ mod tests {
 
             let dir = setup_filesystem_for_testing();
             let mut actor = DocumentActor::setup_for_testing(&dir);
-            let mut messages = actor.ephemeral_message_tx.subscribe();
+            let (outbox, _alive) = PeerOutbox::new();
+            actor.handle_message(DocMessage::NewPeer(0, outbox));
             let id = String::from("editor");
             let path = RelativePath::new("file1");
             actor.ephemeral_states.insert(
@@ -3564,8 +3590,10 @@ mod tests {
                     },
                 },
             );
-            actor.maybe_delete_cursor_position(&id).await;
-            let bytes = postcard::to_allocvec(&PeerMessage::Ephemeral(messages.try_recv()?))?;
+            actor.maybe_delete_cursor_position(&id);
+            let mut sent = actor.peers.get_mut(&0).context("connected")?.take();
+            assert_eq!(sent.len(), 1);
+            let bytes = postcard::to_allocvec(&PeerMessage::Ephemeral(sent.remove(0)))?;
             let PeerMessage::Ephemeral(clear) = postcard::from_bytes(&bytes)? else {
                 anyhow::bail!("Expected a cursor update");
             };
@@ -3573,8 +3601,8 @@ mod tests {
             assert_eq!(clear.sequence_number, 8);
             assert_eq!(clear.cursor_state.file_path, path);
             assert_eq!(clear.cursor_state.ranges, [] as [Range; 0]);
-            actor.maybe_delete_cursor_position(&id).await;
-            assert!(messages.is_empty());
+            actor.maybe_delete_cursor_position(&id);
+            assert!(actor.peers[&0].is_empty());
             Ok(())
         }
 
@@ -3585,50 +3613,33 @@ mod tests {
         async fn a_peers_cursor_at_an_invalid_path_does_not_crash_the_daemon() {
             let dir = setup_filesystem_for_testing();
             let mut actor = DocumentActor::setup_for_testing(&dir);
-            let (_uri, mut reader) =
-                open_test_editor(&mut actor, &RelativePath::new("file1")).await;
+            let (_uri, mut reader) = open_test_editor(&mut actor, &RelativePath::new("file1"));
             for (n, path) in ["../x", "/etc/passwd", "", "a/./b", "a//b"]
                 .into_iter()
                 .enumerate()
             {
-                actor
-                    .handle_message(DocMessage::ReceiveEphemeral(EphemeralMessage {
-                        cursor_id: "peer".into(),
-                        sequence_number: n,
-                        cursor_state: CursorState {
-                            name: None,
-                            file_path: RelativePath::new(path),
-                            ranges: vec![],
-                        },
-                    }))
-                    .await;
-            }
-            // A valid cursor still reaches the editor.
-            actor
-                .handle_message(DocMessage::ReceiveEphemeral(EphemeralMessage {
+                actor.handle_message(DocMessage::ReceiveEphemeral(EphemeralMessage {
                     cursor_id: "peer".into(),
-                    sequence_number: 99,
+                    sequence_number: n,
                     cursor_state: CursorState {
                         name: None,
-                        file_path: RelativePath::new("file1"),
+                        file_path: RelativePath::new(path),
                         ranges: vec![],
                     },
-                }))
-                .await;
-            let mut received = String::new();
-            let mut buffer = [0u8; 4096];
-            while let Ok(Ok(n)) = tokio::time::timeout(
-                Duration::from_millis(100),
-                tokio::io::AsyncReadExt::read(&mut reader, &mut buffer),
-            )
-            .await
-            {
-                if n == 0 {
-                    break;
-                }
-                received += &String::from_utf8_lossy(&buffer[..n]);
+                }));
             }
-            assert_eq!(received.matches("\"cursor\"").count(), 1, "{received}");
+            // A valid cursor still reaches the editor.
+            actor.handle_message(DocMessage::ReceiveEphemeral(EphemeralMessage {
+                cursor_id: "peer".into(),
+                sequence_number: 99,
+                cursor_state: CursorState {
+                    name: None,
+                    file_path: RelativePath::new("file1"),
+                    ranges: vec![],
+                },
+            }));
+            let received = format!("{:?}", received(&mut reader));
+            assert_eq!(received.matches("Cursor {").count(), 1, "{received}");
         }
 
         /// Writing many files clears their pending records with one rewrite of the list: one
@@ -3692,16 +3703,7 @@ mod tests {
                 .to_string();
             let mut readers = vec![];
             for id in [1, 2] {
-                let (stream, reader) = tokio::net::UnixStream::pair().expect("editor socket");
-                let (_, writer) = tokio::io::split(stream);
-                readers.push(reader);
-                actor.editor_connections.insert(
-                    id,
-                    (
-                        EditorConnection::new("test".into(), actor.app_config.clone()),
-                        tokio_util::codec::FramedWrite::new(writer, editor::OutgoingProtocolCodec),
-                    ),
-                );
+                readers.push(connect_test_editor(&mut actor, id));
                 actor
                     .react_to_message_from_editor(
                         id,
@@ -3712,7 +3714,6 @@ mod tests {
                             daemon_writes: true,
                         },
                     )
-                    .await
                     .expect("open");
             }
             // Editor 1 disconnects; a write is merged, and another lands before the broadcast.
@@ -3721,7 +3722,7 @@ mod tests {
             actor.file_created_or_changed(&path);
             std::fs::write(dir.path().join("file1"), "second outside write, longer")
                 .expect("write");
-            actor.send_disk_edits().await;
+            actor.hand_over_to_editors();
             assert_eq!(actor.disk_edits.len(), 0, "edits stayed queued");
             let Some(document::Content::String(shared)) = actor.current_file_content(&path) else {
                 panic!("shared text")
@@ -3751,26 +3752,14 @@ mod tests {
                 (2, &uri_a, "content1"),
                 (3, &uri_b, "content2"),
             ] {
-                let (stream, reader) = tokio::net::UnixStream::pair().expect("editor socket");
-                let (_, writer) = tokio::io::split(stream);
-                readers.push(reader);
-                actor.editor_connections.insert(
-                    id,
-                    (
-                        EditorConnection::new("test".into(), actor.app_config.clone()),
-                        tokio_util::codec::FramedWrite::new(writer, editor::OutgoingProtocolCodec),
-                    ),
-                );
+                readers.push(connect_test_editor(&mut actor, id));
                 let open = EditorProtocolMessageFromEditor::Open {
                     uri: uri.clone(),
                     content: content.into(),
                     saves_file: false,
                     daemon_writes: true,
                 };
-                actor
-                    .react_to_message_from_editor(id, &open)
-                    .await
-                    .expect("open");
+                actor.react_to_message_from_editor(id, &open).expect("open");
             }
             let owns = |actor: &DocumentActor, id: EditorId, path: &RelativePath| {
                 actor.editor_connections[&id].0.owns(path)
@@ -3786,7 +3775,7 @@ mod tests {
                 0,
                 crate::types::factories::ed_delta_single((5, 0), (5, 0), "x"),
             );
-            assert!(actor.react_to_message_from_editor(1, &bad).await.is_err());
+            assert!(actor.react_to_message_from_editor(1, &bad).is_err());
             actor.release_files();
             assert!(!owns(&actor, 1, &a) && owns(&actor, 2, &a) && owns(&actor, 3, &b));
             assert!(!actor.owns(&a) && actor.files_open_in_editors.contains(&a));
@@ -3795,10 +3784,7 @@ mod tests {
                 0,
                 crate::types::factories::ed_delta_single((0, 0), (0, 0), "X"),
             );
-            actor
-                .react_to_message_from_editor(2, &typed)
-                .await
-                .expect("edit");
+            actor.react_to_message_from_editor(2, &typed).expect("edit");
             // Editor 2's connection closes: `file1` is released and written, `file2` stays held.
             actor.editor_connections.remove(&2);
             actor.release_files();
@@ -3824,16 +3810,7 @@ mod tests {
                 .to_string();
             let mut readers = vec![];
             for id in [1, 2] {
-                let (stream, reader) = tokio::net::UnixStream::pair().expect("editor socket");
-                let (_, writer) = tokio::io::split(stream);
-                readers.push(reader);
-                actor.editor_connections.insert(
-                    id,
-                    (
-                        EditorConnection::new("test".into(), actor.app_config.clone()),
-                        tokio_util::codec::FramedWrite::new(writer, editor::OutgoingProtocolCodec),
-                    ),
-                );
+                readers.push(connect_test_editor(&mut actor, id));
                 actor
                     .react_to_message_from_editor(
                         id,
@@ -3844,7 +3821,6 @@ mod tests {
                             daemon_writes: true,
                         },
                     )
-                    .await
                     .expect("open");
             }
             // A peer with the same history; finish the sync handshake so one message carries a change.
@@ -3854,23 +3830,20 @@ mod tests {
             for _ in 0..6 {
                 if let Some(message) = peer.generate_sync_message(&mut peer_state) {
                     let (tx, rx) = oneshot::channel();
-                    actor
-                        .handle_message(DocMessage::ReceiveSyncMessage {
-                            message,
-                            state: std::mem::replace(&mut actor_state, SyncState::new()),
-                            response_tx: tx,
-                        })
-                        .await;
+                    actor.handle_message(DocMessage::ReceiveSyncMessage {
+                        message,
+                        state: std::mem::replace(&mut actor_state, SyncState::new()),
+                        response_tx: tx,
+                    });
                     actor_state = rx.await.expect("state");
                 }
                 let (tx, rx) = oneshot::channel();
-                actor
-                    .handle_message(DocMessage::GenerateSyncMessage {
-                        state: std::mem::replace(&mut actor_state, SyncState::new()),
-                        response_tx: tx,
-                    })
-                    .await;
-                let (state, message) = rx.await.expect("state");
+                actor.handle_message(DocMessage::GenerateSyncMessage {
+                    peer_id: 0,
+                    state: std::mem::replace(&mut actor_state, SyncState::new()),
+                    response_tx: tx,
+                });
+                let (state, message, _) = rx.await.expect("state");
                 actor_state = state;
                 if let Some(message) = message {
                     let _ = peer.receive_sync_message_log_patches(message, &mut peer_state);
@@ -3885,20 +3858,18 @@ mod tests {
                 "second outside write, much longer",
             )
             .expect("write");
-            actor.send_disk_edits().await;
+            actor.hand_over_to_editors();
             // The peer edits the end of the text it knows; its delta is based on the merged text.
             peer.update_text("content1 and the peer's tail", &path);
             let message = peer
                 .generate_sync_message(&mut peer_state)
                 .expect("sync message with the peer's edit");
             let (tx, rx) = oneshot::channel();
-            actor
-                .handle_message(DocMessage::ReceiveSyncMessage {
-                    message,
-                    state: actor_state,
-                    response_tx: tx,
-                })
-                .await;
+            actor.handle_message(DocMessage::ReceiveSyncMessage {
+                message,
+                state: actor_state,
+                response_tx: tx,
+            });
             let _ = rx.await;
             assert_eq!(actor.disk_edits.len(), 0);
             let Some(document::Content::String(shared)) = actor.current_file_content(&path) else {
@@ -3919,15 +3890,7 @@ mod tests {
                 .absolute_path_for_file_path(&path)
                 .to_file_uri()
                 .to_string();
-            let (stream, _reader) = tokio::net::UnixStream::pair().expect("editor socket");
-            let (_, writer) = tokio::io::split(stream);
-            actor.editor_connections.insert(
-                1,
-                (
-                    EditorConnection::new("test".into(), actor.app_config.clone()),
-                    tokio_util::codec::FramedWrite::new(writer, editor::OutgoingProtocolCodec),
-                ),
-            );
+            let _reader = connect_test_editor(&mut actor, 1);
             actor
                 .react_to_message_from_editor(
                     1,
@@ -3938,7 +3901,6 @@ mod tests {
                         daemon_writes: true,
                     },
                 )
-                .await
                 .expect("open");
             for n in 0..20 {
                 let old = match actor.current_file_content(&path) {
@@ -3973,14 +3935,13 @@ mod tests {
                     .expect("typing before watcher delivery");
                 if n % 2 == 0 {
                     actor.flush_git_files().expect("Git flush");
-                    actor.send_disk_edits().await;
+                    actor.send_disk_edits();
                 } else {
                     actor
                         .react_to_message_from_editor(
                             1,
                             &EditorProtocolMessageFromEditor::Save { uri: uri.clone() },
                         )
-                        .await
                         .expect("save");
                 }
                 let expected = format!("typed-{n}\n{outside}");
@@ -3999,12 +3960,7 @@ mod tests {
                     delta: crate::types::EditorTextDelta(vec![]),
                 },
             ] {
-                assert!(
-                    actor
-                        .react_to_message_from_editor(1, &message)
-                        .await
-                        .is_err()
-                );
+                assert!(actor.react_to_message_from_editor(1, &message).is_err());
                 assert_eq!(
                     std::fs::read(dir.path().join("file1")).expect("binary"),
                     [0xff]
@@ -4012,7 +3968,6 @@ mod tests {
             }
             actor
                 .react_to_message_from_editor(1, &EditorProtocolMessageFromEditor::DaemonWriter {})
-                .await
                 .expect("actor remains alive");
         }
     }

@@ -26,9 +26,17 @@ evidence: the 190 bug fixes up to Dec 29, 2026, by root cause
 
 steps, each a working product
 - 1 queues
-  - `outbox.rs`: text, cursors and answers to one receiver in one order; bounded
+  - done: `outbox.rs`: text, cursors and answers to one receiver in one order; bounded
+    - editor: batches, one per event; its writer task takes them
+    - peer: it asks when it can send; text follows from the document, so only the newest cursor per person waits
+      - a cursor goes once every change of the document is acknowledged or sent
   - an editor that stops reading is disconnected, and stops nobody else
+    - it still gets all that was queued, then the end of the stream: a lost answer would make it send an edit twice
   - an edit that could not be saved is not answered with success
+    - its answer and all later messages to that editor wait until saving works; not bounded by the queue, as the document keeps the same edits in memory
+      - ending the session instead: VS Code would send the edit again, and the document has it already
+      - only a refused save of the user passes them: it says nothing about edits
+    - left for steps 3 and 4: an editor that closes or reloads before the answer sends the edit again
 - 2 whole-product checks
   - `exec.rs`: the only place that starts a program; Clippy refuses others
   - the built program, real shells and editors, every documented command, under a process limit
