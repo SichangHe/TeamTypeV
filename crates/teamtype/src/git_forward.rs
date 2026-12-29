@@ -441,7 +441,7 @@ fn install_wrapper(root: &Path) -> Result<()> {
         ),
     )?;
     tracing::info!(
-        "Git runs on the sharer. Use `teamtypev git ...`, or source {} (fish: activate.fish).",
+        "If this is a Git repository, Git runs on the sharer: use `teamtypev git ...`, or source {} (fish: activate.fish).",
         root.join(".teamtypev/activate").display()
     );
     Ok(())

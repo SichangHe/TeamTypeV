@@ -15,6 +15,7 @@ parts, all at the same time, each in its own folders
 - `people`, `history`, `git`, `terminal`, `chaos`: the scripts `people.sh`, `history.sh`, `git_forward.sh`, `git_terminal.py`, `chaos.py`
     - `chaos` is the only random one: the seed fixes its choices, not the timing
 - `stopped editor`: a Neovim that stops reading must not stop anybody else
+- `moves`: files and folders that other programs move, make or delete reach the other person, though nothing else changes afterwards
 - `full disk`: while a daemon cannot save, nobody gets what it could not save; Emacs shares a file that it opened meanwhile
 
 what must hold

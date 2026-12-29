@@ -822,6 +822,16 @@ pub fn enumerate_non_ignored_files(app_config: &AppConfig) -> Vec<PathBuf> {
     files
 }
 
+/// Whether a folder, not a link to one, is at this path in the shared directory.
+#[must_use]
+pub fn is_dir(absolute_base_dir: &Path, absolute_path: &Path) -> bool {
+    open_parent_beneath(absolute_base_dir, absolute_path).is_ok_and(|(dir, name)| {
+        rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|stat| {
+            rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Directory
+        })
+    })
+}
+
 // TODO: Don't build the list of ignored files on every call.
 // TODO: Allow calling this for non-existing files.
 pub fn ignored(app_config: &AppConfig, absolute_file_path: &Path) -> Result<bool> {

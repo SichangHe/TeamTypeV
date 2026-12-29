@@ -37,8 +37,8 @@ pub enum WatcherEventType {
     Created,
     Removed,
     Changed,
-    /// The system lost events, or the watcher failed: any file may have changed. The path is
-    /// the shared directory.
+    /// The system lost events, the watcher failed, or a folder was moved here: any file may have
+    /// changed. The path is that folder, or the shared directory.
     Lost,
 }
 
@@ -227,25 +227,16 @@ impl Watcher {
                     self.maybe_modified(path);
                 }
             }
-            EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
-                if let [from, to] = &event.paths[..] {
-                    self.maybe_removed(from);
-                    self.maybe_created(to);
-                } else {
-                    for path in &event.paths {
-                        self.created_or_removed(path);
-                    }
-                }
-            }
-            // MacOS doesn't give us details on moving a file, so we need to infer what
-            // happened.
-            EventKind::Modify(ModifyKind::Name(RenameMode::Any)) => {
+            // Reading a file changes nothing; and Linux tells `Both` after `From` and `To` of the
+            // same move.
+            EventKind::Access(_) | EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {}
+            // A move out of the shared directory, or into a folder made just now, tells only where
+            // the file was; a move into the shared directory, only where it is. macOS does not
+            // even tell which of the two.
+            EventKind::Modify(ModifyKind::Name(_)) => {
                 for path in &event.paths {
                     self.created_or_removed(path);
                 }
-            }
-            EventKind::Access(_) => {
-                // We're not interested in these, ignore them.
             }
             e => {
                 // Don't handle other events.
@@ -258,6 +249,10 @@ impl Watcher {
     /// A file was moved to this path or away from it: which of the two, the disk tells.
     fn created_or_removed(&mut self, file_path: &Path) {
         match sandbox::exists(&self.app_config.base_dir, file_path) {
+            // No event tells of the files in a folder that was moved here.
+            Ok(true) if sandbox::is_dir(&self.app_config.base_dir, file_path) => {
+                self.add_pending(file_path, WatcherEventType::Lost);
+            }
             Ok(true) => self.maybe_created(file_path),
             Ok(false) => self.maybe_removed(file_path),
             Err(error) => {
@@ -569,7 +564,7 @@ mod tests {
             EventKind::Create(CreateKind::File),
             EventKind::Remove(RemoveKind::File),
             EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any)),
-            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
             EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
         ];
         for (number, kind) in kinds.into_iter().enumerate() {
@@ -676,6 +671,57 @@ mod tests {
                 event_type: WatcherEventType::Created,
             })
         );
+    }
+
+    /// A move of which only one end is in the shared directory was not noticed until some other
+    /// file changed.
+    #[tokio::test]
+    async fn moves_out_of_and_into_the_shared_directory() {
+        let (_dir, dir_path, app_config) = create_temp_dir_and_app_config();
+        let outside = tempdir().expect("a directory");
+        std::fs::write(dir_path.join("out"), "hi").expect("written");
+        std::fs::write(outside.path().join("in"), "hi").expect("written");
+        std::fs::create_dir(outside.path().join("folder")).expect("made");
+        std::fs::write(outside.path().join("folder/file"), "hi").expect("written");
+        let mut watcher = Watcher::spawn(app_config).expect("watching");
+
+        for (from, to, event_type) in [
+            (
+                dir_path.join("out"),
+                outside.path().join("out"),
+                WatcherEventType::Removed,
+            ),
+            (
+                outside.path().join("in"),
+                dir_path.join("in"),
+                WatcherEventType::Created,
+            ),
+            (
+                outside.path().join("folder"),
+                dir_path.join("folder"),
+                WatcherEventType::Lost,
+            ),
+            (
+                dir_path.join("folder"),
+                outside.path().join("folder"),
+                WatcherEventType::Removed,
+            ),
+        ] {
+            let file_path = if from.starts_with(&dir_path) {
+                from.clone()
+            } else {
+                to.clone()
+            };
+            std::fs::rename(&from, &to).expect("moved");
+            let event = tokio::time::timeout(Duration::from_secs(10), watcher.recv()).await;
+            assert_eq!(
+                event.expect("noticed"),
+                Some(WatcherEvent {
+                    file_path,
+                    event_type
+                })
+            );
+        }
     }
 
     #[tokio::test]

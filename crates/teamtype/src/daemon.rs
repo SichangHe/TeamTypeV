@@ -873,7 +873,14 @@ impl DocumentActor {
                     warn!("Failed to send peer state in response to ReceiveSyncMessage.");
                 }
             }
-            DocMessage::NewPeer(peer_id, outbox) => {
+            DocMessage::NewPeer(peer_id, mut outbox) => {
+                // Only the cursors of this daemon's editors: those of other daemons may be of
+                // people who left without a word.
+                for editor_id in self.editor_connections.keys() {
+                    if let Some(cursor) = self.ephemeral_states.get(&self.cursor_id(*editor_id)) {
+                        outbox.put(cursor.clone());
+                    }
+                }
                 self.peers.insert(peer_id, outbox);
             }
             DocMessage::GenerateSyncMessage {
@@ -2304,6 +2311,10 @@ impl DocumentActor {
                         self.file_created_or_changed(&relative_file_path);
                     }
                 }
+                // Deleted, or not written yet: handled below.
+                Err(e) if sandbox::is_not_found(&e) => {
+                    debug!("No file '{}'.", file_path.display());
+                }
                 Err(e) => {
                     warn!("Failed to read file '{}': {e}", file_path.display());
                 }
@@ -3653,6 +3664,39 @@ mod tests {
             actor.maybe_delete_cursor_position(&id);
             assert!(actor.peers[&0].is_empty());
             Ok(())
+        }
+
+        /// After a reconnection the other's cursor was missing until its owner moved it.
+        #[tokio::test]
+        async fn a_new_peer_gets_the_cursors_of_this_daemons_editors() {
+            use crate::types::{Position, Range};
+
+            let dir = setup_filesystem_for_testing();
+            let mut actor = DocumentActor::setup_for_testing(&dir);
+            actor.handle_message(DocMessage::NewEditorConnection(1));
+            let here = actor.cursor_id(1);
+            for cursor_id in [here.clone(), "of-someone-who-left".into()] {
+                actor.ephemeral_states.insert(
+                    cursor_id.clone(),
+                    EphemeralMessage {
+                        cursor_id,
+                        sequence_number: 7,
+                        cursor_state: CursorState {
+                            name: Some("Ann".into()),
+                            file_path: RelativePath::new("file1"),
+                            ranges: vec![Range {
+                                start: Position::default(),
+                                end: Position::default(),
+                            }],
+                        },
+                    },
+                );
+            }
+            let (outbox, _alive) = PeerOutbox::new();
+            actor.handle_message(DocMessage::NewPeer(0, outbox));
+            let sent = actor.peers.get_mut(&0).expect("connected").take();
+            let owners: Vec<_> = sent.into_iter().map(|cursor| cursor.cursor_id).collect();
+            assert_eq!(owners, [here]);
         }
 
         /// A peer chooses the path of its cursor. Cursors at paths that name no shared file

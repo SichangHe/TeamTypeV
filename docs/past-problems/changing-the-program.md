@@ -21,6 +21,11 @@ crash and restart
     - a repeated cause: the order of saving, writing, sending and clearing a record was off by one step
     - a new state file or step: add the kill point to the simulation (`daemon_race_tests.rs`, "the daemon killed at every point of a removal"), also a second kill right after the restart (`f50a834c`, `a73e1fa7`, `b88b6ea3`)
 
+files changed by other programs
+- a change arrived only once some other file changed
+    - the watcher ignored a kind of event; any other event is followed by a look at all files, which hides that
+    - test each change alone, with quiet before and after: `verification/live/moves.py`
+
 memory
 - a test of big pastes ran out of memory on GitHub, though it passed locally
     - not the paste but its deletion: Automerge 0.10 takes about 5 µs per deleted character on each side, and about 600 bytes where the change arrives; pasting 1.6 MB takes 15 MB
