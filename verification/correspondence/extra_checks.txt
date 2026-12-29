@@ -9,3 +9,4 @@
 ../daemon_proof/check_ot_glue.sh
 ../inplace/check_pending.sh
 ../inplace/check_conn.sh
+../inplace/check_file.sh

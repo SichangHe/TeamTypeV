@@ -88,6 +88,7 @@ microxdg = "0.2"
 netwatch = "0.19"
 path-clean = "1"
 rand = "0.10"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 rust-ini = "0.21"
 serde_json.workspace = true
 tempfile.workspace = true

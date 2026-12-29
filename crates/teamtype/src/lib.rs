@@ -26,6 +26,12 @@ pub mod editor_protocol;
 #[cfg(not(target_family = "wasm"))]
 pub mod exec;
 #[cfg(not(target_family = "wasm"))]
+pub mod file_core;
+#[cfg(not(target_family = "wasm"))]
+pub mod files;
+#[cfg(test)]
+mod files_sim_tests;
+#[cfg(not(target_family = "wasm"))]
 pub mod git_forward;
 pub mod git_identity;
 #[cfg(not(target_family = "wasm"))]
@@ -58,6 +64,8 @@ pub mod perf;
 mod position_core;
 #[cfg(not(target_family = "wasm"))]
 pub mod sandbox;
+#[cfg(not(target_family = "wasm"))]
+pub mod store;
 #[cfg(test)]
 mod sync_liveness_tests;
 #[cfg(not(target_family = "wasm"))]

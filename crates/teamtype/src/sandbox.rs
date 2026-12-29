@@ -23,6 +23,7 @@ use path_clean::PathClean;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags};
 
 use crate::config::AppConfig;
+use crate::file_core::Look;
 
 /// A point in the daemon's disk access where tests can inject a fault.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -100,6 +101,16 @@ pub mod fault {
         ARMED.with(|armed| armed.borrow().as_ref().is_some_and(|armed| armed.fired))
     }
 
+    /// Whether the armed fault killed the process.
+    pub fn fired_crash() -> bool {
+        ARMED.with(|armed| {
+            armed
+                .borrow()
+                .as_ref()
+                .is_some_and(|armed| armed.fired && matches!(armed.action, Some(Action::Crash)))
+        })
+    }
+
     pub fn check(base_dir: &Path, point: Point) -> anyhow::Result<()> {
         let outside = ARMED.with(|armed| {
             let mut armed = armed.borrow_mut();
@@ -162,11 +173,11 @@ fn at(absolute_base_dir: &Path, point: Point) -> Result<()> {
     Ok(())
 }
 
-fn io_point(absolute_base_dir: &Path) -> Result<()> {
+pub(crate) fn io_point(absolute_base_dir: &Path) -> Result<()> {
     at(absolute_base_dir, Point::Change)
 }
 
-fn mid_point(absolute_base_dir: &Path) -> Result<()> {
+pub(crate) fn mid_point(absolute_base_dir: &Path) -> Result<()> {
     at(absolute_base_dir, Point::Mid)
 }
 
@@ -315,6 +326,243 @@ fn create_in_metadata_dir(
             Err(error) => return Err(error.into()),
         }
     }
+}
+
+/// Where the store and the staged files are, below the base directory. A directory in the place
+/// of the document file of older programs, which stop at it: see `docs/file-store.md`.
+pub const STORE_DIR: &str = ".teamtypev/doc";
+const STAGED_DIR: &str = ".teamtypev/doc/staged";
+
+fn staged_name(name: u64) -> String {
+    format!("{name:016x}")
+}
+
+fn open_staged_dir(base_dir: &Path) -> Result<OwnedFd> {
+    Ok(open_beneath(
+        base_dir,
+        &base_dir.join(STAGED_DIR),
+        OFlags::DIRECTORY | OFlags::RDONLY,
+    )?
+    .into())
+}
+
+/// What is at `path` now. `Look::Nothing` only if its directory, or one above it, was read and
+/// lacks it, below a base directory that is still the one that was pinned. Reads the whole file.
+pub fn look(base_dir: &Path, path: &Path) -> Look {
+    if look_point(base_dir).is_err() {
+        return Look::Unknown;
+    }
+    let Ok((mut dir, relative)) = open_base_and_relative(base_dir, path) else {
+        return Look::Unknown;
+    };
+    let mut components: Vec<_> = relative.components().collect();
+    let Some(name) = components.pop() else {
+        return Look::Unknown;
+    };
+    for component in components {
+        let component = component.as_os_str();
+        match open_dir_nofollow(&dir, component) {
+            Ok(next) => dir = next,
+            Err(error) if is_not_found(&error) => return Look::Nothing,
+            Err(_) => {
+                // A file took the place of the directory: what was below it is gone.
+                return match rustix::fs::statat(&dir, component, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) if is_regular(&stat) => Look::Nothing,
+                    _ => Look::Unknown,
+                };
+            }
+        }
+    }
+    look_at(&dir, name.as_os_str())
+}
+
+/// What the staged file has now; `Look::Unknown` if the directory of staged files is missing.
+pub fn look_staged(base_dir: &Path, name: u64) -> Look {
+    if look_point(base_dir).is_err() {
+        return Look::Unknown;
+    }
+    open_staged_dir(base_dir).map_or(Look::Unknown, |dir| {
+        look_at(&dir, OsStr::new(&staged_name(name)))
+    })
+}
+
+fn is_regular(stat: &rustix::fs::Stat) -> bool {
+    rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::RegularFile
+}
+
+fn look_at(dir: &OwnedFd, name: &OsStr) -> Look {
+    use rustix::io::Errno;
+    // Not blocking: opening a named pipe would wait for a writer.
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match rustix::fs::openat(dir, name, flags, Mode::empty()) {
+        Ok(fd) => {
+            let Ok(stat) = rustix::fs::fstat(&fd) else {
+                return Look::Unknown;
+            };
+            let id = stat.st_ino;
+            if !is_regular(&stat) {
+                return Look::Strange { id };
+            }
+            let mut bytes = Vec::new();
+            match File::from(fd).read_to_end(&mut bytes) {
+                Ok(_) => Look::File { id, bytes },
+                Err(_) => Look::Unknown,
+            }
+        }
+        Err(Errno::NOENT) => Look::Nothing,
+        Err(Errno::LOOP | Errno::ACCESS | Errno::PERM | Errno::NXIO) => {
+            rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_or(Look::Unknown, |stat| Look::Strange { id: stat.st_ino })
+        }
+        Err(_) => Look::Unknown,
+    }
+}
+
+/// Writes `content` as the staged file `name`, with the permissions of the file at `path` if there
+/// is one, and returns its inode number. It is on the disk itself afterwards (one `fsync`).
+pub fn stage(base_dir: &Path, name: u64, content: &[u8], path: &Path) -> Result<u64> {
+    io_point(base_dir)?;
+    let staged = open_staged_dir(base_dir)?;
+    let file: File = rustix::fs::openat(
+        &staged,
+        staged_name(name),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?
+    .into();
+    let written = (|| {
+        mid_point(base_dir)?;
+        (&file).write_all(content)?;
+        if let Ok((dir, name)) = open_parent_beneath(
+            base_dir,
+            &check_inside_base_dir_and_canonicalize(base_dir, path)?,
+        ) && let Ok(stat) = rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW)
+            && is_regular(&stat)
+        {
+            #[cfg_attr(not(target_vendor = "apple"), expect(clippy::useless_conversion))]
+            let mode = u32::from(stat.st_mode);
+            file.set_permissions(fs::Permissions::from_mode(mode & 0o7777))?;
+        }
+        mid_point(base_dir)?;
+        file.sync_all()?;
+        Ok(rustix::fs::fstat(&file)?.st_ino)
+    })();
+    if written.is_err() && mid_point(base_dir).is_ok() {
+        let _ = rustix::fs::unlinkat(&staged, staged_name(name), AtFlags::empty());
+    }
+    written
+}
+
+/// Exchanges the staged file with the one at `path` in one step, or moves it there if there is
+/// none. With `remove`, nothing is staged, and the file at `path` moves to the staged name, if
+/// there is one. After an error, `look_staged` tells whether it happened.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "redox"
+))]
+pub fn exchange_staged(base_dir: &Path, name: u64, path: &Path, remove: bool) -> Result<()> {
+    use rustix::{
+        fs::{RenameFlags, renameat_with},
+        io::Errno,
+    };
+    io_point(base_dir)?;
+    let path = check_inside_base_dir_and_canonicalize(base_dir, path)?;
+    if !remove {
+        create_dir_all(base_dir, path.parent().context("File has no parent")?)?;
+    }
+    let staged = open_staged_dir(base_dir)?;
+    let name = staged_name(name);
+    let (dir, place) = open_parent_beneath(base_dir, &path)?;
+    if remove {
+        mid_point(base_dir)?;
+        match renameat_with(&dir, &place, &staged, &name, RenameFlags::NOREPLACE) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        loop {
+            mid_point(base_dir)?;
+            match renameat_with(&staged, &name, &dir, &place, RenameFlags::EXCHANGE) {
+                Ok(()) => break,
+                Err(Errno::NOENT) => {}
+                Err(error) => return Err(error.into()),
+            }
+            mid_point(base_dir)?;
+            match renameat_with(&staged, &name, &dir, &place, RenameFlags::NOREPLACE) {
+                Ok(()) => break,
+                Err(Errno::EXIST) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "redox"
+)))]
+pub fn exchange_staged(_: &Path, _: u64, _: &Path, _: bool) -> Result<()> {
+    bail!("Atomic file exchange is unsupported on this platform")
+}
+
+/// Waits until exchanges in this directory are on the disk itself: file systems like Btrfs could
+/// otherwise keep a later save and lose the exchange that it tells of. One `fsync`.
+pub fn sync_directory(base_dir: &Path, path: &Path) -> Result<()> {
+    io_point(base_dir)?;
+    let flags = OFlags::DIRECTORY | OFlags::RDONLY;
+    let dir = if path == base_dir {
+        open_base_and_relative(base_dir, path)?.0
+    } else {
+        open_beneath(
+            base_dir,
+            &check_inside_base_dir_and_canonicalize(base_dir, path)?,
+            flags,
+        )?
+        .into()
+    };
+    Ok(rustix::fs::fsync(dir)?)
+}
+
+/// Removes the staged file; if its bytes cannot be read, it may be the only copy of something,
+/// and is moved to `.teamtypev/lost-*` instead, which is returned.
+pub fn drop_staged(base_dir: &Path, name: u64) -> Result<Option<PathBuf>> {
+    let found = look_staged(base_dir, name);
+    io_point(base_dir)?;
+    let dir = open_staged_dir(base_dir)?;
+    let staged = staged_name(name);
+    match found {
+        Look::Nothing => Ok(None),
+        Look::File { .. } => {
+            rustix::fs::unlinkat(&dir, &staged, AtFlags::empty())?;
+            Ok(None)
+        }
+        Look::Strange { .. } => {
+            let lost = base_dir.join(format!(".teamtypev/lost-{staged}"));
+            let (to, lost_name) = open_parent_beneath(base_dir, &lost)?;
+            rustix::fs::renameat(&dir, &staged, &to, &lost_name)?;
+            Ok(Some(lost))
+        }
+        Look::Unknown => bail!("The staged file {staged} could not be looked at"),
+    }
+}
+
+/// Makes the directory of staged files if it is missing, and returns the names in it.
+pub fn staged_names(base_dir: &Path) -> Result<Vec<u64>> {
+    create_dir_all(base_dir, &base_dir.join(STAGED_DIR))?;
+    let mut names = vec![];
+    for entry in fs::read_dir(base_dir.join(STAGED_DIR))? {
+        if let Some(name) = entry?.file_name().to_str()
+            && let Ok(name) = u64::from_str_radix(name, 16)
+        {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 /// Tries on files of its own in `.teamtypev` what `exchange` and `put_back` need. Some file systems,
