@@ -7,6 +7,7 @@ changes afterwards that could make the daemon look again. Run by `whole_product.
 """
 
 import asyncio
+import contextlib
 import os
 import shutil
 import time
@@ -21,8 +22,12 @@ QUIET_S = 0.6
 
 
 def files(folder: Path) -> dict[str, str]:
-    return {str(path.relative_to(folder)): path.read_text() for path in folder.rglob("*")
-            if path.is_file() and ".teamtypev" not in path.parts}
+    there: dict[str, str] = {}
+    for path in folder.rglob("*"):
+        if path.is_file() and ".teamtypev" not in path.parts:
+            with contextlib.suppress(FileNotFoundError):  # The daemon may delete it right now.
+                there[str(path.relative_to(folder))] = path.read_text()
+    return there
 
 
 def write(path: Path, text: str) -> None:
