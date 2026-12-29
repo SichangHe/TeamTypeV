@@ -42,9 +42,10 @@ steps, each a working product
   - faults: kill, full disk, stopped editor, delayed and reordered delivery
   - built: `exec.rs` and [the whole product](../verification/live/whole_product.md), without a full disk and delayed delivery
 - 3 store
+  - built, not yet used by the daemon: [rules, store, simulation](file-store.md)
   - SQLite in `.teamtypev/`, for the document's changes, bases, open writes, applied edits
     - chosen over an own journal: torn and half-finished writes are its solved problem; ours had them (`f4f6100a`)
-    - cost: a C library in the build, about 1 MB
+    - cost: a C library in the build, 1.8 MB (21.5 to 23.3 MB)
   - a file is `Clean(base)` or `Intent(base, new, staged file)`; a pure core decides, as in `peer/links.rs`
   - after a kill the staged file tells whether the exchange happened
   - replaces `doc`, `pending-writes`, `displaced-*`, `.base`, `removed-*`, `open-files`, the base entries in the shared document, `was_written`
@@ -66,7 +67,7 @@ not rewritten: Automerge, Iroh, `peer/links.rs`, `ot.rs`, `ot_core.rs`, `sandbox
 
 proofs
 - keep those of the shipped code in `verification/inplace`
-- new: recovery from any saved state gives `Clean` with the right base
+- built: recovery from any saved state gives `Clean` with the right base
 
 still possible afterwards
 - until edits have names (step 4): an edit that the document has and whose answer never reached the editor is there twice, once the editor reconnects
