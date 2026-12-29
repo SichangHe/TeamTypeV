@@ -25,6 +25,8 @@ use crate::sandbox;
 const STORE_FILE: &str = "store";
 const WAL_FILE: &str = "store-wal";
 pub const LOCK_FILE: &str = "lock";
+const README: &str = "The shared history of TeamTypeV. A TeamTypeV that cannot read it is older than \
+the one that made it: update it.\n";
 /// `TTyV`, in the file's header: another program's SQLite file is not taken for a store.
 const APPLICATION_ID: i32 = 0x5454_7956;
 /// Counts up when an older program could no longer read the store correctly.
@@ -285,6 +287,8 @@ impl Store {
         // macOS: a plain `fsync` leaves the bytes in the disk's own memory.
         connection.pragma_update(None, "fullfsync", true)?;
         if is_new {
+            // Older programs stop at this directory, and name it, but not the reason.
+            sandbox::write_file(base_dir, &dir.join("README"), README.as_bytes())?;
             let transaction = connection.transaction()?;
             transaction.execute_batch(SCHEMA)?;
             transaction.pragma_update(None, "application_id", APPLICATION_ID)?;

@@ -246,8 +246,15 @@ fn convert(base_dir: &Path, id: &str) -> Result<()> {
 fn read_old(base_dir: &Path, mut doc: Document, id: &str) -> Result<Converted> {
     let dir = base_dir.join(META_DIR);
     let mut pending = match sandbox::read_file(base_dir, &dir.join("pending-writes")) {
-        Ok(bytes) => postcard::from_bytes::<Vec<(String, Option<Vec<u8>>)>>(&bytes)
-            .context("Could not read '.teamtypev/pending-writes'")?,
+        Ok(bytes) => postcard::from_bytes::<Vec<(String, Option<Vec<u8>>)>>(&bytes).unwrap_or_else(
+            |_| {
+                // After a power cut. As the older program did.
+                error!(
+                    "'.teamtypev/pending-writes' is damaged. Files that differ from the shared text are taken as they are on the disk; `teamtypev history` shows earlier texts."
+                );
+                vec![]
+            },
+        ),
         Err(error) if sandbox::is_not_found(&error) => vec![],
         Err(error) => return Err(error),
     }
@@ -364,4 +371,386 @@ fn parse_kept(kind: &str, name: &str) -> Option<RelativePath> {
         u8::from_str_radix(digits, 16).ok()
     });
     RelativePath::try_new(&String::from_utf8(bytes.collect::<Option<_>>()?).ok()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use tempfile::{TempDir, tempdir};
+
+    use super::*;
+    use crate::document::Content;
+    use crate::sandbox::fault;
+
+    const ID: &str = "0011223344556677";
+
+    type Tree = BTreeMap<PathBuf, Vec<u8>>;
+
+    /// What the older program leaves behind for 1 file, and what must become of it.
+    struct Case {
+        path: &'static str,
+        shared: Option<&'static str>,
+        disk: Option<&'static str>,
+        /// The base in `pending-writes`.
+        pending: Option<Option<&'static str>>,
+        /// `displaced-*` or `removed-*`: its text, and its `.base`.
+        kept: Option<(&'static str, &'static str, Option<&'static str>)>,
+        end: Option<&'static str>,
+    }
+
+    const fn case(path: &'static str) -> Case {
+        Case {
+            path,
+            shared: Some("one\n"),
+            disk: Some("one\n"),
+            pending: None,
+            kept: None,
+            end: Some("one\n"),
+        }
+    }
+
+    /// The lines of an end say who wrote them, and where, so that no merge can be ambiguous.
+    fn cases() -> Vec<Case> {
+        vec![
+            case("same"),
+            Case {
+                disk: Some("outside\none\n"),
+                end: Some("outside\none\n"),
+                ..case("changed while it was stopped")
+            },
+            Case {
+                disk: None,
+                end: None,
+                ..case("deleted while it was stopped")
+            },
+            Case {
+                shared: None,
+                ..case("made while it was stopped")
+            },
+            Case {
+                shared: Some("one\npeer\n"),
+                pending: Some(Some("one\n")),
+                end: Some("one\npeer\n"),
+                ..case("not yet written")
+            },
+            Case {
+                shared: Some("one\npeer\n"),
+                disk: Some("outside\none\n"),
+                pending: Some(Some("one\n")),
+                end: Some("outside\none\npeer\n"),
+                ..case("not yet written, then changed")
+            },
+            Case {
+                shared: Some("one\npeer\n"),
+                disk: None,
+                pending: Some(None),
+                end: Some("one\npeer\n"),
+                ..case("not yet made")
+            },
+            Case {
+                shared: None,
+                pending: Some(Some("one\n")),
+                end: None,
+                ..case("not yet deleted")
+            },
+            Case {
+                shared: None,
+                disk: Some("outside\none\n"),
+                pending: Some(Some("one\n")),
+                end: Some("outside\none\n"),
+                ..case("not yet deleted, then changed")
+            },
+            // A record that the last write made old, without being cleared.
+            Case {
+                shared: Some("one\npeer\n"),
+                disk: Some("one\npeer\n"),
+                pending: Some(Some("one\n")),
+                end: Some("one\npeer\n"),
+                ..case("written")
+            },
+            Case {
+                shared: Some("one\npeer\n"),
+                disk: Some("one\npeer\n"),
+                pending: Some(Some("one\n")),
+                kept: Some(("displaced", "outside\none\n", Some("one\n"))),
+                end: Some("outside\none\npeer\n"),
+                ..case("displaced with a change")
+            },
+            Case {
+                shared: Some("one\npeer\n"),
+                disk: Some("one\npeer\n"),
+                kept: Some(("displaced", "one\n", Some("one\n"))),
+                end: Some("one\npeer\n"),
+                ..case("displaced")
+            },
+            Case {
+                shared: Some("outside\none\npeer\n"),
+                disk: Some("one\npeer\n"),
+                pending: Some(Some("one\npeer\n")),
+                kept: Some(("displaced", "outside\none\n", Some("one\n"))),
+                end: Some("outside\none\npeer\n"),
+                ..case("displaced and merged")
+            },
+            Case {
+                disk: None,
+                kept: Some(("removed", "one\n", None)),
+                ..case("being deleted")
+            },
+            Case {
+                shared: None,
+                disk: None,
+                pending: Some(Some("one\n")),
+                kept: Some(("removed", "outside\none\n", None)),
+                end: Some("outside\none\n"),
+                ..case("being deleted, with a change")
+            },
+        ]
+    }
+
+    /// A folder as the older program left it when it was killed.
+    fn old_folder() -> TempDir {
+        let dir = tempdir().expect("made");
+        let meta = dir.path().join(META_DIR);
+        fs::create_dir(&meta).expect("made");
+        let mut doc = Document::default();
+        let mut pending = vec![];
+        let set = |doc: &mut Document, name: &str, text: &str| {
+            doc.set_file(Content::String(text.into()), &RelativePath::new(name));
+        };
+        for case in cases() {
+            let path = RelativePath::new(case.path);
+            if let Some(text) = case.shared {
+                set(&mut doc, case.path, text);
+            }
+            if let Some(text) = case.disk {
+                fs::write(dir.path().join(case.path), text).expect("written");
+            }
+            if let Some(base) = case.pending {
+                pending.push((case.path.to_string(), base.map(|it| it.as_bytes().to_vec())));
+            }
+            if let Some((kind, text, base)) = case.kept {
+                let name = format!("{kind}-{}-aB3", hex(&path));
+                fs::write(meta.join(&name), text).expect("written");
+                if let Some(base) = base {
+                    fs::write(meta.join(format!("{name}.base")), base).expect("written");
+                }
+                if case.path == "displaced and merged" {
+                    set(&mut doc, &format!("{MERGED_DIR}{name}"), "");
+                }
+            }
+        }
+        // Newer than the record; and one that is left from an older write.
+        let marker = |path: &str| format!("{BASE_DIR}{ID}/{}", hex(&RelativePath::new(path)));
+        set(&mut doc, "merged, not written", "outside\none\npeer\n");
+        fs::write(dir.path().join("merged, not written"), "outside\none\n").expect("written");
+        pending.push(("merged, not written".into(), Some(b"one\n".to_vec())));
+        set(&mut doc, &marker("merged, not written"), "outside\none\n");
+        set(&mut doc, &marker("same"), "long ago\n");
+        let others = format!("{BASE_DIR}8899aabbccddeeff/00");
+        set(&mut doc, &others, "of another daemon\n");
+        let pending = postcard::to_allocvec(&pending).expect("encoded");
+        fs::write(meta.join("pending-writes"), pending).expect("written");
+        fs::write(meta.join("doc"), doc.save()).expect("written");
+        dir
+    }
+
+    fn settle(files: &mut Files, dir: &Path) -> Result<()> {
+        let mut now = Instant::now();
+        for _ in 0..6 {
+            now += Duration::from_secs(3);
+            let all = fs::read_dir(dir)?.filter_map(|entry| {
+                let name = entry.ok()?.file_name();
+                RelativePath::try_new(name.to_str()?).ok()
+            });
+            let all: Vec<_> = all.filter(|path| *path != RelativePath::new(META_DIR)).collect();
+            files.reconcile(now, all, false)?;
+        }
+        Ok(())
+    }
+
+    fn start(dir: &Path) -> Result<Files> {
+        open(dir, Instant::now(), ID, None, false)
+    }
+
+    /// All files in `dir`, without those of the store.
+    fn tree(dir: &Path) -> Tree {
+        let entries = fs::read_dir(dir).expect("readable");
+        let files = entries.map(|entry| entry.expect("readable").path());
+        let files = files.filter(|path| path.is_file());
+        files.map(|path| (path.clone(), fs::read(path).expect("readable"))).collect()
+    }
+
+    fn assert_ends(files: &Files, dir: &Path, when: &str) {
+        let mut ends: Vec<_> = cases().iter().map(|case| (case.path, case.end)).collect();
+        ends.push(("merged, not written", Some("outside\none\npeer\n")));
+        for (path, end) in &ends {
+            let disk = fs::read_to_string(dir.join(path)).ok();
+            assert_eq!(disk.as_deref(), *end, "{path} on the disk, {when}");
+            let text = end.map(|end| end.as_bytes().to_vec());
+            let shared = shared(files.doc(), &RelativePath::new(path));
+            assert_eq!(shared, text, "{path}, {when}");
+        }
+        let left = files.doc().files();
+        let left: Vec<_> = left.iter().map(|path| path.display().to_string()).collect();
+        let n_kept = ends.iter().filter(|(_, end)| end.is_some()).count();
+        // And the entry of the other daemon.
+        assert_eq!(left.len(), n_kept + 1, "{left:?}, {when}");
+        let lost = tree(&dir.join(META_DIR));
+        let lost = lost.keys().any(|path| path.display().to_string().contains("/lost-"));
+        assert!(!lost, "{when}");
+    }
+
+    #[test]
+    fn an_older_programs_folder_is_converted() {
+        let dir = old_folder();
+        let mut files = start(dir.path()).expect("starts");
+        settle(&mut files, dir.path()).expect("works");
+        assert_ends(&files, dir.path(), "at once");
+        drop(files);
+        let mut files = start(dir.path()).expect("starts again");
+        settle(&mut files, dir.path()).expect("works");
+        assert_ends(&files, dir.path(), "at the next start");
+        assert!(dir.path().join(META_DIR).join(BACKUP).exists());
+        remove_backup(dir.path());
+        assert_eq!(tree(&dir.path().join(META_DIR)), Tree::new());
+        drop(files);
+        let files = start(dir.path()).expect("starts without the old files");
+        assert_ends(&files, dir.path(), "without the old files");
+    }
+
+    /// Killed at any access to the disk, and again at a later one: either the old state is there as
+    /// it was, or the new one is. A start without a kill then ends the same.
+    #[test]
+    fn a_kill_during_the_conversion_leaves_the_old_or_the_new_state() {
+        let mut n_kept = [0, 0];
+        for (first, step) in (0..).map(|n| (n, 1 + n % 7)) {
+            let dir = old_folder();
+            let meta = dir.path().join(META_DIR);
+            let (old, shared) = (tree(&meta), tree(dir.path()));
+            let mut after = first;
+            let mut n_kills = 0;
+            loop {
+                fault::arm_at_any_point(dir.path(), after, fault::Action::Crash);
+                let result = convert(dir.path(), ID);
+                if !fault::disarm() {
+                    result.expect("nothing failed");
+                    break;
+                }
+                n_kills += 1;
+                after = after.saturating_sub(step);
+                assert_eq!(tree(dir.path()), shared, "killed at {first}");
+                let is_new = meta.join("doc").is_dir();
+                n_kept[usize::from(is_new)] += 1;
+                let mut left = tree(&meta);
+                if is_new {
+                    let names = [BACKUP, NEW].map(|name| left.remove(&meta.join(name)));
+                    left.insert(meta.join("doc"), names.into_iter().flatten().next().expect("kept"));
+                }
+                assert_eq!(left, old, "killed at {first}");
+                if n_kills > 3 {
+                    break;
+                }
+            }
+            if n_kills == 0 {
+                assert!(first > 10, "only {first} accesses");
+                break;
+            }
+            let mut files = start(dir.path()).expect("starts");
+            settle(&mut files, dir.path()).expect("works");
+            assert_ends(&files, dir.path(), &format!("after a kill at {first}"));
+        }
+        assert!(n_kept.iter().all(|n| *n > 0), "{n_kept:?}");
+    }
+
+    /// The same for the first writes with the new store, which move files whose old records are
+    /// still there.
+    #[test]
+    fn a_kill_right_after_the_conversion_changes_nothing_in_the_end() {
+        for first in (0..).step_by(3) {
+            let dir = old_folder();
+            fault::arm_at_any_point(dir.path(), first, fault::Action::Crash);
+            let _ = start(dir.path()).and_then(|mut files| settle(&mut files, dir.path()));
+            if !fault::disarm() {
+                assert!(first > 60, "only {first} accesses");
+                break;
+            }
+            let mut files = start(dir.path()).expect("starts");
+            settle(&mut files, dir.path()).expect("works");
+            assert_ends(&files, dir.path(), &format!("after a kill at {first}"));
+        }
+    }
+
+    #[test]
+    fn a_displaced_text_without_a_base_is_kept_for_the_user() {
+        let dir = old_folder();
+        let meta = dir.path().join(META_DIR);
+        let name = format!("displaced-{}-xyz", hex(&RelativePath::new("same")));
+        fs::write(meta.join(&name), "one\nwho knows\n").expect("written");
+        let mut files = start(dir.path()).expect("starts");
+        settle(&mut files, dir.path()).expect("works");
+        let kept = fs::read_to_string(meta.join(format!("lost-{name}"))).expect("kept");
+        assert_eq!(kept, "one\nwho knows\n");
+        let text = fs::read_to_string(dir.path().join("same")).expect("there");
+        assert_eq!(text, "one\n");
+    }
+
+    #[test]
+    fn damaged_records_do_not_stop_the_start() {
+        let dir = old_folder();
+        fs::write(dir.path().join(".teamtypev/pending-writes"), "").expect("written");
+        let mut files = start(dir.path()).expect("starts");
+        settle(&mut files, dir.path()).expect("works");
+        let text = fs::read_to_string(dir.path().join("not yet written")).expect("there");
+        assert_eq!(text, "one\n");
+    }
+
+    /// The files are shared as they are; what cannot be read is kept, each time under a new name.
+    #[test]
+    fn what_cannot_be_read_is_set_aside() {
+        let dir = tempdir().expect("made");
+        let meta = dir.path().join(META_DIR);
+        fs::create_dir(&meta).expect("made");
+        fs::write(dir.path().join("a"), "text\n").expect("written");
+        fs::write(meta.join("doc"), "nonsense").expect("written");
+        let start_and_settle = || {
+            let mut files = start(dir.path()).expect("starts");
+            settle(&mut files, dir.path()).expect("works");
+            assert_eq!(files.doc().files(), [RelativePath::new("a")]);
+        };
+        start_and_settle();
+        fs::write(meta.join("doc/store"), "more nonsense").expect("written");
+        start_and_settle();
+        let read = |name| fs::read(meta.join(name)).expect("kept");
+        assert_eq!(read("doc.corrupt"), b"nonsense");
+        assert_eq!(read("doc.corrupt-1/store"), b"more nonsense");
+        assert!(read("doc/store").len() > 1000);
+    }
+
+    /// `--init`: without the saved history, whichever program saved it.
+    #[test]
+    fn a_fresh_start_forgets_the_history() {
+        for is_old in [true, false] {
+            let dir = old_folder();
+            if !is_old {
+                drop(start(dir.path()).expect("starts"));
+            }
+            let files = open(dir.path(), Instant::now(), ID, None, true).expect("starts");
+            assert_eq!(files.doc().files(), [], "{is_old}");
+            assert!(dir.path().join("same").exists());
+        }
+    }
+
+    /// Another id would count all that was typed here before as someone else's.
+    #[test]
+    fn an_id_that_cannot_be_read_stops_the_start() {
+        let dir = tempdir().expect("made");
+        let id = load_id(dir.path()).expect("made");
+        assert_eq!(load_id(dir.path()).expect("read"), id);
+        let file = dir.path().join(META_DIR).join("marker-id");
+        fs::remove_file(&file).expect("removed");
+        fs::create_dir(&file).expect("made");
+        load_id(dir.path()).expect_err("cannot be read");
+    }
 }
