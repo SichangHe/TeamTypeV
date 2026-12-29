@@ -13,6 +13,7 @@
   - binary, release assets, and plugin installation directories use `teamtypev`, preserving upstream TeamType installations
   - Neovim uses its standard package directory, respecting `XDG_DATA_HOME` and `NVIM_APPNAME`; startup adds the binary directory to PATH
     - standard LazyVim `lua/config/lazy.lua` importing `plugins` gets a separate eager local spec at `lua/plugins/teamtypev-installer.lua`
+    - a configuration with its own TeamTypeV entry gets none, and one from an earlier run is removed: lazy.nvim merges entries of the same name, so both together break
     - existing custom specs are preserved; other plugin managers receive the local spec for manual setup
   - Emacs keeps existing configuration and appends one loader; generated setup adds the binary directory to `exec-path`
     - follows Emacs's legacy/XDG init selection; compiled init files receive manual loader/recompilation guidance without configuration changes
