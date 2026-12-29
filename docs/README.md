@@ -23,6 +23,7 @@ Why it is so
 - [The project's name](project-name.md)
 
 Keeping it right
+- [Robustness plan](robustness.md): why bugs happened, the rules that prevent them, and the steps
 - [Tests and proofs](../verification/README.md)
 - [Resource usage](../resource_usage.md)
 - [Notes for maintainers](decisions/maintaining.md): publishing, and known gaps

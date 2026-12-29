@@ -1,0 +1,67 @@
+<!--
+SPDX-FileCopyrightText: 2026 TeamTypeV contributors
+
+SPDX-License-Identifier: CC-BY-SA-4.0
+-->
+
+# Robustness plan
+(authored by agents unless marked 🧑)
+
+🧑 "Engineer this thing instead of just throwing things at it and see what bugs we get and then fixing whatever bug we get. Make it robust from the ground up." "Do redesign as needed"
+
+evidence: the 190 bug fixes up to Dec 29, 2026, by root cause
+- which text of a file is true, and from which base to merge: 51 fixes, 45 lost, doubled or garbled text
+- each editor plugin does the session on its own: 57 fixes, 34 of them text
+- 109 fixes changed lines of an earlier fix
+- connections became one pure state machine (`peer/links.rs`): only 2 connection fixes since
+
+4 rules
+- 1 durable store: a decision takes effect only after it is saved
+  - effect: an answer to an editor, a message to a peer, a write of a file
+- 1 base per file: all text up to it is in the saved document
+  - any other content on disk is an outside change from that base, never from a guess
+- every edit has a name: session and number
+  - saved together with the edit, so an edit sent again is applied once
+- 1 ordered queue per receiver, filled by the document actor, which never waits for a receiver
+
+steps, each a working product
+- 1 queues
+  - `outbox.rs`: text, cursors and answers to one receiver in one order; bounded
+  - an editor that stops reading is disconnected, and stops nobody else
+  - an edit that could not be saved is not answered with success
+- 2 whole-product checks
+  - `exec.rs`: the only place that starts a program; Clippy refuses others
+  - the built program, real shells and editors, every documented command, under a process limit
+  - faults: kill, full disk, stopped editor, delayed and reordered delivery
+- 3 store
+  - SQLite in `.teamtypev/`, for the document's changes, bases, open writes, applied edits
+    - chosen over an own journal: torn and half-finished writes are its solved problem; ours had them (`f4f6100a`)
+    - cost: a C library in the build, about 1 MB
+  - a file is `Clean(base)` or `Intent(base, new, staged file)`; a pure core decides, as in `peer/links.rs`
+  - after a kill the staged file tells whether the exchange happened
+  - replaces `doc`, `pending-writes`, `displaced-*`, `.base`, `removed-*`, `open-files`, the base entries in the shared document, `was_written`
+  - an older program must refuse the new store, not start empty beside it
+- 4 one editor session for all editors
+  - `teamtypev client` keeps the tab's text, unanswered edits and reconnecting; now it only passes bytes on
+  - a plugin reports changes, applies a patch only when it has reported nothing newer, and sends its full text when unsure
+  - stays in plugins: undo, write guards, buffer lifecycle
+  - order: Emacs, Neovim, `agent-edit`, VS Code; each move deletes the plugin's own copy
+- 5 a cursor names the text version it stands in; needs a new peer protocol, so with the next forced one
+- 6 delete the old editor protocol, and models and proofs of deleted code
+
+not rewritten: Automerge, Iroh, `peer/links.rs`, `ot.rs`, `ot_core.rs`, `sandbox.rs`, `types.rs`, Git forwarding, undo in the plugins
+
+proofs
+- keep those of the shipped code in `verification/inplace`
+- new: recovery from any saved state gives `Clean` with the right base
+
+still possible afterwards
+- an editor that never reports a change
+- a program that writes a whole file from an old copy
+- a merge that keeps everything and still reads badly
+
+against this plan
+- the present code may be past its worst, and steps 3 and 4 replace the parts where a mistake loses text
+  - so 1 and 2 come first, and the checks of 2 must pass on old and new code alike
+- rejected: disk and tabs as Automerge replicas, without operational transform
+  - it throws away the best-proved part; speed on long files unknown
