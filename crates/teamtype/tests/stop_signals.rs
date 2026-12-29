@@ -2,12 +2,13 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Stopping `teamtypev share` with a signal while an editor sends edits.
+//! Stopping the daemon while an editor sends edits.
 
 #![cfg(feature = "cli")]
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -156,4 +157,38 @@ fn a_share_started_with_nohup_outlives_its_terminal() {
     );
     share.signal(Signal::SIGTERM);
     assert!(share.wait().success());
+}
+
+/// The daemon takes no more, so the client's next write fails, and then sends its last answer.
+#[test]
+fn the_client_passes_on_the_last_answer_of_a_daemon_that_stops() {
+    let directory = tempfile::tempdir().expect("project");
+    std::fs::create_dir(directory.path().join(".teamtypev")).expect("metadata directory");
+    let daemon =
+        UnixListener::bind(directory.path().join(".teamtypev/socket")).expect("daemon socket");
+    let mut client = Command::new(env!("CARGO_BIN_EXE_teamtypev"))
+        .args(["client", "--directory"])
+        .arg(directory.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start client");
+    let mut editor = client.stdin.take().expect("client input");
+    let (mut connection, _) = daemon.accept().expect("client connects");
+    write!(editor, "Content-Length: 5\r\n\r\nfirst").expect("first message");
+    let mut line = [0; 6];
+    connection
+        .read_exact(&mut line)
+        .expect("first message arrives");
+    connection.shutdown(Shutdown::Read).expect("take no more");
+    write!(editor, "Content-Length: 6\r\n\r\nsecond").expect("second message");
+    std::thread::sleep(Duration::from_millis(500));
+    // Fails if the client is gone, which the check below reports.
+    let _ = connection.write_all(b"answer\n");
+    drop(connection);
+    let output = client.wait_with_output().expect("client ends");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "Content-Length: 6\r\n\r\nanswer"
+    );
 }

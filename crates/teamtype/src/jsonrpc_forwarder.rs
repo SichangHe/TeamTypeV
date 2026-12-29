@@ -64,7 +64,12 @@ pub trait JSONRPCForwarder<
         });
 
         while let Some(Ok(message)) = stdin.next().await {
-            socket_write.send(message).await?;
+            if socket_write.send(message).await.is_err() {
+                // The daemon stopped. Its last answers may still be on their way: the editor would
+                // send an edit again whose answer it misses. The task above passes them on, and
+                // ends the program.
+                std::future::pending::<()>().await;
+            }
         }
         // Stdin was closed.
         process::exit(0);
