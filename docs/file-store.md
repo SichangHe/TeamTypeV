@@ -17,7 +17,7 @@ Step 3 of the [robustness plan](robustness.md). The daemon does not use it yet.
 - 1 saved base per file, shared or displaced: the saved document has all text up to it
   - any other content is a change made from the base; merge it, and it is the base
 - a content that differs from the base counts only when it is quiet: 2 looks, 200 ms apart, same content, nothing changed in between
-  - so does a missing file; until then nothing changes, and nothing is written
+  - 2 s apart if the file went or is empty; until it counts nothing changes, and nothing is written
   - a file with text that never rests counts after 2 s all the same; an empty or missing one never does
 - save, then act: document, file states and applied edits in 1 transaction, before a file, answer or message leaves
   - moves of files are on the disk itself (`fsync` of their directories) before a save tells of them
@@ -71,17 +71,18 @@ power cut
 - not tested: no power was cut
 
 times, measured
-- from emptying or renaming a file to its new text: Vim, Neovim, Emacs, shell under 1 ms (`strace`); so 200 ms has room for a slow disk
+- from emptying a file to its new text: Vim, Neovim, Emacs, shells under 1 ms (`strace`)
+- from renaming it away to making it: Neovim waits 2 `fsync`; over 150 ms seen on a busy disk, and with only 200 ms the file doubled once in 1200 saves
 - one typed character, on a busy server with a SATA SSD (`fsync` 0.4 ms), at 20 per second; `cost_of_typing`
   - can be answered after 0.5 ms; 1 MB of text: 2.7 ms
   - is in the file after 2.5 ms; 50 KB: 2.9 ms; 1 MB: 25 ms
 - estimate, not measured: 5 ms per `fsync` make that 25 ms, a hard disk 60 ms or more
-- another program's change reaches the document 0.2 s later than today; a peer's new file is on the disk 0.2 s later
+- another program's change reaches the document 0.2 s later than today, a deletion 2 s; a peer's new file is on the disk 0.2 s later
 
 limits
 - a program that has read the file, and writes it whole after a peer's text came: takes that text away
   - Neovim without the plugin does (about 1 save in 5 while a peer types 20 lines per second); Vim, VS Code and Emacs ask first
-- a save that pauses longer than 200 ms while the file is missing or empty: others see it deleted or empty for a moment; a peer's change to a file missing for so long makes it there twice
+- a save that leaves the file missing or empty for over 2 s: it is so for others too, for a moment; a peer's change to a file missing for so long makes it there twice
 - a late write by a program of another user, or through memory-mapped files, or on macOS, after 2 minutes: lost
 - 2 people type the same at the same place at the same moment: it is there once
 - a disk that lies about `fsync`

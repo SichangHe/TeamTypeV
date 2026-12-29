@@ -163,7 +163,7 @@ fn run(name: &str, command: &'static str, n_saves: usize) {
     }
     program.join().expect("no panic");
     for _ in 0..5 {
-        std::thread::sleep(crate::files::QUIET);
+        std::thread::sleep(crate::files::QUIET_WITHOUT_TEXT);
         reconcile(&mut doc);
     }
     let text = text(&doc);

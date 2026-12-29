@@ -28,9 +28,11 @@ use crate::trash;
 use crate::types::{FileTextDelta, TextDelta, TextOp, checked_diff};
 
 /// A content that stays the same for so long is one that somebody meant, not the middle of a save.
-/// Programs take less than 1 ms from emptying or renaming a file to its new text (measured:
-/// `docs/file-store.md`).
+/// Programs take less than 1 ms from one write to the next.
 pub const QUIET: Duration = Duration::from_millis(200);
+/// The same for a file that is gone or empty. Neovim with a backup renames the file away, waits
+/// twice for the disk, and only then makes it anew: more than 150 ms were seen on a busy disk.
+pub const QUIET_WITHOUT_TEXT: Duration = Duration::from_secs(2);
 /// A file that changes all the time counts after so long, if it has any text.
 const MAX_BUSY: Duration = Duration::from_secs(2);
 /// A file that was taken out of its place is kept for so long, and longer while a program has it open.
@@ -54,24 +56,54 @@ struct Sighting {
     changed_ns: i128,
     same_since: Instant,
     busy_since: Instant,
+    /// How long it must stay the same.
+    wait: Duration,
 }
 
-/// Whether what was found counts: see `QUIET` and `MAX_BUSY`. Remembers it otherwise.
-fn is_quiet(sighting: &mut Option<Sighting>, look: &Look, changed_ns: i128, now: Instant) -> bool {
-    let has_text = matches!(look, Look::File { bytes, .. } if !bytes.is_empty());
-    let last = sighting.get_or_insert_with(|| Sighting {
+impl Sighting {
+    fn counts_at(&self) -> Instant {
+        let quiet = self.same_since + self.wait;
+        if has_text(&self.look) {
+            quiet.min(self.busy_since + MAX_BUSY)
+        } else {
+            quiet
+        }
+    }
+}
+
+fn has_text(look: &Look) -> bool {
+    matches!(look, Look::File { bytes, .. } if !bytes.is_empty())
+}
+
+/// Whether what was found counts: see `QUIET` and `MAX_BUSY`. Remembers it otherwise. `had_file`:
+/// a missing file is one that went, not one that never was.
+fn is_quiet(
+    sighting: &mut Option<Sighting>,
+    look: &Look,
+    changed_ns: i128,
+    had_file: bool,
+    now: Instant,
+) -> bool {
+    let new = || Sighting {
         look: copy_of(look),
         changed_ns,
         same_since: now,
         busy_since: now,
-    });
+        wait: if had_file && !has_text(look) {
+            QUIET_WITHOUT_TEXT
+        } else {
+            QUIET
+        },
+    };
+    let last = sighting.get_or_insert_with(new);
     if last.look != *look || last.changed_ns != changed_ns {
-        last.look = copy_of(look);
-        last.changed_ns = changed_ns;
-        last.same_since = now;
+        let busy_since = last.busy_since;
+        *last = Sighting {
+            busy_since,
+            ..new()
+        };
     }
-    now.duration_since(last.same_since) >= QUIET
-        || has_text && now.duration_since(last.busy_since) >= MAX_BUSY
+    last.counts_at() <= now
 }
 
 fn copy_of(look: &Look) -> Look {
@@ -235,7 +267,7 @@ impl Files {
     pub fn wake_at(&self) -> Option<Instant> {
         let sightings = self.sightings.values().flatten();
         sightings
-            .map(|last| (last.same_since + QUIET).min(last.busy_since + MAX_BUSY))
+            .map(Sighting::counts_at)
             .chain(self.next_sweep)
             .min()
     }
@@ -389,6 +421,7 @@ impl Files {
                     &mut watching.sighting,
                     &look,
                     stamp.map_or(0, |stamp| stamp.3),
+                    true,
                     now,
                 )
             };
@@ -514,7 +547,13 @@ impl Files {
                 false
             } else {
                 let sighting = self.sightings.entry(path.clone()).or_default();
-                is_quiet(sighting, &look, at.changed_ns, now)
+                is_quiet(
+                    sighting,
+                    &look,
+                    at.changed_ns,
+                    base_of(entry).is_some(),
+                    now,
+                )
             };
             let event = if let Some(staged) = intent {
                 let stage = sandbox::look_staged(&self.base_dir, staged.name);
@@ -909,7 +948,7 @@ mod tests {
         /// Lets pass what the daemon waits for.
         fn settle(&mut self) {
             for _ in 0..5 {
-                self.now += QUIET;
+                self.now += QUIET_WITHOUT_TEXT;
                 self.reconcile(false).expect("works");
             }
         }
@@ -1148,6 +1187,21 @@ mod tests {
                 fired
             });
         }
+    }
+
+    /// Neovim with a backup waits for a slow disk before it makes the file again.
+    #[test]
+    fn a_file_renamed_away_for_long() {
+        let mut folder = Folder::with("hello\n");
+        folder.shares("hello\npeer\n");
+        fs::rename(folder.file(), folder.root.path().join("f~")).expect("renamed");
+        for _ in 0..9 {
+            folder.now += QUIET;
+            folder.reconcile(false).expect("works");
+        }
+        fs::write(folder.file(), "hello\nvim\n").expect("written");
+        folder.settle();
+        folder.assert_has("hello\npeer\nvim\n", "once");
     }
 
     /// A program empties the file at any access of the disk, and writes it later.
@@ -1467,7 +1521,7 @@ mod tests {
             }
             folder.shares("text2");
             for _ in 0..3 {
-                folder.now += QUIET;
+                folder.now += QUIET_WITHOUT_TEXT;
                 folder.reconcile(false).expect_err("the folder is gone");
             }
             assert_eq!(folder.shared(), Some(&Shared::String("text2".into())));
@@ -1490,7 +1544,7 @@ mod tests {
             .elsewhere = true;
         fs::remove_file(folder.file()).expect("removed");
         for _ in 0..3 {
-            folder.now += QUIET;
+            folder.now += QUIET_WITHOUT_TEXT;
             folder.reconcile(false).expect_err("its disk is gone");
         }
         assert_eq!(folder.shared(), Some(&Shared::String("text".into())));
@@ -1517,7 +1571,7 @@ mod tests {
         fs::create_dir(folder.file()).expect("a directory");
         folder.shares("one two");
         for _ in 0..3 {
-            folder.now += QUIET;
+            folder.now += QUIET_WITHOUT_TEXT;
             folder.reconcile(false).expect_err("a directory is there");
         }
         assert_eq!(folder.shared(), Some(&Shared::String("one two".into())));
