@@ -6,6 +6,7 @@
 
 //! This module is all about daemon to editor communication.
 
+use std::io::ErrorKind;
 use std::os::unix::{fs::PermissionsExt, net::UnixStream as StdUnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,7 +31,7 @@ use crate::daemon::{DocMessage, DocumentActorHandle};
 use crate::editor_protocol::{
     EditorProtocolMessageError, IncomingMessage, JSONRPCResponse, OutgoingMessage,
 };
-use crate::sandbox;
+use crate::{config, sandbox};
 
 pub type EditorId = usize;
 
@@ -106,6 +107,51 @@ pub(crate) fn strip_current_dir(path: &Path) -> PathBuf {
 /// The wait after a failed attempt to take an editor's connection.
 const ACCEPT_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// Refuses while another daemon shares this directory. To call before anything in it is changed: an
+/// older program takes no lock, but it answers at its socket.
+///
+/// # Errors
+///
+/// When one answers, or when it cannot be told.
+pub fn ensure_alone(base_dir: &Path) -> Result<()> {
+    let socket_path = base_dir
+        .join(config::CONFIG_DIR)
+        .join(config::DEFAULT_SOCKET_NAME);
+    if is_answered(&socket_path)? {
+        bail!(
+            "TeamTypeV already runs for this directory, in another `teamtypev share` or `teamtypev join`. Use that one, or stop it with Ctrl+C before starting again."
+        );
+    }
+    Ok(())
+}
+
+fn is_answered(socket_path: &Path) -> Result<bool> {
+    let mut result = StdUnixStream::connect(strip_current_dir(socket_path));
+    if matches!(&result, Err(error) if error.kind() == ErrorKind::InvalidInput)
+        && let (Some(dir), Some(name)) = (socket_path.parent(), socket_path.file_name())
+    {
+        // Too long for a socket; from inside its directory it is not.
+        let previous_cwd = env::current_dir().ok();
+        env::set_current_dir(dir)?;
+        result = StdUnixStream::connect(name);
+        if let Some(previous_cwd) = previous_cwd {
+            env::set_current_dir(previous_cwd)?;
+        }
+    }
+    match result {
+        Ok(_) => Ok(true),
+        Err(error) => match error.kind() {
+            ErrorKind::NotFound | ErrorKind::ConnectionRefused => Ok(false),
+            _ => Err(error).with_context(|| {
+                format!(
+                    "Could not tell whether another TeamTypeV already runs for this directory, by '{}'",
+                    socket_path.display()
+                )
+            }),
+        },
+    }
+}
+
 /// # Panics
 ///
 /// Will panic if the socket path cannot be checked, or a socket left behind cannot be removed.
@@ -124,10 +170,8 @@ pub fn spawn_socket_listener(
     {
         // If there's an existing socket, try to connect to it as a client. If that fails, we assume
         // there's no other daemon running and we can delete the socket.
-        if StdUnixStream::connect(strip_current_dir(socket_path)).is_ok() {
-            bail!(
-                "TeamTypeV already runs for this directory, in another `teamtypev share` or `teamtypev join`. Use that one, or stop it with Ctrl+C before starting again."
-            );
+        if let Some(base_dir) = socket_path.parent().and_then(Path::parent) {
+            ensure_alone(base_dir)?;
         }
         warn!(
             "The TeamTypeV that ran here before did not stop cleanly; removing the socket it left behind."
@@ -192,7 +236,7 @@ pub fn spawn_socket_listener(
                 Err(err)
                     if matches!(
                         err.kind(),
-                        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted
+                        ErrorKind::ConnectionAborted | ErrorKind::Interrupted
                     ) => {}
                 // Such as too many open files. The editors already connected and the peers go
                 // on; the connection that waits is taken once accepting works again.

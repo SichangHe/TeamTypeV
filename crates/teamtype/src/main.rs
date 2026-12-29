@@ -98,6 +98,9 @@ async fn main() -> Result<()> {
 
     let temporary_directory = get_temporary_directory(&cli)?;
     let directory = get_directory(temporary_directory.as_ref(), &cli)?;
+    if matches!(cli.command, Commands::Share { .. } | Commands::Join { .. }) {
+        teamtypev::editor::ensure_alone(&directory)?;
+    }
     match &cli.command {
         Commands::Share { .. } => {
             setup_teamtypev_directory(&directory, temporary_directory.as_ref(), Some("Share"))?;

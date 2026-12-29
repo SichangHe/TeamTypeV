@@ -23,6 +23,7 @@ use rand::RngExt;
 use tracing::{error, info, warn};
 
 use crate::document::Document;
+use crate::editor;
 use crate::file_core::{Look, State};
 use crate::files::{Files, shared};
 use crate::git_forward;
@@ -53,6 +54,8 @@ pub fn open(
     label: Option<&str>,
     is_fresh: bool,
 ) -> Result<Files> {
+    // A conversion takes the document away from an older program that still runs.
+    editor::ensure_alone(base_dir)?;
     convert(base_dir, actor).context("Could not convert what an older TeamTypeV saved")?;
     if is_fresh {
         store::remove(base_dir)?;
@@ -385,6 +388,7 @@ fn parse_kept(kind: &str, name: &str) -> Option<RelativePath> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::os::unix::net::UnixListener;
     use std::time::Duration;
 
     use tempfile::{TempDir, tempdir};
@@ -755,6 +759,28 @@ mod tests {
     }
 
     /// `--init`: without the saved history, whichever program saved it.
+    /// An older program that still shares the folder has no lock, but answers at its socket.
+    #[test]
+    fn nothing_changes_while_an_older_program_runs() {
+        let dir = old_folder();
+        let meta = dir.path().join(META_DIR);
+        let old_program = UnixListener::bind(meta.join("socket")).expect("listens");
+        let files = || {
+            let read = |path: PathBuf| (fs::read(&path).ok(), path);
+            let paths = sandbox::list_dir(dir.path(), &meta).into_iter();
+            paths.map(read).collect::<Vec<_>>()
+        };
+        let before = files();
+        for is_fresh in [false, true] {
+            let now = Instant::now();
+            let error = open(dir.path(), now, ID, None, is_fresh).expect_err("refused");
+            assert!(error.to_string().contains("already runs"), "{error:#}");
+        }
+        assert_eq!(files(), before);
+        drop(old_program);
+        start(dir.path()).expect("starts");
+    }
+
     #[test]
     fn a_fresh_start_forgets_the_history() {
         for is_old in [true, false] {
