@@ -22,11 +22,9 @@ async def play(world: Chaos, emacs: Emacs) -> None:
     await world.start_editor("a")
     await emacs.start([OPEN_FILES[0]])
 
-    # The saved document cannot be added to (a folder is in its place) nor replaced.
-    metadata = world.work / "b" / ".teamtypev"
-    _ = (metadata / "doc").rename(world.work / "doc")
-    (metadata / "doc").mkdir()
-    metadata.chmod(0o500)
+    # Where the store was, there is none: the daemon saves nothing then.
+    store = world.work / "b/.teamtypev/doc/store"
+    _ = store.rename(world.work / "store")
     await world.edit_from_outside("b", CLOSED_FILES[0])
     log = world.work / "b.log"
     await world.until("a save to fail", lambda: "Could not save the shared document" in log.read_text())
@@ -41,7 +39,7 @@ async def play(world: Chaos, emacs: Emacs) -> None:
     everything = "".join(world.text("a", name) for name in OPEN_FILES + CLOSED_FILES)
     assert not any(line in everything for line in unsaved), "a got what b could not save"
 
-    metadata.chmod(0o700)
+    _ = (world.work / "store").rename(store)
     await emacs.until_shared(NAME)
     await emacs.type_line(NAME)
     await type_line_in_nvim(world, "a", NAME)

@@ -1,3 +1,4 @@
+// (authored by agents) negative: an editor's edit is taken without a check that it fits
 // (authored by agents) panic_wired.rs: near-identical copy of ../editor_conn_proof/editor_connection_proof.rs,
 // followed by the round-5 wiring section at the end. The two files are kept alike by hand.
 // Verus model of TeamType's editor/daemon concurrency: protocol model + refinement of the real
@@ -646,7 +647,7 @@ fn force_apply(document: &str, op_seq: OperationSeq) -> (r: String)
 
 pub open spec fn ops(v: Seq<OperationSeq>) -> Seq<int> { v.map_values(|o: OperationSeq| o@) }
 
-// corr: crates/teamtype/src/ot.rs :: transform_through_operations
+// formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: transform_through_operations
 fn transform_through_operations(
     their_op_seq: OperationSeq,
     my_operations: &Vec<OperationSeq>,
@@ -708,7 +709,7 @@ fn transform_through_operations(
     }
     (their_op_seq, transformed_my_operations)
 }
-// corr-end
+// formerly corr-end
 
 pub struct OTServer {
     pub editor_revision: usize,
@@ -731,7 +732,7 @@ impl OTServer {
         }
     }
 
-    // corr: crates/teamtype/src/ot.rs :: OTServer::new
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::new
     pub fn new(initial_content: String) -> (r: Self)
         ensures wf(r@), r@.er == 0, r@.dr == 0, r@.cur == initial_content@, r@.lc == initial_content@, r@.q.len() == 0,
     {
@@ -742,10 +743,10 @@ impl OTServer {
             operations: Vec::new(), editor_queue: Vec::new(),
         }
     }
-    // corr-end
+    // formerly corr-end
 
     // ot.rs `apply_crdt_change`
-    // corr: crates/teamtype/src/ot.rs :: OTServer::apply_crdt_change
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::apply_crdt_change
     pub fn apply_crdt_change(&mut self, delta: &TextDelta) -> (r: Result<RevisionedEditorTextDelta>)
         requires wf(old(self)@), old(self).daemon_revision < usize::MAX,
         ensures
@@ -789,10 +790,10 @@ impl OTServer {
             delta: editor_delta,
         })
     }
-    // corr-end
+    // formerly corr-end
 
     // ot.rs `apply_editor_operation`
-    // corr: crates/teamtype/src/ot.rs :: OTServer::apply_editor_operation
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::apply_editor_operation
     pub fn apply_editor_operation(
         &mut self,
         rev_editor_delta: RevisionedEditorTextDelta,
@@ -912,10 +913,10 @@ impl OTServer {
 
         Ok((delta_from_op(op_seq), deltas_for_editor))
     }
-    // corr-end
+    // formerly corr-end
 
     // ot.rs `deltas_for_editor`
-    // corr: crates/teamtype/src/ot.rs :: OTServer::deltas_for_editor
+    // formerly corr (old ot.rs body; OTServer bookkeeping is now verified in place in ot_core.rs): crates/teamtype/src/ot.rs :: OTServer::deltas_for_editor
     fn deltas_for_editor(&self) -> (r: Vec<RevisionedEditorTextDelta>)
         ensures
             r@.len() == self.editor_queue@.len(),
@@ -944,7 +945,7 @@ impl OTServer {
             i += 1;
         }
         to_editor
-    // corr-end
+    // formerly corr-end
     }
 }
 
@@ -1077,6 +1078,14 @@ pub fn uri_str(cfg: &AppConfig, rel: &RelativePath) -> (r: String)
     requires cfg.base_abs(),
     ensures r@ == uri_of(rel@),
 { unimplemented!() }
+// whether `AbsolutePath::from_parts` accepts the path (a peer chooses the path of a cursor)
+pub uninterp spec fn uri_valid(k: int) -> bool;
+// `AbsolutePath::from_parts(..).ok()` then `to_file_uri()`
+#[verifier::external_body]
+pub fn uri_str_opt(cfg: &AppConfig, rel: &RelativePath) -> (r: Option<String>)
+    requires cfg.base_abs(),
+    ensures r is Some <==> uri_valid(rel@), r is Some ==> r->Some_0@ == uri_of(rel@),
+{ unimplemented!() }
 // sandbox::exists, error mapped
 #[verifier::external_body]
 pub fn sandbox_exists(cfg: &AppConfig, p: &AbsolutePath) -> (r: core::result::Result<bool, ProtoError>) { unimplemented!() }
@@ -1148,15 +1157,16 @@ pub open spec fn map_wf(m: Map<int, Srv>) -> bool {
 pub open spec fn map_room(m: Map<int, Srv>) -> bool {
     forall|k: int| #[trigger] m.contains_key(k) ==> m[k].er < usize::MAX && m[k].dr < usize::MAX
 }
-// a rejected edit touched at most one server, kept it well-formed with the same text, same daemon
-// revision, and only possibly advanced its editor revision / confirmed text
+// a rejected edit touched at most one server: it either leaves it (well-formed, same text, same daemon
+// revision, editor revision / confirmed text possibly advanced) or removes it (the daemon forgets a
+// file whose editor-side text it can no longer know, until the editor opens it again)
 pub open spec fn same_except(old_m: Map<int, Srv>, new_m: Map<int, Srv>, k0: int) -> bool {
     forall|k: int| old_m.contains_key(k) && k != k0 ==> #[trigger] new_m[k] == old_m[k]
 }
 pub open spec fn err_edit_effect(old_m: Map<int, Srv>, new_m: Map<int, Srv>) -> bool {
-    &&& new_m.dom() == old_m.dom()
-    &&& exists|k0: int| same_except(old_m, new_m, k0)
-    &&& forall|k: int| #[trigger] old_m.contains_key(k) ==> {
+    &&& forall|k: int| #[trigger] new_m.contains_key(k) ==> old_m.contains_key(k)
+    &&& exists|k0: int| same_except(old_m, new_m, k0) && (forall|k: int| old_m.contains_key(k) && k != k0 ==> new_m.contains_key(k))
+    &&& forall|k: int| #[trigger] new_m.contains_key(k) ==> {
         &&& new_m[k].cur == old_m[k].cur && new_m[k].dr == old_m[k].dr
         &&& new_m[k].er <= old_m[k].er + 1 && new_m[k].er >= old_m[k].er
         &&& wf(new_m[k])
@@ -1168,6 +1178,7 @@ pub proof fn lemma_err_effect_refl(m: Map<int, Srv>)
     ensures err_edit_effect(m, m),
 {
     assert(same_except(m, m, 0));
+    assert(forall|k: int| m.contains_key(k) && k != 0 ==> m.contains_key(k));
 }
 
 // ---------- the connection ----------
@@ -1244,11 +1255,14 @@ impl EditorConnection {
                 }
             } else if let ComponentMessage::Cursor { cursor_id, cursor_state } = message {
                 &&& final(self).ot_servers@ == old(self).ot_servers@
-                &&& r@.len() == 1
-                &&& r@[0] is Cursor
-                &&& r@[0]->Cursor_userid@ == cursor_id@
-                &&& r@[0]->Cursor_uri@ == uri_of(cursor_state.file_path@)
-                &&& r@[0]->Cursor_ranges == cursor_state.ranges
+                &&& (r@.len() == 1) == uri_valid(cursor_state.file_path@)
+                &&& r@.len() == 0 || r@.len() == 1
+                &&& r@.len() == 1 ==> {
+                    &&& r@[0] is Cursor
+                    &&& r@[0]->Cursor_userid@ == cursor_id@
+                    &&& r@[0]->Cursor_uri@ == uri_of(cursor_state.file_path@)
+                    &&& r@[0]->Cursor_ranges == cursor_state.ranges
+                }
             } else {
                 &&& final(self).ot_servers@ == old(self).ot_servers@
                 &&& r@.len() == 0
@@ -1276,7 +1290,9 @@ impl EditorConnection {
                 }
             }
             ComponentMessage::Cursor { cursor_id, cursor_state } => {
-                let uri = uri_str(&self.app_config, &cursor_state.file_path);
+                let Some(uri) = uri_str_opt(&self.app_config, &cursor_state.file_path) else {
+                    return Vec::new();
+                };
                 let mut v: Vec<ToEditor> = Vec::new();
                 v.push(ToEditor::Cursor {
                     userid: clone_str(cursor_id),
@@ -1442,21 +1458,12 @@ impl EditorConnection {
                 let result = ot_server.apply_editor_operation(rev_delta);
                 match result {
                     Err(_) => {
-                        proof {
-                            assert(old_map.contains_key(relative_path@));
-                        }
-                        self.ot_servers.insert(relative_path.clone(), ot_server);
+                        // The editor applied and counted this edit but we did not: forget the file.
+                        self.ot_servers.remove(&relative_path);
                         proof {
                             let nm = self.ot_servers@;
-                            assert(nm.dom() =~= old_map.dom());
+                            assert(nm =~= old_map.remove(relative_path@));
                             assert(same_except(old_map, nm, relative_path@));
-                            assert forall|k: int| #[trigger] old_map.contains_key(k) implies {
-                                &&& nm[k].cur == old_map[k].cur && nm[k].dr == old_map[k].dr
-                                &&& nm[k].er <= old_map[k].er + 1 && nm[k].er >= old_map[k].er
-                                &&& wf(nm[k])
-                            } by {
-                                if k == relative_path@ { assert(nm[k] == ot_server@); } else { assert(nm[k] == old_map[k]); }
-                            }
                             assert(err_edit_effect(old_map, nm));
                         }
                         Err(err_invalid_edit())
@@ -1637,7 +1644,6 @@ pub open spec fn step_ok(st: DState, step: Step) -> bool {
             &&& is_open(st, e, f)
             &&& confirmed(st.eds[e][f]) <= rev <= st.eds[e][f].dr
             // `message_from_editor` accepted: the editor's op fits the confirmed text (see its ensures)
-            &&& true
         },
         Step::EditorReject { e, f, s2 } => is_open(st, e, f) && s2.cur == st.eds[e][f].cur && wf(s2),
         Step::EditorOpen { e, f, c, d } => {
@@ -2157,277 +2163,6 @@ pub proof fn example_disk_edit_then_peer_removal(st: DState, f: int, o3: int)
     assert(st4.eds[2][f].cur == ap(st2.eds[2][f].cur, del_all(doc_text(st2, f).len())));
 }
 
-// =====================================================================================
-// REFINEMENT OF daemon.rs `send_disk_edits` (corr-marked) + queue-discipline skeleton of handle_message /
-// react_to_message_from_editor (hand-written, NOT corr-marked; guarded by the runtime `debug_assert`s in daemon.rs).
-// Proves: (a) `send_disk_edits` returns only with nothing queued, even though broadcasting to a dead editor can queue
-// more edits (the bug fixed in edb933d); partial correctness only: termination depends on the environment
-// (each pass needs an outside write to refill the queue) and is NOT proved. (b) in the skeleton, `message_from_editor`
-// is only reachable with an empty queue, and a message handler ends with an empty queue, hence the next one starts empty.
-// =====================================================================================
-pub type EditorId = u64;
-
-pub struct DocumentActor {
-    pub disk_edits: Vec<ComponentMessage>,
-}
-
-#[verifier::external_body]
-pub fn take_edits(v: &mut Vec<ComponentMessage>) -> (r: Vec<ComponentMessage>)
-    ensures final(v)@.len() == 0, r@.len() == old(v)@.len(),
-{ unimplemented!() }
-
-impl DocumentActor {
-    // `broadcast_to_editors`: sends to every editor; a failed send drops the editor and runs `release_files`, which can
-    // merge a new outside write, so it may queue ANY number of new disk edits (ASSUMED: no other field matters here)
-    #[verifier::external_body]
-    pub fn broadcast_to_editors(&mut self, exclude_id: Option<EditorId>, message: &ComponentMessage)
-    { unimplemented!() }
-
-    // corr: crates/teamtype/src/daemon.rs :: DocumentActor::send_disk_edits
-    #[verifier::exec_allows_no_decreases_clause]
-    pub fn send_disk_edits(&mut self)
-        ensures final(self).disk_edits@.len() == 0,
-    {
-        while self.disk_edits.len() != 0 {
-            let messages = take_edits(&mut self.disk_edits);
-            let mut i: usize = 0;
-            while i < messages.len()
-                invariant i <= messages@.len(),
-                decreases messages@.len() - i,
-            {
-                self.broadcast_to_editors(None, &messages[i]);
-                i += 1;
-            }
-        }
-    }
-    // corr-end
-
-    // the whole sequence of editor-facing steps of a handler, abstracted: arbitrary effects, may queue disk edits
-    #[verifier::external_body]
-    pub fn handler_body(&mut self) { unimplemented!() }
-    // `EditorConnection::message_from_editor` as called from react_to_message_from_editor: its model-level
-    // contract (EditorEdit/EditorOpen steps) needs nothing queued
-    #[verifier::external_body]
-    pub fn call_message_from_editor(&mut self)
-        requires old(self).disk_edits@.len() == 0,
-    { unimplemented!() }
-
-    // skeleton of `handle_message`: dispatch, then `self.send_disk_edits().await;` as its last statement
-    pub fn handle_message_skeleton(&mut self)
-        ensures final(self).disk_edits@.len() == 0,
-    {
-        self.handler_body();
-        self.send_disk_edits();
-    }
-
-    // skeleton of `react_to_message_from_editor`: the pre-`message_from_editor` code (`file_created_or_changed` may queue
-    // edits), then `self.send_disk_edits().await;`, then `message_from_editor`
-    pub fn react_skeleton(&mut self) {
-        self.handler_body();
-        self.send_disk_edits();
-        self.call_message_from_editor();
-    }
-}
-
-
-// =====================================================================================
-// REFINEMENT OF daemon.rs `process_component_message` (Open / Edit branches) and `remove_file`
-// (new round). The bodies below follow the Rust statement by statement (dropped: async/await, the ping channel,
-// `files_open_in_editors` bookkeeping, `write_file`, broadcast; each listed in DESIGN.md). The CRDT document is an
-// external type whose view is the model's `doc` map; its methods carry the ASSUMED contracts written on them.
-// The theorems at the end tie each body to the corresponding daemon-model `Step`: the real code's document
-// after the body equals `dapply(st, step).doc`, and the code's `.expect` cannot fail, for every state satisfying `dinv`.
-// =====================================================================================
-
-#[verifier::external_body]
-pub struct CrdtDoc { inner: () }
-impl CrdtDoc {
-    pub uninterp spec fn view(&self) -> Map<int, DocContent>;
-
-    // document.rs current_file_content, restricted to "is it text, and which"
-    #[verifier::external_body]
-    pub fn current_text(&self, p: &RelativePath) -> (r: Option<String>)
-        ensures
-            (self@.contains_key(p@) && self@[p@] is Text) <==> r is Some,
-            r is Some ==> r->0@ == self@[p@]->Text_0,
-    { unimplemented!() }
-
-    // document.rs apply_delta_to_doc (ASSUMED: Ok iff the delta fits the text; on Ok the text becomes ap(..))
-    #[verifier::external_body]
-    pub fn apply_delta_to_doc(&mut self, d: &TextDelta, p: &RelativePath) -> (r: Result<()>)
-        ensures
-            old(self)@.contains_key(p@) && old(self)@[p@] is Text && fits(old(self)@[p@]->Text_0, delta_op(*d)) ==> {
-                &&& r is Ok
-                &&& final(self)@ == old(self)@.insert(p@, DocContent::Text(ap(old(self)@[p@]->Text_0, delta_op(*d))))
-            },
-    { unimplemented!() }
-
-    #[verifier::external_body]
-    pub fn set_file_text(&mut self, content: String, p: &RelativePath)
-        ensures final(self)@ == old(self)@.insert(p@, DocContent::Text(content@)),
-    { unimplemented!() }
-
-    #[verifier::external_body]
-    pub fn remove_file(&mut self, p: &RelativePath)
-        ensures final(self)@ == old(self)@.remove(p@),
-    { unimplemented!() }
-}
-
-// `dissimilar::diff(content, crdt_content)` followed by the `[] | [Equal]` test and `chunks.into()`:
-// None = "equal", Some(delta) otherwise (ASSUMED, trusted claim 4: the delta fits `a` and turns it into `b`)
-#[verifier::external_body]
-pub fn diff_delta(a: &String, b: &String) -> (r: Option<TextDelta>)
-    ensures
-        r is None <==> a@ == b@,
-        r is Some ==> fits(a@, delta_op(r->Some_0)) && ap(a@, delta_op(r->Some_0)) == b@,
-{ unimplemented!() }
-
-#[verifier::external_body]
-pub fn rp_clone(p: &RelativePath) -> (r: RelativePath) ensures r@ == p@ { unimplemented!() }
-
-pub struct PcmActor {
-    pub crdt_doc: CrdtDoc,
-    // abstraction of `editor_connections` (per editor, its OT servers); the refined `EditorConnection::owns`
-    // is `ot_servers@.contains_key`, so `owns` below is "some editor has the file open"
-    pub conns: Ghost<Map<int, Map<int, Srv>>>,
-    pub disk_queue_len: Ghost<nat>,
-}
-
-impl PcmActor {
-    #[verifier::external_body]
-    pub fn owns_any(&self, p: &RelativePath) -> (r: bool)
-        ensures r <==> exists|e: int| self.conns@.contains_key(e) && #[trigger] self.conns@[e].contains_key(p@),
-    { unimplemented!() }
-
-    // merge_disk_content(path, vec![]): abstracted as a DocEdit/Invalidate step (trusted claim 4); only its
-    // frame matters here: editor connections are untouched, and (ASSUMED) merging empty bytes keeps the file
-    // (it becomes empty text via update_text, or bytes via the non-UTF-8 branch, never absent)
-    #[verifier::external_body]
-    pub fn merge_empty(&mut self, p: &RelativePath)
-        ensures final(self).conns@ == old(self).conns@,
-            old(self).crdt_doc@.contains_key(p@) ==> final(self).crdt_doc@.contains_key(p@),
-    { unimplemented!() }
-
-    // corr-shaped: daemon.rs :: DocumentActor::remove_file. NOTE: `owns(path)` in the Rust is true when NO editor
-    // owns the file ("If any editor owns the file, it means that the daemon doesn't have ownership").
-    pub fn remove_file(&mut self, p: &RelativePath)
-        ensures
-            // no editor has it open: the document loses the file (= model FreeDoc { f, None }, enabled)
-            (forall|e: int| old(self).conns@.contains_key(e) ==> !(#[trigger] old(self).conns@[e].contains_key(p@)))
-                ==> final(self).crdt_doc@ == old(self).crdt_doc@.remove(p@),
-            // some editor has it open: the file stays (changed only through merge_disk_content, a DocEdit)
-            (exists|e: int| old(self).conns@.contains_key(e) && #[trigger] old(self).conns@[e].contains_key(p@))
-                && old(self).crdt_doc@.contains_key(p@) ==> final(self).crdt_doc@.contains_key(p@),
-            final(self).conns@ == old(self).conns@,
-    {
-        let daemon_owns = !self.owns_any(p);
-        if daemon_owns {
-            self.crdt_doc.remove_file(p);
-        } else {
-            self.merge_empty(p);
-        }
-    }
-
-    // corr-shaped: daemon.rs :: process_component_message, `ComponentMessage::Edit` branch (the `.expect` is
-    // `match .. Err => panic`, so verifying it shows the expect cannot fire under the precondition)
-    pub fn pcm_edit(&mut self, p: &RelativePath, d: &TextDelta)
-        requires
-            old(self).crdt_doc@.contains_key(p@), old(self).crdt_doc@[p@] is Text,
-            fits(old(self).crdt_doc@[p@]->Text_0, delta_op(*d)),
-        ensures
-            final(self).crdt_doc@ == old(self).crdt_doc@.insert(p@, DocContent::Text(ap(old(self).crdt_doc@[p@]->Text_0, delta_op(*d)))),
-            final(self).conns@ == old(self).conns@,
-    {
-        let r = self.crdt_doc.apply_delta_to_doc(d, p);
-        match r { Ok(()) => {}, Err(_) => { assert(false); } }
-    }
-
-    // corr-shaped: daemon.rs :: process_component_message, `ComponentMessage::Open` branch; returns `to_editor`
-    pub fn pcm_open(&mut self, p: &RelativePath, content: &String) -> (to_editor: Vec<ComponentMessage>)
-        ensures
-            final(self).conns@ == old(self).conns@,
-            ({
-                let was_text = old(self).crdt_doc@.contains_key(p@) && old(self).crdt_doc@[p@] is Text;
-                if was_text {
-                    let t = old(self).crdt_doc@[p@]->Text_0;
-                    &&& final(self).crdt_doc@ == old(self).crdt_doc@
-                    &&& (to_editor@.len() == 0 <==> content@ == t)
-                    &&& to_editor@.len() <= 1
-                    &&& to_editor@.len() == 1 ==> {
-                        &&& to_editor@[0] is Edit
-                        &&& to_editor@[0]->Edit_file_path@ == p@
-                        &&& fits(content@, delta_op(to_editor@[0]->Edit_delta))
-                        &&& ap(content@, delta_op(to_editor@[0]->Edit_delta)) == t
-                    }
-                } else {
-                    &&& final(self).crdt_doc@ == old(self).crdt_doc@.insert(p@, DocContent::Text(content@))
-                    &&& to_editor@.len() == 0
-                }
-            }),
-    {
-        let mut to_editor: Vec<ComponentMessage> = Vec::new();
-        match self.crdt_doc.current_text(p) {
-            Some(crdt_content) => {
-                match diff_delta(content, &crdt_content) {
-                    None => {}
-                    Some(text_delta) => {
-                        to_editor.push(ComponentMessage::Edit { file_path: rp_clone(p), delta: text_delta });
-                    }
-                }
-            }
-            None => {
-                self.crdt_doc.set_file_text(clone_str(content), p);
-            }
-        }
-        to_editor
-    }
-}
-
-// ---- tie the bodies to the model steps ----
-
-// EditorEdit: the real Edit branch, given the doc the model describes, takes the CRDT to dapply(..).doc and
-// its `.expect` cannot fail
-pub proof fn theorem_pcm_edit_refines(st: DState, e: int, f: int, rev: nat, o: int, docv: Map<int, DocContent>, dop: int)
-    requires
-        dinv(st), step_ok(st, Step::EditorEdit { e, f, rev, o }),
-        docv == st.doc, dop == crdt_op_of(st.eds[e][f], rev, o),
-    ensures
-        docv.contains_key(f) && docv[f] is Text && fits(docv[f]->Text_0, dop),
-        docv.insert(f, DocContent::Text(ap(docv[f]->Text_0, dop))) == dapply(st, Step::EditorEdit { e, f, rev, o }).doc,
-{
-    lemma_step(st, Step::EditorEdit { e, f, rev, o });
-}
-
-// EditorOpen: for every outcome of the real Open branch, the model step built from it (d = the returned delta)
-// is enabled (its preconditions hold given the drained queue and a known connection) and its doc equals the
-// code's doc; this includes re-opening a file the same editor already has open (no `!is_open` premise).
-pub proof fn theorem_pcm_open_refines(st: DState, e: int, f: int, c: Seq<char>, d: Option<int>,
-    docv2: Map<int, DocContent>)
-    requires
-        dinv(st), all_drained(st), st.eds.contains_key(e),
-        // the ensures of pcm_open, with docv == st.doc and d = the delta of to_editor[0] (if any)
-        is_text(st, f) ==> {
-            &&& docv2 == st.doc
-            &&& (d is None <==> c == doc_text(st, f))
-            &&& d is Some ==> fits(c, d->Some_0) && ap(c, d->Some_0) == doc_text(st, f)
-        },
-        !is_text(st, f) ==> docv2 == st.doc.insert(f, DocContent::Text(c)) && d is None,
-    ensures
-        step_ok(st, Step::EditorOpen { e, f, c, d }),
-        dinv(dapply(st, Step::EditorOpen { e, f, c, d })),
-        dapply(st, Step::EditorOpen { e, f, c, d }).doc == docv2,
-        // after the open, e's server holds the document text
-        dapply(st, Step::EditorOpen { e, f, c, d }).eds[e][f].cur == doc_text(dapply(st, Step::EditorOpen { e, f, c, d }), f),
-{
-    lemma_step(st, Step::EditorOpen { e, f, c, d });
-    let st2 = dapply(st, Step::EditorOpen { e, f, c, d });
-    assert(is_open(st2, e, f));
-    assert(pq(st2, f) =~= pq(st, f));
-    assert(pq(st, f).len() == 0);
-    assert(pq(st2, f) =~= Seq::<int>::empty());
-    assert(fold(st2.eds[e][f].cur, pq(st2, f)) == st2.eds[e][f].cur)
-}
-
 // Open of a file the editor ALREADY has open (`ot_servers.insert` replaces the server): the invariant survives
 // and every other editor of f is unaffected.
 pub proof fn theorem_reopen_owned(st: DState, e: int, f: int, c: Seq<char>, d: Option<int>, e2: int)
@@ -2441,14 +2176,6 @@ pub proof fn theorem_reopen_owned(st: DState, e: int, f: int, c: Seq<char>, d: O
 {
     lemma_step(st, Step::EditorOpen { e, f, c, d });
 }
-
-// remove_file: when the Rust removes the file from the document, the model's FreeDoc precondition holds
-pub proof fn theorem_remove_file_is_freedoc(st: DState, f: int)
-    requires
-        forall|e: int| st.eds.contains_key(e) ==> !(#[trigger] st.eds[e].contains_key(f)),
-    ensures
-        step_ok(st, Step::FreeDoc { f, nc: None }),
-{}
 
 } // verus! (end of snapshot)
 
@@ -2511,12 +2238,70 @@ pub proof fn lemma_trace_snoc(st: DState, steps: Seq<Step>, x: Step)
     }
 }
 
-// Disk merge (`merge_disk_content`, from panic_proof.rs, renamed axiom): both `.expect`s hold.
-pub proof fn lemma_merge_no_panic_w(base: Seq<char>, cur: Seq<char>, sh: int, out: int)
-    requires base_len_of(sh) == base.len(), tgt_len_of(sh) == cur.len(), base_len_of(out) == base.len(),
-    ensures base_len_of(sh) == base_len_of(out), fits(cur, tr_their(sh, out)),
+// ---- three editor connections on one document (non-vacuity of the N-editor invariant) ----
+// Three connections open f (the first creates it from c, the others find it equal), editor 1 edits
+// with op o that fits c: every step is allowed, the CRDT and every other server accept the op
+// (`inside_fits`), and afterwards all three servers hold the document text.
+pub proof fn example_three_editors(f: int, c: Seq<char>, o: int)
+    requires fits(c, o),
+    ensures ({
+        let s0 = empty_state();
+        let s1 = dapply(s0, Step::NewConn { e: 1 });
+        let s2 = dapply(s1, Step::NewConn { e: 2 });
+        let s3 = dapply(s2, Step::NewConn { e: 3 });
+        let s4 = dapply(s3, Step::EditorOpen { e: 1, f, c, d: None });
+        let s5 = dapply(s4, Step::EditorOpen { e: 2, f, c, d: None });
+        let s6 = dapply(s5, Step::EditorOpen { e: 3, f, c, d: None });
+        let ed = Step::EditorEdit { e: 1, f, rev: 0, o };
+        let s7 = dapply(s6, ed);
+        &&& reachable(s6) && step_ok(s6, ed) && inside_fits(s6, ed) && reachable(s7)
+        &&& is_open(s7, 1, f) && is_open(s7, 2, f) && is_open(s7, 3, f)
+        &&& s7.eds[1][f].cur == s7.eds[2][f].cur && s7.eds[2][f].cur == s7.eds[3][f].cur
+        &&& fold(s7.eds[3][f].cur, pq(s7, f)) == doc_text(s7, f)
+    }),
 {
-    axiom_len_tr(sh, out);
+    let s0 = empty_state();
+    assert(trace_ok(s0, Seq::<Step>::empty()) && run(s0, Seq::<Step>::empty()) == s0);
+    assert(reachable(s0));
+    assert forall|g: int| #[trigger] pq(s0, g).len() == 0 by {}
+    let s1 = dapply(s0, Step::NewConn { e: 1 });
+    theorem_daemon_expects_no_panic(s0, Step::NewConn { e: 1 });
+    assert forall|g: int| #[trigger] pq(s1, g).len() == 0 by { assert(s1.pend == s0.pend); }
+    let s2 = dapply(s1, Step::NewConn { e: 2 });
+    theorem_daemon_expects_no_panic(s1, Step::NewConn { e: 2 });
+    assert forall|g: int| #[trigger] pq(s2, g).len() == 0 by { assert(s2.pend == s0.pend); }
+    let s3 = dapply(s2, Step::NewConn { e: 3 });
+    theorem_daemon_expects_no_panic(s2, Step::NewConn { e: 3 });
+    assert forall|g: int| #[trigger] pq(s3, g).len() == 0 by { assert(s3.pend == s0.pend); }
+    assert(!is_text(s3, f));
+    let o1 = Step::EditorOpen { e: 1, f, c, d: None };
+    assert(step_ok(s3, o1));
+    let s4 = dapply(s3, o1);
+    theorem_daemon_expects_no_panic(s3, o1);
+    assert(is_text(s4, f) && doc_text(s4, f) == c);
+    assert forall|g: int| #[trigger] pq(s4, g).len() == 0 by { assert(s4.pend == s0.pend); }
+    let o2 = Step::EditorOpen { e: 2, f, c, d: None };
+    assert(step_ok(s4, o2));
+    let s5 = dapply(s4, o2);
+    theorem_daemon_expects_no_panic(s4, o2);
+    assert forall|g: int| #[trigger] pq(s5, g).len() == 0 by { assert(s5.pend == s0.pend); }
+    let o3 = Step::EditorOpen { e: 3, f, c, d: None };
+    assert(step_ok(s5, o3));
+    let s6 = dapply(s5, o3);
+    theorem_daemon_expects_no_panic(s5, o3);
+    assert forall|g: int| #[trigger] pq(s6, g).len() == 0 by { assert(s6.pend == s0.pend); }
+    assert(is_open(s6, 1, f) && is_open(s6, 2, f) && is_open(s6, 3, f));
+    let sv = s6.eds[1][f];
+    assert(sv == fresh_srv(c));
+    assert(sv.q.subrange(0, 0) =~= Seq::<int>::empty());
+    assert(lc1_of(sv, 0) == c);
+    let ed = Step::EditorEdit { e: 1, f, rev: 0, o };
+    assert(step_ok(s6, ed));
+    theorem_daemon_expects_no_panic(s6, ed);
+    let s7 = dapply(s6, ed);
+    assert(is_open(s7, 1, f) && is_open(s7, 2, f) && is_open(s7, 3, f));
+    lemma_reachable_dinv(s7);
 }
+
 } // verus!
 fn main() {}

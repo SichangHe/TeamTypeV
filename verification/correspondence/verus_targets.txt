@@ -7,11 +7,7 @@
 ../round2_deltas/refinement.rs --num-threads 4
 ../convert_proof/apply_proof.rs
 ../liveness_proof/teamtype_liveness.rs
-../git_persist_proof/crash/model.rs
-../git_persist_proof/pending/pending_multi.rs
 ../daemon_proof/daemon_proof.rs
-../daemon_proof/disk_proof.rs
-../daemon_proof/disk_full.rs
 ../daemon_proof/panic_proof.rs
 ../daemon_proof/tp1_id.rs
 ../daemon_proof/diff_proof.rs --verify-root
@@ -26,8 +22,6 @@
 ../automerge_proof/crdt_batch.rs
 ../automerge_proof/crdt_batch_full.rs
 ../automerge_proof/patch_fidelity.rs
-../daemon_proof/persist_order.rs
-../daemon_proof/pending_copy.rs
 ../daemon_proof/git_queue.rs
 ../daemon_proof/len_link.rs --verify-root
 ../daemon_proof/ot_glue_link.rs --verify-root

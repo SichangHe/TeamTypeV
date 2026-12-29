@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import random
 import signal
 import time
@@ -139,7 +140,7 @@ class Soak:
                 raise RuntimeError(output)
         (self.work / "a/shared.txt").write_text("seed\n" + "".join(f"anchor-{p}\n" for p in self.peers))
         if self.seed_from:
-            (self.work / "a/.teamtypev/doc").write_bytes((self.seed_from / ".teamtypev/doc").read_bytes())
+            shutil.copytree(self.seed_from / ".teamtypev/doc", self.work / "a/.teamtypev/doc")
             (self.work / "a/shared.txt").write_bytes((self.seed_from / "shared.txt").read_bytes())
         await self.start_daemon("a")
         def address():

@@ -24,3 +24,5 @@ When two people create a file of the same name, one version is shown and the oth
 TeamTypeV keeps the history of the shared directory in `.teamtypev/doc`. This works because of [CRDTs](https://en.wikipedia.org/wiki/Conflict-free_replicated_data_type) and the [Automerge](https://automerge.org) library.
 
 Two histories cannot be merged. A directory that you shared, or joined from someone else, has one already, so join a different sharer from a new directory. To give your own directory a new history, run `teamtypev share --init`; the old history is lost, and everyone must join again.
+
+The first start after an update can bring the history into a new form. An older TeamTypeV then stops with an error about `.teamtypev/doc`: update it, too. The old history stays as `.teamtypev/doc.before-store` until you stop the new version with Ctrl-C for the first time.
