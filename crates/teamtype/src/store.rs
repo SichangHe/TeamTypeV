@@ -25,7 +25,7 @@ use crate::path::RelativePath;
 use crate::sandbox;
 use crate::types::{TextDelta, TextOp};
 
-const STORE_FILE: &str = "store";
+pub const STORE_FILE: &str = "store";
 const WAL_FILE: &str = "store-wal";
 pub const LOCK_FILE: &str = "lock";
 const README: &str = "The shared history of TeamTypeV. A TeamTypeV that cannot read it is older than \

@@ -120,6 +120,7 @@ was it exchanged? (`Intent` after a kill or an error; else the system said so)
 | folder missing or replaced, its disk or one below gone, I/O error | nothing |
 | directory, link, no permission | nothing until it is a file again or gone; if displaced: kept as `.teamtypev/lost-*` |
 | store, its log or its lock removed or replaced | saves fail, so nothing leaves |
+| store or its folder missing or empty at the start, though `.teamtypev/key` says that it was shared | starts anew with the files on the disk, and says so |
 | second daemon | refused, before it reads, lists or deletes; an older one has no lock and is known by its socket, so one that starts in the same moment is not noticed |
 | new store | staged files go to `.teamtypev/lost-*` |
 

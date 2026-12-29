@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::Write as _;
+use std::io::{ErrorKind, Write as _};
 use std::iter::repeat_with;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,7 @@ use crate::sandbox;
 use crate::store::{self, Changed, Changes, Damaged, Displaced, Entry, Origin, Store};
 
 const META_DIR: &str = ".teamtypev";
+const ANEW: &str = "TeamTypeV starts anew with the files as they are on the disk.";
 /// The document of older programs, as it was before its conversion.
 const BACKUP: &str = "doc.before-store";
 /// For so long the older program can be put back.
@@ -63,6 +64,12 @@ pub fn open(
     if is_fresh {
         store::remove(base_dir)?;
     }
+    if !is_fresh && let Some(store) = lost_store(base_dir) {
+        error!(
+            "This directory was shared before, but what TeamTypeV saved of it is gone: '{}' is missing or empty. {ANEW} The history is lost here. Other people's copies still have theirs: to go on with them, join them from a new, empty directory, or let them join you from one.",
+            store.display()
+        );
+    }
     let files = match Files::open(base_dir, now, actor, label) {
         Err(error) if error.is::<Damaged>() => {
             error!("{error:#}.");
@@ -73,6 +80,18 @@ pub fn open(
     }?;
     remove_backup(base_dir, KEEP_BACKUP);
     Ok(files)
+}
+
+/// The store, if it is gone although this directory was shared before.
+fn lost_store(base_dir: &Path) -> Option<PathBuf> {
+    // The key is made right after the first store.
+    let was_shared = base_dir.join(META_DIR).join("key").exists();
+    let store = base_dir.join(sandbox::STORE_DIR).join(store::STORE_FILE);
+    let is_there = fs::metadata(&store).map_or_else(
+        |error| error.kind() != ErrorKind::NotFound,
+        |store| store.len() > 0,
+    );
+    (was_shared && !is_there).then_some(store)
 }
 
 /// Never crash-loop on damaged data: it is kept, and the files on the disk are shared as they are.
@@ -86,7 +105,7 @@ fn set_aside(base_dir: &Path) -> Result<()> {
         });
         if sandbox::rename_to_free_name(base_dir, &dir.join("doc"), &kept)? {
             error!(
-                "TeamTypeV starts anew with the files as they are on the disk. The damaged data is kept at {}, also what other programs wrote right before the last stop.",
+                "{ANEW} The damaged data is kept at {}, also what other programs wrote right before the last stop.",
                 kept.display()
             );
             break;
@@ -805,6 +824,30 @@ mod tests {
             let files = open(dir.path(), Instant::now(), ID, None, true).expect("starts");
             assert_eq!(files.doc().files(), [], "{is_old}");
             assert!(dir.path().join("same").exists());
+        }
+    }
+
+    /// The user is told, since the history went with it; not at a first start.
+    #[test]
+    fn a_store_that_is_gone_is_noticed() {
+        let dir = tempdir().expect("made");
+        let meta = dir.path().join(META_DIR);
+        fs::create_dir(&meta).expect("made");
+        let is_lost = || lost_store(dir.path()).is_some();
+        assert!(!is_lost(), "never shared");
+        drop(start(dir.path()).expect("starts"));
+        fs::write(meta.join("key"), "secret").expect("written");
+        assert!(!is_lost());
+        for damage in [
+            (|dir| fs::remove_dir_all(dir)) as fn(&Path) -> std::io::Result<()>,
+            |dir| fs::remove_file(dir.join("store")),
+            |dir| fs::write(dir.join("store"), ""),
+            |dir| fs::remove_dir_all(dir).and_then(|()| fs::create_dir(dir)),
+        ] {
+            damage(&meta.join("doc")).expect("works");
+            assert!(is_lost());
+            drop(start(dir.path()).expect("starts"));
+            assert!(!is_lost());
         }
     }
 
