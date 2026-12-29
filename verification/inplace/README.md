@@ -8,7 +8,7 @@ Proof and code are the same file here, so a proof copy cannot drift from the cod
 - `agent_core.rs`: agent edits, `check_agent.sh`
 - `conn_core.rs`: editor sessions, `check_conn.sh`, [conn.md](conn.md)
 - `pending_core.rs`: pending writes, `check_pending.sh`
-- `file_core.rs`: shared files on the disk and recovery, `check_file.sh`; `check_file_sim.sh` breaks the rules for the simulation; [design](../../docs/file-store.md)
+- `file_core.rs`: shared files on the disk and recovery, `check_file.sh`; `check_file_sim.sh` breaks the rules for the simulation; `check_file_mount.sh` mounts a subfolder; [design](../../docs/file-store.md)
 - `ot_core.rs`: transforming edits made at the same time, `check_ot.sh`
 
 This works for pure code with thin glue around it. The glue is only tested.

@@ -907,6 +907,11 @@ impl Files {
     /// Takes steps until nothing is left to do, or only the exchange is, or to wait.
     fn prepare(&mut self, path: &RelativePath, joining: bool) -> Result<Left> {
         const MAX_STEPS: usize = 8;
+        if matches!(self.entries.get(path), Some(entry) if matches!(entry.state, State::Intent { .. }))
+        {
+            // `settle` waits; a late write to a displaced file of the same name asked for a look.
+            return Ok(Left::Until(self.now + QUIET));
+        }
         let place = self.base_dir.join(path);
         for _ in 0..MAX_STEPS {
             let (look, at) = self.look(path)?;
@@ -1826,6 +1831,47 @@ mod tests {
                 .join(folder.doc().conflict_copy(&folder.path, n));
             assert_eq!(fs::read_to_string(copy).expect("kept"), text);
         }
+    }
+
+    /// While it waits to find out whether an exchange happened, a late write to an older file of the
+    /// same name is merged: the wait goes on after that.
+    #[test]
+    fn a_late_write_while_an_exchange_is_unsettled() {
+        let mut folder = Folder::with("base\n");
+        let mut old = File::options()
+            .append(true)
+            .open(folder.file())
+            .expect("opened");
+        folder.shares("base\npeer\n");
+        folder.reconcile(false).expect("works");
+        let displaced = folder.staged();
+        folder.shares("base\npeer\nmore\n");
+        folder.stage();
+        let mut staged = folder.staged();
+        staged.retain(|file| !displaced.contains(file));
+        for (file, text) in [(staged.remove(0), "one\n"), (folder.file(), "two\n")] {
+            let new = folder.root.path().join("new");
+            fs::write(&new, text).expect("written");
+            fs::rename(new, file).expect("renamed");
+        }
+        old.write_all(b"late\n").expect("written");
+        for n in 0..8 {
+            // Never quiet, but for the older file.
+            folder.now += QUIET / 2;
+            fs::write(folder.file(), format!("{n}\n")).expect("written");
+            let now = folder.now;
+            let files = folder.files();
+            files.reconcile(now, [], false).expect("works");
+        }
+        only_wake(&mut folder, Duration::from_secs(10));
+        let path = folder.path.clone();
+        let entry = &folder.files().entries[&path];
+        assert!(matches!(entry.state, State::Clean { .. }), "{entry:?}");
+        let shared = folder.shared().cloned();
+        assert!(
+            matches!(&shared, Some(Shared::String(text)) if text.contains("late") && text.contains("more")),
+            "{shared:?}"
+        );
     }
 
     /// Somebody replaces the staged files' text, as `sed -i` over every file does.

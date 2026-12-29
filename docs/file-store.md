@@ -13,18 +13,43 @@ Step 3 of the [robustness plan](robustness.md). The daemon does not use it yet.
 
 - `file_core.rs`: rules, pure, proved; `store.rs`: SQLite; `files.rs`: looks, asks, acts
 
-5 rules
+6 rules
 - 1 saved base per file, shared or displaced: the saved document has all text up to it
   - any other content is a change made from the base; merge it, and it is the base
 - a content that differs from the base counts only when it is quiet: 2 looks, 200 ms apart, same content, nothing changed in between
   - 2 s apart if the file went or is empty; until it counts nothing changes, and nothing is written
   - a file with text that never rests counts after 2 s all the same; an empty or missing one never does
+  - after more than 2 s without a look, these 2 s start anew: 1 look never counts
 - save, then act: document, file states and applied edits in 1 transaction, before a file, answer or message leaves
   - moves of files are on the disk itself (`fsync` of their directories) before a save tells of them
 - a file is replaced only by an exchange, which keeps the old one; whether it happened is told by what is there, never by what is missing
 - if you cannot tell, keep every version and undo nothing
+- whatever is left to do is known with a time for it, later than now: files to look at, failed saves, displaced files
+  - after a failure the pause grows, from 0.2 s up to 1 minute; the user is told once
 
-1 procedure, `Files::reconcile(paths)`, for every cause: watcher, peer, editor, rescan, end of Git, retry, timer (`wake_at`), restart
+1 procedure, `Files::reconcile`, for every cause: watcher, peer, editor, rescan, end of Git, retry, timer, restart
+
+interface for `daemon.rs`: `Files` owns the document
+| call | when |
+|---|---|
+| `open(folder, now, actor, label)` | once |
+| `edit(path, delta, (session, n))`, `put(path, content)`, `receive(message, peer)` | an editor, the daemon itself, a peer changes the document |
+| `reconcile(now, seen, joining)` | the watcher named files (`seen`), or `wake_at()` came; not while Git runs or the folder is gone |
+| `look_at_all()`, then `reconcile` with all files on the disk | after start, Git, lost events, a finished first join |
+| `saved()` | before anything leaves; gives `message(peer)`, `edits()` for the editors, `applied(session)` for the answer |
+| `wake_at()`, `doc()` | the timer; reading |
+
+mistakes that the types rule out
+- send, answer or tell editors what is not saved: only `Saved` gives it, and the document cannot change while it exists
+- save the document elsewhere so that the store misses it: nobody else gets it to change, and the store saves from its own heads
+- forget which files a peer or an editor changed, or what failed: `Files` knows
+- apply a numbered edit twice
+- write to `.git` or outside of the folder
+
+mistakes that they do not rule out
+- call `reconcile` while Git runs, or from the wrong clock; not to call it at `wake_at()`; to throw away what `message` or `edits` gave
+- answer before calling `saved()` with something else than `applied`
+- `doc()` shows text that is not saved yet; `heads()` for Git therefore is in `Saved`
 
 states
 - shared file: `Clean(base)`, or `Intent(base, new, name, identity)` while it may be exchanged
@@ -44,18 +69,21 @@ was it exchanged? (`Intent` after a kill or an error; else the system said so)
 - the staged name has the base: yes
 - identities say nothing (copied folder): the place has `new`, or the base, and the staged name nothing else: that
 - else: each version gets a conflict copy, the document's text goes on the disk, the user is told
-- then the file under the staged name is watched, from the base that this says
+- then the file under the staged name is watched, from the base that this says; if it never was in the place of a shared file, it goes at once, unless a program has it open
 
 | event | effect |
 |---|---|
 | changed, created, renamed over, deleted | merged once quiet |
-| same change on both sides, one typed on | once: at the same place, a text and its beginning are 1 change |
+| same text added at the same place on both sides | once; also whole lines after which one side goes on; else both stay |
 | not UTF-8 | takes the place; text changed since the base goes to a conflict copy |
 | deleted here, changed there | the change wins |
-| exchange or staging fails, disk full, save fails | nothing leaves; memory goes on; the next call saves first, then stages |
-| Git runs | do not call; afterwards reconcile all files |
+| exchange or staging fails, disk full, save fails | nothing leaves; memory goes on; tried again, saving first; at most 1 staged file for each shared one |
+| Git runs | do not call; afterwards all files |
+| subfolder on another disk | outside changes arrive; writing there fails as it does today, and the user is told once |
+| new file | permissions 0666 less the umask (today 0600); an existing file keeps its own |
+| owner, group, ACL, extended attributes | not kept, as today: the file belongs to who runs the daemon |
 | folder missing or replaced, its disk or one below gone, I/O error | nothing |
-| directory, link, no permission | nothing; if displaced: kept as `.teamtypev/lost-*` |
+| directory, link, no permission | nothing until it is a file again or gone; if displaced: kept as `.teamtypev/lost-*` |
 | store, its log or its lock removed or replaced | saves fail, so nothing leaves |
 | second daemon | refused, before it reads, lists or deletes |
 | new store | staged files go to `.teamtypev/lost-*` |
@@ -77,6 +105,7 @@ times, measured
   - can be answered after 0.5 ms; 1 MB of text: 2.7 ms
   - is in the file after 2.5 ms; 50 KB: 2.9 ms; 1 MB: 25 ms
 - estimate, not measured: 5 ms per `fsync` make that 25 ms, a hard disk 60 ms or more
+- MANY
 - another program's change reaches the document 0.2 s later than today, a deletion 2 s; a peer's new file is on the disk 0.2 s later
 
 limits
@@ -85,6 +114,9 @@ limits
 - a save that leaves the file missing or empty for over 2 s: it is so for others too, for a moment; a peer's change to a file missing for so long makes it there twice
 - a late write by a program of another user, or through memory-mapped files, or on macOS, after 2 minutes: lost
 - 2 people type the same at the same place at the same moment: it is there once
+- both sides have the same change, and one typed on in its last line: that line is there twice (losing `- a` because of `- apple` would be worse)
+- a file that a program saves by renaming it away for over 0.2 s, that nobody shared yet, and a peer's new file of the same name just then: the program writes over it
+- another folder put in the place of a subfolder on the same disk: its files count as deleted
 - a disk that lies about `fsync`
 - a missing file counts only when its directory rests
 
@@ -122,6 +154,10 @@ checks
 - `verification/inplace/check_file.sh`: proof, and 16 broken versions that it rejects
   - each change merged once, from its base, in shared and displaced files; nothing deleted that is unmerged or open; from any kill 1 quiet look ends in `Clean`
   - assumes: a quiet look is no half save; `files.rs` keeps the order; merging, which is tested against a model
-- `files_sim_tests.rs`: real files, store, document; the same programs, kills, failures, a first join, a second daemon between any 2 disk accesses; each typed character is there once unless deleted
+- `files_sim_tests.rs`: real files, store, document; the daemon is called only for what a watcher names, late or not at all, and at `wake_at`
+  - other programs, kills, failures that pass or last, pauses, Git, links, a first join, a second daemon between any 2 disk accesses
+  - in the end, without help: each typed character is there once unless deleted, on the disk and at the peer
+  - after each call: `wake_at` is later; no save shorter than the wait counted half done; staged files do not pile up
+- `check_file_mount.sh`: a subfolder on another disk, then without it
 - `files_real_tests.rs`: Vim, Neovim, Emacs, `sed -i`, Git, shells save hundreds of times while a peer types
 - `check_file_sim.sh`: breaks the rules, the order and the saves; the simulation or the tests must notice
