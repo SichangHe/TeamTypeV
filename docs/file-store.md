@@ -29,7 +29,7 @@ Step 3 of the [robustness plan](robustness.md). The daemon does not use it yet.
 states
 - shared file: `Clean(base)`, or `Intent(base, new, name, identity)` while it may be exchanged
 - displaced file: `base`; watched like a shared one, for 2 minutes, and as long as a program has it open to write
-  - so what a program writes late, through a handle, is merged
+  - so late writes through a handle are merged
   - more than 64 MB or 1000 of them: the oldest go after 5 s, if nobody has them open
 
 look at the shared file (`Clean`)
@@ -81,7 +81,7 @@ times, measured
 
 limits
 - a program that has read the file, and writes it whole after a peer's text came: takes that text away
-  - Neovim without the plugin does (about 1 save in 5 while a peer types 20 lines per second); Vim, VS Code and Emacs ask first
+  - Neovim without the plugin does (1 line every 3 to 10 saves, while a peer types 30 per second); Vim refuses, Emacs and VS Code should too (not tried)
 - a save that leaves the file missing or empty for over 2 s: it is so for others too, for a moment; a peer's change to a file missing for so long makes it there twice
 - a late write by a program of another user, or through memory-mapped files, or on macOS, after 2 minutes: lost
 - 2 people type the same at the same place at the same moment: it is there once
@@ -109,8 +109,8 @@ conversion, once, not built yet
 - an older program must refuse: `.teamtypev/doc` becomes a directory with `store` and `staged/`
   - tried with an old 0.9.2 and with main: `share` stops with "Could not read file '.../.teamtypev/doc'"
   - `share --init`, which discards the history anyway, starts; main's moves the store to `.teamtypev/.tmp*/`
-- build it as `doc.new`, exchange it with `doc` in 1 step, keep the old file as `doc.before-store`; killed before: start again
-- a file without old record: base is the document's text, as the old restart assumed
+- build it as `doc.new`, exchange it with `doc` in 1 step, keep the old file as `doc.before-store`
+- a file without old record: base is the document's text
 - pending: base from `.teamtype/base/<own id>/`, else from the record; file equals the document: that
 - `displaced-*` not marked as merged, and `removed-*`: staged, in `displaced` with their base
 - then remove `.teamtype/base/` and `.teamtype/merged/` from the document
