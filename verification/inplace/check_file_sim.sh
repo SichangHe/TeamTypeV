@@ -47,6 +47,10 @@ mut one_look_after_a_pause files.rs 's/duration_since(last\.seen) <= MAX_BUSY/du
 # merging
 mut same_place_twice files.rs '/^        drop_common(&mut/d'
 mut part_of_a_line_dropped files.rs "s/text\.ends_with('.n') \&\& //"
+mut typed_here_twice files.rs 's/^        let base = &with_own_text(.*$//'
+mut text_of_others_taken_for_own files.rs 's/new\.iter()\.filter(|(\.\., is_own)| \*is_own)/new.iter()/'
+mut age_not_asked files.rs 's/ \&\& it\.1 <= youngest//'
+mut edit_after_a_gap files.rs 's/^            ensure!(n - last == 1.*$//'
 # whatever is left to do has its time
 mut displaced_files_never_wake files.rs 's/pending\.chain(self\.next_sweep)\.min()/pending.min()/'
 mut failures_never_wake files.rs 's/^        self\.at = now + now\.duration_since(since).*/        self.at = now + (now.duration_since(since) + KEEP) * 9999;/'

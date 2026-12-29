@@ -378,21 +378,24 @@ impl Files {
     }
 
     /// Applies an edit to the text of a file. `from`: the editor session and the number of the edit
-    /// in it, which grows; `false`: it was applied already, maybe before a restart.
+    /// in it, from 1 without gaps; `false`: it was applied already, maybe before a restart.
     ///
     /// # Errors
     ///
-    /// When there is no such text, or the edit does not fit it. Nothing changed then.
+    /// When there is no such text, the edit does not fit it, or one before it is missing. Nothing
+    /// changed then, so the next edit has this number.
     pub fn edit(
         &mut self,
         path: &RelativePath,
         delta: &TextDelta,
         from: Option<(&str, u64)>,
     ) -> Result<bool> {
-        if let Some((session, n)) = from
-            && self.applied.get(session).is_some_and(|last| n <= *last)
-        {
-            return Ok(false);
+        if let Some((session, n)) = from {
+            let last = self.applied.get(session).copied().unwrap_or(0);
+            if n <= last {
+                return Ok(false);
+            }
+            ensure!(n - last == 1, "edit {n} came after edit {last}");
         }
         ensure!(
             matches!(
@@ -1035,7 +1038,8 @@ impl Files {
     /// Merges an outside change into the document in memory.
     fn take_in(&mut self, path: &RelativePath, outside: Merge) {
         let before = shared(&self.doc, path);
-        let Merged { content, copy } = merge(outside, before.clone());
+        let authors = || self.doc.authors(path).unwrap_or_default();
+        let Merged { content, copy } = merge(outside, before.clone(), authors);
         if let Some(copy) = copy {
             self.add_copy(path, copy);
         }
@@ -1172,7 +1176,13 @@ struct Merged {
 /// base. All text that either side typed stays. What both put at the same place is there once if it is
 /// the same, or whole lines that the other side has too and goes on after; when in doubt, twice. If
 /// one side deleted the file and the other changed it, the changed one stays.
-fn merge(Merge { base, outside }: Merge, shared: Content) -> Merged {
+///
+/// `authors`: see `Document::authors`, for the characters of `shared`.
+fn merge(
+    Merge { base, outside }: Merge,
+    shared: Content,
+    authors: impl FnOnce() -> Vec<(u64, bool)>,
+) -> Merged {
     let only = |content| Merged {
         content,
         copy: None,
@@ -1190,6 +1200,7 @@ fn merge(Merge { base, outside }: Merge, shared: Content) -> Merged {
         std::str::from_utf8(shared),
     );
     if let (Ok(base), Ok(outside), Ok(shared)) = texts {
+        let base = &with_own_text(base, outside, shared, &authors());
         let delta = |to| TextDelta::from(checked_diff(base, to));
         let (mut ours, mut theirs) = (delta(shared), delta(outside));
         drop_common(&mut theirs, &ours);
@@ -1208,6 +1219,149 @@ fn merge(Merge { base, outside }: Merge, shared: Content) -> Merged {
             copy: Some(shared.clone()),
         }
     }
+}
+
+/// The base with the text that was typed here since, where the outside text has it too, and may go
+/// on after it: an editor that lost its daemon wrote the file itself. Text of others is never taken
+/// for text of the outside, except by `drop_common`.
+fn with_own_text(base: &str, outside: &str, shared: &str, authors: &[(u64, bool)]) -> String {
+    let theirs = replacements(&checked_diff(base, outside).into());
+    let ours = replacements(&checked_diff(base, shared).into());
+    let base_chars: Vec<char> = base.chars().collect();
+    let shared: Vec<(char, u64, bool)> = (shared.chars().zip(authors))
+        .map(|(c, (n, is_own))| (c, *n, *is_own))
+        .collect();
+    let mut with_own = TextDelta::default();
+    let (mut done, mut shift) = (0, 0_isize);
+    for (i, change) in ours.iter().enumerate() {
+        let start = change.at.strict_add_signed(shift);
+        shift += change.inserted.len().cast_signed() - change.deleted.cast_signed();
+        let places = places(&base_chars, &ours, i);
+        let Some(n_old) = places.len().checked_sub(1) else {
+            continue;
+        };
+        let start = start - (change.at - places.start);
+        let Some(window) = shared.get(start..start + change.inserted.len() + n_old) else {
+            continue;
+        };
+        let old = &base_chars[places.start..places.start + n_old];
+        for (at, new) in places.zip(new_at_places(window, old)) {
+            let text: Vec<char> = new.iter().map(|(c, ..)| *c).collect();
+            let typed = new.iter().filter(|(.., is_own)| *is_own);
+            let typed: Vec<char> = typed.map(|(c, ..)| *c).collect();
+            let has_it = (0..theirs.len())
+                .filter(|i| self::places(&base_chars, &theirs, *i).contains(&at))
+                .map(|i| moved(&theirs[i], at))
+                .any(|theirs| theirs.starts_with(&typed) || theirs.starts_with(&text));
+            if has_it && !typed.is_empty() {
+                with_own.retain(at - done);
+                with_own.insert(&typed.iter().collect::<String>());
+                done = at;
+            }
+        }
+    }
+    with_own.apply_to(base).expect("made from the base")
+}
+
+/// `text` has the characters `old`, and new ones between them: gives the new ones before each old
+/// one, and after the last. Of the same characters the older ones are the old ones: what was typed
+/// here since is younger than all that was there.
+fn new_at_places(text: &[(char, u64, bool)], old: &[char]) -> Vec<Vec<(char, u64, bool)>> {
+    let split = |youngest: u64| {
+        let mut places = vec![vec![]];
+        for it in text {
+            if old.get(places.len() - 1) == Some(&it.0) && it.1 <= youngest {
+                places.push(vec![]);
+            } else {
+                places.last_mut().expect("has one").push(*it);
+            }
+        }
+        (places.len() > old.len()).then_some(places)
+    };
+    let mut ages: Vec<u64> = text.iter().map(|(_, n, _)| *n).collect();
+    ages.sort_unstable();
+    let youngest = ages.partition_point(|n| split(*n).is_none());
+    (ages.get(youngest).and_then(|n| split(*n))).unwrap_or_default()
+}
+
+/// A change of a text: at a place, some characters go and others come.
+struct Replacement {
+    at: usize,
+    deleted: usize,
+    inserted: Vec<char>,
+}
+
+fn replacements(delta: &TextDelta) -> Vec<Replacement> {
+    let mut changes: Vec<Replacement> = vec![];
+    let mut at = 0;
+    for op in &delta.0 {
+        let (deleted, inserted) = match op {
+            TextOp::Retain(n) => {
+                at += n;
+                continue;
+            }
+            TextOp::Delete(n) => (*n, ""),
+            TextOp::Insert(text) => (0, text.as_str()),
+        };
+        if changes
+            .last()
+            .is_none_or(|last| last.at + last.deleted != at)
+        {
+            changes.push(Replacement {
+                at,
+                deleted: 0,
+                inserted: vec![],
+            });
+        }
+        let change = changes.last_mut().expect("there is one");
+        change.deleted += deleted;
+        change.inserted.extend(inserted.chars());
+        at += deleted;
+    }
+    changes
+}
+
+/// Where in the base the insertion could be as well, with the same result: `a b ` becomes `a b b `
+/// by `b ` in 2 places, or by ` b`. Not beyond another change.
+fn places(base: &[char], changes: &[Replacement], i: usize) -> std::ops::Range<usize> {
+    let Replacement {
+        at,
+        deleted,
+        inserted,
+    } = &changes[i];
+    if inserted.is_empty() {
+        return *at..*at;
+    }
+    let least = i
+        .checked_sub(1)
+        .map_or(0, |i| changes[i].at + changes[i].deleted);
+    let most = if *deleted > 0 {
+        *at
+    } else {
+        changes.get(i + 1).map_or(base.len(), |next| next.at)
+    };
+    let n = inserted.len();
+    let before = base[least..*at].iter().rev();
+    let left = before
+        .enumerate()
+        .take_while(|(i, c)| **c == inserted[n - 1 - i % n])
+        .count();
+    let right = (base[*at..most].iter().enumerate())
+        .take_while(|(i, c)| **c == inserted[i % n])
+        .count();
+    at - left..at + right + 1
+}
+
+/// What the insertion is at another one of its `places`.
+fn moved(change: &Replacement, at: usize) -> Vec<char> {
+    let mut text = change.inserted.clone();
+    let n = text.len();
+    if at < change.at {
+        text.rotate_right((change.at - at) % n);
+    } else {
+        text.rotate_left((at - change.at) % n);
+    }
+    text
 }
 
 /// Drops from `delta` each insertion that `other` has too at the same place of the base: the same
@@ -1421,6 +1575,12 @@ mod tests {
                 text("import os.path\n"),
                 same(text("import os.path\nimport os\n")),
             ),
+            (
+                text(""),
+                text("import os"),
+                text("import os.path"),
+                same(text("import os.pathimport os")),
+            ),
             // Both changed, or made the file.
             (
                 text("a\n"),
@@ -1450,8 +1610,248 @@ mod tests {
             ),
         ] {
             let label = format!("{base:?} {outside:?} {shared:?}");
-            assert_eq!(merge(Merge { base, outside }, shared), merged, "{label}");
+            assert_eq!(
+                merge(Merge { base, outside }, shared, Vec::new),
+                merged,
+                "{label}"
+            );
         }
+    }
+
+    /// An editor's text was saved, then the daemon was killed; the editor wrote the file itself.
+    #[test]
+    fn a_merge_has_text_typed_here_once() {
+        // In the shared text, `<` and `>` enclose what others typed, `[` and `]` what is older.
+        for (base, outside, shared, merged) in [
+            ("", "abc", "ab", "abc"),
+            (
+                "a word\n",
+                "a wonderrd\n",
+                "[a wo]nde[rd\n]",
+                "a wonderrd\n",
+            ),
+            ("cat\n", "cute\n", "[c]u[t\n]", "cute\n"),
+            ("hel", "hello", "[hel]l", "hello"),
+            // Others typed next to it or in between, and the editor knew that or not.
+            ("(\n)\n", "(\nabc)\n", "[(\n]<x\n>ab[)\n]", "(\nx\nabc)\n"),
+            (
+                "(\n)\n",
+                "(\nx\nabc)\n",
+                "[(\n]<x\n>ab[)\n]",
+                "(\nx\nabc)\n",
+            ),
+            ("()", "(abc)", "[(]a<x>b[)]", "(axbc)"),
+            ("()", "(axbc)", "[(]a<x>b[)]", "(axbc)"),
+            ("()", "(abc)", "[(]ab<x>[)]", "(abxc)"),
+            // Words that begin or end like the ones before and after them.
+            ("v5 v6 ", "v5 w1 w2 v6 ", "[v5 ]w1 [v6 ]", "v5 w1 w2 v6 "),
+            ("v5 w6 ", "v5 w1 w2 w6 ", "[v5 ]w1 [w6 ]", "v5 w1 w2 w6 "),
+            // Text of others stays, even where the file seems to have it.
+            ("()", "(abc)", "[(]<ab>[)]", "(ababc)"),
+            ("a", "aab", "[a]<a>", "aaab"),
+            // The file has something else.
+            ("()", "(cab)", "[(]ab[)]", "(abcab)"),
+            ("", "", "ab", "ab"),
+        ] {
+            let mut authors = vec![];
+            let mut author = (2, true);
+            for c in shared.chars() {
+                match c {
+                    '<' => author = (3, false),
+                    '[' => author = (1, true),
+                    '>' | ']' => author = (2, true),
+                    _ => authors.push(author),
+                }
+            }
+            let plain = |marked: &str| marked.replace(['<', '>', '[', ']'], "");
+            let change = Merge {
+                base: text(&plain(base)),
+                outside: text(&plain(outside)),
+            };
+            let got = merge(change, text(&plain(shared)), || authors).content;
+            let got = String::from_utf8(got.expect("text")).expect("text");
+            assert_eq!(got, plain(merged), "{base:?} {outside:?} {shared:?}");
+        }
+    }
+
+    /// Seen with Obsidian: 2 people type numbered words into 1 line, the daemon is killed, the file
+    /// has the last saved word and 27 more.
+    #[test]
+    fn an_editor_saves_its_words_without_the_daemon() {
+        fn sync(files: &mut Files, peer: &mut Document, states: &mut (SyncState, SyncState)) {
+            loop {
+                let message = files.saved().expect("saves").message(&mut states.0);
+                let answer = peer.generate_sync_message(&mut states.1);
+                if message.is_none() && answer.is_none() {
+                    return;
+                }
+                if let Some(message) = message {
+                    peer.try_receive_sync_message_log_patches(message, &mut states.1)
+                        .expect("fits");
+                }
+                if let Some(answer) = answer {
+                    files.receive(answer, &mut states.0).expect("fits");
+                }
+            }
+        }
+        fn sorted_words(text: &str) -> Vec<&str> {
+            let mut words: Vec<_> = text.split_whitespace().collect();
+            words.sort_unstable();
+            words
+        }
+        let text_in = |doc: &Document, path: &RelativePath| -> String {
+            String::from_utf8(shared(doc, path).expect("is there")).expect("text")
+        };
+        let mut rng = StdRng::seed_from_u64(4);
+        for round in 0..60 {
+            // The other person's words begin with another letter, or with the same.
+            let letter = ["v", "w"][round % 2];
+            let mut folder = Folder::with("");
+            let path = folder.path.clone();
+            let (mut peer, mut states) =
+                (Document::default(), (SyncState::new(), SyncState::new()));
+            let mut line = String::new();
+            for n in 672..679 {
+                sync(folder.files(), &mut peer, &mut states);
+                let (mine, others) = (format!("w{n} "), format!("{letter}{} ", n - 400));
+                peer.update_text(&format!("{line}{others}"), &path);
+                sync(folder.files(), &mut peer, &mut states);
+                let mut delta = TextDelta::default();
+                delta.retain(line.len() + others.len());
+                delta.insert(&mine);
+                let is_new = folder.files().edit(&path, &delta, None);
+                assert!(is_new.expect("fits"));
+                line += &(others + &mine);
+            }
+            sync(folder.files(), &mut peer, &mut states);
+            folder.settle();
+            assert_eq!(folder.on_disk().as_ref(), Some(&line));
+
+            let at = 5 * rng.random_range(1..=line.len() / 5);
+            let (before, after) = line.split_at(at);
+            let mut delta = TextDelta::default();
+            delta.retain(at);
+            delta.insert("w679 ");
+            folder.files().edit(&path, &delta, None).expect("fits");
+            sync(folder.files(), &mut peer, &mut states);
+            // The other person types right before it, right after it, or a word further away.
+            let text = text_in(&peer, &path);
+            let (left, right) = text.split_at([at, at + 5, at - 5][round % 3]);
+            peer.update_text(&format!("{left}{letter}300 {right}"), &path);
+            sync(folder.files(), &mut peer, &mut states);
+            assert_eq!(
+                folder.on_disk().as_ref(),
+                Some(&line),
+                "killed before it writes"
+            );
+            folder.files = None;
+            let more = (679..=706).fold(String::new(), |text, n| text + &format!("w{n} "));
+            fs::write(folder.file(), format!("{before}{more}{after}")).expect("written");
+            folder.restart();
+            folder.settle();
+
+            let text = text_in(folder.doc(), &path);
+            let wanted = format!("{line}{more}{letter}300 ");
+            assert_eq!(
+                sorted_words(&text),
+                sorted_words(&wanted),
+                "{round}: {text}"
+            );
+            assert_eq!(folder.on_disk(), Some(text));
+        }
+    }
+
+    /// Whatever the texts are: text of others is never lost, and text typed here is in the file.
+    #[test]
+    fn a_merge_never_drops_what_others_typed() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let mut n_once = 0;
+        for round in 0..20_000 {
+            let mut some = |max: usize| -> String {
+                let n = rng.random_range(0..=max);
+                std::iter::repeat_with(|| ['a', 'b', ' '][rng.random_range(0..3)])
+                    .take(n)
+                    .collect()
+            };
+            let (before, after) = (some(4), some(4));
+            let (mine, more, peers) = (some(3), some(3), some(3));
+            let shared = format!("{before}{mine}{peers}{after}");
+            let n = |text: &str| text.chars().count();
+            // What a peer typed may be younger or older than what is new here.
+            let peers_at = [2, 20][round % 2];
+            let authors: Vec<(u64, bool)> = (std::iter::repeat_n((1, false), n(&before)))
+                .chain((0..n(&mine)).map(|n| (10 + n as u64, true)))
+                .chain((0..n(&peers)).map(|n| (peers_at + n as u64, false)))
+                .chain(std::iter::repeat_n((1, false), n(&after)))
+                .collect();
+            let change = Merge {
+                base: text(&format!("{before}{after}")),
+                outside: text(&format!("{before}{mine}{more}{after}")),
+            };
+            let label = format!("{before:?} {mine:?} {more:?} {peers:?} {after:?}");
+            let merged = merge(change, text(&shared), || authors)
+                .content
+                .expect("text");
+            let merged = String::from_utf8(merged).expect("text");
+            let least = [&before, &mine, &more, &peers, &after].map(|it| n(it));
+            let least = least.into_iter().sum::<usize>();
+            n_once += u32::from(n(&merged) == least);
+            // What both sides put there is there once, if it is the same.
+            if n(&merged) < least {
+                let is_equal = format!("{mine}{more}") == format!("{mine}{peers}") || more == peers;
+                assert!(is_equal, "{label}: {merged:?}");
+            }
+        }
+        println!("{n_once} of 20000 have everything once");
+    }
+
+    /// An edit that was applied, or that leaves a gap, changes nothing; the answer waits for the
+    /// save.
+    #[test]
+    fn edits_come_in_order_without_gaps() {
+        let mut folder = Folder::with("");
+        let path = folder.path.clone();
+        let mut delta = TextDelta::default();
+        delta.insert("x");
+        let edit = |folder: &mut Folder, n| {
+            let result = folder.files().edit(&path, &delta, Some(("s", n)));
+            let text = shared(folder.files().doc(), &path).expect("is there");
+            (result.ok(), text.len())
+        };
+        assert_eq!(edit(&mut folder, 2), (None, 0));
+        assert_eq!(edit(&mut folder, 1), (Some(true), 1));
+        assert_eq!(edit(&mut folder, 1), (Some(false), 1));
+        assert_eq!(edit(&mut folder, 3), (None, 1));
+        assert_eq!(edit(&mut folder, 2), (Some(true), 2));
+        assert_eq!(folder.files().saved().expect("saves").applied("s"), 2);
+        let mut far = TextDelta::default();
+        far.retain(9);
+        let none = RelativePath::new("none");
+        folder
+            .files()
+            .edit(&path, &far, Some(("s", 3)))
+            .expect_err("does not fit");
+        folder
+            .files()
+            .edit(&none, &delta, Some(("s", 3)))
+            .expect_err("no file");
+        assert_eq!(edit(&mut folder, 3), (Some(true), 3), "the number is free");
+    }
+
+    /// Prints what asking for the authors costs: `cargo test -- --ignored cost_of_authors --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn cost_of_authors() {
+        let mut folder = Folder::with(&"Äll 🧑‍🌾 work and no play\n".repeat(50_000));
+        let path = folder.path.clone();
+        let start = Instant::now();
+        let own = folder.files().doc().authors(&path).expect("text");
+        println!("{} characters: {:?}", own.len(), start.elapsed());
+        assert_eq!(
+            own.len(),
+            50_000 * "Äll 🧑‍🌾 work and no play\n".chars().count()
+        );
+        assert!(own.iter().all(|(_, own)| *own));
     }
 
     /// Both sides add whole lines at one place; a line may be the beginning of another one.
@@ -1476,7 +1876,9 @@ mod tests {
                 base: text(&whole(&[])),
                 outside: text(&whole(&theirs)),
             };
-            let merged = merge(change, text(&whole(&ours))).content.expect("a file");
+            let merged = merge(change, text(&whole(&ours)), Vec::new)
+                .content
+                .expect("a file");
             let merged = String::from_utf8(merged).expect("text");
             let count = |lines: &[&str], line: &str| lines.iter().filter(|it| **it == line).count();
             let merged_lines: Vec<_> = merged.lines().collect();
@@ -1557,7 +1959,7 @@ mod tests {
                 base: text(&lines(&base)),
                 outside: text(&lines(&outside)),
             };
-            let Merged { content, copy } = merge(change, text(&lines(&shared)));
+            let Merged { content, copy } = merge(change, text(&lines(&shared)), Vec::new);
             assert_eq!(copy, None);
             let merged = String::from_utf8(content.expect("text")).expect("text");
             let is_kept = |c: char| !n_deleted.0.contains(&c) && !n_deleted.1.contains(&c);

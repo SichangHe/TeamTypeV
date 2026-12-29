@@ -962,6 +962,20 @@ impl Document {
         }
     }
 
+    /// For each character of the text: a number that is higher than those of all characters its
+    /// author knew, and whether this document's actor typed it: its editors, or programs here.
+    /// Looks at every character; 1 MB takes 150 ms (`cost_of_authors`).
+    pub fn authors(&self, file_path: &RelativePath) -> Result<Vec<(u64, bool)>> {
+        let own = self.doc.get_actor();
+        let characters = self.doc.list_range(self.text_obj(file_path)?, ..);
+        Ok(characters
+            .map(|it| match it.id() {
+                ObjId::Id(n, actor, _) => (n, actor == *own),
+                ObjId::Root => (0, false),
+            })
+            .collect())
+    }
+
     fn text_obj_at(&self, file_path: &RelativePath, heads: &[ChangeHash]) -> Result<ObjId> {
         // I hope this one is always there...
         let file_map = self.top_level_map_obj("files")?;

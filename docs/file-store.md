@@ -44,12 +44,23 @@ mistakes that the types rule out
 - save the document elsewhere so that the store misses it: nobody else gets it to change, and the store saves from its own heads
 - tell editors a peer's and another program's changes in the wrong order: they are 1 list
 - forget which files a peer or an editor changed, or what failed: `Files` knows
-- apply a numbered edit twice
+- apply a numbered edit twice, or after a gap
 - write to `.git` or outside of the folder
+
+edits of an editor (step 4 builds on this)
+- numbered (session, n), from 1, without gaps
+- n applied already: `Ok(false)`; a gap, no such text, or it does not fit: an error; both change nothing
+  - after an error the next edit gets this n
+- `Saved::applied(session)`: the last n that is saved, 0 for an unknown session; the editor sends all after it again, also after a restart
+- forgetting sessions: not built; proposal
+  - when the editor closes the session and all is answered; at a start, those without an edit for 30 days (needs a time in the row)
+  - a forgotten session that comes back is refused, since an unknown one starts with 1; only if not even its edit 1 was ever answered is that one applied again
 
 mistakes that they do not rule out
 - call `reconcile` while Git runs, or from the wrong clock; not to call it at `wake_at()`; to throw away what `message` or `changes` gave
 - answer an editor on its own, without `applied()`
+- another `actor` after a restart: text typed here before then counts as someone else's
+- list the folder while a directory in it cannot be read, and not list it again later: new files there stay unknown
 - `doc()` shows text that is not saved yet; `heads()` for Git therefore is in `Saved`
 
 states
@@ -76,6 +87,7 @@ was it exchanged? (`Intent` after a kill or an error; else the system said so)
 |---|---|
 | changed, created, renamed over, deleted | merged once quiet |
 | same text added at the same place on both sides | once; also whole lines after which one side goes on; else both stay |
+| the outside text at a place begins with what was typed here since the base (killed before it wrote the file, and the editor wrote it, with more) | once; Automerge knows author and order of the characters; text of others there stays |
 | not UTF-8 | takes the place; text changed since the base goes to a conflict copy |
 | deleted here, changed there | the change wins |
 | exchange or staging fails, disk full, save fails | nothing leaves; memory goes on; tried again, saving first; at most 1 staged file for each shared one |
@@ -103,10 +115,11 @@ times, measured
 - from emptying a file to its new text: Vim, Neovim, Emacs, shells under 1 ms (`strace`)
 - from renaming it away to making it: Neovim waits 2 `fsync`; over 150 ms seen on a busy disk, and with only 200 ms the file doubled once in 1200 saves
 - one typed character, on a busy server with a SATA SSD (`fsync` 0.4 ms), at 20 per second; `cost_of_typing`
-  - can be answered after 0.5 ms; 1 MB of text: 2.7 ms
-  - is in the file after 2.5 ms; 50 KB: 2.9 ms; 1 MB: 25 ms
+  - can be answered after 0.5 ms; 50 KB: 0.6 ms; 1 MB: 1.7 ms
+  - is in the file after 2.2 ms; 50 KB: 2.8 ms; 1 MB: 24 ms
 - estimate, not measured: 5 ms per `fsync` make that 25 ms, a hard disk 60 ms or more
-- MANY
+- 3000 new files of 1.4 KB: written in 1.1 to 2.0 s (today 1.0 s); first look at all 0.12 s; later looks at all 0.6 s, then 0.2 s (today 0.4 s)
+- who typed each character, asked only when both sides changed a file: 0.15 s for 1 MB
 - another program's change reaches the document 0.2 s later than today, a deletion 2 s; a peer's new file is on the disk 0.2 s later
 
 limits
@@ -116,6 +129,7 @@ limits
 - a late write by a program of another user, or through memory-mapped files, or on macOS, after 2 minutes: lost
 - 2 people type the same at the same place at the same moment: it is there once
 - both sides have the same change, and one typed on in its last line: that line is there twice (losing `- a` because of `- apple` would be worse)
+- after a kill, the editor wrote the file itself: text typed here is there twice if the editor also changed something before or inside it, and so is a peer's text right after it that the editor already had
 - a file that a program saves by renaming it away for over 0.2 s, that nobody shared yet, and a peer's new file of the same name just then: the program writes over it
 - another folder put in the place of a subfolder on the same disk: its files count as deleted
 - a disk that lies about `fsync`

@@ -687,12 +687,15 @@ impl World {
         }
     }
 
-    /// All files on the disk.
-    fn listing(&self) -> HashSet<RelativePath> {
+    /// All files on the disk, and whether every folder could be read.
+    fn listing(&self) -> (HashSet<RelativePath>, bool) {
         let dir = self.dir();
         let (mut folders, mut paths) = (vec![dir.clone()], HashSet::new());
+        let mut is_whole = true;
         while let Some(folder) = folders.pop() {
-            for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            let entries = fs::read_dir(folder);
+            is_whole &= entries.is_ok();
+            for entry in entries.into_iter().flatten().flatten() {
                 let path = entry.path();
                 if path.ends_with(".teamtypev") {
                 } else if path.is_dir() {
@@ -705,7 +708,7 @@ impl World {
         if self.joining {
             paths.retain(|path| PATHS.contains(&&*path.display().to_string()));
         }
-        paths
+        (paths, is_whole)
     }
 
     /// Calls `reconcile` for the files that the watcher named by now, and judges what it did.
@@ -715,8 +718,9 @@ impl World {
         }
         let is_rescan = self.rescan_at.is_some_and(|at| at <= self.now);
         let mut paths = if is_rescan {
-            self.rescan_at = None;
-            self.listing()
+            let (paths, is_whole) = self.listing();
+            self.rescan_at = (!is_whole).then(|| self.now + Duration::from_secs(60));
+            paths
         } else {
             HashSet::new()
         };
@@ -949,6 +953,92 @@ impl World {
         self.sync();
     }
 
+    /// Someone types on in the editor right after a saved edit, the daemon is killed before it
+    /// writes the file, and the editor writes it, which has what it typed and maybe what peers did.
+    fn editor_saves_without_daemon(&mut self) {
+        if self.git_runs || self.joining || self.trouble.is_some() {
+            return;
+        }
+        self.pass(Duration::from_secs(300));
+        let path = self.path();
+        let file = self.dir().join(&path);
+        let is_idle = self.others.borrow().jobs.is_empty() && self.unanswered.is_empty();
+        let Some(daemon) = &mut self.daemon else {
+            return;
+        };
+        let Some(base) = text_of(daemon.files.doc(), &path) else {
+            return;
+        };
+        if !is_idle || fs::read(&file).ok().as_deref() != Some(base.as_bytes()) {
+            return;
+        }
+        let n_base = base.chars().count();
+        let at = self.rng.random_range(0..=n_base);
+        let type_some = |n: usize| -> String {
+            let mut others = self.others.borrow_mut();
+            std::iter::repeat_with(|| others.type_one())
+                .take(n)
+                .collect()
+        };
+        let (mine, more) = (type_some(self.rng.random_range(1..4)), type_some(2));
+        for (i, c) in mine.chars().enumerate() {
+            self.n_edits += 1;
+            let mut delta = TextDelta::default();
+            delta.retain(at + i);
+            delta.insert(&c.to_string());
+            let edit = daemon
+                .files
+                .edit(&path, &delta, Some(("editor", self.n_edits)));
+            assert!(edit.expect("the edit fits"));
+        }
+        // A peer types next to it, in between, or elsewhere.
+        let is_told = self.rng.random_range(0..2) == 0;
+        if self.rng.random_range(0..2) == 0 {
+            if !self.sync() {
+                return;
+            }
+            let text = text_of(&self.peer, &path).expect("is there");
+            let place = match self.rng.random_range(0..3) {
+                0 => self.rng.random_range(0..=n_base),
+                _ => at + self.rng.random_range(0..=mine.chars().count()),
+            };
+            let token = self.others.borrow_mut().type_one();
+            if is_told && place == at + mine.chars().count() {
+                // The editor puts more before it: nobody can tell whether it is the same text.
+                self.others.borrow_mut().twice.insert(token);
+            }
+            self.peer.update_text(&insert(&text, token, place), &path);
+            if !self.sync() {
+                return;
+            }
+        }
+        let Some(daemon) = &mut self.daemon else {
+            return;
+        };
+        if daemon.files.saved().is_err() {
+            return;
+        }
+        let whole = text_of(daemon.files.doc(), &path).expect("is there");
+        self.kill();
+        let last = mine.chars().last().expect("typed");
+        let text = if is_told {
+            whole.replace(last, &format!("{last}{more}"))
+        } else {
+            let (before, after): (String, String) = (
+                base.chars().take(at).collect(),
+                base.chars().skip(at).collect(),
+            );
+            format!("{before}{mine}{more}{after}")
+        };
+        self.note(
+            "editor saves without daemon",
+            &format!("{path}: {whole:?}, {text:?}"),
+        );
+        fs::write(file, text).expect("written");
+        self.rescan_at = Some(self.now);
+        self.pass(Duration::from_secs(10));
+    }
+
     fn editor_types(&mut self) {
         self.n_edits += 1;
         let token = self.others.borrow_mut().type_one();
@@ -970,23 +1060,31 @@ impl World {
         let Some(daemon) = &mut self.daemon else {
             return;
         };
-        for (n, path, token, at) in &self.unanswered {
+        let mut n_refused = 0;
+        self.unanswered.retain_mut(|(n, path, token, at)| {
+            *n -= n_refused;
             let text = text_of(daemon.files.doc(), path).unwrap_or_default();
             let mut delta = TextDelta::default();
-            delta.retain(at % (text.chars().count() + 1));
+            delta.retain(*at % (text.chars().count() + 1));
             delta.insert(&token.to_string());
+            let mut others = self.others.borrow_mut();
             match daemon.files.edit(path, &delta, Some(("editor", *n))) {
                 Ok(true) => {}
-                Ok(false) => self.others.borrow_mut().note("edit sent again", ""),
+                Ok(false) => others.note("edit sent again", ""),
                 // An editor opens the file first; the daemon looks then, and may wait. Here it does
-                // not type.
-                Err(_) => drop(self.others.borrow_mut().deleted.insert(*token)),
+                // not type, and the next edit gets the number.
+                Err(_) => {
+                    others.deleted.insert(*token);
+                    n_refused += 1;
+                    return false;
+                }
             }
-        }
+            true
+        });
+        self.n_edits -= n_refused;
         if let Ok(saved) = daemon.files.saved() {
             let last = saved.applied("editor");
-            self.unanswered
-                .retain(|(n, path, ..)| *n > last && text_of(saved.doc(), path).is_some());
+            self.unanswered.retain(|(n, ..)| *n > last);
         }
     }
 
@@ -1062,6 +1160,7 @@ impl World {
             0..=2 => self.outside_writes_shared_text(),
             3..=5 => self.start_trouble(),
             6..=15 => self.end_trouble(),
+            16..=18 => self.editor_saves_without_daemon(),
             _ => {}
         }
         if self.trouble.is_some() && self.rng.random_range(0..2) == 0 {
@@ -1264,6 +1363,7 @@ fn everything_typed_is_there_exactly_once() {
         "kill",
         "fault went off",
         "edit sent again",
+        "editor saves without daemon",
         "trouble",
         "event lost",
     ] {
