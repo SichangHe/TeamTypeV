@@ -2,30 +2,39 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The shared files on the disk: asks `file_core` what to do, and does it. One procedure for every
-//! cause: a watcher event, a peer's or an editor's change, a rescan, the end of a Git command, a
-//! retry, a timer and a restart all call [`Files::reconcile`]. Design: `docs/file-store.md`.
+//! The shared document and the shared files on the disk: asks `file_core` what to do, and does it.
+//! Design, and which mistakes of a caller the types rule out: `docs/file-store.md`.
 //!
-//! The rule that this file must keep: what others can see (a file, an answer to an editor, a
-//! message to a peer) happens only after [`Files::save`] succeeded.
+//! 1 procedure for every cause: a watcher event, a peer's or an editor's change, a rescan, the end
+//! of a Git command, a retry, a timer and a restart all are [`Files::reconcile`].
+//!
+//! 2 rules that this file must keep:
+//! - what others can see (a file, an answer to an editor, a message to a peer) happens only after
+//!   [`Files::save`] succeeded; outside this file that is [`Saved`]
+//! - whatever is left to do is in `pending`, `save_retry` or `next_sweep`, each with a time later
+//!   than now, so [`Files::wake_at`] knows it
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use automerge::sync::{Message, State as SyncState};
+use automerge::{ChangeHash, Patch};
 use rand::RngExt;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::document::{self, Document};
 use crate::file_core::{
     Act, Content, Event, Look, Merge, Staged, State, Watched, same, step, watch,
 };
+use crate::git_forward;
 use crate::path::RelativePath;
 use crate::sandbox::{self, Move, Stamp};
 use crate::store::{Changed, Changes, Displaced, Entry, Store};
 use crate::trash;
-use crate::types::{FileTextDelta, TextDelta, TextOp, checked_diff};
+use crate::types::{PatchEffect, TextDelta, TextOp, checked_diff};
 
 /// A content that stays the same for so long is one that somebody meant, not the middle of a save.
 /// Programs take less than 1 ms from one write to the next.
@@ -33,7 +42,8 @@ pub const QUIET: Duration = Duration::from_millis(200);
 /// The same for a file that is gone or empty. Neovim with a backup renames the file away, waits
 /// twice for the disk, and only then makes it anew: more than 150 ms were seen on a busy disk.
 pub const QUIET_WITHOUT_TEXT: Duration = Duration::from_secs(2);
-/// A file that changes all the time counts after so long, if it has any text.
+/// A file that changes all the time counts after so long, if it has any text. After a longer time
+/// without a look, nobody knows whether it changed all the time: it starts anew.
 const MAX_BUSY: Duration = Duration::from_secs(2);
 /// A file that was taken out of its place is kept for so long, and longer while a program has it open.
 const KEEP: Duration = Duration::from_secs(120);
@@ -46,6 +56,52 @@ const MIN_KEEP: Duration = Duration::from_secs(5);
 const SWEEP: Duration = Duration::from_millis(200);
 /// Asking which files are open costs more than looking.
 const ASK_AGAIN: Duration = Duration::from_secs(10);
+/// So many files are written before waiting for the disk: each is open until then.
+const MAX_UNSYNCED: usize = 256;
+/// The shortest and the longest pause before what failed is tried again.
+const MIN_PAUSE: Duration = Duration::from_millis(200);
+const MAX_PAUSE: Duration = Duration::from_secs(60);
+
+/// When to do something again.
+#[derive(Debug, Clone, Copy)]
+struct Retry {
+    at: Instant,
+    failing_since: Option<Instant>,
+}
+
+impl Retry {
+    const fn at(at: Instant) -> Self {
+        Self {
+            at,
+            failing_since: None,
+        }
+    }
+
+    /// The longer it has failed, the longer is the pause: each one about twice as long as the last.
+    fn failed(&mut self, now: Instant) {
+        let since = *self.failing_since.get_or_insert(now);
+        self.at = now + now.duration_since(since).clamp(MIN_PAUSE, MAX_PAUSE);
+    }
+}
+
+/// A shared file that is, or may be, not the same as in the document.
+#[derive(Debug)]
+struct Pending {
+    retry: Retry,
+    /// Its content does not count yet.
+    sighting: Option<Sighting>,
+    /// The last failure that the user was told.
+    told: String,
+}
+
+/// What `prepare` left to do.
+enum Left {
+    Nothing,
+    /// The exchange, once all is saved.
+    Exchange,
+    /// It may be quiet then.
+    Until(Instant),
+}
 
 /// The last look at a file whose content does not count yet.
 #[derive(Debug)]
@@ -54,6 +110,7 @@ struct Sighting {
     /// When it last changed: two looks at the same thing with something else in between are not
     /// one state that lasts.
     changed_ns: i128,
+    seen: Instant,
     same_since: Instant,
     busy_since: Instant,
     /// How long it must stay the same.
@@ -84,26 +141,30 @@ fn is_quiet(
     had_file: bool,
     now: Instant,
 ) -> bool {
-    let new = || Sighting {
-        look: copy_of(look),
-        changed_ns,
-        same_since: now,
-        busy_since: now,
-        wait: if had_file && !has_text(look) {
-            QUIET_WITHOUT_TEXT
-        } else {
-            QUIET
-        },
-    };
-    let last = sighting.get_or_insert_with(new);
-    if last.look != *look || last.changed_ns != changed_ns {
-        let busy_since = last.busy_since;
-        *last = Sighting {
-            busy_since,
-            ..new()
-        };
+    let is_same = |last: &Sighting| last.look == *look && last.changed_ns == changed_ns;
+    if !sighting.as_ref().is_some_and(is_same) {
+        let last = sighting.as_ref();
+        let went = had_file || last.is_some_and(|last| last.look != Look::Nothing);
+        // Nobody knows what happened in a pause between two looks.
+        let last = last.filter(|last| now.duration_since(last.seen) <= MAX_BUSY);
+        *sighting = Some(Sighting {
+            look: copy_of(look),
+            changed_ns,
+            seen: now,
+            same_since: now,
+            busy_since: last.map_or(now, |last| last.busy_since),
+            wait: if went && !has_text(look) {
+                QUIET_WITHOUT_TEXT
+            } else {
+                QUIET
+            },
+        });
     }
-    last.counts_at() <= now
+    // After any pause: nothing changed in it.
+    sighting.as_mut().is_some_and(|sighting| {
+        sighting.seen = now;
+        sighting.counts_at() <= now
+    })
 }
 
 fn copy_of(look: &Look) -> Look {
@@ -126,6 +187,8 @@ struct Watching {
     /// When it had this stamp, it was its base.
     stamp: Option<Stamp>,
     since: Instant,
+    /// It was never in the place of a shared file: nobody has a reason to have it open.
+    is_unused: bool,
     ask_after: Instant,
 }
 
@@ -136,47 +199,100 @@ impl Watching {
             sighting: None,
             stamp: None,
             since: now,
+            is_unused: false,
             ask_after: now,
         }
     }
 }
 
+/// An outside change that is in the document now.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Edit {
+    pub path: RelativePath,
+    /// `None`: the file was made or removed, or is or was no text; see the document.
+    pub delta: Option<TextDelta>,
+}
+
+/// The document and the files of one shared directory. Only `edit`, `put`, `receive` and
+/// `reconcile` change the document, and only this struct saves it.
 #[derive(Debug)]
 pub struct Files {
     base_dir: PathBuf,
+    doc: Document,
     store: Store,
     /// As in memory; a file without an entry is `Entry::NEW`.
     entries: HashMap<RelativePath, Entry>,
     displaced: HashMap<u64, Watching>,
     applied: HashMap<String, u64>,
-    /// Files whose content does not count yet.
-    sightings: HashMap<RelativePath, Option<Sighting>>,
+    /// When `reconcile` was last called.
+    now: Instant,
+    /// The files that need a look, each with the time for it.
+    pending: HashMap<RelativePath, Pending>,
     next_sweep: Option<Instant>,
-    // Not saved yet:
-    changes: Vec<u8>,
+    /// The last save failed, or moves of files may not be on the disk itself. Nothing else is done
+    /// before that works.
+    save_retry: Option<Retry>,
+    // Not saved yet: what the document has after these heads, and:
+    saved_heads: Vec<ChangeHash>,
     changed_entries: HashSet<RelativePath>,
     changed_displaced: HashSet<u64>,
     changed_sessions: HashSet<String>,
     /// Directories in which a file was moved that may not be on the disk itself. Nothing is saved
     /// before they are.
     unsynced: HashSet<PathBuf>,
+    /// Staged files whose bytes may not be on the disk itself. No save tells of them before they are.
+    unsynced_bytes: Vec<(u64, File)>,
     /// Staged files that nothing needs any more once this is saved.
     drops: Vec<u64>,
     /// For the editors, once saved.
-    edits: Vec<FileTextDelta>,
-    /// The last save failed: what is on the disk is not known.
-    save_failed: bool,
+    edits: Vec<Edit>,
     n_trashed: u64,
 }
 
+/// Proof that all of the document is saved; it cannot change as long as this exists. What may leave
+/// the daemon comes only from here.
+#[derive(Debug)]
+pub struct Saved<'a>(&'a mut Files);
+
+impl Saved<'_> {
+    /// The next message for this peer; it must be sent.
+    #[must_use]
+    pub fn message(&mut self, peer: &mut SyncState) -> Option<Message> {
+        self.0.doc.generate_sync_message(peer)
+    }
+
+    /// The outside changes since the last call, in the order in which the document got them. To
+    /// send to the editors before anything that came to the document later.
+    #[must_use]
+    pub fn edits(&mut self) -> Vec<Edit> {
+        std::mem::take(&mut self.0.edits)
+    }
+
+    pub const fn doc(&self) -> &Document {
+        &self.0.doc
+    }
+
+    /// All edits of this session up to this number are applied, also after a restart.
+    #[must_use]
+    pub fn applied(&self, session: &str) -> u64 {
+        self.0.applied.get(session).copied().unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn heads(&mut self) -> Vec<ChangeHash> {
+        self.0.doc.get_heads()
+    }
+}
+
 impl Files {
-    /// Opens the store of `base_dir` and gives the saved document (empty: none is saved).
-    /// Afterwards every file of the document and every one on the disk needs a `reconcile`.
+    /// Opens the store of `base_dir`. `actor` (hexadecimal) stays the same across restarts; changes
+    /// carry the `label`. All files of the document need a `reconcile` then, and those on the disk
+    /// too, which the caller must list.
     ///
     /// # Errors
     ///
-    /// See [`Store::open`]. Nothing is changed then.
-    pub fn open(base_dir: &Path, now: Instant) -> Result<(Self, Vec<u8>)> {
+    /// See [`Store::open`]; also when the saved document is damaged. Nothing is changed then.
+    pub fn open(base_dir: &Path, now: Instant, actor: &str, label: Option<&str>) -> Result<Self> {
         if sandbox::pin_base_dir(base_dir).is_none() {
             bail!(
                 "'{}' cannot be told from another directory",
@@ -184,6 +300,18 @@ impl Files {
             );
         }
         let (store, saved) = Store::open(base_dir)?;
+        let (mut doc, saved_heads) = if saved.changes.is_empty() {
+            (Document::default(), vec![])
+        } else {
+            let mut doc = Document::try_load(&saved.changes)
+                .context("The saved document of TeamTypeV is damaged")?;
+            let heads = doc.get_heads();
+            (doc, heads)
+        };
+        doc.set_actor_from_hex(actor);
+        if let Some(label) = label {
+            doc.set_label(label);
+        }
         let mut known: HashSet<u64> = saved.displaced.keys().copied().collect();
         known.extend(saved.files.values().filter_map(|entry| match &entry.state {
             State::Intent { staged, .. } => Some(staged.name),
@@ -203,33 +331,36 @@ impl Files {
         let displaced = saved.displaced.into_iter();
         let mut files = Self {
             base_dir: base_dir.to_path_buf(),
+            doc,
             store,
             entries: saved.files,
             displaced: displaced
                 .map(|(name, displaced)| (name, Watching::new(displaced, now)))
                 .collect(),
             applied: saved.applied,
-            sightings: HashMap::new(),
-            next_sweep: None,
-            changes: vec![],
+            now,
+            pending: HashMap::new(),
+            next_sweep: Some(now),
+            save_retry: None,
+            saved_heads,
             changed_entries: HashSet::new(),
             changed_displaced: HashSet::new(),
             changed_sessions: HashSet::new(),
             unsynced: HashSet::new(),
+            unsynced_bytes: vec![],
             // Staged by a process that died before it saved what for.
             drops: unknown,
             edits: vec![],
-            save_failed: false,
             n_trashed: 0,
         };
         files.drop_unneeded();
-        Ok((files, saved.changes))
+        files.look_at_all();
+        Ok(files)
     }
 
-    /// The files that have a state: with those of the document and those on the disk, all that a
-    /// rescan must reconcile.
-    pub fn known(&self) -> impl Iterator<Item = &RelativePath> {
-        self.entries.keys()
+    /// The document as it is in memory. What leaves the daemon comes from [`Files::saved`].
+    pub const fn doc(&self) -> &Document {
+        &self.doc
     }
 
     /// The text of a file up to which the document has everything: the last one written or merged.
@@ -238,84 +369,189 @@ impl Files {
         self.entries.get(path).and_then(base_of)
     }
 
-    /// Whether edit `n` of this editor session is applied already, maybe before a restart. Edits
-    /// must come in order, without gaps.
-    #[must_use]
-    pub fn is_applied(&self, session: &str, n: u64) -> bool {
-        self.applied.get(session).is_some_and(|last| n <= *last)
-    }
-
-    /// To call together with the change of the document that edit `n` makes.
-    pub fn set_applied(&mut self, session: &str, n: u64) {
-        self.applied.insert(session.to_string(), n);
-        self.changed_sessions.insert(session.to_string());
-    }
-
-    /// Edits that merging outside changes made in the document, for the editors.
+    /// Applies an edit to the text of a file. `from`: the editor session and the number of the edit
+    /// in it, which grows; `false`: it was applied already, maybe before a restart.
     ///
     /// # Errors
     ///
-    /// When they cannot be saved; they are kept for the next call.
-    pub fn take_edits(&mut self, doc: &mut Document) -> Result<Vec<FileTextDelta>> {
-        self.save(doc)?;
-        Ok(std::mem::take(&mut self.edits))
+    /// When there is no such text, or the edit does not fit it. Nothing changed then.
+    pub fn edit(
+        &mut self,
+        path: &RelativePath,
+        delta: &TextDelta,
+        from: Option<(&str, u64)>,
+    ) -> Result<bool> {
+        if let Some((session, n)) = from
+            && self.applied.get(session).is_some_and(|last| n <= *last)
+        {
+            return Ok(false);
+        }
+        ensure!(
+            matches!(
+                self.doc.current_file_content(path),
+                Some(document::Content::String(_))
+            ),
+            "{path} is no shared text"
+        );
+        self.doc.apply_delta_to_doc(delta, path)?;
+        self.mark(path.clone());
+        if let Some((session, n)) = from {
+            self.applied.insert(session.to_string(), n);
+            self.changed_sessions.insert(session.to_string());
+        }
+        Ok(true)
     }
 
-    /// When to call `reconcile` again without another cause, also with no paths: something was seen
-    /// that does not count yet, or a file that was taken out of its place is watched.
+    /// Makes `content` the shared content of the file; `None` removes it.
+    pub fn put(&mut self, path: &RelativePath, content: Option<document::Content>) {
+        put(&mut self.doc, path, content);
+        self.mark(path.clone());
+    }
+
+    /// Takes a peer's message: what it changed, for the editors, and the files that were made to
+    /// keep text of this user's that a peer's file of the same name displaced.
+    ///
+    /// # Errors
+    ///
+    /// When the document refuses the message; nothing changed then.
+    pub fn receive(
+        &mut self,
+        message: Message,
+        peer: &mut SyncState,
+    ) -> Result<(Vec<Patch>, Vec<RelativePath>)> {
+        let patches = self
+            .doc
+            .try_receive_sync_message_log_patches(message, peer)?;
+        let copies = self.doc.take_conflict_copies();
+        for effect in PatchEffect::from_crdt_patches(&patches) {
+            match effect {
+                PatchEffect::FileChange(delta) => self.mark(delta.file_path),
+                PatchEffect::FileRemoval(path) | PatchEffect::FileBytes(path, _) => self.mark(path),
+                PatchEffect::NoEffect => {}
+            }
+        }
+        for copy in &copies {
+            self.mark(copy.clone());
+        }
+        Ok((patches, copies))
+    }
+
+    /// Every file may have changed: after a Git command, lost events, or a finished first join. The
+    /// caller also lists the files on the disk, for new ones.
+    pub fn look_at_all(&mut self) {
+        let known = self.entries.keys().cloned();
+        let mut paths = self.doc.files();
+        paths.extend(known);
+        for path in paths {
+            self.mark(path);
+        }
+    }
+
+    /// The file needs a look at the next call.
+    fn mark(&mut self, path: RelativePath) {
+        if git_forward::excluded(&path) {
+            return;
+        }
+        let now = self.now;
+        self.pending
+            .entry(path)
+            .or_insert_with(|| Pending {
+                retry: Retry::at(now),
+                sighting: None,
+                told: String::new(),
+            })
+            .retry
+            .at = now;
+    }
+
+    /// When to call `reconcile` if nothing else happens until then: something waits, failed, or is
+    /// watched. Right after a `reconcile` this is later than its `now`.
     #[must_use]
     pub fn wake_at(&self) -> Option<Instant> {
-        let sightings = self.sightings.values().flatten();
-        sightings
-            .map(Sighting::counts_at)
-            .chain(self.next_sweep)
-            .min()
+        if let Some(retry) = self.save_retry {
+            return Some(retry.at);
+        }
+        let pending = self.pending.values().map(|pending| pending.retry.at);
+        pending.chain(self.next_sweep).min()
     }
 
     /// Saves everything that is not saved yet, in one transaction, and waits for the disk; does
-    /// nothing if there is nothing. To call before anything leaves the daemon.
-    pub fn save(&mut self, doc: &mut Document) -> Result<()> {
-        self.changes.extend(doc.save_incremental());
-        if self.save_failed
-            || !self.changes.is_empty()
-            || !self.changed_entries.is_empty()
-            || !self.changed_displaced.is_empty()
-            || !self.changed_sessions.is_empty()
-        {
-            self.sync()?;
-            let all = self.store.wants_all().then(|| doc.save());
-            let changed = Changed {
-                changes: all
-                    .as_deref()
-                    .map_or(Changes::Added(&self.changes), Changes::All),
-                files: (self.changed_entries.iter())
-                    .map(|path| (path, self.entries.get(path).unwrap_or(&Entry::NEW)))
-                    .collect(),
-                displaced: (self.changed_displaced.iter())
-                    .map(|name| {
-                        let watching = self.displaced.get(name);
-                        (*name, watching.map(|watching| &watching.displaced))
-                    })
-                    .collect(),
-                applied: (self.changed_sessions.iter())
-                    .map(|session| (session.as_str(), self.applied[session]))
-                    .collect(),
-            };
-            self.save_failed = true;
-            self.store.save(&changed)?;
-            self.save_failed = false;
-            self.changes.clear();
-            self.changed_entries.clear();
-            self.changed_displaced.clear();
-            self.changed_sessions.clear();
+    /// nothing if there is nothing. What may leave the daemon comes from what this gives.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be saved; `wake_at` then asks for `reconcile`, which tries again.
+    pub fn saved(&mut self) -> Result<Saved<'_>> {
+        self.save()?;
+        Ok(Saved(self))
+    }
+
+    fn save(&mut self) -> Result<()> {
+        let result = self.sync().and_then(|()| self.save_all());
+        if result.is_ok() {
+            self.save_retry = None;
+            self.drop_unneeded();
+        } else {
+            self.save_failed();
         }
-        self.drop_unneeded();
+        result
+    }
+
+    fn save_failed(&mut self) {
+        let now = self.now;
+        let retry = self.save_retry.get_or_insert_with(|| Retry::at(now));
+        retry.failed(now);
+    }
+
+    fn save_all(&mut self) -> Result<()> {
+        let heads = self.doc.get_heads();
+        if self.save_retry.is_none()
+            && heads == self.saved_heads
+            && self.changed_entries.is_empty()
+            && self.changed_displaced.is_empty()
+            && self.changed_sessions.is_empty()
+        {
+            return Ok(());
+        }
+        let wants_all = self.store.wants_all();
+        let bytes = if wants_all {
+            self.doc.save()
+        } else if heads == self.saved_heads {
+            vec![]
+        } else {
+            self.doc.save_after(&self.saved_heads)
+        };
+        let changed = Changed {
+            changes: if wants_all {
+                Changes::All(&bytes)
+            } else {
+                Changes::Added(&bytes)
+            },
+            files: (self.changed_entries.iter())
+                .map(|path| (path, self.entries.get(path).unwrap_or(&Entry::NEW)))
+                .collect(),
+            displaced: (self.changed_displaced.iter())
+                .map(|name| {
+                    let watching = self.displaced.get(name);
+                    (*name, watching.map(|watching| &watching.displaced))
+                })
+                .collect(),
+            applied: (self.changed_sessions.iter())
+                .map(|session| (session.as_str(), self.applied[session]))
+                .collect(),
+        };
+        self.store.save(&changed)?;
+        self.saved_heads = heads;
+        self.changed_entries.clear();
+        self.changed_displaced.clear();
+        self.changed_sessions.clear();
         Ok(())
     }
 
     /// Waits until the moves of files are on the disk itself: a save that tells of them, and
     /// outlives them in a power cut, would undo text.
     fn sync(&mut self) -> Result<()> {
+        self.sync_files()?;
         while let Some(directory) = self.unsynced.iter().next().cloned() {
             match sandbox::sync_directory(&self.base_dir, &directory) {
                 Ok(()) => {}
@@ -330,8 +566,16 @@ impl Files {
         Ok(())
     }
 
+    /// If it fails, those files are gone: nothing is exchanged for them, and `settle` starts anew.
+    fn sync_files(&mut self) -> Result<()> {
+        let files = std::mem::take(&mut self.unsynced_bytes);
+        if files.is_empty() {
+            return Ok(());
+        }
+        sandbox::sync_staged(&self.base_dir, &files).context("Could not write what is to be shared")
+    }
+
     fn drop_unneeded(&mut self) {
-        // What cannot be removed now is found again at the next start.
         for name in std::mem::take(&mut self.drops) {
             match sandbox::drop_staged(&self.base_dir, name) {
                 Ok(None) => {}
@@ -339,64 +583,146 @@ impl Files {
                     "Something that is no readable file was in the place of a shared file; it is kept at {}",
                     lost.display()
                 ),
-                Err(error) => warn!("Could not remove a staged file: {error:#}"),
+                Err(error) => {
+                    debug!("Could not remove a staged file: {error:#}");
+                    self.drops.push(name);
+                    self.next_sweep.get_or_insert(self.now + MAX_PAUSE);
+                }
             }
         }
     }
 
-    /// Brings the document and these files together: merges what other programs changed, then
-    /// puts the document's text on the disk. Not to call while Git runs, or once the shared
-    /// directory is gone; afterwards every file may need it. `joining`: see `Event::Place`.
+    /// Brings the document and the files together: merges what other programs changed, then puts
+    /// the document's text on the disk. `seen`: what a watcher or a listing of the disk named, also
+    /// directories; what else needs a look is known here. Not to call while Git runs, or once the
+    /// shared directory is gone. `joining`: see `Event::Place`.
     ///
-    /// Reads every file, and compares it with its base. One save for all files together; one more
-    /// `fsync` for each file it writes, and one for each directory with such files.
+    /// Reads every one of these files, and compares it with its base. One save for all files
+    /// together; one more `fsync` for each file it writes, and one for each directory with such files.
     ///
     /// # Errors
     ///
-    /// The last thing that failed. The other files are done; call again later for all of them.
+    /// The last thing that failed. The user was told each new failure (`warn!`), the other files are
+    /// done, and `wake_at` asks for the next try: a caller needs to do nothing.
     pub fn reconcile(
         &mut self,
-        doc: &mut Document,
         now: Instant,
-        paths: impl IntoIterator<Item = RelativePath>,
+        seen: impl IntoIterator<Item = RelativePath>,
         joining: bool,
     ) -> Result<()> {
-        if self.save_failed || !self.unsynced.is_empty() {
+        self.now = now;
+        self.mark_seen(seen);
+        if self.save_retry.is_some() {
             // Before anything more is staged.
-            self.save(doc)?;
-            self.sync()?;
+            self.save()?;
         }
         let mut result = Ok(());
-        let mut paths: VecDeque<RelativePath> = paths.into_iter().collect();
-        paths.extend(self.sightings.keys().cloned());
-        if self.next_sweep.is_none_or(|at| at <= now) {
-            self.sweep(doc, now, &mut paths);
+        for path in self.due() {
+            if matches!(self.entries.get(&path), Some(entry) if matches!(entry.state, State::Intent { .. }))
+            {
+                let left = self.settle(&path);
+                if !matches!(left, Ok(Left::Nothing)) {
+                    self.note(&path, left, &mut result);
+                }
+            }
         }
-        let mut done = HashSet::new();
+        if self.next_sweep.is_some_and(|at| at <= now) {
+            self.sweep();
+        }
         let mut staged = vec![];
-        while let Some(path) = paths.pop_front() {
-            if !done.insert(path.clone()) {
-                continue;
+        loop {
+            let due = self.due();
+            if due.is_empty() {
+                break;
             }
-            match self.prepare(doc, now, &path, joining, &mut paths) {
-                Ok(true) => staged.push(path),
-                Ok(false) => {}
-                Err(error) => result = Err(error.context(format!("Shared file {path}"))),
+            for path in due {
+                let left = self.prepare(&path, joining);
+                if matches!(left, Ok(Left::Exchange)) {
+                    staged.push(path.clone());
+                }
+                self.note(&path, left, &mut result);
             }
         }
-        self.save(doc)?;
+        self.save()?;
         for path in staged {
-            if let Err(error) = self.exchange(&path, now) {
-                result = Err(error.context(format!("Could not write shared file {path}")));
-            }
+            let left = self.exchange(&path);
+            self.note(&path, left, &mut result);
         }
-        self.sync()?;
+        if let Err(error) = self.sync() {
+            self.save_failed();
+            result = Err(error);
+        }
         result
     }
 
+    /// A directory that went or came stands for all files below it.
+    fn mark_seen(&mut self, seen: impl IntoIterator<Item = RelativePath>) {
+        let mut unknown = HashSet::new();
+        for path in seen {
+            if !self.entries.contains_key(&path) && !self.doc.file_exists(&path) {
+                unknown.insert(path.clone());
+            }
+            self.mark(path);
+        }
+        if unknown.is_empty() {
+            return;
+        }
+        let known = self.entries.keys().cloned().chain(self.doc.files());
+        let is_below = |path: &RelativePath| {
+            let above = path.ancestors().skip(1);
+            above
+                .filter_map(|it| it.to_str())
+                .filter(|it| !it.is_empty())
+                .any(|it| unknown.contains(&RelativePath::new(it)))
+        };
+        let mut below = vec![];
+        below.extend(known.filter(is_below));
+        for path in below {
+            self.mark(path);
+        }
+    }
+
+    fn due(&self) -> Vec<RelativePath> {
+        let due = self.pending.iter();
+        let mut due: Vec<_> = due
+            .filter(|(_, pending)| pending.retry.at <= self.now)
+            .map(|(path, _)| path.clone())
+            .collect();
+        due.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+        due
+    }
+
+    /// Remembers what is left to do for this file, and when.
+    fn note(&mut self, path: &RelativePath, left: Result<Left>, result: &mut Result<()>) {
+        if matches!(left, Ok(Left::Nothing)) {
+            self.pending.remove(path);
+            return;
+        }
+        let Some(pending) = self.pending.get_mut(path) else {
+            return;
+        };
+        match left {
+            Ok(Left::Until(at)) => pending.retry = Retry::at(at),
+            // If it fails, or is not reached.
+            Ok(Left::Nothing | Left::Exchange) => pending.retry.failed(self.now),
+            Err(error) => {
+                pending.retry.failed(self.now);
+                pending.sighting = None;
+                let error = error.context(format!("Shared file {path}"));
+                let text = format!("{error:#}");
+                if pending.told != text {
+                    warn!("{text}. TeamTypeV tries again.");
+                    pending.told = text;
+                }
+                *result = Err(error);
+            }
+        }
+    }
+
     /// Looks at the files that were taken out of their place: another program may still write them.
-    fn sweep(&mut self, doc: &mut Document, now: Instant, changed: &mut VecDeque<RelativePath>) {
-        let leaving = self.may_go(now);
+    fn sweep(&mut self) {
+        let now = self.now;
+        let leaving = self.may_go();
         let mut names: Vec<u64> = self.displaced.keys().copied().collect();
         names.sort_unstable_by_key(|name| self.displaced[name].since);
         for name in names {
@@ -428,7 +754,7 @@ impl Files {
             // A write in the same tick of the clock would leave the same stamp.
             watching.stamp = stamp.filter(|stamp| is_base && is_past(stamp));
             match watch(base, look, quiet, may_go) {
-                Watched::Keep | Watched::Wait => {}
+                Watched::Keep => {}
                 Watched::Changed(merge) => {
                     let base = merge.outside.clone();
                     watching.displaced.base = base;
@@ -436,8 +762,8 @@ impl Files {
                     watching.since = now;
                     let path = watching.displaced.path.clone();
                     self.changed_displaced.insert(name);
-                    self.take_in(doc, &path, merge, changed);
-                    changed.push_back(path);
+                    self.take_in(&path, merge);
+                    self.mark(path);
                 }
                 Watched::Forget => {
                     self.changed_displaced.insert(name);
@@ -451,7 +777,8 @@ impl Files {
     }
 
     /// The files that were kept for long enough and that no program has open to write.
-    fn may_go(&mut self, now: Instant) -> HashSet<u64> {
+    fn may_go(&mut self) -> HashSet<u64> {
+        let now = self.now;
         let size = |watching: &Watching| {
             let bytes = watching.displaced.base.as_ref();
             bytes.map_or(0, |bytes| bytes.len() as u64)
@@ -464,7 +791,9 @@ impl Files {
         for (n, (name, watching)) in newest_first.into_iter().enumerate() {
             n_newer_bytes += size(watching);
             let is_too_many = n >= MAX_DISPLACED / 2 || n_newer_bytes > MAX_DISPLACED_BYTES / 2;
-            let keep = if is_full && is_too_many {
+            let keep = if watching.is_unused {
+                Duration::ZERO
+            } else if is_full && is_too_many {
                 MIN_KEEP
             } else {
                 KEEP
@@ -483,11 +812,11 @@ impl Files {
             .collect()
     }
 
-    fn exchange(&mut self, path: &RelativePath, now: Instant) -> Result<()> {
+    fn exchange(&mut self, path: &RelativePath) -> Result<Left> {
         let Some(State::Intent { base, new, staged }) =
             self.entries.get(path).map(|entry| &entry.state)
         else {
-            return Ok(());
+            return Ok(Left::Nothing);
         };
         let place = self.base_dir.join(path);
         let how = match (base, new) {
@@ -500,34 +829,89 @@ impl Files {
         self.unsynced.extend(place.parent().map(Path::to_path_buf));
         self.unsynced
             .insert(self.base_dir.join(sandbox::STAGED_DIR));
-        if sandbox::exchange_staged(&self.base_dir, name, &place, how)? {
-            self.advance(path, Event::Exchanged, now);
+        let done = sandbox::exchange_staged(&self.base_dir, name, &place, how);
+        let is_done = done.map_err(|error| {
+            let is_mounted = error.downcast_ref() == Some(&rustix::io::Errno::XDEV);
+            error.context(if is_mounted {
+                "it is on another disk than the shared folder, where TeamTypeV cannot write; what others change there does not reach this disk"
+            } else {
+                "could not write it"
+            })
+        })?;
+        if !is_done {
+            return Ok(Left::Exchange);
         }
-        Ok(())
+        self.advance(path, Event::Exchanged);
+        Ok(Left::Nothing)
     }
 
-    /// Takes steps until nothing is left to do now (`false`) or only the exchange is (`true`).
-    fn prepare(
+    /// Finds out whether an exchange happened, which was saved as intended. `Left::Nothing`: the
+    /// state is `Clean`.
+    fn settle(&mut self, path: &RelativePath) -> Result<Left> {
+        let Some(State::Intent { base, staged, .. }) =
+            self.entries.get(path).map(|entry| &entry.state)
+        else {
+            return Ok(Left::Nothing);
+        };
+        let (had_file, name) = (base.is_some(), staged.name);
+        let (place, at) = self.look(path)?;
+        let stage = sandbox::look_staged(&self.base_dir, name);
+        ensure!(stage != Look::Unknown, "cannot tell what is staged for it");
+        let (quiet, counts_at) = self.is_quiet(path, &place, at.changed_ns, had_file);
+        let event = Event::Both {
+            stage,
+            place,
+            quiet,
+        };
+        let (_, unsure, act) = self.advance(path, event);
+        if act == Act::Wait {
+            return Ok(Left::Until(counts_at));
+        }
+        if unsure {
+            self.keep_versions(path, name);
+        }
+        Ok(Left::Nothing)
+    }
+
+    /// What is there; an error unless it is a file that can be read, or surely nothing.
+    fn look(&self, path: &RelativePath) -> Result<(Look, sandbox::Place)> {
+        let entry = self.entries.get(path).unwrap_or(&Entry::NEW);
+        let (look, at) = sandbox::look(&self.base_dir, &self.base_dir.join(path));
+        match look {
+            Look::Unknown => bail!("cannot tell what is there"),
+            Look::Strange { .. } => bail!("what is there is no file that can be read"),
+            Look::Nothing if at.is_elsewhere != entry.elsewhere && base_of(entry).is_some() => {
+                bail!("the disk it was on is not there")
+            }
+            _ => Ok((look, at)),
+        }
+    }
+
+    /// See `is_quiet`; and when it is, if nothing changes until then.
+    fn is_quiet(
         &mut self,
-        doc: &mut Document,
-        now: Instant,
         path: &RelativePath,
-        joining: bool,
-        more: &mut VecDeque<RelativePath>,
-    ) -> Result<bool> {
+        look: &Look,
+        changed_ns: i128,
+        had_file: bool,
+    ) -> (bool, Instant) {
+        let now = self.now;
+        let Some(Pending { sighting, .. }) = self.pending.get_mut(path) else {
+            return (false, now + QUIET);
+        };
+        let quiet = is_quiet(sighting, look, changed_ns, had_file, now);
+        let at = sighting.as_ref().map_or(now, Sighting::counts_at);
+        (quiet, at)
+    }
+
+    /// Takes steps until nothing is left to do, or only the exchange is, or to wait.
+    fn prepare(&mut self, path: &RelativePath, joining: bool) -> Result<Left> {
         const MAX_STEPS: usize = 8;
         let place = self.base_dir.join(path);
         for _ in 0..MAX_STEPS {
+            let (look, at) = self.look(path)?;
             let entry = self.entries.get(path).unwrap_or(&Entry::NEW);
-            let (look, at) = sandbox::look(&self.base_dir, &place);
-            let elsewhere = at.is_elsewhere;
-            if matches!(look, Look::Unknown | Look::Strange { .. }) {
-                bail!("cannot tell what is there");
-            }
             let is_missing = look == Look::Nothing;
-            if is_missing && elsewhere != entry.elsewhere && base_of(entry).is_some() {
-                bail!("the disk it was on is not there");
-            }
             let id = match look {
                 Look::File { id, .. } => id,
                 _ => 0,
@@ -535,79 +919,61 @@ impl Files {
             // Then it needs no wait.
             let is_base = match (&look, base_of(entry)) {
                 (Look::File { bytes, .. }, Some(base)) => bytes == base,
-                (Look::Nothing, None) => !doc.file_exists(path),
+                (Look::Nothing, None) => !self.doc.file_exists(path),
                 _ => false,
             };
-            let intent = match &entry.state {
-                State::Intent { staged, .. } => Some(*staged),
-                State::Clean { .. } => None,
-            };
-            let quiet = if is_base && intent.is_none() {
-                self.sightings.remove(path);
-                false
+            let had_file = base_of(entry).is_some();
+            let (quiet, counts_at) = if is_base {
+                (false, self.now)
             } else {
-                let sighting = self.sightings.entry(path.clone()).or_default();
-                is_quiet(
-                    sighting,
-                    &look,
-                    at.changed_ns,
-                    base_of(entry).is_some(),
-                    now,
-                )
+                self.is_quiet(path, &look, at.changed_ns, had_file)
             };
-            let event = if let Some(staged) = intent {
-                let stage = sandbox::look_staged(&self.base_dir, staged.name);
-                if stage == Look::Unknown {
-                    bail!("cannot tell what is staged for it");
-                }
-                Event::Both {
-                    stage,
-                    place: look,
-                    quiet,
-                }
-            } else {
-                Event::Place {
-                    look,
-                    quiet,
-                    shared: shared(doc, path),
-                    joining,
-                }
+            let event = Event::Place {
+                look,
+                quiet,
+                shared: shared(&self.doc, path),
+                joining,
             };
-            let was_unsettled = intent.is_some();
-            let (merge, unsure, act) = self.advance(path, event, now);
+            let (merge, _, act) = self.advance(path, event);
             if act == Act::Wait {
-                return Ok(false);
+                return Ok(Left::Until(counts_at));
             }
-            self.sightings.remove(path);
+            if let Some(pending) = self.pending.get_mut(path) {
+                pending.sighting = None;
+            }
             if let Some(entry) = self.entries.get_mut(path)
                 && !is_missing
-                && entry.elsewhere != elsewhere
+                && entry.elsewhere != at.is_elsewhere
             {
-                entry.elsewhere = elsewhere;
+                entry.elsewhere = at.is_elsewhere;
                 self.changed_entries.insert(path.clone());
-            }
-            if unsure && let Some(staged) = intent {
-                self.keep_versions(doc, path, staged.name, more);
             }
             let merged = merge.is_some();
             if let Some(merge) = merge {
-                self.take_in(doc, path, merge, more);
+                self.take_in(path, merge);
             }
             match act {
-                Act::Nothing if merged || was_unsettled => {}
-                Act::Nothing => return Ok(false),
-                Act::SetAside => self.set_aside(doc, path)?,
+                Act::Nothing if merged => {}
+                Act::Nothing => return Ok(Left::Nothing),
+                Act::SetAside => self.set_aside(path)?,
                 Act::Stage { new } => {
                     let name = rand::rng().random();
                     let id = match &new {
-                        Some(bytes) => sandbox::stage(&self.base_dir, name, bytes, &place)?,
+                        Some(bytes) => {
+                            let (id, file) = sandbox::stage(&self.base_dir, name, bytes, &place)?;
+                            self.unsynced_bytes.push((name, file));
+                            id
+                        }
                         None => id,
                     };
                     self.unsynced
                         .insert(self.base_dir.join(sandbox::STAGED_DIR));
                     let staged = Staged { name, id };
-                    self.advance(path, Event::Staged { new, staged }, now);
-                    return Ok(true);
+                    self.advance(path, Event::Staged { new, staged });
+                    if self.unsynced_bytes.len() >= MAX_UNSYNCED {
+                        self.sync_files()?;
+                    }
+                    return Ok(Left::Exchange);
                 }
                 Act::Wait | Act::Exchange | Act::Watch { .. } => {}
             }
@@ -616,14 +982,13 @@ impl Files {
     }
 
     /// Takes one step in memory, and starts to watch what was taken out of its place.
-    fn advance(
-        &mut self,
-        path: &RelativePath,
-        event: Event,
-        now: Instant,
-    ) -> (Option<Merge>, bool, Act) {
+    fn advance(&mut self, path: &RelativePath, event: Event) -> (Option<Merge>, bool, Act) {
         let Entry { state, elsewhere } = self.entries.remove(path).unwrap_or(Entry::NEW);
         let is_look = matches!(event, Event::Place { .. });
+        let new = match (&state, &event) {
+            (State::Intent { new, .. }, Event::Both { .. }) => Some(new.clone()),
+            _ => None,
+        };
         let step = step(state, event);
         if !is_look && step.act != Act::Wait || step.merge.is_some() {
             self.changed_entries.insert(path.clone());
@@ -640,9 +1005,17 @@ impl Files {
                 path: path.clone(),
                 base,
             };
-            self.displaced.insert(name, Watching::new(displaced, now));
+            let mut watching = Watching::new(displaced, self.now);
+            // It has the text that was to be written: it was never exchanged.
+            watching.is_unused = new.is_some_and(|new| same(&new, &watching.displaced.base));
+            let sweep = if watching.is_unused {
+                self.now
+            } else {
+                self.now + SWEEP
+            };
+            self.next_sweep = Some(self.next_sweep.map_or(sweep, |at| at.min(sweep)));
+            self.displaced.insert(name, watching);
             self.changed_displaced.insert(name);
-            self.next_sweep.get_or_insert(now + SWEEP);
             Act::Nothing
         } else {
             step.act
@@ -651,35 +1024,26 @@ impl Files {
     }
 
     /// Merges an outside change into the document in memory.
-    fn take_in(
-        &mut self,
-        doc: &mut Document,
-        path: &RelativePath,
-        outside: Merge,
-        more: &mut VecDeque<RelativePath>,
-    ) {
-        let Merged { content, copy } = merge(outside, shared(doc, path));
+    fn take_in(&mut self, path: &RelativePath, outside: Merge) {
+        let before = shared(&self.doc, path);
+        let Merged { content, copy } = merge(outside, before.clone());
         if let Some(copy) = copy {
-            self.add_copy(doc, path, copy, more);
+            self.add_copy(path, copy);
         }
-        self.keep_text_before_loss(doc, path, content.as_deref());
-        if let Some(delta) = put(doc, path, content) {
-            self.edits.push(FileTextDelta {
-                file_path: path.clone(),
-                delta,
-            });
+        if same(&content, &before) {
+            return;
         }
+        self.keep_text_before_loss(path, content.as_deref());
+        let delta = put(&mut self.doc, path, content.map(decoded));
+        self.edits.push(Edit {
+            path: path.clone(),
+            delta,
+        });
     }
 
     /// `Step::unsure`: what is in the place of the file, and what was staged or displaced, get
     /// files of their own, unless the document has the same text.
-    fn keep_versions(
-        &self,
-        doc: &mut Document,
-        path: &RelativePath,
-        staged: u64,
-        more: &mut VecDeque<RelativePath>,
-    ) {
+    fn keep_versions(&mut self, path: &RelativePath, staged: u64) {
         let placed = self.entries.get(path).and_then(base_of);
         let staged = self
             .displaced
@@ -687,8 +1051,8 @@ impl Files {
             .and_then(|it| it.displaced.base.as_ref());
         let versions: Vec<_> = placed.into_iter().chain(staged).cloned().collect();
         for version in versions {
-            if !version.is_empty() && shared(doc, path).as_ref() != Some(&version) {
-                self.add_copy(doc, path, version, more);
+            if !version.is_empty() && shared(&self.doc, path).as_ref() != Some(&version) {
+                self.add_copy(path, version);
             }
         }
         warn!(
@@ -696,23 +1060,16 @@ impl Files {
         );
     }
 
-    fn add_copy(
-        &self,
-        doc: &mut Document,
-        path: &RelativePath,
-        content: Vec<u8>,
-        more: &mut VecDeque<RelativePath>,
-    ) {
-        let name = free_copy_names(&self.base_dir, doc, path)
+    fn add_copy(&mut self, path: &RelativePath, content: Vec<u8>) {
+        let name = free_copy_names(&self.base_dir, &self.doc, path)
             .next()
             .expect("the names never end");
-        put(doc, &name, Some(content));
-        more.push_back(name);
+        self.put(&name, Some(decoded(content)));
     }
 
     /// See `trash`.
-    fn keep_text_before_loss(&mut self, doc: &Document, path: &RelativePath, new: Option<&[u8]>) {
-        if let Some(document::Content::String(text)) = doc.current_file_content(path)
+    fn keep_text_before_loss(&mut self, path: &RelativePath, new: Option<&[u8]>) {
+        if let Some(document::Content::String(text)) = self.doc.current_file_content(path)
             && trash::mostly_replaced(text, &String::from_utf8_lossy(new.unwrap_or_default()))
         {
             self.n_trashed += 1;
@@ -721,8 +1078,8 @@ impl Files {
     }
 
     /// The user's own file, which a first join found, moves next to the shared one.
-    fn set_aside(&self, doc: &Document, path: &RelativePath) -> Result<()> {
-        for copy in free_copy_names(&self.base_dir, doc, path) {
+    fn set_aside(&self, path: &RelativePath) -> Result<()> {
+        for copy in free_copy_names(&self.base_dir, &self.doc, path) {
             let from = self.base_dir.join(path);
             if sandbox::rename_to_free_name(&self.base_dir, &from, &self.base_dir.join(&copy))? {
                 warn!(
@@ -770,23 +1127,27 @@ fn shared(doc: &Document, path: &RelativePath) -> Content {
     })
 }
 
+fn decoded(content: Vec<u8>) -> document::Content {
+    match String::from_utf8(content) {
+        Ok(text) => document::Content::String(text),
+        Err(error) => document::Content::Bytes(error.into_bytes()),
+    }
+}
+
 /// Makes `content` the document's content of the file; the edit, if it was and stays text.
-fn put(doc: &mut Document, path: &RelativePath, content: Content) -> Option<TextDelta> {
-    match content.map(String::from_utf8) {
+fn put(
+    doc: &mut Document,
+    path: &RelativePath,
+    content: Option<document::Content>,
+) -> Option<TextDelta> {
+    let was_bytes = matches!(
+        doc.current_file_content(path),
+        Some(document::Content::Bytes(_))
+    );
+    match content {
         None => doc.remove_file(path),
-        Some(Ok(text)) => {
-            if matches!(
-                doc.current_file_content(path),
-                Some(document::Content::Bytes(_))
-            ) {
-                doc.set_file(document::Content::String(text), path);
-            } else {
-                return doc.update_text(&text, path);
-            }
-        }
-        Some(Err(error)) => {
-            doc.set_file(document::Content::Bytes(error.into_bytes()), path);
-        }
+        Some(document::Content::String(text)) if !was_bytes => return doc.update_text(&text, path),
+        Some(content) => doc.set_file(content, path),
     }
     None
 }
@@ -799,8 +1160,9 @@ struct Merged {
 }
 
 /// Merges an outside change into the document's content `shared`, which was made from the same
-/// base. Text that either side typed stays; what both typed at the same place is there once. If one side deleted the file and the other changed it,
-/// the changed one stays.
+/// base. All text that either side typed stays. What both put at the same place is there once if it is
+/// the same, or whole lines that the other side has too and goes on after; when in doubt, twice. If
+/// one side deleted the file and the other changed it, the changed one stays.
 fn merge(Merge { base, outside }: Merge, shared: Content) -> Merged {
     let only = |content| Merged {
         content,
@@ -821,8 +1183,8 @@ fn merge(Merge { base, outside }: Merge, shared: Content) -> Merged {
     if let (Ok(base), Ok(outside), Ok(shared)) = texts {
         let delta = |to| TextDelta::from(checked_diff(base, to));
         let (mut ours, mut theirs) = (delta(shared), delta(outside));
-        drop_beginnings(&mut theirs, &ours);
-        drop_beginnings(&mut ours, &theirs);
+        drop_common(&mut theirs, &ours);
+        drop_common(&mut ours, &theirs);
         let shared = ours.apply_to(base).expect("made from the base");
         let (_, change) = operational_transform::OperationSeq::from(ours)
             .transform(&theirs.into())
@@ -839,34 +1201,28 @@ fn merge(Merge { base, outside }: Merge, shared: Content) -> Merged {
     }
 }
 
-/// Drops from `delta` each insertion that is the beginning of what `other` inserts at the same place
-/// of the base, up to a last line break. The two are one change, which one side has further: Git
-/// brought a peer's line, and the peer typed on. (Two people who type the same there at the same
-/// time get it once.)
-fn drop_beginnings(delta: &mut TextDelta, other: &TextDelta) {
-    let insertions = |delta: &TextDelta| {
-        let mut at = 0;
-        let mut insertions = HashMap::new();
-        for op in &delta.0 {
-            match op {
-                TextOp::Retain(n) | TextOp::Delete(n) => at += n,
-                TextOp::Insert(text) => drop(insertions.insert(at, text.clone())),
-            }
+/// Drops from `delta` each insertion that `other` has too at the same place of the base: the same
+/// text, or one that goes on after these whole lines. Git brought a peer's lines, for example, and
+/// the peer typed more. (Two people who type the same there at the same time get it once.) A part of
+/// a line is no reason: `- a` may be another line than `- apple`.
+fn drop_common(delta: &mut TextDelta, other: &TextDelta) {
+    let mut others = HashMap::new();
+    let mut at = 0;
+    for op in &other.0 {
+        match op {
+            TextOp::Retain(n) | TextOp::Delete(n) => at += n,
+            TextOp::Insert(text) => drop(others.insert(at, text.as_str())),
         }
-        insertions
-    };
-    let other = insertions(other);
+    }
     let mut at = 0;
     delta.0.retain(|op| match op {
         TextOp::Retain(n) | TextOp::Delete(n) => {
             at += n;
             true
         }
-        TextOp::Insert(text) => {
-            let line = text.strip_suffix('\n').filter(|line| !line.is_empty());
-            let start = line.unwrap_or(text);
-            !other.get(&at).is_some_and(|whole| whole.starts_with(start))
-        }
+        TextOp::Insert(text) => !others.get(&at).is_some_and(|whole| {
+            whole == text || text.ends_with('\n') && whole.starts_with(text.as_str())
+        }),
     });
 }
 
@@ -877,7 +1233,7 @@ mod tests {
     use crate::sandbox::fault;
     use rand::{SeedableRng, rngs::StdRng};
     use std::cell::RefCell;
-    use std::fs::{self, File};
+    use std::fs;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::rc::Rc;
@@ -887,9 +1243,12 @@ mod tests {
         Some(text.as_bytes().to_vec())
     }
 
+    fn open(dir: &Path, now: Instant) -> Files {
+        Files::open(dir, now, "0011223344556677", None).expect("opens")
+    }
+
     struct Folder {
         root: tempfile::TempDir,
-        doc: Document,
         /// `None` between a kill and a start.
         files: Option<Files>,
         path: RelativePath,
@@ -901,10 +1260,9 @@ mod tests {
             let root = tempfile::tempdir().expect("a folder");
             fs::create_dir(root.path().join("s")).expect("a folder");
             let now = Instant::now();
-            let (files, _) = Files::open(&root.path().join("s"), now).expect("opens");
+            let files = open(&root.path().join("s"), now);
             Self {
                 root,
-                doc: Document::default(),
                 files: Some(files),
                 path: RelativePath::new("f"),
                 now,
@@ -933,16 +1291,20 @@ mod tests {
 
         fn reconcile(&mut self, joining: bool) -> Result<()> {
             let files = self.files.as_mut().expect("runs");
-            files.reconcile(&mut self.doc, self.now, [self.path.clone()], joining)
+            let result = files.reconcile(self.now, [self.path.clone()], joining);
+            let wake_at = files.wake_at();
+            assert!(wake_at.is_none_or(|at| at > self.now), "asks for the past");
+            result
         }
 
         /// As far as right before the exchange.
         fn stage(&mut self) {
             let files = self.files.as_mut().expect("runs");
-            let more = &mut VecDeque::new();
-            let is_staged = files.prepare(&mut self.doc, self.now, &self.path, false, more);
-            assert!(is_staged.expect("works"));
-            files.save(&mut self.doc).expect("works");
+            files.now = self.now;
+            files.mark(self.path.clone());
+            let left = files.prepare(&self.path, false);
+            assert!(matches!(left, Ok(Left::Exchange)));
+            files.saved().expect("works");
         }
 
         /// Lets pass what the daemon waits for.
@@ -955,17 +1317,21 @@ mod tests {
 
         fn restart(&mut self) {
             self.files = None;
-            let (files, saved) = Files::open(&self.dir(), self.now).expect("opens");
-            self.files = Some(files);
-            self.doc = Document::load(&saved);
+            self.files = Some(open(&self.dir(), self.now));
         }
 
         fn shares(&mut self, text: &str) {
-            self.doc.update_text(text, &self.path);
+            let text = Shared::String(text.into());
+            let path = self.path.clone();
+            self.files().put(&path, Some(text));
         }
 
         fn shared(&self) -> Option<&Shared> {
-            self.doc.current_file_content(&self.path)
+            self.doc().current_file_content(&self.path)
+        }
+
+        fn doc(&self) -> &Document {
+            self.files.as_ref().expect("runs").doc()
         }
 
         fn on_disk(&self) -> Option<String> {
@@ -976,7 +1342,7 @@ mod tests {
         fn assert_has(&self, text: &str, when: &str) {
             assert_eq!(self.shared(), Some(&Shared::String(text.into())), "{when}");
             assert_eq!(self.on_disk().as_deref(), Some(text), "{when}");
-            assert_eq!(self.doc.files().len(), 1, "{when}");
+            assert_eq!(self.doc().files().len(), 1, "{when}");
         }
 
         /// Another program does this at the `n`th access of the disk from now.
@@ -1021,8 +1387,6 @@ mod tests {
             (text("a"), None, text("a"), same(None)),
             // Both made the same change, and one of them went on.
             (text("a"), text("ab"), text("ab"), same(text("ab"))),
-            (text("a"), text("ab"), text("abc"), same(text("abc"))),
-            (text("a"), text("abc"), text("ab"), same(text("abc"))),
             (
                 text("foo\n"),
                 text("bar\n"),
@@ -1031,15 +1395,22 @@ mod tests {
             ),
             (
                 text("a\n"),
+                text("a\nb\nc\n"),
                 text("a\nb\n"),
-                text("a\nb c\n"),
-                same(text("a\nb c\n")),
+                same(text("a\nb\nc\n")),
             ),
+            // The start of a line may be another line.
             (
                 text("a\n"),
-                text("a\nb c\n"),
-                text("a\nb\n"),
-                same(text("a\nb c\n")),
+                text("a\n- apple\n"),
+                text("a\n- a\n"),
+                same(text("a\n- a\n- apple\n")),
+            ),
+            (
+                text(""),
+                text("import os\n"),
+                text("import os.path\n"),
+                same(text("import os.path\nimport os\n")),
             ),
             // Both changed, or made the file.
             (
@@ -1074,12 +1445,51 @@ mod tests {
         }
     }
 
+    /// Both sides add whole lines at one place; a line may be the beginning of another one.
+    #[test]
+    fn a_merge_loses_no_line() {
+        let mut rng = StdRng::seed_from_u64(2);
+        for _ in 0..20_000 {
+            let mut lines = |max| -> Vec<&str> {
+                let n = rng.random_range(0..=max);
+                let words = ["", "a", "ab", "a b", "b"];
+                std::iter::repeat_with(|| words[rng.random_range(0..5)])
+                    .take(n)
+                    .collect()
+            };
+            let (before, ours, theirs, after) = (lines(2), lines(3), lines(3), lines(2));
+            let whole = |new: &[&str]| -> String {
+                let lines = before.iter().chain(new).chain(&after);
+                let ended = lines.flat_map(|line| [*line, "\n"]);
+                ended.collect()
+            };
+            let change = Merge {
+                base: text(&whole(&[])),
+                outside: text(&whole(&theirs)),
+            };
+            let merged = merge(change, text(&whole(&ours))).content.expect("a file");
+            let merged = String::from_utf8(merged).expect("text");
+            let count = |lines: &[&str], line: &str| lines.iter().filter(|it| **it == line).count();
+            let merged_lines: Vec<_> = merged.lines().collect();
+            for line in ours.iter().chain(&theirs) {
+                let n = count(&ours, line).max(count(&theirs, line));
+                let n = n + count(&before, line) + count(&after, line);
+                assert!(
+                    count(&merged_lines, line) >= n,
+                    "{before:?} {after:?}: {ours:?} and {theirs:?} gave {merged:?}"
+                );
+            }
+        }
+    }
+
     /// Against a model that knows nothing of diffs: every character is another one, so what must
     /// be there follows from who typed and deleted what.
     #[test]
     fn a_merge_keeps_every_character_once_and_in_order() {
         let mut rng = StdRng::seed_from_u64(1);
         for round in 0..20_000 {
+            // Each character is a line of its own, or all are one line.
+            let is_lines = round % 2 == 0;
             let base: Vec<char> = ('a'..='h').take(rng.random_range(0..=8)).collect();
             let mut ours: Vec<char> = ('A'..='Z').collect();
             let mut theirs: Vec<char> = ('0'..='9').collect();
@@ -1099,8 +1509,11 @@ mod tests {
             for at in 0..=base.len() {
                 let next = both.get(at + 1).is_some_and(|both| !both.is_empty());
                 let both = both.get(at).map_or("", |both| both);
-                // Only one of them goes on after what both typed.
-                let (a, b) = (take(&mut ours, 4), take(&mut theirs, 4));
+                // Only one of them goes on after what both typed, and only after whole lines.
+                let (mut a, mut b) = (take(&mut ours, 4), take(&mut theirs, 4));
+                if !both.is_empty() && !is_lines {
+                    (a, b) = (String::new(), String::new());
+                }
                 let b = if both.is_empty() || a.is_empty() {
                     b
                 } else {
@@ -1125,12 +1538,17 @@ mod tests {
                 }
             }
             let base: String = base.into_iter().collect();
+            let lines = |text: &str| -> String {
+                let end = is_lines.then_some('\n');
+                let ended = text.chars().flat_map(|c| [Some(c), end]);
+                ended.flatten().collect()
+            };
             let label = format!("{round}: {base:?} to {outside:?} outside and {shared:?} here");
             let change = Merge {
-                base: text(&base),
-                outside: text(&outside),
+                base: text(&lines(&base)),
+                outside: text(&lines(&outside)),
             };
-            let Merged { content, copy } = merge(change, text(&shared));
+            let Merged { content, copy } = merge(change, text(&lines(&shared)));
             assert_eq!(copy, None);
             let merged = String::from_utf8(content.expect("text")).expect("text");
             let is_kept = |c: char| !n_deleted.0.contains(&c) && !n_deleted.1.contains(&c);
@@ -1327,8 +1745,11 @@ mod tests {
     fn staged_files_that_are_not_what_they_were() {
         for exchanged in [false, true] {
             for gone in [false, true] {
-                for more in [false, true] {
-                    let when = format!("exchanged {exchanged}, gone {gone}, more {more}");
+                for (more, running) in [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    let when = format!(
+                        "exchanged {exchanged}, gone {gone}, more {more}, running {running}"
+                    );
                     let mut folder = Folder::with("base\n");
                     folder.now += 2 * KEEP;
                     folder.settle();
@@ -1346,8 +1767,11 @@ mod tests {
                     assert_eq!(entry, usize::from(exchanged));
                     folder.files().changed_displaced.clear();
                     let files = folder.files.as_mut().expect("runs");
-                    files.save(&mut folder.doc).expect("works");
+                    files.saved().expect("works");
                     folder.files = None;
+                    if running {
+                        folder.restart();
+                    }
                     assert_eq!(folder.staged().len(), 1, "{when}");
                     for staged in folder.staged() {
                         let copy = folder.root.path().join("copy");
@@ -1357,7 +1781,9 @@ mod tests {
                             fs::rename(copy, staged).expect("renamed");
                         }
                     }
-                    folder.restart();
+                    if !running {
+                        folder.restart();
+                    }
                     folder.settle();
                     let text = if more {
                         "base\npeer more\n"
@@ -1395,7 +1821,9 @@ mod tests {
             Some(&Shared::String("base\npeer\n".into()))
         );
         for (n, text) in [(1, "base\nuser\n"), (2, "base\nother\n")] {
-            let copy = folder.dir().join(folder.doc.conflict_copy(&folder.path, n));
+            let copy = folder
+                .dir()
+                .join(folder.doc().conflict_copy(&folder.path, n));
             assert_eq!(fs::read_to_string(copy).expect("kept"), text);
         }
     }
@@ -1418,21 +1846,73 @@ mod tests {
         folder.assert_has("bar\npeer more\n", "replaced once");
     }
 
-    /// The store was damaged and removed: what was left may be the only copy of something.
+    /// The store was damaged and removed: what was left may be the only copy of something, here of
+    /// what another program wrote right before the exchange.
     #[test]
     fn a_new_store_keeps_what_the_last_one_left() {
+        at_every_access(|n| {
+            let mut folder = Folder::with("base\n");
+            folder.shares("base\npeer\n");
+            let file = folder.file();
+            folder.arm(n, move || fs::write(file, "base\nuser\n").expect("written"));
+            folder.reconcile(false).expect("works");
+            let fired = fault::disarm();
+            folder.files = None;
+            for name in ["store", "store-wal", "store-shm"] {
+                let _ = fs::remove_file(folder.dir().join(sandbox::STORE_DIR).join(name));
+            }
+            folder.restart();
+            assert_eq!(folder.staged(), Vec::<PathBuf>::new());
+            let kept = folder.lost().into_iter().chain([folder.file()]);
+            let kept: Vec<_> = kept
+                .map(|file| fs::read_to_string(file).expect("kept"))
+                .collect();
+            assert!(
+                !fired || kept.iter().any(|text| text == "base\nuser\n"),
+                "access {n}: {kept:?}"
+            );
+            fired
+        });
+    }
+
+    /// Whenever a second daemon starts, it is refused, and takes nothing from the first.
+    #[test]
+    fn a_second_daemon_changes_nothing() {
+        at_every_access(|n| {
+            let mut folder = Folder::with("base\n");
+            folder.shares("base\npeer\n");
+            let dir = folder.dir();
+            folder.arm(n, move || {
+                Files::open(&dir, Instant::now(), "00", None).expect_err("there is one");
+            });
+            folder.reconcile(false).expect("works");
+            let fired = fault::disarm();
+            assert_eq!(folder.staged().len(), 1, "access {n}: the old file");
+            folder.settle();
+            folder.assert_has("base\npeer\n", &format!("access {n}"));
+            folder.restart();
+            folder.assert_has("base\npeer\n", &format!("access {n}, after a restart"));
+            fired
+        });
+    }
+
+    /// Someone removes the lock, so there are two: the first can save nothing from then on, so it
+    /// answers nothing and writes nothing, and the second one's text stays.
+    #[test]
+    fn without_its_lock_the_first_of_two_daemons_stops() {
         let mut folder = Folder::with("base\n");
-        folder.shares("base\npeer\n");
-        folder.reconcile(false).expect("works");
-        folder.files = None;
-        for name in ["store", "store-wal", "store-shm"] {
-            let _ = fs::remove_file(folder.dir().join(sandbox::STORE_DIR).join(name));
-        }
+        fs::remove_file(folder.dir().join(sandbox::STORE_DIR).join("lock")).expect("removed");
+        let mut second = open(&folder.dir(), folder.now);
+        folder.shares("base\nfirst\n");
+        folder.files().saved().expect_err("not the owner any more");
+        folder.reconcile(false).expect_err("not the owner any more");
+        assert_eq!(folder.on_disk().as_deref(), Some("base\n"));
+        let path = folder.path.clone();
+        second.put(&path, Some(Shared::String("base\nsecond\n".into())));
+        second.reconcile(folder.now, [], false).expect("works");
+        drop(second);
         folder.restart();
-        assert_eq!(folder.staged(), Vec::<PathBuf>::new());
-        let kept = folder.lost();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(fs::read_to_string(&kept[0]).expect("kept"), "base\n");
+        folder.assert_has("base\nsecond\n", "the second one's");
     }
 
     /// While nothing can be saved, retries do not fill the disk.
@@ -1466,7 +1946,7 @@ mod tests {
         for _ in 0..2 {
             folder.reconcile(false).expect_err("cannot sync");
             let files = folder.files.as_mut().expect("runs");
-            files.save(&mut folder.doc).expect_err("cannot sync");
+            files.saved().expect_err("cannot sync");
         }
         fs::remove_file(elsewhere).expect("removed");
         folder.settle();
@@ -1489,8 +1969,11 @@ mod tests {
             folder.shares("theirs");
             folder.reconcile(true).expect("works");
             folder.now += QUIET;
-            let copies =
-                [1, 2].map(|n| folder.dir().join(folder.doc.conflict_copy(&folder.path, n)));
+            let copies = [1, 2].map(|n| {
+                folder
+                    .dir()
+                    .join(folder.doc().conflict_copy(&folder.path, n))
+            });
             let taken = copies[0].clone();
             folder.arm(n, move || {
                 if !taken.exists() {
@@ -1558,7 +2041,7 @@ mod tests {
         folder.shares("one two");
         folder.reconcile(false).expect_err("no store");
         let files = folder.files.as_mut().expect("runs");
-        files.take_edits(&mut folder.doc).expect_err("no store");
+        files.saved().expect_err("no store");
         assert_eq!(folder.on_disk().as_deref(), Some("one"));
         assert_eq!(folder.shared(), Some(&Shared::String("one two".into())));
     }
@@ -1607,9 +2090,7 @@ mod tests {
         folder.shares("one two");
         let (now, paths) = (folder.now, [folder.path.clone(), folder.path.clone()]);
         let files = folder.files.as_mut().expect("runs");
-        files
-            .reconcile(&mut folder.doc, now, paths, false)
-            .expect("works");
+        files.reconcile(now, paths, false).expect("works");
         folder.assert_has("one two", "once");
     }
 
@@ -1626,6 +2107,215 @@ mod tests {
         assert_eq!(mode & 0o777, 0o750);
     }
 
+    /// Whoever makes a new file: it has the same permissions.
+    #[test]
+    fn a_new_file_has_the_usual_permissions() {
+        let mut folder = Folder::new();
+        folder.shares("peer\n");
+        folder.settle();
+        let plain = folder.root.path().join("plain");
+        fs::write(&plain, "").expect("written");
+        let mode = |path: &Path| fs::metadata(path).expect("there").permissions().mode() & 0o7777;
+        assert_eq!(mode(&folder.file()), mode(&plain));
+    }
+
+    /// Lets time pass; only `wake_at` calls. How many calls that were.
+    fn only_wake(folder: &mut Folder, time: Duration) -> u32 {
+        let end = folder.now + time;
+        let mut n = 0;
+        while let Some(at) = folder.files().wake_at().filter(|at| *at <= end) {
+            assert!(at > folder.now || n == 0, "asks to be called at once");
+            folder.now = folder.now.max(at);
+            let now = folder.now;
+            let _ = folder.files().reconcile(now, [], false);
+            n += 1;
+        }
+        folder.now = end;
+        n
+    }
+
+    /// Nobody can write into the directory for a while.
+    #[test]
+    fn a_failed_exchange_is_tried_again_and_leaves_one_file() {
+        let mut folder = Folder::new();
+        folder.path = RelativePath::new("d/f");
+        fs::create_dir(folder.dir().join("d")).expect("made");
+        fs::write(folder.file(), "a\n").expect("written");
+        folder.settle();
+        let dir = folder.dir().join("d");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("set");
+        folder.shares("a\npeer\n");
+        for n in 0..100 {
+            folder.now += QUIET;
+            // Typing goes on, so each time there is something else to stage.
+            folder.shares(&format!("a\npeer {n}\n"));
+            folder.reconcile(false).expect_err("cannot write");
+            assert_eq!(folder.staged().len(), 1, "after call {n}");
+        }
+        let n = only_wake(&mut folder, Duration::from_secs(3600));
+        assert!((60..100).contains(&n), "{n} calls in an hour");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("set");
+        only_wake(&mut folder, MAX_PAUSE);
+        assert_eq!(folder.on_disk().as_deref(), Some("a\npeer 99\n"));
+    }
+
+    /// Nothing can be staged for a while.
+    #[test]
+    fn a_failed_staging_is_tried_again() {
+        let mut folder = Folder::with("a\n");
+        let dir = folder.dir().join(sandbox::STAGED_DIR);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("set");
+        folder.shares("a\npeer\n");
+        folder.reconcile(false).expect_err("cannot write");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("set");
+        only_wake(&mut folder, MAX_PAUSE);
+        assert_eq!(folder.on_disk().as_deref(), Some("a\npeer\n"));
+    }
+
+    #[test]
+    fn a_link_in_the_place_of_a_file_keeps_nobody_busy() {
+        let mut folder = Folder::with("hello\n");
+        fs::write(folder.file(), "hello\nx\n").expect("written");
+        folder.reconcile(false).expect("works");
+        fs::remove_file(folder.file()).expect("removed");
+        std::os::unix::fs::symlink("elsewhere", folder.file()).expect("linked");
+        folder.now += QUIET_WITHOUT_TEXT;
+        let n = only_wake(&mut folder, Duration::from_secs(3600));
+        assert!((60..100).contains(&n), "{n} calls in an hour");
+        fs::remove_file(folder.file()).expect("removed");
+        fs::write(folder.file(), "hello\nback\n").expect("written");
+        only_wake(&mut folder, MAX_PAUSE + QUIET);
+        folder.assert_has("hello\nback\n", "no watcher told of it");
+    }
+
+    #[test]
+    fn a_store_that_is_gone_keeps_nobody_busy() {
+        let mut folder = Folder::with("hello\n");
+        // The file was written once, so the old one is watched.
+        folder.shares("hello\npeer\n");
+        folder.reconcile(false).expect("works");
+        fs::remove_file(folder.dir().join(".teamtypev/doc/store-wal")).expect("removed");
+        folder.shares("hello\npeer\nmore\n");
+        folder.now += QUIET_WITHOUT_TEXT;
+        folder.reconcile(false).expect_err("no store");
+        let n = only_wake(&mut folder, Duration::from_secs(3600));
+        assert!((60..100).contains(&n), "{n} calls in an hour");
+    }
+
+    /// Git runs, or anything else keeps the caller from calling; when it calls again, a program is
+    /// between two writes of one save.
+    #[test]
+    fn one_look_after_a_pause_does_not_count() {
+        let mut folder = Folder::with("one\ntwo\nthree\n");
+        fs::write(folder.file(), "one!\ntwo\nthree\n").expect("written");
+        folder.reconcile(false).expect("works");
+        folder.now += Duration::from_secs(10);
+        fs::write(folder.file(), "one!\n").expect("written");
+        folder.reconcile(false).expect("works");
+        assert_eq!(
+            folder.shared(),
+            Some(&Shared::String("one\ntwo\nthree\n".into())),
+            "half a save"
+        );
+    }
+
+    /// Two equal looks with a long pause between them count: the file did not change in between, as
+    /// its time tells. To start anew then would never end in a folder that takes longer to look
+    /// through than the longest pause allowed.
+    #[test]
+    fn slow_calls_come_to_an_end() {
+        let mut folder = Folder::with("one\n");
+        fs::write(folder.file(), "one!\n").expect("written");
+        for _ in 0..3 {
+            folder.reconcile(false).expect("works");
+            folder.now += 10 * QUIET_WITHOUT_TEXT;
+        }
+        folder.assert_has("one!\n", "merged");
+    }
+
+    /// Whatever the caller does with the document, the store has all of it.
+    #[test]
+    fn saving_the_document_elsewhere_loses_nothing() {
+        let mut folder = Folder::with("a\n");
+        folder.shares("a\npeer\n");
+        // Moves the cursor that `Document::save_incremental` saves from.
+        drop(folder.files().doc.save_incremental());
+        folder.files().saved().expect("works");
+        folder.restart();
+        folder.settle();
+        folder.assert_has("a\npeer\n", "after a restart");
+    }
+
+    /// A deleted directory is named by its own name only.
+    #[test]
+    fn a_deleted_directory_stands_for_its_files() {
+        let mut folder = Folder::new();
+        folder.path = RelativePath::new("d/e/f");
+        fs::create_dir_all(folder.dir().join("d/e")).expect("made");
+        fs::write(folder.file(), "a\n").expect("written");
+        folder.settle();
+        fs::remove_dir_all(folder.dir().join("d")).expect("removed");
+        let now = folder.now;
+        let files = folder.files();
+        files
+            .reconcile(now, [RelativePath::new("d")], false)
+            .expect("works");
+        only_wake(&mut folder, QUIET_WITHOUT_TEXT);
+        assert_eq!(folder.shared(), None);
+    }
+
+    /// Names that a peer chooses do not reach the disk outside of the folder, nor Git's files.
+    #[test]
+    fn excluded_paths_are_not_written() {
+        let mut folder = Folder::new();
+        for path in ["../out", ".git/config", ".teamtype/history"] {
+            folder
+                .files()
+                .put(&RelativePath::new(path), Some(Shared::String("x".into())));
+        }
+        folder.settle();
+        assert!(!folder.root.path().join("out").exists());
+        assert!(!folder.dir().join(".git").exists());
+        assert!(!folder.dir().join(".teamtype").exists());
+    }
+
+    /// `verification/inplace/check_file_mount.sh` runs it with `d` on another disk, then with `d`
+    /// gone.
+    #[test]
+    #[ignore = "needs a mount"]
+    fn a_folder_on_another_disk() {
+        let dir = PathBuf::from(std::env::var_os("MOUNT_DIR").expect("the shared folder"));
+        let path = RelativePath::new("d/f");
+        let mut now = Instant::now();
+        let mut files = open(&dir, now);
+        let mut settle = |files: &mut Files| {
+            let mut result = Ok(());
+            for _ in 0..5 {
+                now += QUIET_WITHOUT_TEXT;
+                result = files.reconcile(now, [path.clone()], false);
+            }
+            result
+        };
+        if dir.join("d/f").exists() {
+            settle(&mut files).expect("works");
+            fs::write(dir.join("d/f"), "one\ntwo\n").expect("written");
+            settle(&mut files).expect("outside changes arrive");
+            files.put(&path, Some(Shared::String("one\ntwo\npeer\n".into())));
+            let error = settle(&mut files).expect_err("cannot write").to_string();
+            assert!(error.contains("d/f"), "{error}");
+            fs::write(dir.join("d/f"), "zero\none\ntwo\n").expect("written");
+            let _ = settle(&mut files);
+            assert_eq!(sandbox::staged_names(&dir).expect("readable").len(), 1);
+            // The daemon of today cannot either.
+            sandbox::replace_file(&dir, &dir.join("d/f"), b"x").expect_err("cannot write");
+            files.saved().expect("works");
+        } else {
+            settle(&mut files).expect_err("the disk is gone");
+        }
+        let text = Shared::String("zero\none\ntwo\npeer\n".into());
+        assert_eq!(files.doc().current_file_content(&path), Some(&text));
+    }
+
     /// Prints what one typed character costs: `cargo test -- --ignored cost_of_typing --nocapture`.
     /// `TMPDIR` picks the disk.
     #[test]
@@ -1639,13 +2329,18 @@ mod tests {
             let mut times_us = [vec![], vec![]];
             for n in 0..N {
                 content.push(if n % 50 == 49 { '\n' } else { 'x' });
-                folder.shares(&content);
-                folder.files().set_applied("editor", n as u64);
+                let mut delta = TextDelta::default();
+                delta.retain(content.chars().count() - 1);
+                delta.insert(&content[content.len() - 1..]);
+                let path = folder.path.clone();
+                let from = Some(("editor", n as u64 + 1));
+                let is_new = folder.files().edit(&path, &delta, from);
+                assert!(is_new.expect("fits"));
                 // 20 characters per second.
                 folder.now += Duration::from_millis(50);
                 let start = Instant::now();
                 let files = folder.files.as_mut().expect("runs");
-                files.save(&mut folder.doc).expect("works");
+                files.saved().expect("works");
                 times_us[0].push(start.elapsed().as_micros());
                 folder.reconcile(false).expect("works");
                 times_us[1].push(start.elapsed().as_micros());
@@ -1663,29 +2358,54 @@ mod tests {
             }
             println!("{n_bytes} bytes: {} files kept", folder.staged().len());
         }
-        // A join.
+    }
+
+    /// Prints what many files cost: `cargo test -- --ignored cost_of_many_files --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn cost_of_many_files() {
         let mut folder = Folder::new();
-        let paths: Vec<_> = (0..1000)
+        let paths: Vec<_> = (0..3000)
             .map(|n| RelativePath::new(&format!("d/{n}")))
             .collect();
+        let text = "All work and no play makes Jack a dull boy.\n".repeat(32);
         for path in &paths {
-            folder.doc.update_text(&line.repeat(100), path);
+            folder.files().put(path, Some(Shared::String(text.clone())));
         }
         // Encoding the text for the document takes longer; a joiner receives it encoded.
-        let (now, files) = (folder.now, folder.files.as_mut().expect("runs"));
-        files.save(&mut folder.doc).expect("works");
-        let start = Instant::now();
-        // The second time the missing files count.
-        for now in [now, now + QUIET] {
-            files
-                .reconcile(&mut folder.doc, now, paths.clone(), false)
-                .expect("works");
+        folder.files().saved().expect("works");
+        for (what, wait) in [
+            ("first look", Duration::ZERO),
+            ("write", QUIET),
+            ("rescan", QUIET),
+            ("rescan", QUIET),
+        ] {
+            folder.now += wait;
+            let now = folder.now;
+            let start = Instant::now();
+            let result = folder.files().reconcile(now, paths.clone(), false);
+            result.expect("works");
+            println!("3000 files of 1.4 KB, {what}: {:?}", start.elapsed());
         }
-        assert!(folder.dir().join("d/999").exists());
+        assert!(folder.dir().join("d/2999").exists());
+        // 1000 displaced files: each write makes one.
+        for n in 0..1100 {
+            let text = Shared::String(format!("{n}\n"));
+            folder.files().put(&paths[0], Some(text));
+            folder.now += Duration::from_millis(50);
+            let now = folder.now;
+            folder.files().reconcile(now, [], false).expect("works");
+        }
+        let start = Instant::now();
+        for _ in 0..50 {
+            folder.now += SWEEP;
+            let now = folder.now;
+            folder.files().reconcile(now, [], false).expect("works");
+        }
         println!(
-            "1000 new files of {} bytes: {:?}",
-            line.len() * 100,
-            start.elapsed()
+            "sweep of {} displaced files: {:?}",
+            folder.files().displaced.len(),
+            start.elapsed() / 50
         );
     }
 }

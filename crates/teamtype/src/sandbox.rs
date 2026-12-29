@@ -103,6 +103,19 @@ pub mod fault {
         ARMED.with(|armed| armed.borrow().as_ref().is_some_and(|armed| armed.fired))
     }
 
+    thread_local! {
+        static HIDDEN: RefCell<Vec<u64>> = const { RefCell::new(vec![]) };
+    }
+
+    /// The files with these inode numbers are open in programs of another user: nobody can tell.
+    pub fn hide_open(inodes: Vec<u64>) {
+        HIDDEN.with(|hidden| hidden.replace(inodes));
+    }
+
+    pub fn is_open_hidden(inode: u64) -> bool {
+        HIDDEN.with(|hidden| hidden.borrow().contains(&inode))
+    }
+
     /// Whether the armed fault killed the process.
     pub fn fired_crash() -> bool {
         ARMED.with(|armed| {
@@ -515,41 +528,75 @@ fn look_at(dir: &OwnedFd, name: &OsStr) -> (Look, i128) {
     }
 }
 
-/// Writes `content` as the staged file `name`, with the permissions of the file at `path` if there
-/// is one, and returns its identity. The bytes are on the disk itself afterwards (one `fsync`); its
-/// name is once `sync_directory(STAGED_DIR)` was called.
-pub fn stage(base_dir: &Path, name: u64, content: &[u8], path: &Path) -> Result<u64> {
+/// Writes `content` as the staged file `name`, with the permissions of the file at `path`, or the
+/// usual ones (0666 less the umask) if there is none. Returns its identity and the open file: the
+/// bytes are on the disk itself once `sync_staged` was called for it, and its name is once
+/// `sync_directory(STAGED_DIR)` was.
+pub fn stage(base_dir: &Path, name: u64, content: &[u8], path: &Path) -> Result<(u64, File)> {
     io_point(base_dir)?;
     let staged = open_staged_dir(base_dir)?;
     let name = staged_name(name);
+    let of_shared = (|| {
+        let path = check_inside_base_dir_and_canonicalize(base_dir, path).ok()?;
+        let (dir, place) = open_parent_beneath(base_dir, &path).ok()?;
+        let stat = rustix::fs::statat(&dir, &place, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+        #[cfg_attr(not(target_vendor = "apple"), expect(clippy::useless_conversion))]
+        let mode = u32::from(stat.st_mode);
+        is_regular(&stat).then(|| fs::Permissions::from_mode(mode & 0o7777))
+    })();
     let file: File = rustix::fs::openat(
         &staged,
         &name,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
+        // Never more than what the shared file allows.
+        Mode::from_raw_mode(if of_shared.is_some() { 0o600 } else { 0o666 }),
     )?
     .into();
     let written = (|| {
         mid_point(base_dir)?;
         (&file).write_all(content)?;
-        if let Ok((dir, place)) = open_parent_beneath(
-            base_dir,
-            &check_inside_base_dir_and_canonicalize(base_dir, path)?,
-        ) && let Ok(stat) = rustix::fs::statat(&dir, &place, AtFlags::SYMLINK_NOFOLLOW)
-            && is_regular(&stat)
-        {
-            #[cfg_attr(not(target_vendor = "apple"), expect(clippy::useless_conversion))]
-            let mode = u32::from(stat.st_mode);
-            file.set_permissions(fs::Permissions::from_mode(mode & 0o7777))?;
+        if let Some(permissions) = of_shared {
+            file.set_permissions(permissions)?;
         }
         mid_point(base_dir)?;
-        file.sync_all()?;
         Ok(identity(&file, OsStr::new(""))?)
     })();
     if written.is_err() && mid_point(base_dir).is_ok() {
         let _ = rustix::fs::unlinkat(&staged, &name, AtFlags::empty());
     }
-    written
+    written.map(|id| (id, file))
+}
+
+/// Waits until the bytes of these staged files are on the disk itself: one `fsync` each, several at
+/// once, which file systems write together. Removes them all if one fails: the system may say that
+/// a second try works though the bytes are lost.
+pub fn sync_staged(base_dir: &Path, files: &[(u64, File)]) -> Result<()> {
+    const N_AT_ONCE: usize = 16;
+    let synced = mid_point(base_dir).and_then(|()| {
+        if let [(_, file)] = files {
+            return Ok(file.sync_all()?);
+        }
+        std::thread::scope(|scope| {
+            let mut threads = vec![];
+            for files in files.chunks(files.len().div_ceil(N_AT_ONCE).max(1)) {
+                threads
+                    .push(scope.spawn(|| files.iter().try_for_each(|(_, file)| file.sync_all())));
+            }
+            for thread in threads {
+                thread.join().expect("syncing does not panic")?;
+            }
+            Ok(())
+        })
+    });
+    if synced.is_err()
+        && mid_point(base_dir).is_ok()
+        && let Ok(staged) = open_staged_dir(base_dir)
+    {
+        for (name, _) in files {
+            let _ = rustix::fs::unlinkat(&staged, staged_name(*name), AtFlags::empty());
+        }
+    }
+    synced
 }
 
 /// How `exchange_staged` moves files.
@@ -698,6 +745,10 @@ pub fn staged_open_to_write(base_dir: &Path, names: &[u64]) -> Vec<u64> {
             if fs::symlink_metadata(&handle).is_ok_and(|link| link.mode() & 0o200 != 0)
                 && let Ok(file) = fs::metadata(&handle)
             {
+                #[cfg(test)]
+                if fault::is_open_hidden(file.ino()) {
+                    continue;
+                }
                 open.extend(
                     ids.iter()
                         .filter(|id| (id.0, id.1) == (file.dev(), file.ino()))

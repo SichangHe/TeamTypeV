@@ -102,19 +102,18 @@ fn run(name: &str, command: &'static str, n_saves: usize) {
     let old = old.concat();
     std::fs::write(dir.join("f"), &old).expect("written");
     let path = RelativePath::new("f");
-    let (mut files, _) = Files::open(&dir, Instant::now()).expect("opens");
-    let mut doc = Document::default();
-    let mut reconcile = |doc: &mut Document| {
+    let mut files = Files::open(&dir, Instant::now(), "00112233", None).expect("opens");
+    let reconcile = |files: &mut Files| {
         let paths = [path.clone()];
         files
-            .reconcile(doc, Instant::now(), paths, false)
+            .reconcile(Instant::now(), paths, false)
             .expect("works");
         let base = files.base(&path).cloned().unwrap_or_default();
         String::from_utf8(base).expect("text")
     };
-    reconcile(&mut doc);
+    reconcile(&mut files);
     std::thread::sleep(crate::files::QUIET);
-    reconcile(&mut doc);
+    reconcile(&mut files);
     // When each save began and ended, and the lines saved.
     let saves = Arc::new(Mutex::new((vec![], vec![])));
     let (log, program_dir) = (Arc::clone(&saves), dir.clone());
@@ -146,15 +145,15 @@ fn run(name: &str, command: &'static str, n_saves: usize) {
         if next <= Instant::now() {
             next = Instant::now() + Duration::from_millis(rng.random_range(5..40));
             let line = format!("peer {}.", typed.len());
-            let now = text(&doc);
+            let now = text(files.doc());
             let lines: Vec<&str> = now.split_inclusive('\n').collect();
             let (before, after) = lines.split_at(rng.random_range(0..=lines.len()));
             let new = format!("{}{line}\n{}", before.concat(), after.concat());
-            doc.update_text(&new, &path);
+            files.put(&path, Some(Content::String(new)));
             typed.push(line);
         }
         let before = Instant::now();
-        for line in reconcile(&mut doc).lines() {
+        for line in reconcile(&mut files).lines() {
             if !line.starts_with("old") && !on_disk.contains_key(line) {
                 on_disk.insert(line.to_string(), (before, Instant::now()));
             }
@@ -164,9 +163,9 @@ fn run(name: &str, command: &'static str, n_saves: usize) {
     program.join().expect("no panic");
     for _ in 0..5 {
         std::thread::sleep(crate::files::QUIET_WITHOUT_TEXT);
-        reconcile(&mut doc);
+        reconcile(&mut files);
     }
-    let text = text(&doc);
+    let text = text(files.doc());
     assert_eq!(
         std::fs::read_to_string(dir.join("f")).ok(),
         Some(text.clone()),

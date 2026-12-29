@@ -9,16 +9,25 @@
 //! programs that save as real ones do, in several steps. Their steps come also between any two
 //! accesses of the disk. There, a write or a look may also fail, or the daemon be killed.
 //!
-//! The judge knows nothing of the rules. Everyone types characters that nobody typed before. In the
-//! end each of them is there exactly once, unless someone deleted it.
+//! The daemon is called as the real one will: for files that a watcher names, late, together, or
+//! not at all until a rescan, and else only when `Files::wake_at` asks. Git, or a busy computer,
+//! can keep it from being called for long. Errors can last, and end.
 //!
-//! `SIM_SEEDS=from..to` runs other seeds, `SIM_ONLY` one kind of outside action (`Kind`); a failure
-//! names its seed.
+//! The judge knows nothing of the rules
+//! - everyone types characters that nobody typed before; in the end each of them is there exactly
+//!   once, unless someone deleted it, on the disk and at the peer, without help from outside
+//! - a save that takes less time than the daemon waits is never seen half done
+//! - after every call, the next one is asked for later than now
+//! - failing writes leave no more than 1 staged file for each shared one
+//!
+//! `SIM_SEEDS=from..to` runs other seeds, `SIM_ONLY` one kind of outside action (`Kind`),
+//! `SIM_COUNT` counts what fails; a failure names its seed.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -30,8 +39,10 @@ use crate::document::{Content, Document};
 use crate::files::Files;
 use crate::path::RelativePath;
 use crate::sandbox::{self, fault};
+use crate::types::TextDelta;
 
-const PATHS: [&str; 2] = ["a.txt", "sub/b.txt"];
+const ACTOR: &str = "00112233445566778899aabbccddeeff";
+const PATHS: [&str; 4] = ["a.txt", "sub/b.txt", "sub/c.txt", "d.txt"];
 
 /// What other programs do to a file, or to the daemon's own files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,14 +53,21 @@ enum Kind {
     DeleteOne,
     DeleteFile,
     MakeBinary,
-    // In several steps; the program ends within a moment:
+    // In several steps, mostly within a moment:
     /// Renames the file away, creates it, writes it: Vim with a backup.
     RenameAside,
     /// Truncates the file, then writes it: shells, Neovim, VS Code.
     Truncate,
+    /// Writes the file in 2 parts.
+    Halves,
     // For as long as it likes:
     /// `program >> file`
     Append,
+    /// The same for a program of another user: nobody can ask whether it has the file open.
+    AppendUnseen,
+    /// For a while the file is a link or a directory; then it is back, or gone.
+    MakeLink,
+    MakeDirectory,
     // Not to a shared file:
     DeleteStaged,
     /// A copy or a restore, while no daemon runs: other inode numbers.
@@ -57,7 +75,7 @@ enum Kind {
     SecondDaemon,
 }
 
-const KINDS: [(Kind, u32); 11] = [
+const KINDS: [(Kind, u32); 15] = [
     (Kind::InsertInPlace, 6),
     (Kind::InsertByRename, 6),
     (Kind::DeleteOne, 2),
@@ -65,35 +83,68 @@ const KINDS: [(Kind, u32); 11] = [
     (Kind::MakeBinary, 1),
     (Kind::RenameAside, 6),
     (Kind::Truncate, 6),
-    (Kind::Append, 6),
+    (Kind::Halves, 4),
+    (Kind::Append, 4),
+    (Kind::AppendUnseen, 4),
+    (Kind::MakeLink, 1),
+    (Kind::MakeDirectory, 1),
     (Kind::DeleteStaged, 1),
     (Kind::RenumberStaged, 3),
     (Kind::SecondDaemon, 1),
 ];
 
-/// A program between two steps.
-enum Job {
+/// One action of another program, with its random choices.
+#[derive(Clone, Debug)]
+struct Action {
+    path: RelativePath,
+    kind: Kind,
+    at: usize,
+    /// How long until its next step.
+    gap: Duration,
+}
+
+/// What a program does next.
+enum Step {
     /// It renamed the file away; what it will write.
     Create(String),
-    /// It truncated the file through this handle; what it will write.
+    /// It truncated the file through this handle, and may have written a part; what it will write.
     Fill(File, String),
-    Append(File),
+    /// How often it will write again, and whether nobody can ask if it has the file open.
+    Append(File, u32, bool),
+    /// A link or a directory took the place of the file with these bytes.
+    Restore(Vec<u8>),
+}
+
+/// A program between two steps.
+struct Job {
+    step: Step,
+    due: Instant,
+    gap: Duration,
+    /// The whole text it saves; while it does so in less time than the daemon waits, the document
+    /// loses none of it.
+    whole: String,
 }
 
 impl Job {
-    /// Whether the program is in the middle of a save, which takes only a moment.
-    const fn is_brief(&self) -> bool {
-        !matches!(self, Self::Append(_))
+    /// Whether the program is in the middle of a save.
+    const fn is_a_save(&self) -> bool {
+        matches!(self.step, Step::Create(_) | Step::Fill(..))
     }
 }
 
 /// The other programs, and what the judge knows: who typed what, and what someone deleted.
-#[derive(Default)]
 struct Others {
+    now: Instant,
     n_typed: u32,
     deleted: HashSet<char>,
+    /// In a file that was missing for longer than the daemon waits: may be there twice.
+    twice: HashSet<char>,
     jobs: HashMap<RelativePath, Job>,
+    /// Files that a watcher would name.
+    events: Vec<RelativePath>,
     daemon_runs: bool,
+    /// No program can write there now.
+    is_sub_closed: bool,
     log: Vec<String>,
     seen: BTreeMap<String, usize>,
 }
@@ -106,6 +157,11 @@ fn insert(text: &str, token: char, at: usize) -> String {
 
 fn lossy(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
     String::from_utf8_lossy(bytes)
+}
+
+fn is_same_file(handle: &File, path: &Path) -> bool {
+    let inode = |metadata: fs::Metadata| metadata.ino();
+    handle.metadata().map(inode).ok() == fs::symlink_metadata(path).map(inode).ok()
 }
 
 impl Others {
@@ -123,27 +179,74 @@ impl Others {
         self.log.push(format!("{kind} {detail}"));
     }
 
-    fn is_in_a_save(&self) -> bool {
-        self.jobs.values().any(Job::is_brief)
+    /// The program writes `new` over whatever is there, which it did not read: that goes.
+    fn overwrite(&mut self, file: &Path, new: &str) {
+        let old = fs::read(file).unwrap_or_default();
+        let gone = lossy(&old)
+            .chars()
+            .filter(|c| !new.contains(*c))
+            .collect::<Vec<_>>();
+        self.deleted.extend(gone);
     }
 
-    /// The next step of what goes on with this file, or the first one of `kind`.
-    fn act(&mut self, root: &Path, path: &RelativePath, kind: Kind, at: usize) {
-        let file = root.join("shared").join(path);
-        if let Some(job) = self.jobs.remove(path) {
-            self.go_on(&file, path, job, at);
+    fn hide_unseen(&self) {
+        let handles = self.jobs.values().filter_map(|job| match &job.step {
+            Step::Append(handle, _, true) => Some(handle),
+            _ => None,
+        });
+        let inode = |handle: &File| handle.metadata().expect("open").ino();
+        fault::hide_open(handles.map(inode).collect());
+    }
+
+    /// The next step of what goes on with this file, or the first one of a new action.
+    fn act(
+        &mut self,
+        root: &Path,
+        Action {
+            path,
+            kind,
+            at,
+            gap,
+        }: Action,
+    ) {
+        let file = root.join("shared").join(&path);
+        if self.is_sub_closed && path.display().to_string().starts_with("sub") {
             return;
         }
-        self.note(&format!("{kind:?}"), &path.display().to_string());
+        if let Some(job) = self.jobs.remove(&path) {
+            self.go_on(&file, &path, job, at, gap);
+            return;
+        }
+        self.note(&format!("{kind:?}"), &format!("{path}, {gap:?}"));
         let other = root.join("other-program");
         fs::create_dir_all(file.parent().expect("has a parent")).expect("a directory");
         let old = fs::read(&file).ok();
         let bytes = old.clone().unwrap_or_default();
         let text = String::from_utf8(bytes.clone()).unwrap_or_default();
-        if matches!(kind, Kind::RenameAside | Kind::Truncate) {
+        if matches!(kind, Kind::RenameAside | Kind::Truncate | Kind::Halves) {
             // The clock of the file system ticks every 4 ms: no two saves in one tick.
             std::thread::sleep(Duration::from_millis(5));
         }
+        let mut job = |step, gap, whole: &str| {
+            let job = Job {
+                step,
+                due: self.now + gap,
+                gap,
+                whole: whole.to_string(),
+            };
+            self.jobs.insert(path.clone(), job);
+        };
+        // Half a text lasts for less time than a missing one before it counts.
+        let brief = if gap > Duration::from_secs(2) {
+            gap
+        } else {
+            gap / 10
+        };
+        let wait = if gap > Duration::from_secs(2) {
+            gap * 4
+        } else {
+            gap
+        };
         match kind {
             Kind::InsertInPlace => {
                 let new = insert(&text, self.type_one(), at);
@@ -169,75 +272,210 @@ impl Others {
                 self.delete_all(&bytes);
                 fs::write(&file, [0xff, at as u8]).expect("write bytes");
             }
-            Kind::RenameAside => {
-                if old.is_some() {
-                    fs::rename(&file, &other).expect("rename away");
-                    let new = insert(&text, self.type_one(), at);
-                    self.jobs.insert(path.clone(), Job::Create(new));
-                }
+            Kind::RenameAside if old.is_some() => {
+                fs::rename(&file, &other).expect("rename away");
+                let new = insert(
+                    &text,
+                    char::from_u32(0x4e01 + self.n_typed).expect("one"),
+                    at,
+                );
+                job(Step::Create(new.clone()), gap, &new);
+                self.type_one();
             }
-            Kind::Truncate => {
-                if old.is_some() {
-                    let handle = File::create(&file).expect("truncate");
-                    let new = insert(&text, self.type_one(), at);
-                    self.jobs.insert(path.clone(), Job::Fill(handle, new));
-                }
+            Kind::Truncate if old.is_some() => {
+                let handle = File::create(&file).expect("truncate");
+                let new = insert(
+                    &text,
+                    char::from_u32(0x4e01 + self.n_typed).expect("one"),
+                    at,
+                );
+                job(Step::Fill(handle, new.clone()), gap, &new);
+                self.type_one();
             }
-            Kind::Append => {
+            Kind::Halves if old.is_some() => {
+                let new = insert(
+                    &text,
+                    char::from_u32(0x4e01 + self.n_typed).expect("one"),
+                    at,
+                );
+                let half = new.chars().count().div_ceil(2);
+                let mut handle = File::create(&file).expect("truncate");
+                let first: String = new.chars().take(half).collect();
+                handle.write_all(first.as_bytes()).expect("written");
+                let rest = new.chars().skip(half).collect();
+                job(Step::Fill(handle, rest), brief, &new);
+                self.type_one();
+            }
+            Kind::Append | Kind::AppendUnseen => {
                 if old.is_some() && String::from_utf8(bytes).is_ok() {
                     let handle = File::options().append(true).open(&file).expect("open");
-                    self.jobs.insert(path.clone(), Job::Append(handle));
+                    let is_unseen = kind == Kind::AppendUnseen;
+                    // Within the time that the daemon watches.
+                    job(Step::Append(handle, 2, is_unseen), wait, "");
                 }
+                self.hide_unseen();
             }
+            Kind::MakeLink | Kind::MakeDirectory if old.is_some() => {
+                fs::remove_file(&file).expect("removed");
+                if kind == Kind::MakeLink {
+                    std::os::unix::fs::symlink("nowhere", &file).expect("linked");
+                } else {
+                    fs::create_dir(&file).expect("made");
+                }
+                job(Step::Restore(bytes), wait, "");
+            }
+            Kind::RenameAside
+            | Kind::Truncate
+            | Kind::Halves
+            | Kind::MakeLink
+            | Kind::MakeDirectory => {}
             Kind::DeleteStaged | Kind::RenumberStaged => {
                 let base = root.join("shared");
                 // Whoever has one of them open writes to a file without a name from now on.
-                if self.is_in_a_save() || kind == Kind::RenumberStaged && self.daemon_runs {
+                if self.jobs.values().any(Job::is_a_save)
+                    || kind == Kind::RenumberStaged && self.daemon_runs
+                {
                     return;
                 }
-                self.jobs.clear();
+                self.jobs
+                    .retain(|_, job| matches!(job.step, Step::Restore(_)));
                 for name in sandbox::staged_names(&base).unwrap_or_default() {
                     let staged = base.join(format!("{}/{name:016x}", sandbox::STAGED_DIR));
                     let bytes = fs::read(&staged).unwrap_or_default();
                     if kind == Kind::RenumberStaged {
                         fs::write(&other, bytes).expect("copy");
-                        fs::rename(&other, &staged).expect("rename over");
+                        let _ = fs::rename(&other, &staged);
                     } else if PATHS.iter().any(|path| {
                         // Not the only copy of anything.
                         fs::read(base.join(path)).is_ok_and(|text| {
-                            lossy(&bytes).chars().all(|c| lossy(&text).contains(c))
+                            lossy(&bytes)
+                                .chars()
+                                .all(|c| lossy(&text).contains(c) || self.deleted.contains(&c))
                         })
                     }) {
-                        fs::remove_file(&staged).expect("removed");
+                        let _ = fs::remove_file(&staged);
                     }
                 }
+                return;
             }
             Kind::SecondDaemon => {
-                if Files::open(&root.join("shared"), Instant::now()).is_ok() {
-                    self.note("a second daemon started", "");
+                let lock = root.join("shared").join(sandbox::STORE_DIR).join("lock");
+                if self.daemon_runs && lock.exists() {
+                    Files::open(&root.join("shared"), Instant::now(), ACTOR, None)
+                        .expect_err("there is one already");
+                }
+                return;
+            }
+        }
+        self.events.push(path);
+    }
+
+    fn go_on(&mut self, file: &Path, path: &RelativePath, job: Job, at: usize, gap: Duration) {
+        self.log.push(format!("goes on with {path}"));
+        // Longer than an empty or missing file waits.
+        if job.is_a_save() && job.gap > Duration::from_secs(2) {
+            self.note("a save outlasts the waits", "");
+            self.twice.extend(job.whole.chars());
+            if matches!(job.step, Step::Create(_)) {
+                self.overwrite(file, &job.whole);
+            }
+        }
+        if matches!(job.step, Step::Create(_)) && job.gap > Duration::from_millis(150) {
+            // The daemon never saw this file, and a peer has another one with its name: that one
+            // came here in the meantime.
+            let there = fs::read(file).unwrap_or_default();
+            if !lossy(&there).chars().any(|c| job.whole.contains(c)) {
+                self.overwrite(file, &job.whole);
+            }
+        }
+        match job.step {
+            Step::Create(new) => fs::write(file, new).expect("create"),
+            Step::Fill(mut handle, new) => {
+                handle.write_all(new.as_bytes()).expect("write");
+                if !is_same_file(&handle, file) {
+                    return;
+                }
+            }
+            Step::Append(mut handle, n, is_unseen) => {
+                let token = self.type_one();
+                write!(handle, "{token}").expect("append");
+                let is_seen = is_same_file(&handle, file);
+                if n > 0 && !at.is_multiple_of(5) {
+                    let job = Job {
+                        step: Step::Append(handle, n - 1, is_unseen),
+                        due: self.now + gap * 4,
+                        ..job
+                    };
+                    self.jobs.insert(path.clone(), job);
+                }
+                if !is_seen {
+                    // Nobody watches the daemon's own files.
+                    return;
+                }
+            }
+            Step::Restore(bytes) => {
+                // The daemon may have put the file there itself: whoever put the other thing there
+                // does not care.
+                let is_strange = fs::symlink_metadata(file).is_ok_and(|it| !it.is_file());
+                if is_strange && fs::remove_file(file).is_err() {
+                    fs::remove_dir(file).expect("removed");
+                }
+                if at.is_multiple_of(2) {
+                    let text = lossy(&bytes).into_owned();
+                    self.overwrite(file, &text);
+                    fs::write(file, bytes).expect("restored");
+                } else if is_strange {
+                    self.delete_all(&bytes);
+                } else {
+                    return;
                 }
             }
         }
+        self.events.push(path.clone());
     }
+}
 
-    fn go_on(&mut self, file: &Path, path: &RelativePath, job: Job, at: usize) {
-        self.note("next step", &path.display().to_string());
-        match job {
-            Job::Create(new) => fs::write(file, new).expect("create"),
-            Job::Fill(mut handle, new) => handle.write_all(new.as_bytes()).expect("write"),
-            Job::Append(mut handle) => {
-                let token = self.type_one();
-                write!(handle, "{token}").expect("append");
-                if !at.is_multiple_of(5) {
-                    self.jobs.insert(path.clone(), Job::Append(handle));
-                }
+/// A lasting error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trouble {
+    /// `sub` cannot be changed, or not even read.
+    Sub(u32),
+    /// Nothing can be staged.
+    Staged,
+    /// The lock is gone, so nothing can be saved.
+    Lock,
+}
+
+impl Trouble {
+    fn set(self, root: &Path, is_there: bool) {
+        let dir = root.join("shared");
+        let mode = |dir: PathBuf, mode| {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).expect("set");
+        };
+        match self {
+            Self::Sub(closed) => {
+                fs::create_dir_all(dir.join("sub")).expect("made");
+                mode(dir.join("sub"), if is_there { closed } else { 0o755 });
+            }
+            Self::Staged => {
+                mode(
+                    dir.join(sandbox::STAGED_DIR),
+                    if is_there { 0o555 } else { 0o755 },
+                );
+            }
+            Self::Lock => {
+                let (lock, away) = (dir.join(sandbox::STORE_DIR).join("lock"), root.join("lock"));
+                let _ = if is_there {
+                    fs::rename(lock, away)
+                } else {
+                    fs::rename(away, lock)
+                };
             }
         }
     }
 }
 
 struct Daemon {
-    doc: Document,
     files: Files,
     sync: SyncState,
 }
@@ -255,7 +493,16 @@ struct World {
     unanswered: Vec<(u64, RelativePath, char, usize)>,
     n_edits: u64,
     git_runs: bool,
+    is_busy: bool,
     joining: bool,
+    trouble: Option<Trouble>,
+    /// How many staged files there may be while there is trouble.
+    n_staged_allowed: usize,
+    /// What the watcher will tell, and when.
+    events: Vec<(Instant, RelativePath)>,
+    /// When all files are looked at: after a start, Git, or lost events.
+    rescan_at: Option<Instant>,
+    begun: Instant,
     now: Instant,
 }
 
@@ -269,10 +516,22 @@ fn text_of(doc: &Document, path: &RelativePath) -> Option<String> {
 impl World {
     fn new(root: &Path, seed: u64, kinds: Vec<(Kind, u32)>) -> Self {
         fs::create_dir(root.join("shared")).expect("make the shared folder");
+        let now = Instant::now();
         let mut world = Self {
             rng: StdRng::seed_from_u64(seed),
             root: root.to_path_buf(),
-            others: Rc::default(),
+            others: Rc::new(RefCell::new(Others {
+                now,
+                n_typed: 0,
+                deleted: HashSet::new(),
+                twice: HashSet::new(),
+                jobs: HashMap::new(),
+                events: vec![],
+                daemon_runs: false,
+                is_sub_closed: false,
+                log: vec![],
+                seen: BTreeMap::new(),
+            })),
             kinds,
             daemon: None,
             peer: Document::default(),
@@ -280,8 +539,14 @@ impl World {
             unanswered: vec![],
             n_edits: 0,
             git_runs: false,
+            is_busy: false,
             joining: seed.is_multiple_of(3),
-            now: Instant::now(),
+            trouble: None,
+            n_staged_allowed: 0,
+            events: vec![],
+            rescan_at: Some(now),
+            begun: now,
+            now,
         };
         for path in PATHS.map(RelativePath::new) {
             if world.joining {
@@ -290,10 +555,13 @@ impl World {
                     .collect();
                 world.peer.update_text(&text, &path);
             }
-            world
-                .others
-                .borrow_mut()
-                .act(root, &path, Kind::InsertInPlace, 0);
+            let first = Action {
+                path,
+                kind: Kind::InsertInPlace,
+                at: 0,
+                gap: Duration::ZERO,
+            };
+            world.others.borrow_mut().act(root, first);
         }
         world
     }
@@ -307,19 +575,30 @@ impl World {
     }
 
     fn path(&mut self) -> RelativePath {
-        RelativePath::new(PATHS[self.rng.random_range(0..PATHS.len())])
+        // Mostly the same ones, so that things meet.
+        RelativePath::new(PATHS[[0, 0, 0, 1, 1, 1, 2, 3][self.rng.random_range(0..8)]])
     }
 
-    fn kind(&mut self) -> Kind {
+    fn action(&mut self) -> Action {
         let total: u32 = self.kinds.iter().map(|(_, weight)| weight).sum();
         let mut n = self.rng.random_range(0..total);
-        for (kind, weight) in &self.kinds {
-            if n < *weight {
-                return *kind;
-            }
-            n -= weight;
+        let kind = self.kinds.iter().find(|(_, weight)| {
+            let is_it = n < *weight;
+            n = n.saturating_sub(*weight);
+            is_it
+        });
+        let kind = kind.expect("the weights add up").0;
+        let ms = match self.rng.random_range(0..10) {
+            0..=5 => self.rng.random_range(0..20),
+            6..=8 => self.rng.random_range(20..1500),
+            _ => self.rng.random_range(2500..8000),
+        };
+        Action {
+            path: self.path(),
+            kind,
+            at: self.rng.random_range(0..100),
+            gap: Duration::from_millis(ms),
         }
-        unreachable!("the weights add up")
     }
 
     /// Something happens at one of the next accesses of the disk.
@@ -331,13 +610,12 @@ impl World {
             2 | 3 => ("arm failure", fault::Action::Fail),
             4 => ("arm failing look", fault::Action::FailLook),
             _ => {
-                let (path, kind) = (self.path(), self.kind());
-                let at = self.rng.random_range(0..100);
+                let action = self.action();
                 let (others, root) = (Rc::clone(&self.others), self.root.clone());
                 let action = Box::new(move || {
                     // Not while another program is what accesses the disk.
                     if let Ok(mut others) = others.try_borrow_mut() {
-                        others.act(&root, &path, kind, at);
+                        others.act(&root, action);
                     }
                 });
                 ("arm another program", fault::Action::Outside(action))
@@ -347,8 +625,21 @@ impl World {
         fault::arm_at_any_point(&self.dir(), after, action);
     }
 
+    /// Whether the armed fault went off, and killed the daemon.
+    fn after_fault(&mut self) {
+        let dead = fault::fired_crash();
+        if fault::fired() {
+            fault::disarm();
+            self.note("fault went off", "");
+        }
+        if dead {
+            self.kill();
+        }
+    }
+
     /// The process is gone, and SQLite has no chance to tidy up: its files stay as they are.
     fn kill(&mut self) {
+        self.end_trouble();
         let store = self.dir().join(sandbox::STORE_DIR);
         let kept: Vec<_> = ["store", "store-wal"]
             .map(|name| store.join(name))
@@ -366,6 +657,9 @@ impl World {
             self.others.borrow_mut().daemon_runs = false;
         }
         self.git_runs = false;
+        self.events.clear();
+        let later = Duration::from_millis(self.rng.random_range(0..5000));
+        self.rescan_at = Some(self.now + later);
     }
 
     /// Whether the daemon runs afterwards.
@@ -373,44 +667,30 @@ impl World {
         if self.daemon.is_some() {
             return true;
         }
-        match Files::open(&self.dir(), self.now) {
-            Ok((files, saved)) => {
-                let mut doc = if saved.is_empty() {
-                    Document::default()
-                } else {
-                    Document::try_load(&saved).expect("a saved document is readable")
-                };
-                doc.set_actor_from_hex("00112233445566778899aabbccddeeff");
+        match Files::open(&self.dir(), self.now, ACTOR, None) {
+            Ok(files) => {
                 self.peer_sync = SyncState::new();
                 self.daemon = Some(Daemon {
-                    doc,
                     files,
                     sync: SyncState::new(),
                 });
+                self.rescan_at = Some(self.now);
                 self.note("start", "");
                 self.others.borrow_mut().daemon_runs = true;
                 true
             }
             Err(error) => {
                 assert!(fault::fired(), "cannot start: {error:#}");
+                self.after_fault();
                 false
             }
         }
     }
 
-    /// As the daemon does for every cause. Whether all of it worked.
-    fn reconcile(&mut self) -> bool {
-        if self.git_runs || !self.start() {
-            return false;
-        }
-        let Some(daemon) = &mut self.daemon else {
-            return false;
-        };
-        let mut paths: HashSet<RelativePath> = daemon.files.known().cloned().collect();
-        paths.extend(daemon.doc.files());
-        paths.extend(PATHS.map(RelativePath::new));
-        let dir = self.root.join("shared");
-        let mut folders = vec![dir.clone()];
+    /// All files on the disk.
+    fn listing(&self) -> HashSet<RelativePath> {
+        let dir = self.dir();
+        let (mut folders, mut paths) = (vec![dir.clone()], HashSet::new());
         while let Some(folder) = folders.pop() {
             for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
                 let path = entry.path();
@@ -422,30 +702,77 @@ impl World {
                 }
             }
         }
-        let mut paths: Vec<_> = paths.into_iter().collect();
         if self.joining {
             paths.retain(|path| PATHS.contains(&&*path.display().to_string()));
         }
+        paths
+    }
+
+    /// Calls `reconcile` for the files that the watcher named by now, and judges what it did.
+    fn reconcile(&mut self) {
+        if self.git_runs || !self.start() {
+            return;
+        }
+        let is_rescan = self.rescan_at.is_some_and(|at| at <= self.now);
+        let mut paths = if is_rescan {
+            self.rescan_at = None;
+            self.listing()
+        } else {
+            HashSet::new()
+        };
+        let now = self.now;
+        paths.extend(
+            self.events
+                .extract_if(.., |(at, _)| *at <= now)
+                .map(|(_, path)| path),
+        );
+        let mut paths: Vec<_> = paths.into_iter().collect();
         paths.sort_by_key(|path| path.display().to_string());
-        let before: Vec<_> = paths
-            .iter()
-            .filter(|path| text_of(&daemon.doc, path).is_some())
-            .cloned()
-            .collect();
-        let result = reconcile(daemon, self.now, paths, self.joining);
-        // Out of scope: Automerge drops what a peer typed at the same time into a text that is
-        // removed as a whole. The daemon can only do that to text it has not received.
-        let known: String = daemon
-            .doc
-            .files()
-            .iter()
-            .filter_map(|path| text_of(&daemon.doc, path))
-            .collect();
-        for path in before {
-            if text_of(&daemon.doc, &path).is_none()
+        let inodes = |dir: &Path| {
+            PATHS.map(|path| fs::symlink_metadata(dir.join(path)).map(|it| it.ino()).ok())
+        };
+        let dir = self.dir();
+        let inodes_before = inodes(&dir);
+        let Some(daemon) = &mut self.daemon else {
+            return;
+        };
+        let texts = |doc: &Document| -> Vec<(RelativePath, String)> {
+            let files = doc.files().into_iter();
+            files
+                .filter_map(|path| Some((path.clone(), text_of(doc, &path)?)))
+                .collect()
+        };
+        let before = texts(daemon.files.doc());
+        self.others.borrow().hide_unseen();
+        if is_rescan {
+            daemon.files.look_at_all();
+        }
+        let result = daemon.files.reconcile(now, paths, self.joining);
+        let ms = now.duration_since(self.begun).as_millis();
+        self.others
+            .borrow_mut()
+            .log
+            .push(format!("  {ms} ms: a call"));
+        let after = texts(daemon.files.doc());
+        let known: String = after.iter().map(|(_, text)| text.as_str()).collect();
+        let mut others = self.others.borrow_mut();
+        for (path, before) in before {
+            if let Some(job) = others.jobs.get(&path)
+                && job.is_a_save()
+                && (job.gap < Duration::from_millis(150)
+                    || job.gap < Duration::from_millis(1500)
+                        && fs::read(dir.join(&path)).unwrap_or_default().is_empty())
+            {
+                let lost = job.whole.chars().find(|c| {
+                    before.contains(*c) && !known.contains(*c) && !others.deleted.contains(c)
+                });
+                assert!(lost.is_none(), "half a save counted: {lost:?} of {path}");
+            }
+            // Out of scope: Automerge drops what a peer typed at the same time into a text that is
+            // removed as a whole. The daemon can only do that to text it has not received.
+            if text_of(daemon.files.doc(), &path).is_none()
                 && let Some(text) = text_of(&self.peer, &path)
             {
-                let mut others = self.others.borrow_mut();
                 for c in text.chars().filter(|c| !known.contains(*c)) {
                     if others.deleted.insert(c) {
                         others.note("typed into a text removed at the same time", "");
@@ -454,9 +781,95 @@ impl World {
             }
         }
         if let Err(error) = &result {
-            self.others.borrow_mut().log.push(format!("  {error:#}"));
+            others.log.push(format!("  {error:#}"));
         }
-        result.is_ok()
+        drop(others);
+        if fault::fired_crash() {
+            self.after_fault();
+            return;
+        }
+        self.after_fault();
+        let Some(daemon) = &self.daemon else {
+            return;
+        };
+        let wake_at = daemon.files.wake_at();
+        assert!(
+            wake_at.is_none_or(|at| at > now),
+            "asks to be called again at once"
+        );
+        if self.trouble.is_some() {
+            let moved = inodes(&dir)
+                .into_iter()
+                .zip(inodes_before)
+                .filter(|(a, b)| a != b);
+            self.n_staged_allowed += moved.count();
+            let n_staged = sandbox::staged_names(&dir).map_or(0, |names| names.len());
+            assert!(n_staged <= self.n_staged_allowed, "staged files pile up");
+        }
+    }
+
+    /// Lets time pass. Everyone acts when it is time.
+    fn pass(&mut self, time: Duration) {
+        let end = self.now + time;
+        loop {
+            let named = std::mem::take(&mut self.others.borrow_mut().events);
+            for path in named {
+                // Late, or lost, which the system tells later.
+                let later = Duration::from_millis([0, 5, 100, 1000][self.rng.random_range(0..4)]);
+                if self.rng.random_range(0..15) == 0 {
+                    self.note("event lost", "");
+                    self.rescan_at.get_or_insert(self.now + later * 10);
+                } else {
+                    self.events.push((self.now + later, path));
+                }
+            }
+            let job = {
+                let others = self.others.borrow();
+                let is_open = |path: &RelativePath| {
+                    !(others.is_sub_closed && path.display().to_string().starts_with("sub"))
+                };
+                let jobs = others.jobs.iter().filter(|(path, _)| is_open(path));
+                jobs.map(|(path, job)| (job.due, path.display().to_string()))
+                    .min()
+            };
+            let files = self.daemon.as_ref().map(|daemon| &daemon.files);
+            let call = (self.events.iter().map(|(at, _)| *at))
+                .chain(self.rescan_at)
+                .chain(files.and_then(Files::wake_at))
+                .min()
+                .filter(|_| !self.git_runs && !self.is_busy);
+            let is_job = job
+                .as_ref()
+                .is_some_and(|(at, _)| call.is_none_or(|call| *at <= call));
+            let Some(next) = job
+                .as_ref()
+                .map(|(at, _)| *at)
+                .into_iter()
+                .chain(call)
+                .min()
+            else {
+                break;
+            };
+            if next > end {
+                break;
+            }
+            self.set_now(next.max(self.now));
+            if is_job && let Some((_, path)) = job {
+                let action = Action {
+                    path: RelativePath::new(&path),
+                    ..self.action()
+                };
+                self.others.borrow_mut().act(&self.root, action);
+            } else {
+                self.reconcile();
+            }
+        }
+        self.set_now(end);
+    }
+
+    fn set_now(&mut self, now: Instant) {
+        self.now = now;
+        self.others.borrow_mut().now = now;
     }
 
     /// Whether the daemon and the peer know the same afterwards.
@@ -467,19 +880,20 @@ impl World {
         let Some(daemon) = &mut self.daemon else {
             return false;
         };
-        let before = PATHS.map(|path| text_of(&daemon.doc, &RelativePath::new(path)));
+        let before = PATHS.map(|path| text_of(daemon.files.doc(), &RelativePath::new(path)));
         loop {
             // Nothing leaves the daemon unsaved.
-            if daemon.files.save(&mut daemon.doc).is_err() {
+            let Ok(mut saved) = daemon.files.saved() else {
                 return false;
-            }
-            let to_peer = daemon.doc.generate_sync_message(&mut daemon.sync);
+            };
+            let to_peer = saved.message(&mut daemon.sync);
             let to_daemon = self.peer.generate_sync_message(&mut self.peer_sync);
             if to_peer.is_none() && to_daemon.is_none() {
                 // Out of scope, as in `reconcile`: typed here into a text the peer removed.
                 for (path, text) in PATHS.iter().zip(before) {
                     if daemon
-                        .doc
+                        .files
+                        .doc()
                         .current_file_content(&RelativePath::new(path))
                         .is_none()
                     {
@@ -497,8 +911,8 @@ impl World {
             }
             if let Some(message) = to_daemon {
                 daemon
-                    .doc
-                    .try_receive_sync_message_log_patches(message, &mut daemon.sync)
+                    .files
+                    .receive(message, &mut daemon.sync)
                     .expect("the daemon takes the message");
             }
         }
@@ -556,23 +970,22 @@ impl World {
             return;
         };
         for (n, path, token, at) in &self.unanswered {
-            if daemon.files.is_applied("editor", *n) {
-                self.others.borrow_mut().note("edit sent again", "");
-                continue;
+            let text = text_of(daemon.files.doc(), path).unwrap_or_default();
+            let mut delta = TextDelta::default();
+            delta.retain(at % (text.chars().count() + 1));
+            delta.insert(&token.to_string());
+            match daemon.files.edit(path, &delta, Some(("editor", *n))) {
+                Ok(true) => {}
+                Ok(false) => self.others.borrow_mut().note("edit sent again", ""),
+                // An editor opens the file first; the daemon looks then, and may wait. Here it does
+                // not type.
+                Err(_) => drop(self.others.borrow_mut().deleted.insert(*token)),
             }
-            match daemon.doc.current_file_content(path) {
-                Some(Content::String(text)) => {
-                    let text = insert(text, *token, *at);
-                    daemon.doc.update_text(&text, path);
-                }
-                // An editor opens the file first; the daemon looks then, and may wait. Here it
-                // does not type.
-                _ => drop(self.others.borrow_mut().deleted.insert(*token)),
-            }
-            daemon.files.set_applied("editor", *n);
         }
-        if daemon.files.save(&mut daemon.doc).is_ok() {
-            self.unanswered.clear();
+        if let Ok(saved) = daemon.files.saved() {
+            let last = saved.applied("editor");
+            self.unanswered
+                .retain(|(n, path, ..)| *n > last && text_of(saved.doc(), path).is_some());
         }
     }
 
@@ -581,49 +994,90 @@ impl World {
     fn outside_writes_shared_text(&mut self) {
         if self.git_runs
             || self.joining
+            || self.trouble.is_some()
             || !self.others.borrow().jobs.is_empty()
-            || !self.is_quiet()
         {
+            return;
+        }
+        self.pass(Duration::from_secs(300));
+        if self.daemon.is_none() || !self.others.borrow().jobs.is_empty() {
             return;
         }
         self.peer_edits();
         for path in PATHS.map(RelativePath::new) {
             if let Some(daemon) = &self.daemon
-                && let Some(shared) = text_of(&daemon.doc, &path)
+                && let Some(shared) = text_of(daemon.files.doc(), &path)
             {
                 self.note("outside", &format!("writes the shared text of {path}"));
                 let file = self.dir().join(&path);
                 fs::create_dir_all(file.parent().expect("has a parent")).expect("a directory");
                 fs::write(file, shared).expect("write in place");
+                self.others.borrow_mut().events.push(path);
             }
         }
-        assert!(self.is_quiet());
+        self.pass(Duration::from_secs(10));
     }
 
-    /// Lets the time pass that the daemon wants to wait; whether everything works then.
-    fn is_quiet(&mut self) -> bool {
-        (0..8).all(|_| {
-            self.now += Duration::from_secs(3);
-            self.reconcile()
-        })
+    fn start_trouble(&mut self) {
+        let is_busy = |others: &Others| {
+            let mut paths = others.jobs.keys();
+            paths.any(|path| path.display().to_string().starts_with("sub"))
+        };
+        if self.trouble.is_some() || self.daemon.is_none() || is_busy(&self.others.borrow()) {
+            return;
+        }
+        let trouble = match self.rng.random_range(0..5) {
+            0 | 1 => Trouble::Sub(0o555),
+            2 => Trouble::Sub(0o000),
+            3 => Trouble::Staged,
+            _ => Trouble::Lock,
+        };
+        self.note("trouble", &format!("{trouble:?}"));
+        trouble.set(&self.root, true);
+        let n_staged = sandbox::staged_names(&self.dir()).map_or(0, |names| names.len());
+        self.n_staged_allowed = n_staged + PATHS.len();
+        self.others.borrow_mut().is_sub_closed = matches!(trouble, Trouble::Sub(_));
+        self.trouble = Some(trouble);
+    }
+
+    fn end_trouble(&mut self) {
+        if let Some(trouble) = self.trouble.take() {
+            self.others
+                .borrow_mut()
+                .log
+                .push("no trouble any more".into());
+            trouble.set(&self.root, false);
+            self.others.borrow_mut().is_sub_closed = false;
+        }
     }
 
     fn act(&mut self) {
-        if self.joining && self.rng.random_range(0..10) == 0 && self.sync() && self.reconcile() {
+        if self.joining && self.rng.random_range(0..10) == 0 && self.sync() {
             self.note("the join is complete", "");
             self.joining = false;
+            self.rescan_at = Some(self.now);
         }
-        if self.rng.random_range(0..15) == 0 {
-            self.outside_writes_shared_text();
+        match self.rng.random_range(0..45) {
+            0..=2 => self.outside_writes_shared_text(),
+            3..=5 => self.start_trouble(),
+            6..=15 => self.end_trouble(),
+            _ => {}
+        }
+        if self.trouble.is_some() && self.rng.random_range(0..2) == 0 {
+            // Someone types on.
+            for _ in 0..8 {
+                self.editor_types();
+                self.send_edits();
+                self.pass(Duration::from_millis(150));
+            }
         }
         if self.rng.random_range(0..2) == 0 {
             self.arm();
         }
         match self.rng.random_range(0..12) {
             0..=4 => {
-                let (path, kind) = (self.path(), self.kind());
-                let at = self.rng.random_range(0..100);
-                self.others.borrow_mut().act(&self.root, &path, kind, at);
+                let action = self.action();
+                self.others.borrow_mut().act(&self.root, action);
             }
             5..=7 => self.peer_edits(),
             8..=9 => {
@@ -633,82 +1087,81 @@ impl World {
             10 if self.daemon.is_some() => {
                 self.git_runs = !self.git_runs;
                 self.note("Git starts or ends", &self.git_runs.to_string());
+                if !self.git_runs {
+                    self.rescan_at = Some(self.now);
+                }
+            }
+            // The computer is busy: nobody calls.
+            11 => {
+                self.is_busy = true;
+                self.pass(Duration::from_secs(10));
+                self.is_busy = false;
             }
             _ => {}
         }
         if self.rng.random_range(0..4) != 0 {
+            // Something else wakes the daemon.
             self.reconcile();
         }
+        self.after_fault();
+        let ms = [10, 150, 1000, 4000, 200_000][self.rng.random_range(0..5)];
+        self.pass(Duration::from_millis(ms));
+        fault::disarm();
         if let Some(daemon) = &self.daemon {
             for path in PATHS.map(RelativePath::new) {
                 self.others.borrow_mut().log.push(format!(
                     "    {path}: document {:?}, disk {:?}",
-                    text_of(&daemon.doc, &path),
+                    text_of(daemon.files.doc(), &path),
                     fs::read(self.root.join("shared").join(&path))
                         .map(|bytes| lossy(&bytes).into_owned())
                         .ok(),
                 ));
             }
         }
-        let dead = fault::fired_crash();
-        if fault::disarm() {
-            self.note("fault went off", "");
-        }
-        if dead || self.rng.random_range(0..12) == 0 {
+        if self.rng.random_range(0..12) == 0 {
             self.kill();
-        }
-        // A save takes other programs less time than the daemon waits.
-        self.now += if self.others.borrow().is_in_a_save() {
-            Duration::from_millis(10)
-        } else {
-            Duration::from_millis([10, 150, 1000, 200_000][self.rng.random_range(0..4)])
-        };
-        if self.others.borrow().is_in_a_save() && self.rng.random_range(0..4) == 0 {
-            self.finish_saves();
-        }
-    }
-
-    fn finish_saves(&self) {
-        let mut others = self.others.borrow_mut();
-        let paths: Vec<_> = others
-            .jobs
-            .iter()
-            .filter(|(_, job)| job.is_brief())
-            .map(|(path, _)| path.clone())
-            .collect();
-        for path in paths {
-            others.act(&self.root, &path, Kind::InsertInPlace, 0);
         }
     }
 
     fn check(&mut self) {
-        self.finish_saves();
-        self.git_runs = false;
-        self.kill();
+        self.end_trouble();
+        if self.git_runs {
+            self.git_runs = false;
+            self.rescan_at = Some(self.now);
+        }
+        if self.rng.random_range(0..3) == 0 {
+            self.kill();
+        }
+        self.others.borrow_mut().log.push("the end".into());
+        // Nobody helps from here on: whatever failed before is done because `wake_at` asks.
+        self.pass(Duration::from_secs(300));
         self.send_edits();
         assert!(self.sync());
-        self.is_quiet();
-        self.joining = false;
-        assert!(self.is_quiet() && self.sync() && self.is_quiet() && self.sync());
-        // Who appended writes a last time, then is gone; the daemon's own files go after a while.
-        self.others.borrow_mut().jobs.clear();
-        self.now += Duration::from_secs(1000);
-        assert!(self.is_quiet());
-        let daemon = self.daemon.as_mut().expect("runs");
-        let heads = daemon.doc.get_heads();
-        assert!(self.is_quiet() && self.sync());
-        let daemon = self.daemon.as_mut().expect("runs");
-        assert_eq!(heads, daemon.doc.get_heads(), "still changing");
+        if self.joining {
+            self.joining = false;
+            self.rescan_at = Some(self.now);
+        }
+        for _ in 0..2 {
+            // The daemon's own files go after a while, too.
+            self.pass(Duration::from_secs(300));
+            assert!(self.sync());
+        }
+        assert!(self.others.borrow().jobs.is_empty());
+        let heads = self.peer.get_heads();
+        self.pass(Duration::from_secs(300));
+        assert!(self.sync());
+        assert_eq!(heads, self.peer.get_heads(), "still changing");
         // The text of the files, and of the copies made where text could not be merged.
         let (mut all, mut copies) = (String::new(), vec![]);
-        let dir = self.root.join("shared");
+        let dir = self.dir();
+        let daemon = self.daemon.as_ref().expect("runs");
         let paths: HashSet<_> = PATHS
             .map(RelativePath::new)
             .into_iter()
-            .chain(daemon.doc.files())
+            .chain(daemon.files.doc().files())
             .collect();
         for path in &paths {
-            let shared = daemon.doc.current_file_content(path);
+            let shared = daemon.files.doc().current_file_content(path);
             assert_eq!(
                 shared,
                 self.peer.current_file_content(path),
@@ -726,8 +1179,8 @@ impl World {
                 Content::Bytes(bytes) => bytes,
             });
             assert_eq!(
-                shared,
-                fs::read(dir.join(path)).ok().as_deref(),
+                shared.map(lossy),
+                fs::read(dir.join(path)).ok().as_deref().map(lossy),
                 "{path}: the disk"
             );
         }
@@ -743,7 +1196,9 @@ impl World {
             let n = all.matches(token).count();
             let in_copy = copies.iter().any(|copy| copy.contains(token));
             assert!(
-                n == 1 || (n == 0 && (in_copy || others.deleted.contains(&token))),
+                n == 1
+                    || (n == 0 && (in_copy || others.deleted.contains(&token)))
+                    || n == 2 && others.twice.contains(&token),
                 "{token} is there {n} times in {all:?}"
             );
         }
@@ -764,7 +1219,8 @@ fn everything_typed_is_there_exactly_once() {
         kinds.retain(|(kind, _)| format!("{kind:?}") == *only);
     }
     let count = std::env::var_os("SIM_COUNT").is_some();
-    let (mut seen, mut n_failed): (BTreeMap<String, usize>, usize) = (BTreeMap::new(), 0);
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut failed: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for seed in from..to {
         let root = tempfile::tempdir().expect("a temporary folder");
         let mut world = World::new(root.path(), seed, kinds.clone());
@@ -775,9 +1231,17 @@ fn everything_typed_is_there_exactly_once() {
             world.check();
         }));
         fault::disarm();
+        world.end_trouble();
         if let Err(panic) = run {
             if count {
-                n_failed += 1;
+                let text = panic.downcast_ref::<String>().map(String::as_str);
+                let text = text.or_else(|| panic.downcast_ref::<&str>().copied());
+                let text = text.unwrap_or("something else").chars();
+                let start = text
+                    .filter(|c| c.is_ascii() && *c != '\n')
+                    .take(60)
+                    .collect();
+                failed.entry(start).or_default().push(seed);
                 continue;
             }
             println!("seed {seed}:\n{}", world.others.borrow().log.join("\n"));
@@ -787,19 +1251,21 @@ fn everything_typed_is_there_exactly_once() {
             *seen.entry(kind.clone()).or_default() += n;
         }
     }
+    let n_failed: usize = failed.values().map(Vec::len).sum();
     println!("{only:?}: {n_failed} of {} runs failed", to - from);
+    for (why, seeds) in &failed {
+        let first = &seeds[..seeds.len().min(5)];
+        println!("  {} x {why}: {first:?}", seeds.len());
+    }
     assert_eq!(n_failed, 0);
     println!("{seen:#?}");
-    for kind in ["kill", "fault went off", "edit sent again"] {
+    for kind in [
+        "kill",
+        "fault went off",
+        "edit sent again",
+        "trouble",
+        "event lost",
+    ] {
         assert!(seen.contains_key(kind), "{kind} never happened");
     }
-}
-
-fn reconcile(
-    daemon: &mut Daemon,
-    now: Instant,
-    paths: Vec<RelativePath>,
-    joining: bool,
-) -> anyhow::Result<()> {
-    daemon.files.reconcile(&mut daemon.doc, now, paths, joining)
 }

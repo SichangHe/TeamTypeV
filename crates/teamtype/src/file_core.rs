@@ -115,9 +115,8 @@ pub struct Step {
 /// What to do about a file that was taken out of the place of a shared one.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Watched {
+    /// Look again later.
     Keep,
-    /// Look again when it may be quiet.
-    Wait,
     /// Merge it from its base; its content is its new base.
     Changed(Merge),
     /// Everything of it is in the document: forget it, save, then delete it.
@@ -408,7 +407,7 @@ pub fn watch(base: &Content, look: Look, quiet: bool, may_go: bool) -> (r: Watch
         } else if quiet {
             Watched::Changed(Merge { base: copy(base), outside: content(look) })
         } else {
-            Watched::Wait
+            Watched::Keep
         },
     }
 }

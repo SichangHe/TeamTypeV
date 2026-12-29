@@ -285,6 +285,14 @@ impl Document {
         self.doc.save_incremental()
     }
 
+    /// Every change that is not among these heads and what came before them, for `try_load` after
+    /// what was saved up to there. Moves no cursor.
+    #[must_use]
+    pub fn save_after(&mut self, heads: &[ChangeHash]) -> Vec<u8> {
+        self.seal();
+        self.doc.save_after(heads)
+    }
+
     /// Makes the document's later changes come from the actor with this hexadecimal id.
     pub fn set_actor_from_hex(&mut self, hex: &str) {
         if let Ok(actor) = automerge::ActorId::try_from(hex) {
