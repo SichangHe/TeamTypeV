@@ -394,6 +394,10 @@ mod tests {
         shared: Option<&'static str>,
         disk: Option<&'static str>,
         /// The base in `pending-writes`.
+        #[expect(
+            clippy::option_option,
+            reason = "no record, or one of a file that was not there"
+        )]
         pending: Option<Option<&'static str>>,
         /// `displaced-*` or `removed-*`: its text, and its `.base`.
         kept: Option<(&'static str, &'static str, Option<&'static str>)>,
@@ -564,7 +568,9 @@ mod tests {
                 let name = entry.ok()?.file_name();
                 RelativePath::try_new(name.to_str()?).ok()
             });
-            let all: Vec<_> = all.filter(|path| *path != RelativePath::new(META_DIR)).collect();
+            let all: Vec<_> = all
+                .filter(|path| *path != RelativePath::new(META_DIR))
+                .collect();
             files.reconcile(now, all, false)?;
         }
         Ok(())
@@ -579,7 +585,9 @@ mod tests {
         let entries = fs::read_dir(dir).expect("readable");
         let files = entries.map(|entry| entry.expect("readable").path());
         let files = files.filter(|path| path.is_file());
-        files.map(|path| (path.clone(), fs::read(path).expect("readable"))).collect()
+        files
+            .map(|path| (path.clone(), fs::read(path).expect("readable")))
+            .collect()
     }
 
     fn assert_ends(files: &Files, dir: &Path, when: &str) {
@@ -598,7 +606,9 @@ mod tests {
         // And the entry of the other daemon.
         assert_eq!(left.len(), n_kept + 1, "{left:?}, {when}");
         let lost = tree(&dir.join(META_DIR));
-        let lost = lost.keys().any(|path| path.display().to_string().contains("/lost-"));
+        let lost = lost
+            .keys()
+            .any(|path| path.display().to_string().contains("/lost-"));
         assert!(!lost, "{when}");
     }
 
@@ -646,7 +656,10 @@ mod tests {
                 let mut left = tree(&meta);
                 if is_new {
                     let names = [BACKUP, NEW].map(|name| left.remove(&meta.join(name)));
-                    left.insert(meta.join("doc"), names.into_iter().flatten().next().expect("kept"));
+                    left.insert(
+                        meta.join("doc"),
+                        names.into_iter().flatten().next().expect("kept"),
+                    );
                 }
                 assert_eq!(left, old, "killed at {first}");
                 if n_kills > 3 {

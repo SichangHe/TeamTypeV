@@ -384,12 +384,18 @@ impl Store {
         Ok(saved)
     }
 
-    /// Whether the next save should be `Changes::All`: the added changes outgrew the last full
-    /// save, so that rewriting costs no more than what was written since.
+    /// Whether a save of `n_bytes` more should be `Changes::All`: the added changes outgrow the last
+    /// full save, so that rewriting costs no more than what was written since. Added changes take
+    /// far more time and memory to load.
     #[must_use]
-    pub fn wants_all(&self) -> bool {
+    pub fn wants_all(&self, n_bytes: usize) -> bool {
         const MIN_ADDED_BYTES: usize = 256 * 1024;
-        self.n_added_bytes > self.n_full_bytes.max(MIN_ADDED_BYTES)
+        self.n_added_bytes + n_bytes > self.n_full_bytes.max(MIN_ADDED_BYTES)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn n_added_bytes(&self) -> usize {
+        self.n_added_bytes
     }
 
     /// Saves all of it or nothing. After an error it may still have been saved: save the same

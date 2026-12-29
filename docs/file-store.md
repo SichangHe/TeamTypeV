@@ -7,11 +7,12 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 # Shared files and the store
 (authored by agents unless marked 🧑)
 
-Step 3 of the [robustness plan](robustness.md). The daemon does not use it yet.
+Step 3 of the [robustness plan](robustness.md).
 
 🧑 "find the smallest set of simple rules that covers every case, instead of adding a special rule per bug"
 
 - `file_core.rs`: rules, pure, proved; `store.rs`: SQLite; `files.rs`: looks, asks, acts
+- `start.rs`: conversion, damaged store, the daemon's id
 
 6 rules
 - 1 saved base per file, shared or displaced: the saved document has all text up to it
@@ -32,15 +33,18 @@ Step 3 of the [robustness plan](robustness.md). The daemon does not use it yet.
 interface for `daemon.rs`: `Files` owns the document
 | call | when |
 |---|---|
-| `open(folder, now, actor, label)` | once |
+| `open(folder, now, actor, label)` | once, by `start::open` |
 | `edit(path, delta, (session, n))`, `put(path, content)`, `receive(message, peer)` | an editor, the daemon itself, a peer changes the document |
+| `open_text(path, text)` | an editor opens a file that nobody shared yet |
+| `begin_session`, `forget_session` | an editor names its edits; `named_edits.rs` says it is over |
 | `reconcile(now, seen, joining)` | the watcher named files (`seen`), or `wake_at()` came; not while Git runs or the folder is gone |
 | `look_at_all()`, then `reconcile` with all files on the disk | after start, Git, lost events, a finished first join |
-| `saved()` | before anything leaves; gives `message(peer)`, `changes()` of others for the editors, in order, `applied(session)` for the answer |
+| `saved()` | before anything leaves; gives `message(peer)`, `all_sent(peer)`, `heads()` |
+| `changes()` | what others changed, in order; `outbox.rs` queues it for the editors and hands nothing over without a `Saved` |
 | `wake_at()`, `doc()` | the timer; reading |
 
 mistakes that the types rule out
-- send, answer or tell editors what is not saved: only `Saved` gives it, and the document cannot change while it exists
+- send, answer or tell editors what is not saved: only `Saved` gives it, or lets an outbox hand it over, and the document cannot change while it exists
 - save the document elsewhere so that the store misses it: nobody else gets it to change, and the store saves from its own heads
 - tell editors a peer's and another program's changes in the wrong order: they are 1 list
 - forget which files a peer or an editor changed, or what failed: `Files` knows
@@ -51,14 +55,14 @@ edits of an editor (step 4 builds on this)
 - numbered (session, n), from 1, without gaps
 - n applied already: `Ok(false)`; a gap, no such text, or it does not fit: an error; both change nothing
   - after an error the next edit gets this n
-- `Saved::applied(session)`: the last n that is saved, 0 for an unknown session; the editor sends all after it again, also after a restart
-- forgetting sessions: not built; proposal
-  - when the editor closes the session and all is answered; at a start, those without an edit for 30 days (needs a time in the row)
-  - a forgotten session that comes back is refused, since an unknown one starts with 1; only if not even its edit 1 was ever answered is that one applied again
+- `applied(session)`: the last n, 0 before the first, none for an unknown or forgotten session; an editor may be told once it is saved; it sends all after it again, also after a restart
+- forgetting sessions
+  - `named_edits.rs` says which, by the rules of the [editor protocol](../book/src/editor-plugin-dev-guide.md)
+  - at a start: those without an edit for 30 days
+  - a forgotten one that comes back is refused, since it is not known: the editor opens the file anew
 
 mistakes that they do not rule out
 - call `reconcile` while Git runs, or from the wrong clock; not to call it at `wake_at()`; to throw away what `message` or `changes` gave
-- answer an editor on its own, without `applied()`
 - another `actor` after a restart: text typed here before then counts as someone else's
 - list the folder while a directory in it cannot be read, and not list it again later: new files there stay unknown
 - `doc()` shows text that is not saved yet; `heads()` for Git therefore is in `Saved`
@@ -135,35 +139,24 @@ limits
 - a disk that lies about `fsync`
 - a missing file counts only when its directory rests
 
-replaces
-- `doc`, `save_fully`, torn appends: `change` rows
-- `pending-writes`, `mark_pending`, `rebase_pending`, `unmark_batch`: a file is pending if the document differs from its base
-- `displaced-*`, `.base`, `removed-*`: staged file, `Intent`, `displaced`
-- `.teamtype/base/`, `.teamtype/merged/`, `record_merged_base`: base in the same transaction
-- `was_written`, `own_text_on_disk`: identity
-- `disk_content`: base; `deferred_writes`, `deferred_removals`: derived
-- `open-files`: only for a warning
-- `disk_core.rs`, `pending_core.rs`
-
-kept: `trash`, `.teamtypev/joining`, `marker-id`, `base_is_gone`, merging same-name files of 2 peers (`document.rs`)
+kept beside it: `trash`, `.teamtypev/joining`, `marker-id`, merging same-name files of 2 peers (`document.rs`)
 
 changed on purpose
 - deleted on one side, changed on the other: the whole changed text stays
 
-- `record_common_base` (an editor opens a file nobody has seen): look at the file first, then open; not built
-
-conversion, once, not built yet
-- an older program must refuse: `.teamtypev/doc` becomes a directory with `store` and `staged/`
+conversion, once (`start.rs`)
+- an older program refuses: `.teamtypev/doc` is a directory with `store`, `staged/` and a `README`
   - tried with an old 0.9.2 and with main: `share` stops with "Could not read file '.../.teamtypev/doc'"
   - `share --init`, which discards the history anyway, starts; main's moves the store to `.teamtypev/.tmp*/`
 - build it as `doc.new`, exchange it with `doc` in 1 step, keep the old file as `doc.before-store`
 - a file without old record: base is the document's text
-- pending: base from `.teamtype/base/<own id>/`, else from the record; file equals the document: that
+- pending: base from `.teamtype/base/<own id>/`, else from the record
 - `displaced-*` not marked as merged, and `removed-*`: staged, in `displaced` with their base
+  - without a base nobody knows what was changed: kept as `.teamtypev/lost-*`, and the user is told
+- a damaged `pending-writes`: taken as none, as the older program did
+- the old files stay until the first orderly stop
 - then remove `.teamtype/base/` and `.teamtype/merged/` from the document
 - killed old daemon, then an outside change, then the update: may double text once; the old files do not tell
-
-for step 4: `applied(session, last n)`, in the edit's transaction; edits come in order, without gaps; forgetting old sessions is open
 
 checks
 - `verification/inplace/check_file.sh`: proof, and 16 broken versions that it rejects

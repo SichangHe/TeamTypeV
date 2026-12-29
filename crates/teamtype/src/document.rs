@@ -963,15 +963,22 @@ impl Document {
     }
 
     /// For each character of the text: a number that is higher than those of all characters its
-    /// author knew, and whether this document's actor typed it: its editors, or programs here.
-    /// Looks at every character; 1 MB takes 150 ms (`cost_of_authors`).
-    pub fn authors(&self, file_path: &RelativePath) -> Result<Vec<(u64, bool)>> {
-        let own = self.doc.get_actor();
+    /// author knew, and which author: 0 is this document's actor, for what its editors, or programs
+    /// here, typed. Looks at every character; 1 MB takes 150 ms (`cost_of_authors`).
+    pub fn authors(&self, file_path: &RelativePath) -> Result<Vec<(u64, usize)>> {
+        let mut actors = vec![self.doc.get_actor().clone()];
         let characters = self.doc.list_range(self.text_obj(file_path)?, ..);
         Ok(characters
             .map(|it| match it.id() {
-                ObjId::Id(n, actor, _) => (n, actor == *own),
-                ObjId::Root => (0, false),
+                ObjId::Id(n, actor, _) => {
+                    let known = actors.iter().position(|it| *it == actor);
+                    let author = known.unwrap_or_else(|| {
+                        actors.push(actor);
+                        actors.len() - 1
+                    });
+                    (n, author)
+                }
+                ObjId::Root => (0, usize::MAX),
             })
             .collect())
     }

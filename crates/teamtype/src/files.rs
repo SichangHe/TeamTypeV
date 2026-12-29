@@ -14,7 +14,7 @@
 //! - whatever is left to do is in `pending`, `save_retry` or `next_sweep`, each with a time later
 //!   than now, so [`Files::wake_at`] knows it
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -677,14 +677,15 @@ impl Files {
         {
             return Ok(());
         }
-        let wants_all = self.store.wants_all();
-        let bytes = if wants_all {
-            self.doc.save()
-        } else if heads == self.saved_heads {
+        let mut bytes = if heads == self.saved_heads {
             vec![]
         } else {
             self.doc.save_after(&self.saved_heads)
         };
+        let wants_all = self.store.wants_all(bytes.len());
+        if wants_all {
+            bytes = self.doc.save();
+        }
         let changed = Changed {
             changes: if wants_all {
                 Changes::All(&bytes)
@@ -1367,7 +1368,7 @@ struct Merged {
 fn merge(
     Merge { base, outside }: Merge,
     shared: Content,
-    authors: impl FnOnce() -> Vec<(u64, bool)>,
+    authors: impl FnOnce() -> Vec<(u64, usize)>,
 ) -> Merged {
     let only = |content| Merged {
         content,
@@ -1410,30 +1411,50 @@ fn merge(
 /// The base with the text that was typed here since, where the outside text has it too, and may go
 /// on after it: an editor that lost its daemon wrote the file itself. Text of others is never taken
 /// for text of the outside, except by `drop_common`.
-fn with_own_text(base: &str, outside: &str, shared: &str, authors: &[(u64, bool)]) -> String {
+fn with_own_text(base: &str, outside: &str, shared: &str, authors: &[(u64, usize)]) -> String {
     let theirs = replacements(&checked_diff(base, outside).into());
     let ours = replacements(&checked_diff(base, shared).into());
     let base_chars: Vec<char> = base.chars().collect();
-    let shared: Vec<(char, u64, bool)> = (shared.chars().zip(authors))
-        .map(|(c, (n, is_own))| (c, *n, *is_own))
+    let shared: Vec<Typed> = (shared.chars().zip(authors))
+        .map(|(c, (n, author))| (c, *n, *author))
         .collect();
-    let mut with_own = TextDelta::default();
-    let (mut done, mut shift) = (0, 0_isize);
+    // Where the insertions could be in the base, and with the text around them in the shared text.
+    let mut insertions = vec![];
+    let mut shift = 0_isize;
     for (i, change) in ours.iter().enumerate() {
         let start = change.at.strict_add_signed(shift);
         shift += change.inserted.len().cast_signed() - change.deleted.cast_signed();
         let places = places(&base_chars, &ours, i);
-        let Some(n_old) = places.len().checked_sub(1) else {
+        if let Some(n_old) = places.len().checked_sub(1) {
+            let start = start - (change.at - places.start);
+            insertions.push((places, start..start + change.inserted.len() + n_old));
+        }
+    }
+    // The last that seems to be of the base, by author.
+    let mut known: HashMap<usize, u64> = HashMap::new();
+    let mut at = 0;
+    for window in (insertions.iter().map(|(_, window)| window)).chain([&(shared.len()..usize::MAX)])
+    {
+        for (_, n, author) in shared.get(at..window.start).unwrap_or_default() {
+            let known = known.entry(*author).or_default();
+            *known = (*known).max(*n);
+        }
+        at = at.max(window.end);
+    }
+    let mut with_own = TextDelta::default();
+    let mut done = 0;
+    for (places, window) in insertions {
+        let Some(window) = shared.get(window) else {
             continue;
         };
-        let start = start - (change.at - places.start);
-        let Some(window) = shared.get(start..start + change.inserted.len() + n_old) else {
-            continue;
-        };
-        let old = &base_chars[places.start..places.start + n_old];
-        for (at, new) in places.zip(new_at_places(window, old)) {
+        let old = &base_chars[places.start..places.end - 1];
+        // The text around an insertion can have a new character, too, where an equal one was.
+        let new = new_at_places(window, old, &known)
+            .or_else(|| new_at_places(window, old, &HashMap::new()))
+            .unwrap_or_default();
+        for (at, new) in places.zip(new) {
             let text: Vec<char> = new.iter().map(|(c, ..)| *c).collect();
-            let typed = new.iter().filter(|(.., is_own)| *is_own);
+            let typed = new.iter().filter(|(.., author)| *author == 0);
             let typed: Vec<char> = typed.map(|(c, ..)| *c).collect();
             let has_it = (0..theirs.len())
                 .filter(|i| self::places(&base_chars, &theirs, *i).contains(&at))
@@ -1449,14 +1470,48 @@ fn with_own_text(base: &str, outside: &str, shared: &str, authors: &[(u64, bool)
     with_own.apply_to(base).expect("made from the base")
 }
 
+/// A character, and what `Document::authors` says of it.
+type Typed = (char, u64, usize);
+
 /// `text` has the characters `old`, and new ones between them: gives the new ones before each old
-/// one, and after the last. Of the same characters the older ones are the old ones: what was typed
-/// here since is younger than all that was there.
-fn new_at_places(text: &[(char, u64, bool)], old: &[char]) -> Vec<Vec<(char, u64, bool)>> {
-    let split = |youngest: u64| {
+/// one, and after the last. `None` if that cannot be told.
+///
+/// Equal characters: whoever knew the old text knew all that its authors had typed until then, so of
+/// each author the old ones are the first, and at least those up to `known`. Not the first of all:
+/// what a peer typed without knowing what was typed here has lower numbers.
+fn new_at_places(
+    text: &[Typed],
+    old: &[char],
+    known: &HashMap<usize, u64>,
+) -> Option<Vec<Vec<Typed>>> {
+    const MAX_WORK: usize = 1_000_000;
+    let mut numbers: BTreeMap<usize, Vec<u64>> = BTreeMap::from([(0, vec![])]);
+    for (_, n, author) in text {
+        numbers.entry(*author).or_default().push(*n);
+    }
+    let authors: Vec<usize> = numbers.keys().copied().collect();
+    let mut numbers: Vec<Vec<u64>> = numbers.into_values().collect();
+    for numbers in &mut numbers {
+        numbers.sort_unstable();
+    }
+    let n_known: Vec<usize> = (authors.iter().zip(&numbers))
+        .map(|(author, numbers)| {
+            let last = known.get(author).copied().unwrap_or_default();
+            numbers.partition_point(|n| *n <= last)
+        })
+        .collect();
+    let split = |n_more: &[usize]| {
+        let is_old = |(_, n, author): &Typed| {
+            let i = authors.binary_search(author).expect("listed");
+            let n_old = n_known[i] + n_more[i];
+            n_old > 0 && *n <= numbers[i][n_old - 1]
+        };
         let mut places = vec![vec![]];
         for it in text {
-            if old.get(places.len() - 1) == Some(&it.0) && it.1 <= youngest {
+            if is_old(it) {
+                if old.get(places.len() - 1) != Some(&it.0) {
+                    return None;
+                }
                 places.push(vec![]);
             } else {
                 places.last_mut().expect("has one").push(*it);
@@ -1464,10 +1519,29 @@ fn new_at_places(text: &[(char, u64, bool)], old: &[char]) -> Vec<Vec<(char, u64
         }
         (places.len() > old.len()).then_some(places)
     };
-    let mut ages: Vec<u64> = text.iter().map(|(_, n, _)| *n).collect();
-    ages.sort_unstable();
-    let youngest = ages.partition_point(|n| split(*n).is_none());
-    (ages.get(youngest).and_then(|n| split(*n))).unwrap_or_default()
+    let n_more = old.len().checked_sub(n_known.iter().sum())?;
+    let most: Vec<usize> = (numbers.iter().zip(&n_known))
+        .map(|(numbers, n_known)| numbers.len() - n_known)
+        .collect();
+    // When in doubt, what was typed here is old, so that it stays twice.
+    shares(n_more, &most)
+        .take(MAX_WORK / text.len().max(1) + 1)
+        .find_map(|n_more| split(&n_more))
+}
+
+/// All ways to take `n` things from piles of these sizes; first those with most from the first pile.
+fn shares(n: usize, piles: &[usize]) -> Box<dyn Iterator<Item = Vec<usize>> + '_> {
+    let Some((first, rest)) = piles.split_first() else {
+        return Box::new((n == 0).then(Vec::new).into_iter());
+    };
+    let least = n.saturating_sub(rest.iter().sum());
+    let counts = (least..=n.min(*first)).rev();
+    Box::new(counts.flat_map(move |count| {
+        shares(n - count, rest).map(move |mut others| {
+            others.insert(0, count);
+            others
+        })
+    }))
 }
 
 /// A change of a text: at a place, some characters go and others come.
@@ -1840,12 +1914,12 @@ mod tests {
             ("", "", "ab", "ab"),
         ] {
             let mut authors = vec![];
-            let mut author = (2, true);
+            let mut author = (2, 0);
             for c in shared.chars() {
                 match c {
-                    '<' => author = (3, false),
-                    '[' => author = (1, true),
-                    '>' | ']' => author = (2, true),
+                    '<' => author = (3, 1),
+                    '[' => author = (1, 0),
+                    '>' | ']' => author = (2, 0),
                     _ => authors.push(author),
                 }
             }
@@ -1860,26 +1934,27 @@ mod tests {
         }
     }
 
+    fn sync(files: &mut Files, peer: &mut Document, states: &mut (SyncState, SyncState)) {
+        loop {
+            let message = files.saved().expect("saves").message(&mut states.0);
+            let answer = peer.generate_sync_message(&mut states.1);
+            if message.is_none() && answer.is_none() {
+                return;
+            }
+            if let Some(message) = message {
+                peer.try_receive_sync_message_log_patches(message, &mut states.1)
+                    .expect("fits");
+            }
+            if let Some(answer) = answer {
+                files.receive(answer, &mut states.0).expect("fits");
+            }
+        }
+    }
+
     /// Seen with Obsidian: 2 people type numbered words into 1 line, the daemon is killed, the file
     /// has the last saved word and 27 more.
     #[test]
     fn an_editor_saves_its_words_without_the_daemon() {
-        fn sync(files: &mut Files, peer: &mut Document, states: &mut (SyncState, SyncState)) {
-            loop {
-                let message = files.saved().expect("saves").message(&mut states.0);
-                let answer = peer.generate_sync_message(&mut states.1);
-                if message.is_none() && answer.is_none() {
-                    return;
-                }
-                if let Some(message) = message {
-                    peer.try_receive_sync_message_log_patches(message, &mut states.1)
-                        .expect("fits");
-                }
-                if let Some(answer) = answer {
-                    files.receive(answer, &mut states.0).expect("fits");
-                }
-            }
-        }
         fn sorted_words(text: &str) -> Vec<&str> {
             let mut words: Vec<_> = text.split_whitespace().collect();
             words.sort_unstable();
@@ -1947,6 +2022,41 @@ mod tests {
         }
     }
 
+    /// A line end that was typed here is older than the change, though a peer, who did not know it,
+    /// typed one with a lower number.
+    #[test]
+    fn a_line_after_unknown_lines_of_a_peer_keeps_its_end() {
+        let mut folder = Folder::with("first\n");
+        let path = folder.path.clone();
+        folder.settle();
+        let (mut peer, mut states) = (Document::default(), Default::default());
+        sync(folder.files(), &mut peer, &mut states);
+        // So that the text here is younger, and before the peer's.
+        let other = Some(Shared::String("other\n".into()));
+        folder.files().put(&RelativePath::new("other"), other);
+        let mut own = String::from("first\n");
+        for n in 0..20 {
+            own = format!("{own}typed here {n}\n");
+            folder.files().put(&path, Some(Shared::String(own.clone())));
+        }
+        folder.settle();
+        peer.update_text("first\npeer\n", &path);
+        sync(folder.files(), &mut peer, &mut states);
+        // Before the file has the peer's line.
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(folder.file())
+            .expect("is there");
+        file.write_all(b"outside\n").expect("writes");
+        folder.settle();
+        let text = folder.on_disk().expect("is there");
+        assert!(text.starts_with(&own), "the peer's line comes last: {text}");
+        let mut last: Vec<&str> = text[own.len()..].lines().collect();
+        last.sort_unstable();
+        assert_eq!(last, ["outside", "peer"], "{text}");
+        assert!(text.ends_with('\n'), "{text}");
+    }
+
     /// Whatever the texts are: text of others is never lost, and text typed here is in the file.
     #[test]
     fn a_merge_never_drops_what_others_typed() {
@@ -1963,13 +2073,23 @@ mod tests {
             let (mine, more, peers) = (some(3), some(3), some(3));
             let shared = format!("{before}{mine}{peers}{after}");
             let n = |text: &str| text.chars().count();
-            // What a peer typed may be younger or older than what is new here.
-            let peers_at = [2, 20][round % 2];
-            let authors: Vec<(u64, bool)> = (std::iter::repeat_n((1, false), n(&before)))
-                .chain((0..n(&mine)).map(|n| (10 + n as u64, true)))
-                .chain((0..n(&peers)).map(|n| (peers_at + n as u64, false)))
-                .chain(std::iter::repeat_n((1, false), n(&after)))
-                .collect();
+            // Numbers grow per author; a peer that did not know what was typed here has lower ones.
+            let (own_at, peers_at) = [(100, 0), (0, 100)][round % 2];
+            let mut typed = |n: usize, at: u64, author: Option<usize>| -> Vec<(u64, usize)> {
+                let typed = (0..n as u64).map(|n| {
+                    let author = author.unwrap_or_else(|| rng.random_range(0..2));
+                    let first = if author == 0 { own_at } else { peers_at };
+                    (first + at + n, author)
+                });
+                typed.collect()
+            };
+            let authors = [
+                typed(n(&before), 0, None),
+                typed(n(&mine), 20, Some(0)),
+                typed(n(&peers), 20, Some(1)),
+                typed(n(&after), 10, None),
+            ]
+            .concat();
             let change = Merge {
                 base: text(&format!("{before}{after}")),
                 outside: text(&format!("{before}{mine}{more}{after}")),
@@ -2037,7 +2157,7 @@ mod tests {
             own.len(),
             50_000 * "Äll 🧑‍🌾 work and no play\n".chars().count()
         );
-        assert!(own.iter().all(|(_, own)| *own));
+        assert!(own.iter().all(|(_, author)| *author == 0));
     }
 
     /// Both sides add whole lines at one place; a line may be the beginning of another one.
@@ -2992,6 +3112,26 @@ mod tests {
         }
         let text = Shared::String("zero\none\ntwo\npeer\n".into());
         assert_eq!(files.doc().current_file_content(&path), Some(&text));
+    }
+
+    /// Loading added changes takes far more time and memory than loading a whole document: 28 s and
+    /// 1.5 GB for 3000 files, which 1 save had added.
+    #[test]
+    fn a_big_change_is_saved_as_a_whole_document() {
+        let folder = Folder::with("one\n");
+        let mut files = folder.files.expect("runs");
+        let big = "All work and no play makes Jack a dull boy.\n".repeat(20_000);
+        // Automerge would compress repeated text.
+        let big = big.chars().zip(0_u32..).map(|(char, n)| {
+            let digit = n.wrapping_mul(2_654_435_761) >> 27;
+            char::from_digit(digit, 36)
+                .filter(|_| char != '\n')
+                .unwrap_or(char)
+        });
+        let big = Shared::String(big.collect());
+        files.put(&RelativePath::new("big"), Some(big));
+        files.saved().expect("works");
+        assert_eq!(files.store.n_added_bytes(), 0);
     }
 
     /// Prints what one typed character costs: `cargo test -- --ignored cost_of_typing --nocapture`.

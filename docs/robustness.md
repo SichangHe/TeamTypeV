@@ -40,9 +40,9 @@ steps, each a working product
   - `exec.rs`: the only place that starts a program; Clippy refuses others
   - the built program, real shells and editors, every documented command, under a process limit
   - faults: kill, full disk, stopped editor, delayed and reordered delivery
-  - built: `exec.rs` and [the whole product](../verification/live/whole_product.md), without a full disk and delayed delivery
+  - built: `exec.rs` and [the whole product](../verification/live/whole_product.md), without delayed delivery
 - 3 store
-  - built, not yet used by the daemon: [rules, store, simulation](file-store.md)
+  - done: [rules, store, conversion, simulation](file-store.md)
   - SQLite in `.teamtypev/`, for the document's changes, bases, open writes, applied edits
     - chosen over an own journal: torn and half-finished writes are its solved problem; ours had them (`f4f6100a`)
     - cost: a C library in the build, 1.8 MB (21.5 to 23.3 MB)
@@ -73,7 +73,7 @@ still possible afterwards
 - until edits have names (step 4): an edit that the document has and whose answer never reached the editor is there twice, once the editor reconnects
   - the daemon is killed after saving it and before sending the answer: about 1 ms (measured), or as long as the editor does not read; at an orderly stop only if it does not read for 2 s
     - with Obsidian on a busy computer, and a new word every few ms: in 26 of 104 kills
-  - not if only the connection ends and the editor names its edits (`named_edits.rs`, so far Obsidian): the daemon remembers their numbers, in memory
+  - not if the editor names its edits (`named_edits.rs`, so far Obsidian): the store has their numbers
   - the editor is reloaded, or loses its connection, while saving fails
 - an editor that never reports a change
 - a program that writes a whole file from an old copy
