@@ -23,8 +23,9 @@ crash and restart
 
 memory
 - a test of big pastes ran out of memory on GitHub, though it passed locally
-    - a daemon takes about 1 GB while 1.6 MB of pasted text arrives, since long before; the cause is not known yet
-    - keep pastes in tests small, and measure the peak before you blame a change
+    - not the paste but its deletion: Automerge 0.10 takes about 5 µs per deleted character on each side, and about 600 bytes where the change arrives; pasting 1.6 MB takes 15 MB
+    - Automerge 0.13 is about as slow and large; smaller changes help only if applied one by one, which is slower
+    - keep deletions in tests small, and measure the peak before you blame a change
 
 lints and toolchains
 - CI turned red without a code change

@@ -30,3 +30,7 @@ Then, edit the `.hex` file collaboratively.
 Finally, convert back to a binary:
 
     xxd -r binary_file.hex > binary_file
+
+## Deleting a very large text at once
+
+Deleting 100 KB of text at once keeps each daemon busy for about half a second. Deleting 1.6 MB takes about 8 seconds and, for that time, about 1 GB of memory on the computers that receive the change. Adding text costs little. If you no longer need a very large file, delete the file instead of its text.
