@@ -268,7 +268,7 @@ fn convert(base_dir: &Path, id: &str) -> Result<()> {
     sandbox::sync_directory(base_dir, &dir)?;
     sandbox::rename_file(base_dir, &new, &dir.join(BACKUP))?;
     info!(
-        "The saved data has the form of this version now. An older TeamTypeV cannot read it. The old data is kept until the next orderly stop at {}",
+        "The saved data has the form of this version now. An older TeamTypeV cannot read it. The old data is kept for 30 days at {}",
         dir.join(BACKUP).display()
     );
     Ok(())

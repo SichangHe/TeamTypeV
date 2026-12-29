@@ -52,7 +52,7 @@ const MAX_BUSY: Duration = Duration::from_secs(2);
 const KEEP: Duration = Duration::from_secs(120);
 /// With more of them than this, the oldest go earlier, until half as many are left: asking which
 /// files are open is slow, so it is done for many at once.
-const MAX_DISPLACED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_DISPLACED_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DISPLACED: usize = 1000;
 const MIN_KEEP: Duration = Duration::from_secs(5);
 /// How often the files that were taken out of their place are looked at.
