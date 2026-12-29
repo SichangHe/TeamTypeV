@@ -21,6 +21,7 @@ use crate::file_core::{Act, Content, Event, Look, Merge, Staged, State, same, st
 use crate::path::RelativePath;
 use crate::sandbox;
 use crate::store::{Changes, Store};
+use crate::trash;
 use crate::types::{FileTextDelta, TextDelta, checked_diff};
 
 /// Another program that writes the file again and again must not keep the daemon here.
@@ -43,6 +44,7 @@ pub struct Files {
     edits: Vec<FileTextDelta>,
     /// The last save failed: what is on the disk is not known.
     save_failed: bool,
+    n_trashed: u64,
 }
 
 impl Files {
@@ -79,10 +81,32 @@ impl Files {
             drops: sandbox::staged_names(base_dir)?,
             edits: vec![],
             save_failed: false,
+            n_trashed: 0,
         };
+        if saved.copied {
+            files.find_copied_staged_files();
+        }
         files.drops.retain(|name| !needed.contains(name));
         files.drop_unneeded();
         Ok((files, saved.changes))
+    }
+
+    /// In a copy of the shared directory no file has the inode number it had. A staged file that
+    /// still has all the bytes staged there was not exchanged: its new number is taken over.
+    fn find_copied_staged_files(&mut self) {
+        for (path, state) in &mut self.states {
+            if let State::Intent {
+                new: Some(new),
+                staged,
+                ..
+            } = state
+                && let Look::File { id, bytes } = sandbox::look_staged(&self.base_dir, staged.name)
+                && bytes == *new
+            {
+                staged.id = Some(id);
+                self.changed_states.insert(path.clone());
+            }
+        }
     }
 
     /// The files that have a state: with those of the document and those on the disk, all that a
@@ -290,6 +314,7 @@ impl Files {
                 put(doc, &name, Some(copy));
                 more.push_back(name);
             }
+            self.keep_text_before_loss(doc, path, content.as_deref());
             if let Some(delta) = put(doc, path, content) {
                 self.edits.push(FileTextDelta {
                     file_path: path.clone(),
@@ -298,6 +323,16 @@ impl Files {
             }
         }
         (merged, step.act)
+    }
+
+    /// See `trash`.
+    fn keep_text_before_loss(&mut self, doc: &Document, path: &RelativePath, new: Option<&[u8]>) {
+        if let Some(document::Content::String(text)) = doc.current_file_content(path)
+            && trash::mostly_replaced(text, &String::from_utf8_lossy(new.unwrap_or_default()))
+        {
+            self.n_trashed += 1;
+            trash::keep(&self.base_dir, path, text, self.n_trashed);
+        }
     }
 
     /// The user's own file, which a first join found, moves next to the shared one.
@@ -593,6 +628,70 @@ mod tests {
                 .expect("a name")
         ));
         assert!(kept.is_symlink());
+    }
+
+    /// A folder copied while a write was half done: either side of the exchange is recognized,
+    /// though no inode number is the same.
+    #[test]
+    fn a_copied_folder_goes_on() {
+        for exchanged in [false, true] {
+            let mut folder = Folder::new();
+            fs::write(folder.file(), "a\n").expect("written");
+            folder.reconcile(false).expect("works");
+            folder.shares("a\nb\n");
+            if exchanged {
+                folder.reconcile(false).expect("works");
+            } else {
+                let base = folder.root.path().join("s");
+                let path = folder.path.clone();
+                assert!(
+                    folder
+                        .files
+                        .prepare(&mut folder.doc, &path, false, &mut VecDeque::new())
+                        .expect("works")
+                );
+                folder.files.save(&mut folder.doc).expect("works");
+                assert_eq!(fs::read(base.join("f")).expect("there"), b"a\n");
+            }
+            let copy = folder.root.path().join("copy");
+            let from = folder.root.path().join("s");
+            for dir in ["", ".teamtypev", sandbox::STORE_DIR, sandbox::STAGED_DIR] {
+                fs::create_dir(copy.join(dir)).expect("made");
+                for entry in fs::read_dir(from.join(dir)).expect("read") {
+                    let entry = entry.expect("read");
+                    if entry.path().is_file() {
+                        fs::copy(entry.path(), copy.join(dir).join(entry.file_name()))
+                            .expect("copied");
+                    }
+                }
+            }
+            let (mut files, saved) = Files::open(&copy).expect("opens");
+            let mut doc = Document::load(&saved);
+            files
+                .reconcile(&mut doc, [folder.path.clone()], false)
+                .expect("works");
+            files
+                .reconcile(&mut doc, [folder.path.clone()], false)
+                .expect("works");
+            assert_eq!(
+                doc.current_file_content(&folder.path),
+                Some(&Shared::String("a\nb\n".into()))
+            );
+            assert_eq!(fs::read(copy.join("f")).expect("there"), b"a\nb\n");
+        }
+    }
+
+    /// Another program empties a file: its text is in the trash.
+    #[test]
+    fn text_that_goes_is_kept_in_the_trash() {
+        let mut folder = Folder::new();
+        folder.shares(&"text\n".repeat(20));
+        folder.reconcile(false).expect("works");
+        fs::write(folder.file(), "").expect("written");
+        folder.reconcile(false).expect("works");
+        assert_eq!(folder.shared(), Some(&Shared::String(String::new())));
+        let trash = fs::read_dir(folder.root.path().join("s/.teamtypev/trash")).expect("there");
+        assert_eq!(trash.count(), 1);
     }
 
     #[test]

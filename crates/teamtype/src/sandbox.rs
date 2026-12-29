@@ -331,7 +331,7 @@ fn create_in_metadata_dir(
 /// Where the store and the staged files are, below the base directory. A directory in the place
 /// of the document file of older programs, which stop at it: see `docs/file-store.md`.
 pub const STORE_DIR: &str = ".teamtypev/doc";
-const STAGED_DIR: &str = ".teamtypev/doc/staged";
+pub const STAGED_DIR: &str = ".teamtypev/doc/staged";
 
 fn staged_name(name: u64) -> String {
     format!("{name:016x}")
@@ -551,9 +551,8 @@ pub fn drop_staged(base_dir: &Path, name: u64) -> Result<Option<PathBuf>> {
     }
 }
 
-/// Makes the directory of staged files if it is missing, and returns the names in it.
+/// The names of the staged files.
 pub fn staged_names(base_dir: &Path) -> Result<Vec<u64>> {
-    create_dir_all(base_dir, &base_dir.join(STAGED_DIR))?;
     let mut names = vec![];
     for entry in fs::read_dir(base_dir.join(STAGED_DIR))? {
         if let Some(name) = entry?.file_name().to_str()

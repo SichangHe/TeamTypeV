@@ -13,7 +13,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::file_core::{Staged, State};
 use crate::path::RelativePath;
@@ -33,6 +33,7 @@ const SCHEMA: &str = "
         staged INTEGER,  -- name of the staged file; NULL: the state is Clean
         inode INTEGER    -- of the staged file
     ) STRICT;
+    CREATE TABLE home (device INTEGER NOT NULL, inode INTEGER NOT NULL) STRICT;  -- one row
     CREATE TABLE applied (session TEXT PRIMARY KEY, n INTEGER NOT NULL) STRICT, WITHOUT ROWID;
 ";
 
@@ -44,6 +45,9 @@ pub struct Saved {
     pub files: HashMap<RelativePath, State>,
     /// The number of the last applied edit of each editor session.
     pub applied: HashMap<String, u64>,
+    /// The directory of the staged files is not the one of the last save: the shared directory was
+    /// copied or restored, and inode numbers in the states mean nothing.
+    pub copied: bool,
 }
 
 /// The document's part of a save.
@@ -62,6 +66,8 @@ pub struct Store {
     file: PathBuf,
     /// The file that `connection` has open: a store deleted meanwhile would take saves for nothing.
     id: Option<(u64, u64)>,
+    /// The directory of the staged files, until it is saved.
+    new_home: Option<(u64, u64)>,
     n_full_bytes: usize,
     n_added_bytes: usize,
 }
@@ -86,7 +92,7 @@ impl Store {
             "'{}' was saved by an older TeamTypeV and is to be converted first",
             dir.display()
         );
-        sandbox::create_dir_all(base_dir, &base_dir.join(sandbox::STORE_DIR))?;
+        sandbox::create_dir_all(base_dir, &base_dir.join(sandbox::STAGED_DIR))?;
         let file = dir.join(STORE_FILE);
         let mut connection = Connection::open_with_flags(
             &file,
@@ -132,10 +138,25 @@ impl Store {
             base_dir: base_dir.to_path_buf(),
             id: file_id(&file),
             file,
+            new_home: None,
             n_full_bytes: 0,
             n_added_bytes: 0,
         };
-        let saved = store.load()?;
+        let mut saved = store.load()?;
+        let home = file_id(&dir.join("staged"));
+        let saved_home = store
+            .connection
+            .query_row("SELECT device, inode FROM home", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?.cast_unsigned(),
+                    row.get::<_, i64>(1)?.cast_unsigned(),
+                ))
+            })
+            .optional()?;
+        if saved_home != home {
+            saved.copied = true;
+            store.new_home = home;
+        }
         Ok((store, saved))
     }
 
@@ -207,6 +228,13 @@ impl Store {
             self.file.display()
         );
         let transaction = self.connection.transaction()?;
+        if let Some((device, inode)) = self.new_home {
+            transaction.execute("DELETE FROM home", [])?;
+            transaction.execute(
+                "INSERT INTO home VALUES (?, ?)",
+                [device.cast_signed(), inode.cast_signed()],
+            )?;
+        }
         let (n_full_bytes, n_added_bytes) = match changes {
             Changes::Added(bytes) => (self.n_full_bytes, self.n_added_bytes + bytes.len()),
             Changes::All(bytes) => {
@@ -247,6 +275,7 @@ impl Store {
         }
         transaction.commit().context("Could not save the store")?;
         (self.n_full_bytes, self.n_added_bytes) = (n_full_bytes, n_added_bytes);
+        self.new_home = None;
         sandbox::mid_point(&self.base_dir)
     }
 }
