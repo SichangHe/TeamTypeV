@@ -13,4 +13,4 @@
     - macOS: Apple's network code can crash the daemon when file handles run out. Editors may therefore use at most half of them (`06c41b3d`). The full cure is iroh 1.7.0 or newer (netdev 0.48.1, netwatch 0.20.3); it needs a new test of old and new versions in one session
     - continuous integration never runs the end-to-end fuzzer: its step asks for Neovim v0.11.2, the matrix has v0.11.7
 - `initial_automerge_doc.bin`: checked by a test in `document.rs`, not in `build.rs`, which would compile Automerge twice. A new one breaks compatibility with old clients
-- `verification/live/chaos.py` reads the exact Neovim warning `TeamTypeV lost the reply for … Compare your copy with :buffer …`; change both together. Check its judge from `verification/live` with `python3 -B -m unittest test_chaos` (needs Neovim)
+- `verification/live/chaos.py`: check its judge from `verification/live` with `python3 -B -m unittest test_chaos` (needs Neovim)

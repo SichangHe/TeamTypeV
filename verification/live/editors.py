@@ -33,7 +33,7 @@ class Emacs:
         # Emacs wants a folder that only its user can read.
         self.socket = world.work / "emacs" / person
 
-    async def start(self) -> None:
+    async def start(self, names: list[str] = OPEN_FILES) -> None:
         assert EMACS
         self.socket.parent.mkdir(mode=0o700)
         with (self.world.work / f"{self.person}.emacs.log").open("ab") as out:
@@ -43,7 +43,7 @@ class Emacs:
                 "--load", "teamtypev", cwd=self.world.work / self.person,
                 stdin=asyncio.subprocess.DEVNULL, stdout=out, stderr=out)
         await self.world.until("Emacs to start", self.socket.exists, limit_s=40)
-        for name in OPEN_FILES:
+        for name in names:
             await self.open(name)
 
     async def close(self) -> None:
@@ -66,6 +66,9 @@ class Emacs:
 
     async def open(self, name: str) -> None:
         _ = await self.eval(f'(progn (find-file "{self.path(name)}") t)')
+        await self.until_shared(name)
+
+    async def until_shared(self, name: str) -> None:
         for _ in range(100):
             if await self.in_file(name, "teamtypev--synced") == "t":
                 return
@@ -112,7 +115,7 @@ async def settle(world: Chaos, emacs: Emacs | None, scene: str) -> None:
     world.log(f"now settle: {scene}")
 
     async def problems() -> list[str]:
-        found = await world.problems(last_try=False)
+        found = await world.problems()
         if emacs and not found:
             found = [f"{name} in Emacs differs from the file" for name in OPEN_FILES if await emacs.differs(name)]
         return found

@@ -30,18 +30,7 @@ BINARY = Path(os.environ.get("TEAMTYPEV_BINARY", ROOT / "target/debug/teamtypev"
 PLUGIN = Path(os.environ.get("TEAMTYPEV_NVIM_PLUGIN", ROOT / "nvim-plugin"))
 OPEN_FILES = ["open0.txt", "open1.txt"]
 CLOSED_FILES = ["closed0.txt", "closed1.txt"]
-COPIES_AFTER_S = 20
-"""Edits held back while offline are sent again within 15 s after the daemon is back."""
 MARKER = re.compile(r"^[a-h]-(?:nvim|emacs|agent|echo)-\d+-[a-z]{24}$")
-
-# Recovery buffers have no name. Only the plugin's warning identifies their source.
-TRACK_COPIES = """lua
-    local notify = vim.notify
-    vim.notify = function(msg, ...)
-        local uri, copy = msg:match("^TeamTypeV lost the reply for (.+)%. Compare your copy with :buffer (%d+)$")
-        if copy then vim.b[tonumber(copy)].chaos_source = vim.uri_to_fname(uri) end
-        return notify(msg, ...)
-    end""".replace("\n", " ")
 
 
 @final
@@ -58,15 +47,12 @@ class Chaos:
         self.present: dict[str, str] = {}
         """Marker of a line that must exist, to its file."""
         self.deleted: set[str] = set()
-        self.last_buffer_before_delete: dict[str, int] = {}
         self.confirmed_deleted: set[str] = set()
         self.confirmed_present: set[str] = set()
         self.refused: set[str] = set()
         self.uncertain: set[str] = set()
         """Markers whose delivery is unknown: they may exist, once."""
         self.uncertain_deletions: set[str] = set()
-        self.in_copies: set[str] = set()
-        """Markers whose delivery Neovim could not confirm: it kept a copy and told the user."""
         self.quit_offline: set[str] = set()
         """Markers whose Neovim quit while its daemon was away, before anybody had the edit."""
         self.faults: Counter[str] = Counter()
@@ -106,7 +92,7 @@ class Chaos:
         with (self.work / f"{person}.nvim.log").open("ab") as out:
             self.editors[person] = await asyncio.create_subprocess_exec(
                 "nvim", "--headless", "--clean", "-n", "--listen", str(listening), "--cmd",
-                f"set runtimepath^={PLUGIN}", "--cmd", TRACK_COPIES, "-p", *OPEN_FILES, cwd=self.work / person,
+                f"set runtimepath^={PLUGIN}", "-p", *OPEN_FILES, cwd=self.work / person,
                 stdin=asyncio.subprocess.DEVNULL, stdout=out, stderr=out,
                 env=dict(os.environ, TEAMTYPEV_BINARY=str(BINARY),
                          PATH=f"{BINARY.parent}:{os.environ['PATH']}"))
@@ -170,12 +156,11 @@ class Chaos:
                 for i, line in ipairs(vim.api.nvim_buf_get_lines(b, 0, -1, true)) do
                     if line == "{marker}" then
                         vim.api.nvim_buf_set_lines(b, i - 1, i, true, {{}})
-                        return "done:" .. vim.fn.bufnr("$")
+                        return "done"
                     end
                 end
                 return "absent"'''.replace("\n", " "))
-            if done and done.startswith("done:") and marker in self.present:
-                self.last_buffer_before_delete[marker] = int(done.removeprefix("done:"))
+            if done == "done" and marker in self.present:
                 del self.present[marker]
                 self.deleted.add(marker)
             elif done is None and marker in self.present:
@@ -286,35 +271,7 @@ class Chaos:
                 self.uncertain_deletions.add(marker)
                 self.quit_offline.add(marker)
 
-    async def set_aside_copied(self, name: str, lost: set[str], back: set[str]) -> None:
-        """Lines whose fate the person was told to check: a copy of the buffer has them (typed) or
-        lacks them (deleted), while the shared file does not agree."""
-        for person in self.people:
-            # People delete in Neovim also lines that they added with `agent-edit`.
-            mine = {m for m in lost if m.startswith(f"{person}-nvim-")}
-            mine |= {m for m in back if m.startswith(f"{person}-")}
-            copies = mine and await self.lua(person, f'''
-                local copies = {{}}
-                for _, b in ipairs(vim.api.nvim_list_bufs()) do
-                    if vim.b[b].chaos_source == vim.fn.fnamemodify("{name}", ":p") and vim.bo[b].modified then
-                        table.insert(copies, b .. ":" ..
-                            table.concat(vim.api.nvim_buf_get_lines(b, 0, -1, true), "\\n"))
-                    end
-                end
-                return table.concat(copies, "\\1")'''.replace("\n                ", " "))
-            texts = [text.split(":", 1) for text in (copies or "").split("\1") if text]
-            for marker in mine:
-                if any(int(buf) > self.last_buffer_before_delete.get(marker, 0)
-                       and (marker in text.splitlines()) == (marker in lost) for buf, text in texts):
-                    _ = self.present.pop(marker, None)
-                    self.deleted.discard(marker)
-                    self.uncertain.add(marker)
-                    if marker in back:
-                        self.uncertain_deletions.add(marker)
-                    self.in_copies.add(marker)
-                    self.log(f"{marker} of {name} is in a copy in the Neovim of {person}")
-
-    async def problems(self, last_try: bool) -> list[str]:
+    async def problems(self) -> list[str]:
         found: list[str] = []
         for person, daemon in self.daemons.items():
             if daemon.returncode is not None:
@@ -329,10 +286,6 @@ class Chaos:
             lines = Counter(line for line in reference.splitlines() if MARKER.match(line))
             found += [f"{name}: unexpected {m}" for m in lines if self.targets.get(m) != name]
             owed = {marker for marker, file in self.present.items() if file == name}
-            if last_try:
-                await self.set_aside_copied(name, owed - self.confirmed_present - set(lines),
-                                            (self.deleted - self.confirmed_deleted) & set(lines))
-                owed &= self.present.keys()
             found += [f"{name}: lost {marker}" for marker in owed - set(lines)]
             found += [f"{name}: {n} times {marker}" for marker, n in lines.items() if n > 1]
             found += [f"{name}: deleted {marker} is back" for marker in self.deleted & set(lines)]
@@ -357,11 +310,9 @@ class Chaos:
                 self.present[marker] = name
                 self.uncertain.remove(marker)
                 self.quit_offline.discard(marker)
-                self.in_copies.discard(marker)
         self.deleted.update(self.uncertain_deletions & self.uncertain)
         self.uncertain -= self.uncertain_deletions
         self.quit_offline -= self.uncertain_deletions
-        self.in_copies -= self.uncertain_deletions
         self.uncertain_deletions.clear()
         self.confirmed_present = set(self.present)
         self.confirmed_deleted = self.deleted.copy()
@@ -381,12 +332,10 @@ class Chaos:
         stop.set()
         _ = await asyncio.gather(*editors)
         began = time.monotonic()
-        tried_copies = False
-        while found := await self.problems(last_try=tried_copies):
+        while found := await self.problems():
             waited_s = time.monotonic() - began
             if waited_s > self.settle_limit_s:
                 break
-            tried_copies = waited_s > COPIES_AFTER_S
             await asyncio.sleep(0.5)
         if not found:
             self.confirm_round()
@@ -419,9 +368,8 @@ async def run(args: argparse.Namespace) -> bool:
         await chaos.close()
     print(f"seed {args.seed}: fine; {args.rounds} rounds, interruptions {dict(chaos.faults)}, "
           f"{chaos.n_markers} attempts, {len(chaos.refused)} refused insertions, not judged: "
-          f"{len(chaos.uncertain - chaos.in_copies - chaos.quit_offline)} unconfirmed, "
-          f"{len(chaos.quit_offline)} where Neovim quit offline, "
-          f"{len(chaos.in_copies)} in copies Neovim kept; "
+          f"{len(chaos.uncertain - chaos.quit_offline)} unconfirmed, "
+          f"{len(chaos.quit_offline)} where Neovim quit offline; "
           f"slowest agreement {slowest_s:.1f} s")
     shutil.rmtree(work)
     return True

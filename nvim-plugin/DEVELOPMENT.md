@@ -28,14 +28,12 @@ For example, this is a suitable configuration block for Lazy:
 - peer loss leaves the editor connected to the local daemon
 - local daemon loss keeps tracked buffers editable
     - keep each buffer open until sync finishes
-    - retain the disconnect text and subsequent edits in memory
+    - retain the last text that the daemon confirmed and all edits since then in memory
     - retry the local connection after 1 s, doubling up to 15 s
-    - reopen from the disconnect text
+    - reopen from the confirmed text
         - replay each edit at daemon revision 0
         - the daemon transforms concurrent edits against the replay
-    - a lost reply leaves delivery uncertain
-        - keep a separate modified buffer for manual recovery
-        - resending could duplicate text
+    - a daemon killed after it saved an edit and before its answer got out has the edit twice afterwards
 
 ## Rejected edits
 

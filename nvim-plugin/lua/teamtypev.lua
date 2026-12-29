@@ -226,6 +226,8 @@ local function track_edits(client, bufnr, uri, initial_lines)
         editor_revision = 0,
         -- The logical lines of the last text the daemon is known to know.
         confirmed = initial_lines,
+        -- The edits since then, in order: sent, but not answered.
+        unanswered = {},
         -- Edits from the daemon that failed in a row.
         n_failures = 0,
     }
@@ -233,22 +235,22 @@ local function track_edits(client, bufnr, uri, initial_lines)
 
     function state.send(delta, lines)
         state.editor_revision = state.editor_revision + 1
-        local rpc, revision = client.connection, state.editor_revision
-        state.unconfirmed = revision
+        local rpc = client.connection
+        table.insert(state.unanswered, { delta = delta, lines = lines })
         vim.bo[bufnr].modified = true
         local params = { uri = uri, delta = delta, revision = state.daemon_revision }
         rpc:send_request("edit", params, function()
             if client.connection == rpc and client.files[bufnr] == state and not state.pending then
                 state.confirmed, state.recovering = lines, false
-                if revision == state.unconfirmed then
-                    state.unconfirmed = nil
+                table.remove(state.unanswered, 1)
+                if #state.unanswered == 0 then
                     vim.bo[bufnr].modified = false
                 end
             end
         end, function(err)
             -- Later edits of a rejected one fail too, while `pending` is set.
             if client.connection == rpc and client.files[bufnr] == state and not state.pending then
-                state.unconfirmed = nil
+                state.unanswered = {}
                 recover(client, bufnr, state, err.message)
             end
         end)
@@ -306,19 +308,9 @@ local function connect(client)
         client.sessions = {}
         for buf, state in pairs(client.files) do
             if not state.pending then
-                state.base = changetracker.get_all_lines_respecting_eol(buf)
-                state.pending = {}
-                if state.unconfirmed then
-                    state.unconfirmed = nil
-                    local copy = vim.api.nvim_create_buf(true, false)
-                    vim.api.nvim_buf_set_lines(copy, 0, -1, false, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
-                    vim.bo[copy].eol = vim.bo[buf].eol
-                    vim.bo[copy].modified = true
-                    vim.notify(
-                        ("TeamTypeV lost the reply for %s. Compare your copy with :buffer %d"):format(state.uri, copy),
-                        vim.log.levels.WARN
-                    )
-                end
+                -- Not from the text of the buffer: the daemon would take out of it what it lacks. An edit that it
+                -- saved, but was killed before it could answer, is there twice afterwards.
+                state.base, state.pending, state.unanswered = state.confirmed, state.unanswered, {}
             end
         end
         for i = #client.buffers, 1, -1 do

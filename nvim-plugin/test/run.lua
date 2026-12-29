@@ -510,15 +510,26 @@ do
         #requests == 5 and requests[4][2].delta[1].replacement == "x" and requests[5][2].delta[1].replacement == "y",
         "replay offline edits in order"
     )
+    requests[4][3]()
     requests[5][3]()
     handlers.notification("edit", { uri = uri, revision = 2, delta = { edit(0, 2, 0, 2, "!") } })
     check(logical(buf) == "xa!by\n" and not vim.bo[buf].modified, "merge without echo")
     vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { "?" })
     check(vim.bo[buf].modified, "protect edits before disconnect detection")
+    vim.api.nvim_buf_set_text(buf, 0, 1, 0, 1, { "." })
+    requests[#requests - 1][3]()
     drop()
-    local copies = vim.api.nvim_list_bufs()
-    local copy = copies[#copies]
-    check(copy ~= buf and logical(copy) == "?xa!by\n" and vim.bo[copy].modified, "keep unconfirmed text")
+    local n_requests = #requests
+    retry()
+    requests[n_requests + 1][3]()
+    local open = requests[n_requests + 2]
+    check(open[1] == "open" and open[2].content == "?xa!by\n", "reopen from the last confirmed text")
+    open[3]()
+    local again = requests[n_requests + 3]
+    check(#requests == n_requests + 3 and again[2].delta[1].replacement == ".", "send only the unanswered edit again")
+    check(logical(buf) == "?.xa!by\n" and vim.bo[buf].modified, "keep unanswered text in the buffer")
+    again[3]()
+    check(not vim.bo[buf].modified, "clean once the edit is answered")
     transport.connect, vim.defer_fn = original, defer
 end
 

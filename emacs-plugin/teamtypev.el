@@ -176,16 +176,30 @@ STARTS, if given, is `teamtypev--line-starts' of TEXT, to look up many positions
     (message "Connected to TeamTypeV daemon in %s" root-dir)
     client))
 
+(defun teamtypev--connection-ended-p ()
+  "Whether the connection of the current buffer's client has ended.
+jsonrpc.el then first reports an error of its own for each unanswered request; after that,
+`teamtypev--daemon-lost' does what is needed."
+  (when-let ((process (plist-get teamtypev--client :process)))
+    (not (process-live-p process))))
+
 (defun teamtypev--daemon-lost (root-dir)
   "Tell the user the daemon for ROOT-DIR is gone and stop edits that would not be shared."
   (setq teamtypev--clients
         (cl-remove-if (lambda (c) (string= (plist-get c :root-dir) root-dir)) teamtypev--clients))
-  (dolist (buffer (buffer-list))
-    (with-current-buffer buffer
-      (when (and teamtypev--client (string= (plist-get teamtypev--client :root-dir) root-dir))
-        (setq-local teamtypev--client nil)
-        (setq buffer-read-only t))))
-  (message "Connection to TeamTypeV daemon in %s lost. Restart the daemon, then reopen the files." root-dir))
+  (let (unconfirmed)
+    (dolist (buffer (buffer-list))
+      (with-current-buffer buffer
+        (when (and teamtypev--client (string= (plist-get teamtypev--client :root-dir) root-dir))
+          (unless (equal teamtypev--confirmed (teamtypev--buffer-content))
+            (push (buffer-name) unconfirmed))
+          (setq-local teamtypev--client nil)
+          (setq buffer-read-only t))))
+    (message "Connection to TeamTypeV daemon in %s lost. Restart the daemon, then reopen the files.%s" root-dir
+             (if unconfirmed
+                 (format " What you typed last may be only in the buffer %s: copy it from there first."
+                         (string-join unconfirmed ", "))
+               ""))))
 
 ;;; File Operations
 
@@ -272,11 +286,14 @@ With BASE, the text the daemon has for it, send the buffer's difference from it 
                   (message "TeamTypeV error opening file: %S" err)
                   (when-let ((buffer (find-buffer-visiting ,filepath)))
                     (with-current-buffer buffer
-                      (when (eq teamtypev--session ',session)
+                      (when (and (eq teamtypev--session ',session) (not (teamtypev--connection-ended-p)))
                         (if teamtypev--recovering
                             (teamtypev--give-up (plist-get err :message))
                           (setq-local teamtypev--client nil)
-                          (setq-local teamtypev--synced nil)))))))))
+                          (setq-local teamtypev--synced nil))))))
+     ;; The daemon answers once it has saved, which takes as long as its disk is full. After a dropped
+     ;; answer the buffer would send edits but take none.
+     :timeout nil)))
 
 (defun teamtypev--recover (why)
   "Open the file again after the daemon rejected an edit because of WHY, and so forgot the file.
@@ -293,7 +310,8 @@ The daemon gets the last text it knew, then the difference to the buffer, so tha
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       ;; Answers to earlier sessions, such as the edits following a rejected one, do not count.
-      (when (and teamtypev--client (eq teamtypev--session session))
+      (when (and teamtypev--client (eq teamtypev--session session)
+                 (not (and error (teamtypev--connection-ended-p))))
         (if error
             (teamtypev--recover (plist-get error :message))
           (setq-local teamtypev--confirmed text)

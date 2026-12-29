@@ -29,9 +29,9 @@ class JudgeTest(IsolatedAsyncioTestCase):
         for person in c.people:
             (c.work / person / other).write_text(c.text("a", target))
         (c.work / "a" / target).write_text(c.text("b", target))
-        self.assertTrue(await c.problems(last_try=True))
+        self.assertTrue(await c.problems())
 
-    async def test_unrelated_copy_does_not_excuse_a_restored_line(self) -> None:
+    async def test_restored_line(self) -> None:
         c = self.run_state
         marker = c.new_marker("a", "nvim", "open0.txt")
         c.present[marker] = "open0.txt"
@@ -42,19 +42,4 @@ class JudgeTest(IsolatedAsyncioTestCase):
         await c.edit_in_nvim("a")
         self.assertIn(marker, c.deleted)
         await c.lua("a", 'vim.cmd("edit! open0.txt")')
-
-        async def copy_of(name: str) -> None:
-            await c.lua("a", f'''
-            local copy = vim.api.nvim_create_buf(true, false)
-            local other = vim.fn.bufnr("{name}")
-            vim.api.nvim_buf_set_lines(copy, 0, -1, false, vim.api.nvim_buf_get_lines(other, 0, -1, true))
-            if "{name}" == "open0.txt" then vim.api.nvim_buf_set_lines(copy, -2, -1, false, {{}}) end
-            vim.bo[copy].modified = true
-            vim.notify("TeamTypeV lost the reply for " .. vim.uri_from_bufnr(other) ..
-                ". Compare your copy with :buffer " .. copy)'''.replace("\n", " "))
-
-        await copy_of("open1.txt")
-        self.assertIn(f"open0.txt: deleted {marker} is back", await c.problems(last_try=True))
-        await copy_of("open0.txt")
-        self.assertEqual([], await c.problems(last_try=True))
-        self.assertIn(marker, c.in_copies)
+        self.assertIn(f"open0.txt: deleted {marker} is back", await c.problems())

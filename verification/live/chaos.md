@@ -14,7 +14,9 @@
     - a refused insertion must stay absent, a refused deletion leaves the original line required
     - an unconfirmed agent edit seen on disk counts as delivered
     - after agreement, every line seen and every deletion observed stays checked across editor restarts
-    - an unconfirmed insertion never seen on disk may still be missing, including when Neovim quit offline or kept a copy
+    - an unconfirmed insertion never seen on disk may still be missing, including when Neovim quit offline
+    - a line typed in Neovim must survive its daemon's death: Neovim sends it again
+        - twice if the daemon was killed after saving it and before answering, some 0.1 ms: judged as a failure
 - joiners start at once after the sharer, before its address is published
 - not covered: other editors, edits inside a line, several computers, lost network (see `catchup.md`)
 
@@ -25,6 +27,6 @@ found with it, Dec 2026
 - a daemon killed right after writing a file added its own change again, if another program then changed the file
 - a joiner did not come back: another daemon had got the port of the sharer
 
-last long run, Dec 24 2026: 6 groups of 4 people, 45 rounds each: 543 interruptions, 40,372 lines, no failure
+last long run, Dec 24 2026, when Neovim still kept copies of unanswered text instead: 6 groups of 4 people, 45 rounds each: 543 interruptions, 40,372 lines, no failure
 - 28% of the lines not judged, for the reasons above
 - slowest agreement after edits stopped: 56 s

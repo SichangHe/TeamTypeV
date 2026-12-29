@@ -344,6 +344,39 @@
     (should (equal (buffer-string) "theirs"))
     (set-buffer-modified-p nil)))
 
+(ert-deftest teamtypev-late-answers-count-and-unanswered-text-is-named ()
+  "The daemon answers `open' and edits once it has saved, however long that takes.
+When it dies instead, jsonrpc.el reports an error for each request, and the user learns where the text is."
+  (let ((process (make-process :name "teamtypev-test" :command '("sleep" "60") :noquery t))
+        requests messages)
+    (with-temp-buffer
+      (rename-buffer "typed-here" t)
+      (setq-local buffer-file-name teamtypev-test--path
+                  buffer-file-truename teamtypev-test--path)
+      (insert "ab")
+      (cl-letf (((symbol-function 'jsonrpc-request) #'ignore)
+                ((symbol-function 'jsonrpc-async-request)
+                 (lambda (_conn method _params &rest args) (push (cons method args) requests)))
+                ((symbol-function 'find-buffer-visiting) (lambda (_) (current-buffer)))
+                ((symbol-function 'message) (lambda (&rest args) (push (apply #'format args) messages))))
+        (teamtypev--open-file (list :root-dir "/tmp/teamtypev-test-dir/" :process process)
+                              teamtypev-test--path)
+        (goto-char 1)
+        (insert "typed")
+        (should (equal (mapcar #'car requests) '(edit open)))
+        (dolist (request requests)
+          (should (plist-member (cdr request) :timeout))
+          (should-not (plist-get (cdr request) :timeout)))
+        (delete-process process)
+        (dolist (request requests)
+          (funcall (plist-get (cdr request) :error-fn) '(:code -1 :message "Server died")))
+        (should (= 2 (length requests)))
+        (teamtypev--daemon-lost "/tmp/teamtypev-test-dir/"))
+      (should buffer-read-only)
+      (should (equal (buffer-string) "typedab"))
+      (should (string-match-p "only in the buffer typed-here" (car messages)))
+      (set-buffer-modified-p nil))))
+
 (ert-deftest teamtypev-rejected-edit-reopens-without-losing-text ()
   (let (requests closed)
     (teamtypev-test--with-buffer "ab\n"
