@@ -65,7 +65,7 @@ proofs
 
 still possible afterwards
 - until edits have names (step 4): an edit that the document has and whose answer never reached the editor is there twice, once the editor reconnects
-  - the daemon is killed after saving it and before sending the answer: some 0.1 ms, or as long as the editor does not read; at an orderly stop only if it does not read for 2 s
+  - the daemon is killed after saving it and before sending the answer: about 1 ms (measured), or as long as the editor does not read; at an orderly stop only if it does not read for 2 s
   - the editor is reloaded, or loses its connection, while saving fails
 - an editor that never reports a change
 - a program that writes a whole file from an old copy

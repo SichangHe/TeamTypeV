@@ -587,6 +587,10 @@ impl DocumentActor {
             let _ = s.persist();
         } else if is_host {
             s.read_current_content_from_dir(true);
+            if persist {
+                // A failure is tried again, and nothing leaves the daemon until it works.
+                let _ = s.persist();
+            }
         }
         s.started = true;
 
