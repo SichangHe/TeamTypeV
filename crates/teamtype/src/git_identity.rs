@@ -135,8 +135,9 @@ pub fn may_commit(args: &[Vec<u8>]) -> bool {
 /// The identity from the local Git configuration: both name and email, else none.
 #[must_use]
 pub fn from_local_git_config(cwd: &std::path::Path) -> Option<Identity> {
+    let git = crate::git_forward::git_program().ok()?;
     let get = |key: &str| {
-        let output = std::process::Command::new("git")
+        let output = std::process::Command::new(&git)
             .args(["config", "--get", key])
             .current_dir(cwd)
             .stdin(std::process::Stdio::null())

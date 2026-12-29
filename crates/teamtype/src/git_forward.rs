@@ -219,7 +219,9 @@ pub fn excluded(path: &Path) -> bool {
         })
 }
 
-fn git_program() -> Result<PathBuf> {
+/// The real Git, never our wrapper: in an activated shell `git` on the PATH is `teamtypev git`, so
+/// running that from here would start itself without end.
+pub(crate) fn git_program() -> Result<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .filter(|path| !path.ends_with(".teamtypev/bin") && !path.ends_with(".teamtype/bin"))
         .map(|path| path.join("git"))
@@ -1965,6 +1967,8 @@ mod tests {
     fn git_program_skips_both_projects_wrappers() -> Result<()> {
         if let Some(expected) = std::env::var_os("TEAMTYPEV_TEST_REAL_GIT") {
             assert_eq!(git_program()?, PathBuf::from(expected));
+            let identity = crate::git_identity::from_local_git_config(Path::new("/"));
+            assert_eq!(identity.context("identity")?.name, "Ada");
             return Ok(());
         }
         let real_git = git_program()?;
@@ -1977,6 +1981,8 @@ mod tests {
             std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755))?;
             paths.push(bin);
         }
+        let config = root.path().join("gitconfig");
+        std::fs::write(&config, "[user]\nname = Ada\nemail = ada@example.org\n")?;
         paths.push(real_git.parent().context("Git directory")?.to_path_buf());
         let status = std::process::Command::new(std::env::current_exe()?)
             .args([
@@ -1985,6 +1991,7 @@ mod tests {
             ])
             .env("PATH", std::env::join_paths(paths)?)
             .env("TEAMTYPEV_TEST_REAL_GIT", real_git)
+            .env("GIT_CONFIG_GLOBAL", config)
             .status()?;
         assert!(status.success());
         Ok(())
