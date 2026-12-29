@@ -3,7 +3,7 @@
 // Source modeled: daemon.rs persist (cleanup of displaced_unsaved after a successful save),
 // mark_pending, unmark_pending, rebase_pending, try_write_file, ensure_file_has_bytes,
 // apply_pending_writes, recover_displaced (merged_marker, stored `.base`), git deferral
-// (git_running), spawn_persister; sandbox.rs replace_file_keeping.
+// (git_running), save_and_hand_over; sandbox.rs replace_file_keeping.
 // Outside writes may happen at any point, including between the daemon's scan and its swap.
 // Every change to the document, a peer's or an editor's, is followed by `Mark` before any write is
 // attempted or deferred (`write_file_now`, `write_file` and `try_write_file` call `mark_pending`);
@@ -81,7 +81,7 @@ pub open spec fn next(s: S, st: Step, t: S) -> bool {
         // then the displaced file is removed and the write is retried
         Step::CleanupM => s.pc == Pc::MSaved && t == S { pc: Pc::Scanned, ..cleaned(s) },
         Step::UnmarkW => s.pc == Pc::Written && s.kept is None && t == S { pend: None, pc: Pc::Idle, ..s },
-        // DocMessage::Persist (the actor handles messages one at a time)
+        // the save that ends each message (the actor handles messages one at a time)
         Step::Persister => s.pc == Pc::Idle && t == S { ahead: false, ..saved(s) },
         Step::CleanupI => s.pc == Pc::Idle && t == cleaned(s),
         // outside program or Git: at any time

@@ -52,6 +52,9 @@ pub struct AppConfig {
     pub forward_port: Option<u16>,
     /// What guests may commit as in forwarded Git commands (sharer only).
     pub git_identities: crate::git_identity::Policy,
+    /// About how many bytes may wait for an editor that does not read. Default:
+    /// `outbox::MAX_WAITING_BYTES`; tests set less.
+    pub max_waiting_bytes: Option<usize>,
 }
 
 impl AppConfig {
@@ -122,6 +125,7 @@ impl AppConfig {
             }),
             username: Some(username),
             forward_port: app_config_cli.forward_port,
+            max_waiting_bytes: app_config_cli.max_waiting_bytes,
             git_identities: app_config_cli.git_identities,
         }
     }

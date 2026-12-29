@@ -125,7 +125,7 @@ async fn main() -> Result<()> {
     }
 
     teamtypev::daemon::end_program_when_directory_is_lost();
-    let _handle = match cli.command {
+    let daemon = match cli.command {
         Commands::Perf => unreachable!("Handled before the daemon starts"),
         Commands::Client => return run_client(directory.clone()).await,
         Commands::Git { .. } => unreachable!("Handled before directory setup"),
@@ -194,6 +194,7 @@ async fn main() -> Result<()> {
     }?;
 
     trap_shutdown().await;
+    daemon.stop().await;
     teamtypev::perf::flush();
 
     Ok(())
@@ -240,6 +241,7 @@ async fn parse_join_config(command: Commands, directory: PathBuf) -> Result<AppC
             );
         }
         let app_config_cli = AppConfig {
+            max_waiting_bytes: None,
             base_dir: directory,
             peer: join_code.map(config::Peer::JoinCode),
             emit_join_code: false,
@@ -304,6 +306,7 @@ fn parse_share_config(command: Commands, directory: PathBuf) -> AppConfig {
             );
         }
         let app_config_cli = AppConfig {
+            max_waiting_bytes: None,
             base_dir: directory,
             peer: None,
             emit_join_code: !no_join_code,

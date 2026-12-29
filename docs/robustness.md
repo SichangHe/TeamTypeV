@@ -26,17 +26,16 @@ evidence: the 190 bug fixes up to Dec 29, 2026, by root cause
 
 steps, each a working product
 - 1 queues
-  - done: `outbox.rs`: text, cursors and answers to one receiver in one order; bounded
-    - editor: batches, one per event; its writer task takes them
-    - peer: it asks when it can send; text follows from the document, so only the newest cursor per person waits
-      - a cursor goes once every change of the document is acknowledged or sent
-  - an editor that stops reading is disconnected, and stops nobody else
-    - it still gets all that was queued, then the end of the stream: a lost answer would make it send an edit twice
-  - an edit that could not be saved is not answered with success
-    - its answer and all later messages to that editor wait until saving works; not bounded by the queue, as the document keeps the same edits in memory
-      - ending the session instead: VS Code would send the edit again, and the document has it already
-      - only a refused save of the user passes them: it says nothing about edits
-    - left for steps 3 and 4: an editor that closes or reloads before the answer sends the edit again
+  - done: `outbox.rs`: text, cursors and answers to one receiver in one order
+    - a receiver asks when it can send: the editor's writer task, the peer's `SyncActor`; cursors of one person merge until then
+    - text for a peer follows from the document; a cursor goes once every change is acknowledged or sent
+  - an editor with more than about 64 MB unread is disconnected, and stops nobody else
+    - it still gets all that was queued, then the end of the stream; VS Code and Neovim then open the file from the last confirmed text and send the rest again
+  - an orderly stop takes no more edits and first writes every answer, for at most 2 s
+  - every message ends with a save; if it fails, nothing that follows from the document goes to an editor, a peer or a file until a retry works
+    - retries: every 5 s, and when a user saves
+    - at once go only `daemonWriter`, a refused `open`, a save refused because saving fails
+      - not a refused `edit`: the editor would open the file from its last confirmed text and repeat earlier edits whose answers still wait
 - 2 whole-product checks
   - `exec.rs`: the only place that starts a program; Clippy refuses others
   - the built program, real shells and editors, every documented command, under a process limit
@@ -65,6 +64,9 @@ proofs
 - new: recovery from any saved state gives `Clean` with the right base
 
 still possible afterwards
+- until edits have names (step 4): an edit that the document has and whose answer never reached the editor is there twice, once the editor reconnects
+  - the daemon is killed after saving it and before sending the answer: some 0.1 ms, or as long as the editor does not read; at an orderly stop only if it does not read for 2 s
+  - the editor is reloaded, or loses its connection, while saving fails
 - an editor that never reports a change
 - a program that writes a whole file from an old copy
 - a merge that keeps everything and still reads badly

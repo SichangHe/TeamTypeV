@@ -37,9 +37,9 @@ async fn test_editor(
     handle
         .send_message(crate::daemon::DocMessage::NewEditorConnection(
             1,
-            crate::editor::spawn_writer(1, writer),
         ))
         .await;
+    tokio::spawn(crate::editor::write_to_editor(writer, handle.clone(), 1));
     let uri = crate::path::AbsolutePath::try_from(handle.base_dir().join(path))?
         .to_file_uri()
         .to_string();

@@ -145,6 +145,68 @@ fn every_saved_edit_is_answered_before_a_signal_stops_the_daemon() {
     });
 }
 
+/// The answers wait in the daemon by then: far more than the socket holds. An editor that reads
+/// nothing at all does not keep the daemon from stopping.
+#[test]
+fn an_editor_that_reads_slowly_still_gets_every_answer() {
+    const N_EDITS: usize = 3000;
+    for reads in [true, false] {
+        let directory = tempfile::tempdir().expect("project");
+        let file = directory.path().join("note.txt");
+        std::fs::write(&file, "").expect("note");
+        let mut share = Share::start(directory.path(), "");
+        std::thread::sleep(HANDLERS_READY);
+        let mut socket =
+            UnixStream::connect(directory.path().join(".teamtypev/socket")).expect("socket");
+        let mut requests = vec![format!(
+            r#""method":"open","params":{{"uri":"file://{}","content":"","daemonWrites":true}}"#,
+            file.display()
+        )];
+        requests.resize(
+            1 + N_EDITS,
+            format!(
+                r#""method":"edit","params":{{"uri":"file://{}","revision":0,"delta":[{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":0}}}},"replacement":"x"}}]}}"#,
+                file.display()
+            ),
+        );
+        let answers = socket.try_clone().expect("socket copy");
+        let typing = std::thread::spawn(move || {
+            for (id, request) in requests.iter().enumerate() {
+                if writeln!(socket, r#"{{"jsonrpc":"2.0","id":{id},{request}}}"#).is_err() {
+                    break;
+                }
+            }
+        });
+        // In the middle of the edits, or after them.
+        while std::fs::read_to_string(&file).expect("note").len() < N_EDITS / 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        share.signal(Signal::SIGTERM);
+        let mut answered = 0;
+        if reads {
+            for line in BufReader::new(answers).lines().map_while(Result::ok) {
+                assert!(!line.contains("\"error\""), "{line}");
+                answered += usize::from(line.contains("\"result\""));
+                if answered < 100 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        assert!(share.wait().success());
+        typing.join().expect("typing");
+        let document = teamtypev::history::load(directory.path()).expect("saved history");
+        let Some(Content::String(text)) =
+            document.current_file_content(&RelativePath::new("note.txt"))
+        else {
+            panic!("no text")
+        };
+        assert!(text.len() >= N_EDITS / 2);
+        if reads {
+            assert_eq!(answered, 1 + text.len());
+        }
+    }
+}
+
 #[test]
 fn a_share_started_with_nohup_outlives_its_terminal() {
     let directory = tempfile::tempdir().expect("project");

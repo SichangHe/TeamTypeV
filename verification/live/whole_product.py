@@ -32,8 +32,6 @@ import documented
 LIVE = Path(__file__).resolve().parent
 TASKS_MAX = 100
 MEMORY_MAX_MB = 1500
-EXPECTED_FAILURE = 3
-"""Exit status of a part that found just the fault that its `expected_failure` names."""
 
 
 @dataclass(frozen=True)
@@ -44,8 +42,6 @@ class Part:
     env: Mapping[str, str] = field(default_factory=dict)
     limit_factor: int = 1
     """Times `--limit-s`."""
-    expected_failure: str = ""
-    """Why it fails today. It then has to: once it passes, remove this."""
 
 
 PARTS = {
@@ -57,9 +53,8 @@ PARTS = {
     "history": Part(["bash", str(LIVE / "history.sh")]),
     "git": Part(["bash", str(LIVE / "git_forward.sh")], {"LONG_S": "3"}),
     "terminal": Part(["python3", str(LIVE / "git_terminal.py")]),
-    "stopped editor": Part(
-        ["python3", str(LIVE / "stopped_editor.py")],
-        expected_failure="an editor that stops reading freezes its daemon; the branch robust-queues fixes that"),
+    "stopped editor": Part(["python3", str(LIVE / "stopped_editor.py")]),
+    "full disk": Part(["python3", str(LIVE / "full_disk.py")]),
 }
 
 # The name people type. It adds this computer's servers and keeps each command for `documented.py`.
@@ -180,14 +175,9 @@ def environment(work: Path, binary: Path) -> dict[str, str]:
     return env
 
 
-def judge(name: str, part: Part, scope: Scope, output: str) -> str:
+def judge(scope: Scope, output: str) -> str:
     """What to report about a part that ended; empty if it did as expected."""
     status = scope.process.returncode
-    if part.expected_failure and status == EXPECTED_FAILURE:
-        print(f"expected failure of {name!r}: {part.expected_failure}")
-        return ""
-    if part.expected_failure and status == 0:
-        return "it passes now: remove its `expected_failure`"
     if status in (-signal.SIGTERM, 128 + signal.SIGTERM, -signal.SIGKILL, 128 + signal.SIGKILL):
         return f"stopped at the limit of {scope.limit_s} s or {MEMORY_MAX_MB} MB\n{output}"
     return f"status {status}\n{output}" if status else ""
@@ -217,7 +207,7 @@ def run(args: argparse.Namespace, work: Path) -> list[str]:
                 continue
             _ = scope.process.wait()
             output = (work / name.replace(" ", "-") / "output").read_text(errors="replace")
-            if problem := judge(name, PARTS[name], scope, "\n".join(output.splitlines()[-args.lines:])):
+            if problem := judge(scope, "\n".join(output.splitlines()[-args.lines:])):
                 failures.append(f"{name}: {problem}")
     finally:
         for scope in scopes.values():

@@ -41,7 +41,7 @@ fn the_pending_record_is_written_again_before_the_document_after_a_loss() {
     // A change to save: with none, the save has nothing to append and does not fail.
     actor.crdt_doc.update_text("another change", &RelativePath::new("file2"));
     assert!(actor.persist().is_err());
-    assert!(actor.persist().is_ok());
+    assert!(actor.retry_save().is_ok());
     assert_eq!(recorded_pending_paths(&dir), Some(vec!["file1".to_owned()]));
     saved_document_equals_memory(&mut actor, &dir);
 }
@@ -58,7 +58,7 @@ fn a_crash_during_the_save_after_a_loss_never_leaves_the_document_without_the_re
         actor.crdt_doc.update_text("another change", &RelativePath::new("file2"));
         assert!(actor.persist().is_err());
         sandbox::fault::arm(dir.path(), after, true);
-        let _ = actor.persist();
+        let _ = actor.retry_save();
         crashes += usize::from(sandbox::fault::disarm());
         if dir.path().join(".teamtypev/doc").exists() {
             assert_eq!(
@@ -79,7 +79,7 @@ fn a_lost_document_is_saved_whole_by_the_next_save() {
     actor.crdt_doc.update_text("another change", &RelativePath::new("file2"));
     std::fs::remove_file(dir.path().join(".teamtypev/doc")).expect("remove");
     assert!(actor.persist().is_err());
-    assert!(actor.persist().is_ok());
+    assert!(actor.retry_save().is_ok());
     saved_document_equals_memory(&mut actor, &dir);
     assert_eq!(recorded_pending_paths(&dir), Some(vec!["file1".to_owned()]));
 }

@@ -21,7 +21,6 @@ use automerge::{
 };
 use docstr::docstr;
 use rand::RngExt;
-use tokio::sync::broadcast::error::RecvError;
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
     time::sleep,
@@ -43,7 +42,7 @@ use crate::editor_protocol::{
     IncomingMessage, JSONRPCResponse, OutgoingMessage,
 };
 use crate::git_forward;
-use crate::outbox::{EditorOutbox, PeerOutbox};
+use crate::outbox::{EditorOutbox, MAX_WAITING_BYTES, PeerOutbox};
 use crate::path::{AbsolutePath, FileUri, RelativePath};
 use crate::peer;
 use crate::pending_core;
@@ -239,6 +238,7 @@ pub enum DocMessage {
     FromEditor(EditorId, IncomingMessage),
     ToEditor(EditorId, OutgoingMessage),
     FromWatcher(WatcherEvent),
+    /// Reads all files again, after another try of a save or of file writes that failed.
     RescanFiles,
     GitHeads {
         response_tx: oneshot::Sender<Vec<ChangeHash>>,
@@ -260,7 +260,6 @@ pub enum DocMessage {
     HistoryId {
         response_tx: oneshot::Sender<(Option<String>, bool)>,
     },
-    Persist,
     RandomEdit,
     ReceiveSyncMessage {
         message: AutomergeSyncMessage,
@@ -278,9 +277,18 @@ pub enum DocMessage {
             Vec<EphemeralMessage>,
         )>,
     },
-    NewEditorConnection(EditorId, EditorOutbox),
+    NewEditorConnection(EditorId),
+    /// Asks for what to send to an editor next. Answered once there is something; dropped once the
+    /// editor is disconnected and nothing is left.
+    NextForEditor(EditorId, oneshot::Sender<Vec<OutgoingMessage>>),
+    /// The editor sends no more. It may still read.
     CloseEditorConnection(EditorId),
+    /// Nothing can be written to the editor any more.
+    LostEditor(EditorId),
     ReceiveEphemeral(EphemeralMessage),
+    /// Disconnects every editor and takes no other. The sender is dropped once each has been
+    /// written the answers to its edits; the document's task ends then.
+    Stop(oneshot::Sender<()>),
 }
 
 impl DocMessage {
@@ -297,14 +305,16 @@ impl DocMessage {
             Self::GitStarted { .. } => "doc.GitStarted",
             Self::GitFinished { .. } => "doc.GitFinished",
             Self::HistoryId { .. } => "doc.HistoryId",
-            Self::Persist => "doc.Persist",
             Self::RandomEdit => "doc.RandomEdit",
             Self::ReceiveSyncMessage { .. } => "doc.ReceiveSyncMessage",
             Self::NewPeer(..) => "doc.NewPeer",
             Self::GenerateSyncMessage { .. } => "doc.GenerateSyncMessage",
-            Self::NewEditorConnection(..) => "doc.NewEditorConnection",
+            Self::NewEditorConnection(_) => "doc.NewEditorConnection",
+            Self::NextForEditor(..) => "doc.NextForEditor",
             Self::CloseEditorConnection(_) => "doc.CloseEditorConnection",
+            Self::LostEditor(_) => "doc.LostEditor",
             Self::ReceiveEphemeral(_) => "doc.ReceiveEphemeral",
+            Self::Stop(_) => "doc.Stop",
         }
     }
 }
@@ -322,14 +332,16 @@ impl fmt::Debug for DocMessage {
             Self::GitStarted { .. } => "GitStarted".to_string(),
             Self::GitFinished { .. } => "GitFinished".to_string(),
             Self::HistoryId { .. } => "HistoryId".to_string(),
-            Self::Persist => "Persist".to_string(),
             Self::RandomEdit => "RandomEdit".to_string(),
             Self::ReceiveSyncMessage { .. } => "ReceiveSyncMessage".to_string(),
             Self::NewPeer(id, _) => format!("NewPeer({id})"),
             Self::GenerateSyncMessage { .. } => "GenerateSyncMessage".to_string(),
-            Self::NewEditorConnection(id, _) => format!("NewEditorConnection({id})"),
+            Self::NewEditorConnection(id) => format!("NewEditorConnection({id})"),
+            Self::NextForEditor(id, _) => format!("NextForEditor({id})"),
             Self::CloseEditorConnection(id) => format!("CloseEditorConnection({id})"),
+            Self::LostEditor(id) => format!("LostEditor({id})"),
             Self::ReceiveEphemeral(m) => format!("ReceiveEphemeral({m:?})"),
+            Self::Stop(_) => "Stop".to_string(),
         };
         write!(f, "{repr}")
     }
@@ -349,6 +361,17 @@ pub type PeerId = usize;
 /// `pending_core`.
 type PendingWrites = pending_core::Pending<RelativePath, Vec<u8>>;
 
+/// How the last try to save the document ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastSave {
+    None,
+    /// The next save only adds the changes since then.
+    Worked,
+    /// The document holds something that could not be saved. Until a retry works, nothing that
+    /// follows from the document goes to an editor, a peer or a file.
+    Failed,
+}
+
 /// This Actor is responsible for applying changes to the document asynchronously.
 ///
 /// Any `DocMessage` that is emitted via `DocumentActorHandle` should have an effect eventually.
@@ -357,7 +380,12 @@ type PendingWrites = pending_core::Pending<RelativePath, Vec<u8>>;
 pub struct DocumentActor {
     doc_message_rx: mpsc::Receiver<DocMessage>,
     doc_changed_ping_tx: DocChangedSender,
-    editor_connections: HashMap<EditorId, (EditorConnection, EditorOutbox)>,
+    editor_connections: HashMap<EditorId, EditorConnection>,
+    /// Also of editors that were disconnected but have not taken everything yet: one that lacked
+    /// the answer to an edit would send it again, or give the text up, when it reconnects.
+    editor_outboxes: HashMap<EditorId, EditorOutbox>,
+    /// The daemon stops, which its sender waits for.
+    stopping: Option<oneshot::Sender<()>>,
     peers: HashMap<PeerId, PeerOutbox>,
     ephemeral_states: HashMap<CursorId, EphemeralMessage>,
     /// The Document is the main I/O managed resource of this actor.
@@ -367,7 +395,7 @@ pub struct DocumentActor {
     base_id: Option<sandbox::DirectoryId>,
     /// The shared directory is no longer the one this daemon started in; it does nothing more.
     base_lost: bool,
-    save_fully: bool,
+    last_save: LastSave,
     persist: bool,
     pending: std::cell::RefCell<PendingWrites>,
     /// The startup scan is done. From then on, a file on disk that the daemon has no record of
@@ -484,13 +512,15 @@ impl DocumentActor {
             doc_message_rx,
             doc_changed_ping_tx,
             editor_connections: HashMap::default(),
+            editor_outboxes: HashMap::default(),
+            stopping: None,
             peers: HashMap::default(),
             ephemeral_states: HashMap::default(),
             base_id: sandbox::pin_base_dir(&app_config.base_dir),
             base_lost: false,
             app_config,
             crdt_doc,
-            save_fully: true,
+            last_save: LastSave::None,
             persist,
             started: false,
             joining: false,
@@ -554,9 +584,7 @@ impl DocumentActor {
             // scan merged from the files is saved before any record is written. Otherwise a
             // crash right after the next record made the restart after it take the file for
             // unchanged, and write the older saved text over what was merged here.
-            if let Err(error) = s.persist() {
-                error!("Could not save the shared document after starting: {error:#}");
-            }
+            let _ = s.persist();
         } else if is_host {
             s.read_current_content_from_dir(true);
         }
@@ -571,7 +599,7 @@ impl DocumentActor {
         let sessions: Vec<_> = self
             .editor_connections
             .values()
-            .map(|connection| connection.0.sessions())
+            .map(EditorConnection::sessions)
             .collect();
         !conn_core::held_by_any(&sessions, file_path.as_bytes())
     }
@@ -607,9 +635,11 @@ impl DocumentActor {
             return;
         }
         self.handle_checked_message(message);
-        // The directory may have gone while the message was handled: the next message, which
-        // could send or save what this one made of it, is not handled then.
-        self.stop_if_base_is_gone();
+        // The directory may have gone while the message was handled: then nothing that this message
+        // made of it is saved or sent, nor is another message handled.
+        if !self.stop_if_base_is_gone() {
+            self.save_and_hand_over();
+        }
     }
 
     fn handle_checked_message(&mut self, message: DocMessage) {
@@ -645,6 +675,7 @@ impl DocumentActor {
                 self.handle_watcher_event(&watcher_event);
             }
             DocMessage::RescanFiles => {
+                let _ = self.retry_save();
                 if !self.git_running {
                     self.retry_removals();
                 }
@@ -687,11 +718,6 @@ impl DocumentActor {
                     .iter()
                     .any(|path| !git_forward::excluded(path));
                 let _ = response_tx.send((id, has_files));
-            }
-            DocMessage::Persist => {
-                if let Err(error) = self.persist() {
-                    error!("Could not persist shared document: {error:#}");
-                }
             }
             DocMessage::ReceiveSyncMessage {
                 message,
@@ -774,7 +800,7 @@ impl DocumentActor {
 
                                 // Proof assumption: what we delete is what every editor holds.
                                 #[cfg(test)]
-                                for (connection, _) in self.editor_connections.values() {
+                                for connection in self.editor_connections.values() {
                                     if let Some(text) = connection.server_text(&file_path) {
                                         assert_eq!(
                                             text, content_before_sync_message,
@@ -856,15 +882,7 @@ impl DocumentActor {
                 // from the file as a new change: both then survive and the text is doubled.
                 // When saving fails nothing is sent: the peer would have changes this daemon
                 // loses with a crash. The save that works again pings the peers.
-                let saved = !self.persist
-                    || self
-                        .persist()
-                        .inspect_err(|error| {
-                            error!(
-                                "Could not persist shared document before syncing it: {error:#}"
-                            );
-                        })
-                        .is_ok();
+                let saved = !self.persist || self.persist().is_ok();
                 let message = if saved {
                     self.crdt_doc.generate_sync_message(&mut peer_state)
                 } else {
@@ -888,15 +906,15 @@ impl DocumentActor {
                     );
                 }
             }
-            DocMessage::NewEditorConnection(id, outbox) => {
-                let editor_connection_id = self.cursor_id(id);
+            DocMessage::NewEditorConnection(id) if self.stopping.is_some() => {
+                debug!("Refusing editor #{id}, as the daemon stops.");
+            }
+            DocMessage::NewEditorConnection(id) => {
                 self.editor_connections.insert(
                     id,
-                    (
-                        EditorConnection::new(editor_connection_id, self.app_config.clone()),
-                        outbox,
-                    ),
+                    EditorConnection::new(self.cursor_id(id), self.app_config.clone()),
                 );
+                self.editor_outboxes.insert(id, EditorOutbox::default());
 
                 // Send all known cursor states to editor.
                 for (cursor_id, ephemeral_message) in self.ephemeral_states.clone() {
@@ -907,15 +925,30 @@ impl DocumentActor {
                     self.send_to_editor(id, &message);
                 }
             }
+            DocMessage::NextForEditor(editor_id, response_tx) => {
+                if let Some(outbox) = self.editor_outboxes.get_mut(&editor_id) {
+                    outbox.ask(response_tx);
+                }
+            }
             DocMessage::CloseEditorConnection(editor_id) => {
                 self.close_editor(editor_id);
+            }
+            DocMessage::LostEditor(editor_id) => {
+                self.close_editor(editor_id);
+                self.editor_outboxes.remove(&editor_id);
             }
             DocMessage::ReceiveEphemeral(ephemeral_message) => {
                 self.react_to_ephemeral_message(ephemeral_message);
             }
+            DocMessage::Stop(stopped) => {
+                let _ = self.retry_save();
+                self.stopping = Some(stopped);
+                let ids: Vec<EditorId> = self.editor_connections.keys().copied().collect();
+                for id in ids {
+                    self.close_editor(id);
+                }
+            }
         }
-        self.hand_over_to_editors();
-        debug_assert_eq!(self.disk_edits.len(), 0);
     }
 
     fn close_editor(&mut self, editor_id: EditorId) {
@@ -927,70 +960,86 @@ impl DocumentActor {
         self.maybe_delete_cursor_position(&cursor_id);
     }
 
-    /// Hands each editor what the message just handled made for it, and disconnects the editors
-    /// that are gone or do not read. The only place that disconnects one, so that an editor stays
-    /// connected while a message is handled. Saves the document first if an answer needs that;
-    /// while saving fails, the answer waits (`run` tries again every few seconds).
-    fn hand_over_to_editors(&mut self) {
-        loop {
+    /// Ends the handling of a message: disconnects editors that do not read, saves what the message
+    /// changed, and hands each editor that can take it what follows from that. The only place that
+    /// disconnects an editor, so that it stays connected while a message is handled.
+    fn save_and_hand_over(&mut self) {
+        let max_bytes = self
+            .app_config
+            .max_waiting_bytes
+            .unwrap_or(MAX_WAITING_BYTES);
+        self.send_disk_edits();
+        while let Some(id) = self
+            .editor_connections
+            .keys()
+            .copied()
+            .find(|id| self.editor_outboxes[id].is_stuck(max_bytes))
+        {
+            warn!("Editor #{id} does not read what it is sent. Disconnecting it.");
+            self.close_editor(id);
             self.send_disk_edits();
-            let needs_save = self
-                .editor_connections
-                .values()
-                .any(|(_, outbox)| outbox.needs_save());
-            let saved = !(self.persist && needs_save)
-                || self
-                    .persist()
-                    .inspect_err(|error| debug!("Holding back answers to editors: {error:#}"))
-                    .is_ok();
-            let to_disconnect: Vec<EditorId> = self
-                .editor_connections
-                .iter_mut()
-                .filter_map(|(id, (_, outbox))| (!outbox.hand_over(saved)).then_some(*id))
-                .collect();
-            if to_disconnect.is_empty() {
-                return;
-            }
-            for id in to_disconnect {
-                warn!("Editor #{id} is gone or does not read what it is sent. Disconnecting it.");
-                // Can leave messages for the others.
-                self.close_editor(id);
-            }
         }
+        debug_assert_eq!(self.disk_edits.len(), 0);
+
+        let saved = !self.persist || self.persist().is_ok();
+        for outbox in self.editor_outboxes.values_mut() {
+            outbox.hand_over(saved);
+        }
+        self.editor_outboxes
+            .retain(|id, outbox| self.editor_connections.contains_key(id) || !outbox.is_written());
+        self.peers.retain(|_, outbox| outbox.is_connected());
     }
 
     // 🧑 "make it work for three or more people reliably"
     /// Saves the document. Runs before every file write, so that a daemon killed at any moment
     /// restarts with a document at least as new as its files. With files newer than the document,
     /// the daemon shared their text again and a live trial showed duplicated lines for everyone.
+    ///
+    /// After a save that failed, only `retry_save` tries again: it writes the whole document.
     fn persist(&mut self) -> Result<()> {
+        if self.last_save == LastSave::Failed {
+            anyhow::bail!("the last save of the document failed; it is tried again soon");
+        }
+        let result = self.save_document();
+        self.last_save = match &result {
+            Ok(()) => LastSave::Worked,
+            Err(error) => {
+                error!("Could not save the shared document: {error:#}");
+                LastSave::Failed
+            }
+        };
+        result
+    }
+
+    fn retry_save(&mut self) -> Result<()> {
+        if !self.persist {
+            return Ok(());
+        }
+        if self.last_save == LastSave::Failed {
+            self.last_save = LastSave::None;
+            self.persist()?;
+            // Peers were sent nothing while saving failed.
+            let _ = self.doc_changed_ping_tx.send(());
+        }
+        self.persist()
+    }
+
+    fn save_document(&mut self) -> Result<()> {
         #[cfg(test)]
         if let Some(left) = &mut self.persist_successes_left {
             if *left == 0 {
-                self.save_fully = true;
                 anyhow::bail!("injected persist failure");
             }
             *left -= 1;
         }
         if !self.record_unrecorded() {
-            // The directory may be what is broken; the next save writes the whole document anew.
-            self.save_fully = true;
             anyhow::bail!("a pending write could not be recorded, so the document is not saved");
         }
         let persistence_file = self.app_config.base_dir.join(".teamtypev/doc");
         let timer = perf::timer("persist");
-        let (result, saved_bytes, full) = if self.save_fully {
-            debug!("Persisting CRDT document fully.");
-            let bytes = self.crdt_doc.save();
-            // Atomic: a crash while rewriting must not leave a truncated document.
-            (
-                sandbox::replace_file(&self.app_config.base_dir, &persistence_file, &bytes)
-                    .map(|_| ()),
-                bytes.len() as u64,
-                1,
-            )
-        } else {
+        let (result, saved_bytes, full) = if self.last_save == LastSave::Worked {
             debug!("Persisting CRDT document incrementally.");
+            // Moves Automerge's incremental cursor even when writing fails.
             let bytes = self.crdt_doc.save_incremental();
             (
                 if bytes.is_empty() {
@@ -1001,14 +1050,18 @@ impl DocumentActor {
                 bytes.len() as u64,
                 0,
             )
+        } else {
+            debug!("Persisting CRDT document fully.");
+            let bytes = self.crdt_doc.save();
+            // Atomic: a crash while rewriting must not leave a truncated document.
+            (
+                sandbox::replace_file(&self.app_config.base_dir, &persistence_file, &bytes)
+                    .map(|_| ()),
+                bytes.len() as u64,
+                1,
+            )
         };
         timer.done(&[("bytes", saved_bytes), ("full", full)]);
-        if self.save_fully && result.is_ok() {
-            // Peers were sent nothing while saving failed.
-            let _ = self.doc_changed_ping_tx.send(());
-        }
-        // Saving advances Automerge's incremental cursor even when disk I/O fails.
-        self.save_fully = result.is_err();
         if result.is_err() {
             // The directory may be gone, and with it the copy of the pending records, which must
             // be on disk before the next save of the document.
@@ -1323,7 +1376,7 @@ impl DocumentActor {
             if !self
                 .editor_connections
                 .get(&editor_id)
-                .is_some_and(|(connection, _)| connection.owns(&path))
+                .is_some_and(|connection| connection.owns(&path))
             {
                 return Err(EditorProtocolMessageError {
                     code: -1,
@@ -1379,7 +1432,6 @@ impl DocumentActor {
             .editor_connections
             .get_mut(&editor_id)
             .expect("Could not get editor connection")
-            .0
             .message_from_editor(!self.git_running, message)?;
 
         // Then, forward them to the "core", and get back component messages that should be
@@ -1405,57 +1457,62 @@ impl DocumentActor {
 
     fn handle_message_from_editor(&mut self, editor_id: EditorId, message: IncomingMessage) {
         // An editor that was disconnected may have sent more before it noticed. Nothing of that is
-        // applied or answered, so it sends it again when it reconnects.
+        // applied or answered, so VS Code and Neovim send it again when they reconnect; Emacs keeps
+        // it in the buffer and tells the user.
         if !self.editor_connections.contains_key(&editor_id) {
             debug!("Ignoring message from removed editor #{editor_id}.");
             return;
         }
         match message {
             IncomingMessage::Request { id, payload } => {
-                // Told at once, ahead of the answers that wait for the save that fails.
-                if self.persist
-                    && matches!(payload, EditorProtocolMessageFromEditor::Save { .. })
-                    && let Err(error) = self.persist()
-                    && let Some((_, outbox)) = self.editor_connections.get_mut(&editor_id)
+                // A save by the user is a retry too.
+                if matches!(payload, EditorProtocolMessageFromEditor::Save { .. })
+                    && let Err(error) = self.retry_save()
                 {
                     let error = could_not_save(&error);
-                    error!("Error for JSON-RPC request: {error:?}");
-                    let id = Some(id);
-                    outbox.overtake(OutgoingMessage::Response(JSONRPCResponse::RequestError {
-                        id,
-                        error,
-                    }));
+                    self.editor_outbox(editor_id)
+                        .put_at_once(OutgoingMessage::Response(JSONRPCResponse::RequestError {
+                            id: Some(id),
+                            error,
+                        }));
                     return;
                 }
                 let result = self.react_to_message_from_editor(editor_id, &payload);
-                let (response, messages) = match result {
+                match result {
                     Err(error) => {
                         error!("Error for JSON-RPC request: {:?}", error);
                         // A rejected edit makes this editor's connection forget the file, so the
                         // daemon owns it again and must write what it was holding back.
                         self.release_files();
                         let id = Some(id);
-                        (JSONRPCResponse::RequestError { id, error }, vec![])
+                        let response =
+                            OutgoingMessage::Response(JSONRPCResponse::RequestError { id, error });
+                        let outbox = self.editor_outbox(editor_id);
+                        // Any other refusal makes an editor open the file again from the last
+                        // text that was confirmed to it, and send later edits again. It must have
+                        // the answers to those that the document has.
+                        if matches!(payload, EditorProtocolMessageFromEditor::Open { .. }) {
+                            outbox.put_at_once(response);
+                        } else {
+                            outbox.put(response);
+                        }
                     }
                     Ok(messages) => {
                         let result = "success".into();
-                        (JSONRPCResponse::RequestSuccess { id, result }, messages)
+                        let response = OutgoingMessage::Response(JSONRPCResponse::RequestSuccess {
+                            id,
+                            result,
+                        });
+                        let outbox = self.editor_outbox(editor_id);
+                        if matches!(payload, EditorProtocolMessageFromEditor::DaemonWriter {}) {
+                            outbox.put_at_once(response);
+                        } else {
+                            outbox.put(response);
+                        }
+                        for message in messages {
+                            outbox.put(OutgoingMessage::Notification(message));
+                        }
                     }
-                };
-                let Some((_, outbox)) = self.editor_connections.get_mut(&editor_id) else {
-                    return;
-                };
-                outbox.put(OutgoingMessage::Response(response));
-                for message in messages {
-                    outbox.put(OutgoingMessage::Notification(message));
-                }
-                // The answer says that the daemon has the change: a crash must not take it back.
-                if matches!(
-                    payload,
-                    EditorProtocolMessageFromEditor::Edit { .. }
-                        | EditorProtocolMessageFromEditor::Open { .. }
-                ) {
-                    outbox.hold_until_saved();
                 }
             }
             IncomingMessage::Notification { payload } => {
@@ -1736,7 +1793,7 @@ impl DocumentActor {
 
     /// Binary replacements invalidate text operations until the editor reopens the file.
     fn invalidate_editor_file(&mut self, path: &RelativePath) {
-        for (connection, _) in self.editor_connections.values_mut() {
+        for connection in self.editor_connections.values_mut() {
             connection.invalidate_file(path);
         }
     }
@@ -1806,9 +1863,15 @@ impl DocumentActor {
     }
 
     fn put_for_editor(&mut self, editor_id: EditorId, message: OutgoingMessage) {
-        if let Some((_, outbox)) = self.editor_connections.get_mut(&editor_id) {
-            outbox.put(message);
+        if self.editor_connections.contains_key(&editor_id) {
+            self.editor_outbox(editor_id).put(message);
         }
+    }
+
+    fn editor_outbox(&mut self, editor_id: EditorId) -> &mut EditorOutbox {
+        self.editor_outboxes
+            .get_mut(&editor_id)
+            .expect("a connected editor has an outbox")
     }
 
     fn write_files_changed_in_file_deltas(
@@ -2572,7 +2635,7 @@ impl DocumentActor {
         messages: Vec<ComponentMessage>,
     ) -> Vec<EditorProtocolMessageToEditor> {
         let mut all_responses = vec![];
-        let Some((connection, _)) = self.editor_connections.get_mut(&editor_id) else {
+        let Some(connection) = self.editor_connections.get_mut(&editor_id) else {
             return all_responses;
         };
 
@@ -2593,7 +2656,6 @@ impl DocumentActor {
     }
 
     fn put_for_peers(&mut self, cursor: &EphemeralMessage) {
-        self.peers.retain(|_, outbox| outbox.is_connected());
         for outbox in self.peers.values_mut() {
             outbox.put(cursor.clone());
         }
@@ -2640,13 +2702,15 @@ impl DocumentActor {
     }
 
     async fn run(&mut self) {
-        loop {
+        let mut retry = tokio::time::interval(WRITE_RETRY_INTERVAL);
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        while self.stopping.is_none() || !self.editor_outboxes.is_empty() {
             // Writes that failed or were deferred are retried on every rescan; with no further
             // file events, nothing would trigger one, so also retry on a timer.
             let retry_pending = ((!self.deferred_writes.is_empty()
                 || !self.deferred_removals.is_empty())
                 && !self.git_running)
-                || (self.persist && self.save_fully);
+                || self.last_save == LastSave::Failed;
             tokio::select! {
                 message = self.doc_message_rx.recv() => {
                     let Some(message) = message else { break };
@@ -2656,17 +2720,13 @@ impl DocumentActor {
                     self.handle_message(message);
                     timer.done(&[("queued", queued)]);
                 }
-                () = sleep(WRITE_RETRY_INTERVAL), if retry_pending => {
-                    // A save that failed (a full disk, say) is retried without waiting for the
-                    // next change; until it works, changes since the last save are only in memory.
-                    if self.persist && self.save_fully {
-                        self.handle_message(DocMessage::Persist);
-                    }
+                // Not a sleep, which every message would start again.
+                _ = retry.tick(), if retry_pending => {
                     self.handle_message(DocMessage::RescanFiles);
                 }
             }
         }
-        debug!("Channel towards document handle has been closed (probably shutting down).");
+        debug!("The document's task ends (probably shutting down).");
     }
 }
 
@@ -2844,7 +2904,27 @@ pub struct Daemon {
     connection_manager: peer::ConnectionManager,
 }
 
+/// How long a daemon that stops waits for an editor that does not read, or for a save to work.
+const STOP_TIME_LIMIT: Duration = Duration::from_secs(2);
+
 impl Daemon {
+    /// Takes no more edits, and returns once every editor was written the answers to the edits
+    /// that were saved, or after `STOP_TIME_LIMIT`: an editor that lacks such an answer sends the
+    /// edit again after a restart, which doubles its text.
+    pub async fn stop(&self) {
+        let (response_tx, stopped) = oneshot::channel();
+        let message = DocMessage::Stop(response_tx);
+        let stop = async {
+            self.document_handle.send_message(message).await;
+            let _ = stopped.await;
+        };
+        if tokio::time::timeout(STOP_TIME_LIMIT, stop).await.is_err() {
+            warn!(
+                "TeamTypeV stops before every editor took its answers: one does not read, or saving failed."
+            );
+        }
+    }
+
     // Launch the daemon. Optionally, connect to given peer.
     pub async fn new(app_config: AppConfig, init: bool, persist: bool) -> Result<Self> {
         let is_host = app_config.is_host();
@@ -2882,11 +2962,6 @@ impl Daemon {
 
         // Start file watcher.
         spawn_file_watcher(&app_config, document_handle.clone())?;
-
-        if persist {
-            // Start persister.
-            spawn_persister(document_handle.clone());
-        }
 
         // Start connection manager.
         let timer = perf::timer("daemon.endpoint_bind");
@@ -3067,36 +3142,6 @@ fn hex(path: &RelativePath) -> String {
     String::from_utf8(pending_core::hex(path.display().to_string().as_bytes())).unwrap_or_default()
 }
 
-fn spawn_persister(document_handle: DocumentActorHandle) {
-    tokio::spawn(async move {
-        let mut doc_changed_ping_rx = document_handle.subscribe_document_changes();
-
-        document_handle.send_message(DocMessage::Persist).await;
-
-        loop {
-            match doc_changed_ping_rx.recv().await {
-                Ok(()) => {
-                    // The document has changed.
-                }
-                Err(RecvError::Closed) => {
-                    panic!("Doc changed channel has been closed");
-                }
-                Err(RecvError::Lagged(_)) => {
-                    // This is fine, the messages in this channel are just pings.
-                    // It's fine if we miss some.
-                    debug!("Doc changed ping channel lagged (this is probably fine).");
-                }
-            }
-
-            document_handle.send_message(DocMessage::Persist).await;
-
-            // Alternatively to sleeping, we could use a "back channel" in the Persist
-            // message, so that the daemon tells us when it's done persisting.
-            sleep(Duration::from_secs(1)).await;
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3181,7 +3226,6 @@ mod tests {
             replace_with_an_empty_directory(dir.path(), away.path());
 
             actor.handle_message(DocMessage::RescanFiles);
-            actor.handle_message(DocMessage::Persist);
 
             actor.assert_file_content(&RelativePath::new("file1"), "content1");
             actor.assert_file_content(&RelativePath::new("sub/file3"), "content3");
@@ -3343,6 +3387,7 @@ mod tests {
             );
             actor.deferred_writes.insert(path.clone());
             actor.persist_successes_left = None;
+            actor.retry_save().unwrap();
             // Watcher event of the write, then the retry of the pending write.
             actor.file_created_or_changed(&path);
             actor.try_write_file(&path).unwrap();
@@ -3638,7 +3683,7 @@ mod tests {
                     ranges: vec![],
                 },
             }));
-            let received = format!("{:?}", received(&mut reader));
+            let received = format!("{:?}", received(&mut actor, &mut reader));
             assert_eq!(received.matches("Cursor {").count(), 1, "{received}");
         }
 
@@ -3701,9 +3746,8 @@ mod tests {
                 .absolute_path_for_file_path(&path)
                 .to_file_uri()
                 .to_string();
-            let mut readers = vec![];
             for id in [1, 2] {
-                readers.push(connect_test_editor(&mut actor, id));
+                let _reader = connect_test_editor(&mut actor, id);
                 actor
                     .react_to_message_from_editor(
                         id,
@@ -3717,18 +3761,18 @@ mod tests {
                     .expect("open");
             }
             // Editor 1 disconnects; a write is merged, and another lands before the broadcast.
-            drop(readers.remove(0));
             std::fs::write(dir.path().join("file1"), "first outside write").expect("write");
             actor.file_created_or_changed(&path);
             std::fs::write(dir.path().join("file1"), "second outside write, longer")
                 .expect("write");
-            actor.hand_over_to_editors();
+            actor.close_editor(1);
+            actor.save_and_hand_over();
             assert_eq!(actor.disk_edits.len(), 0, "edits stayed queued");
             let Some(document::Content::String(shared)) = actor.current_file_content(&path) else {
                 panic!("shared text")
             };
             assert_eq!(
-                actor.editor_connections[&2].0.server_text(&path),
+                actor.editor_connections[&2].server_text(&path),
                 Some(shared.as_str())
             );
         }
@@ -3762,7 +3806,7 @@ mod tests {
                 actor.react_to_message_from_editor(id, &open).expect("open");
             }
             let owns = |actor: &DocumentActor, id: EditorId, path: &RelativePath| {
-                actor.editor_connections[&id].0.owns(path)
+                actor.editor_connections[&id].owns(path)
             };
             assert!(!actor.owns(&a) && !actor.owns(&b));
             let edit = |revision, delta| EditorProtocolMessageFromEditor::Edit {
@@ -3808,9 +3852,8 @@ mod tests {
                 .absolute_path_for_file_path(&path)
                 .to_file_uri()
                 .to_string();
-            let mut readers = vec![];
             for id in [1, 2] {
-                readers.push(connect_test_editor(&mut actor, id));
+                let _reader = connect_test_editor(&mut actor, id);
                 actor
                     .react_to_message_from_editor(
                         id,
@@ -3850,7 +3893,6 @@ mod tests {
                 }
             }
             // Editor 1 disconnects; two outside writes are merged while its removal is handled.
-            drop(readers.remove(0));
             std::fs::write(dir.path().join("file1"), "first outside write").expect("write");
             actor.file_created_or_changed(&path);
             std::fs::write(
@@ -3858,7 +3900,8 @@ mod tests {
                 "second outside write, much longer",
             )
             .expect("write");
-            actor.hand_over_to_editors();
+            actor.close_editor(1);
+            actor.save_and_hand_over();
             // The peer edits the end of the text it knows; its delta is based on the merged text.
             peer.update_text("content1 and the peer's tail", &path);
             let message = peer
@@ -3876,7 +3919,7 @@ mod tests {
                 panic!("shared text")
             };
             assert_eq!(
-                actor.editor_connections[&2].0.server_text(&path),
+                actor.editor_connections[&2].server_text(&path),
                 Some(shared.as_str())
             );
         }
@@ -3915,7 +3958,6 @@ mod tests {
                     .editor_connections
                     .get_mut(&1)
                     .expect("editor")
-                    .0
                     .message_from_editor(
                         true,
                         &EditorProtocolMessageFromEditor::Edit {

@@ -80,18 +80,41 @@ async fn opening_missing_file_during_git_requires_retry_without_creating_it() ->
     Ok(())
 }
 
-/// The editor's end of its queue.
-type EditorReader = mpsc::Receiver<Vec<OutgoingMessage>>;
+/// The editor's end of its queue, as its writer task uses it.
+struct EditorReader {
+    id: EditorId,
+    asked: Option<oneshot::Receiver<Vec<OutgoingMessage>>>,
+    disconnected: bool,
+}
 
 fn connect_test_editor(actor: &mut DocumentActor, id: EditorId) -> EditorReader {
-    let (outbox, reader) = EditorOutbox::new(crate::outbox::MAX_UNREAD_BATCHES);
-    actor.handle_message(DocMessage::NewEditorConnection(id, outbox));
-    reader
+    actor.handle_message(DocMessage::NewEditorConnection(id));
+    let (response_tx, response) = oneshot::channel();
+    actor.handle_message(DocMessage::NextForEditor(id, response_tx));
+    EditorReader {
+        id,
+        asked: Some(response),
+        disconnected: false,
+    }
 }
 
 /// Everything that an editor can read now.
-fn received(reader: &mut EditorReader) -> Vec<OutgoingMessage> {
-    std::iter::from_fn(|| reader.try_recv().ok()).flatten().collect()
+fn received(actor: &mut DocumentActor, reader: &mut EditorReader) -> Vec<OutgoingMessage> {
+    let mut messages = vec![];
+    while !reader.disconnected {
+        let asked = reader.asked.get_or_insert_with(|| {
+            let (response_tx, response) = oneshot::channel();
+            actor.handle_message(DocMessage::NextForEditor(reader.id, response_tx));
+            response
+        });
+        match asked.try_recv() {
+            Ok(batch) => messages.extend(batch),
+            Err(oneshot::error::TryRecvError::Empty) => break,
+            Err(oneshot::error::TryRecvError::Closed) => reader.disconnected = true,
+        }
+        reader.asked = None;
+    }
+    messages
 }
 
 fn open_test_editor(
@@ -186,6 +209,7 @@ async fn failed_save_returns_error_and_can_be_retried() -> Result<()> {
     actor.assert_file_content(&path, "unsaved typing");
     assert_eq!(std::fs::read(dir.path().join("file1"))?, b"content1");
     std::fs::remove_file(dir.path().join(".teamtypev"))?;
+    actor.retry_save()?;
     actor
         .react_to_message_from_editor(1, &save)
         .expect("retry save");
@@ -710,7 +734,7 @@ fn kill_after_scanning_git_changes_before_the_pending_write_does_not_apply_them_
     let mut actor = actor_with_pending_peer_edit(&dir)?;
     assert!(actor.start_git(&[], true)?);
     // Git rewrites the file while the peer's edit waits; Git finishes and the daemon scans it, then
-    // saves the document (the persister) before the deferred write.
+    // saves the document (at the end of the message) before the deferred write.
     std::fs::write(dir.path().join("shared"), "git\nline1\n")?;
     actor.git_running = false;
     actor.read_current_content_from_dir(false);
@@ -918,16 +942,16 @@ async fn an_edit_is_answered_once_it_is_saved() {
     request(&mut actor, 1, 7, insert_at_start(&uri, 0, "typed "));
     std::fs::write(dir.path().join("file1"), "content1 outside").expect("outside write");
     actor.handle_message(DocMessage::RescanFiles);
-    assert_eq!(received(&mut reader), vec![]);
+    assert_eq!(received(&mut actor, &mut reader), vec![]);
     let save = EditorProtocolMessageFromEditor::Save { uri };
     request(&mut actor, 1, 8, save);
-    let refused = received(&mut reader);
+    let refused = received(&mut actor, &mut reader);
     assert_eq!(refused.iter().map(answered).collect::<Vec<_>>(), [Some((8, false))]);
 
     actor.persist_successes_left = None;
     // As the retry timer does.
-    actor.handle_message(DocMessage::Persist);
-    let messages = received(&mut reader);
+    actor.handle_message(DocMessage::RescanFiles);
+    let messages = received(&mut actor, &mut reader);
     assert_eq!(answered(&messages[0]), Some((7, true)), "{messages:?}");
     assert!(
         matches!(
@@ -949,8 +973,7 @@ async fn an_editor_that_does_not_read_is_disconnected_with_all_its_answers() {
     actor.persist = true;
     let path = RelativePath::new("file1");
     let (uri, mut other) = open_test_editor(&mut actor, &path);
-    let (outbox, mut stopped) = EditorOutbox::new(10);
-    actor.handle_message(DocMessage::NewEditorConnection(2, outbox));
+    let mut stopped = connect_test_editor(&mut actor, 2);
     let open = EditorProtocolMessageFromEditor::Open {
         uri: uri.clone(),
         content: "content1".into(),
@@ -958,18 +981,23 @@ async fn an_editor_that_does_not_read_is_disconnected_with_all_its_answers() {
         daemon_writes: true,
     };
     request(&mut actor, 2, 0, open);
-    for n in 1..=20 {
+    actor.app_config.max_waiting_bytes = Some(1000);
+    let mut n_applied = 0;
+    for n in 1..=100 {
         request(&mut actor, 2, n, insert_at_start(&uri, 0, "x"));
-        assert!(!received(&mut other).is_empty() || n > 9, "edit {n}");
+        if !received(&mut actor, &mut other).is_empty() {
+            n_applied = n;
+        }
     }
+    assert!((2..100).contains(&n_applied), "{n_applied}");
     assert!(!actor.editor_connections.contains_key(&2));
     assert!(actor.editor_connections.contains_key(&1));
-    let answers: Vec<_> = received(&mut stopped).iter().filter_map(answered).collect();
-    assert_eq!(answers, (0..10).map(|n| (n, true)).collect::<Vec<_>>());
-    assert!(stopped.is_closed());
-    actor.assert_file_content(&path, &format!("{}content1", "x".repeat(9)));
-    request(&mut actor, 1, 1, insert_at_start(&uri, 9, "y"));
-    assert!(received(&mut other).iter().any(|message| answered(message) == Some((1, true))));
+    let answers: Vec<_> = received(&mut actor, &mut stopped).iter().filter_map(answered).collect();
+    assert_eq!(answers, (0..=n_applied).map(|n| (n, true)).collect::<Vec<_>>());
+    assert!(stopped.disconnected);
+    actor.assert_file_content(&path, &format!("{}content1", "x".repeat(n_applied)));
+    request(&mut actor, 1, 1, insert_at_start(&uri, n_applied, "y"));
+    assert!(received(&mut actor, &mut other).iter().any(|message| answered(message) == Some((1, true))));
 }
 
 /// A peer is given the newest cursor of each person, and only once the text it stands in is saved
@@ -980,7 +1008,7 @@ async fn a_cursor_waits_until_its_text_could_be_saved() {
     let mut actor = DocumentActor::setup_for_testing(&dir);
     actor.persist = true;
     let path = RelativePath::new("file1");
-    let (outbox, _alive) = PeerOutbox::new();
+    let (outbox, alive) = PeerOutbox::new();
     actor.handle_message(DocMessage::NewPeer(1, outbox));
     let mut peer = Document::default();
     let (mut state, mut peer_state) = (SyncState::new(), SyncState::new());
@@ -1028,8 +1056,83 @@ async fn a_cursor_waits_until_its_text_could_be_saved() {
     }
     actor.persist_successes_left = None;
     while ping.try_recv() != Err(broadcast::error::TryRecvError::Empty) {}
-    actor.handle_message(DocMessage::Persist);
-    assert!(ping.try_recv().is_ok(), "nobody asks for the text once it is saved");
+    actor.retry_save().expect("saving works again");
+    assert_ne!(ping.try_recv(), Err(broadcast::error::TryRecvError::Empty), "nobody asks for the text once it is saved");
     assert_eq!(ask(&mut actor), (true, vec![3]));
     assert_eq!(ask(&mut actor).1, Vec::<usize>::new());
+    drop(alive);
+    actor.handle_message(DocMessage::RescanFiles);
+    assert!(actor.peers.is_empty(), "the peer is gone");
+}
+
+/// However often an editor that does not read gets the same person's cursor, only the newest waits.
+#[tokio::test]
+async fn cursors_do_not_pile_up_for_an_editor_that_does_not_read() {
+    let dir = setup_filesystem_for_testing();
+    let mut actor = DocumentActor::setup_for_testing(&dir);
+    actor.app_config.max_waiting_bytes = Some(1000);
+    let mut stopped = connect_test_editor(&mut actor, 1);
+    for sequence_number in 1..=1000 {
+        actor.handle_message(DocMessage::ReceiveEphemeral(EphemeralMessage {
+            cursor_id: "typist".into(),
+            sequence_number,
+            cursor_state: CursorState {
+                name: Some(sequence_number.to_string()),
+                file_path: RelativePath::new("file1"),
+                ranges: vec![],
+            },
+        }));
+    }
+    let waiting = received(&mut actor, &mut stopped);
+    assert!(!stopped.disconnected);
+    let names: Vec<_> = waiting
+        .iter()
+        .map(|message| match message {
+            OutgoingMessage::Notification(EditorProtocolMessageToEditor::Cursor { name, .. }) => name.as_deref(),
+            _ => panic!("{waiting:?}"),
+        })
+        .collect();
+    // The writer had taken the first one.
+    assert_eq!(names, [Some("1"), Some("1000")]);
+}
+
+/// While saving fails, the whole document is written anew only by the retries, not by every message.
+#[tokio::test]
+async fn a_failed_save_is_not_tried_again_for_every_message() {
+    let dir = setup_filesystem_for_testing();
+    let mut actor = DocumentActor::setup_for_testing(&dir);
+    actor.persist = true;
+    let (uri, _reader) = open_test_editor(&mut actor, &RelativePath::new("file1"));
+    std::fs::remove_dir_all(dir.path().join(".teamtypev")).expect("removed");
+    std::fs::write(dir.path().join(".teamtypev"), b"occupied").expect("occupied");
+    request(&mut actor, 1, 1, insert_at_start(&uri, 0, "x"));
+    assert!(actor.last_save == LastSave::Failed);
+    std::fs::remove_file(dir.path().join(".teamtypev")).expect("free again");
+    request(&mut actor, 1, 2, insert_at_start(&uri, 0, "x"));
+    assert!(!dir.path().join(".teamtypev/doc").exists());
+    actor.handle_message(DocMessage::RescanFiles);
+    assert!(dir.path().join(".teamtypev/doc").exists());
+}
+
+/// An editor that ends its side of the connection right after an edit, as `agent-edit` could, still
+/// gets the answer; one that cannot be written to is forgotten.
+#[tokio::test]
+async fn an_editor_that_sends_no_more_still_gets_its_answers() {
+    let dir = setup_filesystem_for_testing();
+    let mut actor = DocumentActor::setup_for_testing(&dir);
+    for id in [1, 2] {
+        let mut reader = connect_test_editor(&mut actor, id);
+        for n in 0..3 {
+            request(&mut actor, id, n, EditorProtocolMessageFromEditor::DaemonWriter {});
+        }
+        actor.handle_message(DocMessage::CloseEditorConnection(id));
+        if id == 1 {
+            let answers: Vec<_> = received(&mut actor, &mut reader).iter().filter_map(answered).collect();
+            assert_eq!(answers, [(0, true), (1, true), (2, true)]);
+        } else {
+            assert_eq!(actor.editor_outboxes.len(), 1);
+            actor.handle_message(DocMessage::LostEditor(id));
+        }
+        assert!(actor.editor_outboxes.is_empty());
+    }
 }

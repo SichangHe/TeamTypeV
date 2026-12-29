@@ -4,18 +4,14 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The sharer's Neovim is stopped (SIGSTOP) while another person pastes a lot and deletes it again. Everybody else must go on, and
 Neovim must have everything once it runs again. Run by `whole_product.py`.
-
-Exits with `EXPECTED_FAILURE` if only the first fails.
 """
 
 import asyncio
 import signal
-import sys
 from pathlib import Path
 
 from chaos import OPEN_FILES, Chaos
 from editors import settle, type_line_in_nvim
-from whole_product import EXPECTED_FAILURE
 
 NAME = OPEN_FILES[0]
 N_PASTES = 40
@@ -24,7 +20,7 @@ N_PASTED_LINES = 400
 LIMIT_S = 30
 
 
-async def play(world: Chaos) -> int:
+async def play(world: Chaos) -> None:
     await world.setup_folders()
     for person in "ab":
         await world.start_editor(person)
@@ -51,19 +47,18 @@ async def play(world: Chaos) -> int:
         try:
             await world.until(last, lambda: last in world.text(receiver, name), LIMIT_S)
         except RuntimeError:
-            print(f"a, whose editor is stopped, does not sync: a line from {sender} is not at {receiver}")
-            return EXPECTED_FAILURE
+            raise SystemExit(
+                f"FAIL: a, whose editor is stopped, does not sync: a line from {sender} is not at {receiver}") from None
 
     neovim.send_signal(signal.SIGCONT)
     await settle(world, None, "Neovim runs again after others wrote while it was stopped")
-    return 0
 
 
-async def main() -> int:
+async def main() -> None:
     world = Chaos(Path.cwd() / "w", seed=0, n_people=2, settle_limit_s=LIMIT_S)
     world.work.mkdir()
     try:
-        return await play(world)
+        await play(world)
     except (AssertionError, RuntimeError) as error:
         raise SystemExit(f"FAIL: {error}") from None
     finally:
@@ -71,4 +66,4 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    asyncio.run(main())

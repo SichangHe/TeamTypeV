@@ -110,7 +110,7 @@ impl EditorClient {
 
     /// The daemon disconnected the editor, which has read everything that came before that.
     fn is_disconnected(&self) -> bool {
-        self.inbox.is_empty() && self.reader.is_closed() && self.reader.is_empty()
+        self.inbox.is_empty() && self.reader.disconnected
     }
 }
 
@@ -187,8 +187,8 @@ struct World {
     /// Cursors move too. See `move_cursor`.
     cursors: bool,
     n_cursor_moves: usize,
-    /// After how many batches that an editor did not read it is disconnected.
-    max_unread_batches: usize,
+    /// See `AppConfig`.
+    max_waiting_bytes: Option<usize>,
     rng: StdRng,
     path: RelativePath,
     name: String,
@@ -280,7 +280,7 @@ impl World {
             connections: vec![],
             cursors: false,
             n_cursor_moves: 0,
-            max_unread_batches: crate::outbox::MAX_UNREAD_BATCHES,
+            max_waiting_bytes: None,
             peers: ps,
             tokens: None,
             persist,
@@ -458,15 +458,20 @@ impl World {
     }
 
     fn pull(&mut self, p: usize, e: usize) {
-        let Some(ed) = self.peers[p].editors[e].as_mut() else {
+        let Peer { actor, editors, .. } = &mut self.peers[p];
+        let Some(ed) = editors[e].as_mut() else {
             return;
         };
-        for message in received(&mut ed.reader) {
+        let was_disconnected = ed.reader.disconnected;
+        for message in received(actor, &mut ed.reader) {
             if let OutgoingMessage::Response(JSONRPCResponse::RequestSuccess { .. })
             | OutgoingMessage::Notification(EditorProtocolMessageToEditor::Edit { .. }) = message
             {
                 ed.inbox.push_back(message);
             }
+        }
+        if ed.reader.disconnected && !was_disconnected {
+            self.trace.push(format!("daemon {p} disconnected {e}"));
         }
     }
 
@@ -521,8 +526,10 @@ impl World {
         let path = self.path.clone();
         let actor = &mut self.peers[p].actor;
         let uri = plugin_uri(&actor.absolute_path_for_file_path(&path));
-        let (outbox, reader) = EditorOutbox::new(self.max_unread_batches);
-        actor.handle_message(DocMessage::NewEditorConnection(e + 1, outbox));
+        actor.app_config.max_waiting_bytes = self.max_waiting_bytes;
+        let mut reader = connect_test_editor(actor, e + 1);
+        // The cursors that a new editor is told; `max_waiting_bytes` may be too small for more.
+        received(actor, &mut reader);
         self.trace.push(format!("open {p} with {content:?}"));
         let id = 0;
         self.peers[p]
@@ -540,11 +547,11 @@ impl World {
                 },
             ));
         let connection = self.peers[p].actor.editor_connections.get(&(e + 1));
-        if !connection.is_some_and(|(connection, _)| connection.owns(&self.path)) {
+        if !connection.is_some_and(|connection| connection.owns(&self.path)) {
             // The daemon refused (it could not look at the file): the plugin does not share the
             // buffer.
             self.trace.push("the open failed".to_owned());
-            self.peers[p].actor.editor_connections.remove(&(e + 1));
+            self.peers[p].actor.handle_message(DocMessage::CloseEditorConnection(e + 1));
             return false;
         }
         self.peers[p].editors[e] = Some(EditorClient {
@@ -772,13 +779,16 @@ impl World {
             let Some(ed) = &self.peers[p].editors[e] else {
                 return;
             };
-            if ed.reader.is_closed() {
+            if ed.reader.disconnected {
                 while self.peers[p].editors[e].as_ref().is_some_and(|ed| !ed.inbox.is_empty()) {
                     self.apply_one_inbox(p, e).await;
                 }
                 if !self.reconnect_if_disconnected(p, e) {
                     return;
                 }
+            } else if !self.peers[p].actor.editor_connections.contains_key(&(e + 1)) {
+                // Not told yet, as saving fails: the user does not close the file either.
+                return;
             } else if ed.to_daemon.is_empty() {
                 break;
             } else {
@@ -798,7 +808,7 @@ impl World {
                     payload: EditorProtocolMessageFromEditor::Close { uri: ed.uri },
                 },
             ));
-        self.peers[p].actor.editor_connections.remove(&(e + 1));
+        self.peers[p].actor.handle_message(DocMessage::CloseEditorConnection(e + 1));
     }
 
     async fn watcher(&mut self, p: usize) {
@@ -835,8 +845,7 @@ impl World {
         }
         if self.tokens.is_some() {
             // Edits that did not reach the daemon, or that it could not save before the process died,
-            // are still in the editor's buffer, and it knows that: they were not answered. The
-            // simulation drops the editor.
+            // are still in the editor's buffer, and it knows that: they were not answered.
             for e in 0..2 {
                 self.pull(p, e);
                 while let Some(ed) = &self.peers[p].editors[e]
@@ -848,21 +857,44 @@ impl World {
             let saved = std::fs::read(self.peers[p].dir.path().join(".teamtypev/doc")).unwrap_or_default();
             let saved = all_texts(&Document::try_load(&saved).unwrap_or_default());
             let live = all_texts(&self.peers[p].actor.crdt_doc);
+            let typed_here = |tokens: &Tokens, c: &char| tokens.from_editors.get(c) == Some(&p);
             if let Some(tokens) = &mut self.tokens {
                 let buffers = self.peers[p].editors.iter().flatten().map(|ed| ed.buffer.as_str());
                 let unsaved: HashSet<char> = std::iter::once(live.as_str())
                     .chain(buffers)
                     .flat_map(str::chars)
-                    .filter(|c| tokens.from_editors.get(c) == Some(&p) && !saved.contains(*c))
+                    .filter(|c| typed_here(tokens, c) && !saved.contains(*c))
                     .collect();
-                if let Some(token) = unsaved.iter().find(|token| tokens.answered.contains(token)) {
+                // Git may have taken a token off the shared text since then.
+                if let Some(token) =
+                    unsaved.iter().find(|token| tokens.answered.contains(token) && live.contains(**token))
+                {
                     self.violation
                         .get_or_insert_with(|| format!("the edit {token:?} was answered but not saved"));
                 }
-                tokens.lost_with_the_editor.extend(unsaved);
+                // The editors reconnect to the new process, except when an edit was saved and the
+                // answer did not get out: only that one would be applied twice.
+                for editor in &mut self.peers[p].editors {
+                    if let Some(ed) = editor
+                        && !ed.buffer.chars().any(|c| {
+                            typed_here(tokens, &c) && !ed.acked.contains(c) && saved.contains(c)
+                        })
+                    {
+                        ed.reader.disconnected = true;
+                        ed.reader.asked = None;
+                    } else {
+                        *editor = None;
+                    }
+                }
+                let kept: String =
+                    self.peers[p].editors.iter().flatten().map(|ed| ed.buffer.as_str()).collect();
+                tokens
+                    .lost_with_the_editor
+                    .extend(unsaved.into_iter().filter(|c| !kept.contains(*c)));
             }
+        } else {
+            self.peers[p].editors = [None, None];
         }
-        self.peers[p].editors = [None, None];
         self.peers[p].watcher.clear();
         self.peers[p].git = false;
         // The new process starts on a working disk.
@@ -939,7 +971,6 @@ impl World {
         } else if self.peers[p].actor.persist_successes_left.take().is_some() {
             self.trace.push(format!("saving works again {p}"));
             // The daemon's retry timer.
-            self.peers[p].actor.handle_message(DocMessage::Persist);
             self.peers[p].actor.handle_message(DocMessage::RescanFiles);
         } else {
             self.trace.push(format!("saving fails {p}"));
@@ -1167,11 +1198,10 @@ impl World {
         }
         self.verify_cache(&format!("step {}", self.trace.last().cloned().unwrap_or_default()));
         self.check_inside();
-        // The persister task saves the document after every change; a crash within its latency
-        // loses the changes a daemon made since (none of them reached a peer).
-        if self.persist {
-            for peer in &mut self.peers {
-                peer.actor.handle_message(DocMessage::Persist);
+        // The daemons' retry timers.
+        if self.io_faults {
+            for peer in self.peers.iter_mut().filter(|peer| peer.actor.last_save == LastSave::Failed) {
+                peer.actor.handle_message(DocMessage::RescanFiles);
             }
         }
     }
@@ -1184,7 +1214,7 @@ impl World {
         }
         for p in 0..self.peers.len() {
             let actor = &self.peers[p].actor;
-            for (id, (conn, _)) in &actor.editor_connections {
+            for (id, conn) in &actor.editor_connections {
                 let Some(server) = conn.server_text(&self.path) else {
                     continue;
                 };
@@ -1249,6 +1279,10 @@ impl World {
             if before != after {
                 busy = true;
             }
+            // Cursors can have filled an outbox since then.
+            busy |= self.peers.iter().any(|peer| {
+                (0..2).any(|e| peer.editors[e].is_some() && !peer.actor.editor_connections.contains_key(&(e + 1)))
+            });
             if !busy {
                 return;
             }
@@ -1288,12 +1322,10 @@ impl World {
             if let Some(Content::String(text)) = &cache {
                 for e in 0..2 {
                     if let Some(ed) = &self.peers[p].editors[e]
-                        && self.peers[p].actor.editor_connections[&(e + 1)].0.owns(&self.path)
+                        && self.peers[p].actor.editor_connections[&(e + 1)].owns(&self.path)
                         && &ed.buffer != text
                     {
-                        let ot = self.peers[p].actor.editor_connections[&(e + 1)]
-                            .0
-                            .debug_ot(&self.path);
+                        let ot = self.peers[p].actor.editor_connections[&(e + 1)].debug_ot(&self.path);
                         return Err(format!("peer {p} editor {e}: editor {:?} != crdt {text:?}; rev_daemon {} rev_editor {} ot {ot}", ed.buffer, ed.rev_daemon, ed.rev_editor));
                     }
                 }
@@ -1512,7 +1544,7 @@ async fn no_edit_is_lost_or_applied_twice_three_peers() {
 /// daemon had neither loses nor repeats an edit, and an answered edit is always saved.
 #[tokio::test]
 async fn no_edit_is_lost_or_applied_twice_when_editors_do_not_read() {
-    let mut n_reconnected = 0;
+    let mut n_disconnected = 0;
     let first = std::env::var("RACE_FIRST").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     for seed in first..first + seed_count(120) {
         let mut w = World::with(28_000 + seed, 2, "a", true, true).await;
@@ -1520,13 +1552,13 @@ async fn no_edit_is_lost_or_applied_twice_when_editors_do_not_read() {
         w.disk_writes = true;
         w.faults = true;
         w.cursors = true;
-        w.max_unread_batches = 3;
+        w.max_waiting_bytes = Some(600);
         for _ in 0..150 {
             w.step().await;
         }
         w.end_faults().await;
         w.quiesce().await;
-        n_reconnected += w.trace.iter().filter(|line| line.starts_with("reconnect")).count();
+        n_disconnected += w.trace.iter().filter(|line| line.starts_with("daemon ")).count();
         let result = match (w.violation.clone(), w.unsettled) {
             (Some(violation), _) => Err(violation),
             (None, true) => Err("sync did not settle".into()),
@@ -1534,7 +1566,47 @@ async fn no_edit_is_lost_or_applied_twice_when_editors_do_not_read() {
         };
         assert!(result.is_ok(), "seed {seed}: {result:?}\n{}", w.trace.join("\n"));
     }
-    assert!(n_reconnected > 100, "only {n_reconnected} reconnects");
+    assert!(n_disconnected > 20, "only {n_disconnected} disconnected");
+}
+
+/// While saving fails, no other editor and no peer gets the unsaved text, not even one that
+/// connects then. After a kill in that state every copy agrees and holds the text once.
+#[tokio::test]
+async fn unsaved_text_goes_nowhere_and_survives_a_kill_once() {
+    for start_over in [false, true] {
+        let mut w = World::with(1, 2, "a", true, true).await;
+        w.tokens = Some(Tokens::default());
+        w.open_editor(0, 0).await;
+        w.open_editor(0, 1).await;
+        w.open_editor(1, 0).await;
+        w.quiesce().await;
+        w.peers[0].actor.persist_successes_left = Some(0);
+        w.local_edit(0, 0);
+        let token = w.tokens.as_ref().expect("tokens").inserted[0];
+        w.send_to_daemon(0, 0).await;
+        w.move_cursor(0);
+        if start_over {
+            w.peers[0].editors[1] = None;
+            w.peers[0].actor.handle_message(DocMessage::CloseEditorConnection(2));
+            w.peers[0].actor.handle_message(DocMessage::NewEditorConnection(2));
+        }
+        w.sync_all().await;
+        for (p, e) in [(0, 0), (0, 1), (1, 0)] {
+            w.pull(p, e);
+            if let Some(editor) = &w.peers[p].editors[e] {
+                assert!(editor.inbox.is_empty(), "editor {p}.{e} got {:?}", editor.inbox);
+            }
+        }
+        assert!(all_texts(&w.peers[0].actor.crdt_doc).contains(token));
+        assert!(!all_texts(&w.peers[1].actor.crdt_doc).contains(token));
+        assert!(!w.peers[1].actor.ephemeral_states.contains_key("0"), "the cursor came");
+        w.kill_restart(0, false).await;
+        assert!(!all_texts(&w.peers[0].actor.crdt_doc).contains(token));
+        w.quiesce().await;
+        assert_eq!(w.violation, None);
+        w.check().and_then(|()| w.check_tokens()).unwrap();
+        assert!(all_texts(&w.peers[1].actor.crdt_doc).contains(token));
+    }
 }
 
 /// No daemon gets a cursor before the text it stands in, also while saving fails and while a

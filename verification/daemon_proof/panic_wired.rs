@@ -2215,7 +2215,7 @@ impl DocumentActor {
         requires old(self).disk_edits@.len() == 0,
     { unimplemented!() }
 
-    // skeleton of `handle_message`: dispatch, then `hand_over_to_editors`, which runs `self.send_disk_edits();`
+    // skeleton of `handle_message`: dispatch, then `save_and_hand_over`, which runs `self.send_disk_edits();`
     // last (it repeats while it disconnects editors, which can queue edits)
     pub fn handle_message_skeleton(&mut self)
         ensures final(self).disk_edits@.len() == 0,

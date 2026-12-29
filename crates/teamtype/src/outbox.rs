@@ -5,84 +5,112 @@
 //! What waits for each receiver: 🤖 one ordered queue per editor and per peer, owned and filled by
 //! the document actor, which never waits for a receiver. Free of IO.
 //!
-//! - an editor: its task in `editor.rs` takes the batches and writes them to the socket
-//! - a peer: its `SyncActor` asks whenever it can send. The text it lacks follows from the document
-//!   and its sync state, so only cursors are kept here
+//! A receiver asks for more whenever it can send: an editor's writer task (`editor.rs`), a peer's
+//! `SyncActor`. The text that a peer lacks follows from the document and its sync state, so only
+//! cursors are kept for it here.
 
 use std::collections::HashMap;
 use std::mem;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::editor_protocol::{EditorProtocolMessageToEditor, OutgoingMessage};
 use crate::types::{CursorId, EphemeralMessage};
 
-/// How many batches may wait for an editor that does not read. Each holds what one event made for
-/// it; the socket's own buffer comes on top.
-pub const MAX_UNREAD_BATCHES: usize = 1024;
+/// About how many bytes may wait for an editor that does not read before it is disconnected. As
+/// many again can be on their way in its writer task. Many hours of ordinary editing: a
+/// disconnect is the last resort.
+pub const MAX_WAITING_BYTES: usize = 64 << 20;
 
 /// Messages for one editor, in the order in which the document actor made them.
-///
-/// Dropping it disconnects the editor once it has read everything handed over: an editor that
-/// lacked the answer to an edit the document has would send that edit again when it reconnects.
+#[derive(Default)]
 pub struct EditorOutbox {
-    /// Not handed over yet: made by the event being handled, or waiting for a save.
     waiting: Vec<OutgoingMessage>,
-    /// `waiting` answers a change that the saved document may lack.
-    needs_save: bool,
-    unread: mpsc::Sender<Vec<OutgoingMessage>>,
+    /// Answers that say nothing about the document or the editor's edits.
+    at_once: Vec<OutgoingMessage>,
+    waiting_bytes: usize,
+    /// The writer can send.
+    asked: Option<oneshot::Sender<Vec<OutgoingMessage>>>,
 }
 
 impl EditorOutbox {
-    pub fn new(max_unread_batches: usize) -> (Self, mpsc::Receiver<Vec<OutgoingMessage>>) {
-        let (unread, batches) = mpsc::channel(max_unread_batches);
-        let outbox = Self {
-            waiting: vec![],
-            needs_save: false,
-            unread,
-        };
-        (outbox, batches)
-    }
-
-    /// Queues `message`. A cursor replaces the one of the same person that still waits here.
+    /// Queues `message`. A cursor replaces the one of the same person that still waits. Costs a
+    /// walk over what waits, for a cursor.
     pub fn put(&mut self, message: OutgoingMessage) {
-        if let Some(person) = cursor_owner(&message) {
-            self.waiting
-                .retain(|earlier| cursor_owner(earlier) != Some(person));
+        if let Some(person) = cursor_owner(&message)
+            && let Some(earlier) = self
+                .waiting
+                .iter()
+                .position(|earlier| cursor_owner(earlier) == Some(person))
+        {
+            self.waiting_bytes -= size_bytes(&self.waiting.remove(earlier));
         }
+        self.waiting_bytes += size_bytes(&message);
         self.waiting.push(message);
     }
 
-    /// Holds back what waits, and all that follows it, until the document is saved.
-    pub fn hold_until_saved(&mut self) {
-        self.needs_save = true;
+    /// Queues `message` for sending also while the document cannot be saved. It must not tell the
+    /// editor anything about its edits.
+    pub fn put_at_once(&mut self, message: OutgoingMessage) {
+        self.waiting_bytes += size_bytes(&message);
+        self.at_once.push(message);
     }
 
-    pub fn needs_save(&self) -> bool {
-        self.needs_save
+    pub fn ask(&mut self, writer: oneshot::Sender<Vec<OutgoingMessage>>) {
+        self.asked = Some(writer);
     }
 
-    /// Passes `message` on ahead of what waits for a save. It must not tell the editor anything
-    /// about its edits.
-    pub fn overtake(&mut self, message: OutgoingMessage) {
-        // The last place stays free for the answers that wait: `hand_over` never loses any.
-        if self.unread.capacity() > 1 {
-            let _ = self.unread.try_send(vec![message]);
-        } else {
-            self.put(message);
+    /// Gives the writer, if it asked, what waits; only what goes at once if the document is not
+    /// `saved`.
+    pub fn hand_over(&mut self, saved: bool) {
+        if self.at_once.is_empty() && (self.waiting.is_empty() || !saved) {
+            return;
         }
+        let Some(writer) = self.asked.take() else {
+            return;
+        };
+        let mut batch = mem::take(&mut self.at_once);
+        if saved {
+            batch.append(&mut self.waiting);
+        }
+        self.waiting_bytes = self.waiting.iter().map(size_bytes).sum();
+        // A writer that is gone reports nothing: the editor's connection is broken.
+        let _ = writer.send(batch);
     }
 
-    /// Hands over what waits, unless it needs a save and the document is not `saved`. Whether the
-    /// editor stays connected: not when it is gone, or when this took the last place.
-    #[must_use]
-    pub fn hand_over(&mut self, saved: bool) -> bool {
-        if self.waiting.is_empty() || (self.needs_save && !saved) {
-            return true;
-        }
-        self.needs_save = false;
-        self.unread.try_send(mem::take(&mut self.waiting)).is_ok() && self.unread.capacity() > 0
+    /// Whether the editor's socket has taken everything: nothing waits, and the writer, which asks
+    /// once it has written a batch, asks for more.
+    pub fn is_written(&self) -> bool {
+        self.waiting.is_empty() && self.at_once.is_empty() && self.asked.is_some()
     }
+
+    /// Whether more than `max_bytes` wait while the editor does not take them. One that would take
+    /// them is not to blame: they wait for a save, and the document holds the same changes.
+    pub fn is_stuck(&self, max_bytes: usize) -> bool {
+        self.asked.is_none() && self.waiting_bytes > max_bytes
+    }
+}
+
+/// About how much memory `message` takes.
+fn size_bytes(message: &OutgoingMessage) -> usize {
+    let text_bytes = match message {
+        OutgoingMessage::Notification(EditorProtocolMessageToEditor::Edit {
+            uri, delta, ..
+        }) => {
+            let texts = delta
+                .0
+                .iter()
+                .map(|op| size_of_val(op) + op.replacement.len());
+            uri.len() + texts.sum::<usize>()
+        }
+        OutgoingMessage::Notification(EditorProtocolMessageToEditor::Cursor {
+            uri,
+            ranges,
+            ..
+        }) => uri.len() + size_of_val(ranges.as_slice()),
+        OutgoingMessage::Response(_) => 0,
+    };
+    size_of_val(message) + text_bytes
 }
 
 fn cursor_owner(message: &OutgoingMessage) -> Option<&CursorId> {

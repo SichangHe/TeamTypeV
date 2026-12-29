@@ -1068,6 +1068,7 @@ async fn a_stopped_editor_delays_nobody_and_is_disconnected() {
     std::fs::write(&file, "").expect("initial text");
     let config = teamtypev::config::AppConfig {
         base_dir: dir.path().into(),
+        max_waiting_bytes: Some(100_000),
         ..teamtypev::config::AppConfig::default()
     };
     let document = teamtypev::daemon::DocumentActorHandle::new(&config, true, true, true);
@@ -1145,7 +1146,7 @@ async fn a_stopped_editor_delays_nobody_and_is_disconnected() {
         .inspect(|message| assert_eq!(message["method"], "edit", "{message}"))
         .count();
     assert!(
-        (1024..N_EDITS).contains(&n_received),
+        (100..N_EDITS).contains(&n_received),
         "{n_received} edits received"
     );
     assert!(stopped.0.wait().expect("client exit").success());

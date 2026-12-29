@@ -15,7 +15,7 @@ parts, all at the same time, each in its own folders
 - `people`, `history`, `git`, `terminal`, `chaos`: the scripts `people.sh`, `history.sh`, `git_forward.sh`, `git_terminal.py`, `chaos.py`
     - `chaos` is the only random one: the seed fixes its choices, not the timing
 - `stopped editor`: a Neovim that stops reading must not stop anybody else
-    - `expected_failure` until the branch `robust-queues` is merged; then the check says to remove that mark
+- `full disk`: while a daemon cannot save, nobody gets what it could not save; Emacs shares a file that it opened meanwhile
 
 what must hold
 - `editors`, `chaos`: each typed line has a unique token; in the end every file and buffer has each token once
@@ -29,4 +29,4 @@ no internet: `local_network.py` runs the real Iroh relay, the real mailbox serve
 - `uvx` downloads the mailbox server the first time
 - the `teamtypev` on the PATH is a script that adds the options for these servers, notes the command, and becomes the real program
 
-not covered: VS Code, macOS, a full disk, delayed and reordered delivery, several computers (`people.sh` with `SEPARATE_NETWORKS=1`)
+not covered: VS Code, macOS, a disk that is really full, delayed and reordered delivery, several computers (`people.sh` with `SEPARATE_NETWORKS=1`)
