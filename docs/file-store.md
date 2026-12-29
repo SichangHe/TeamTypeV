@@ -26,7 +26,7 @@ Step 3 of the [robustness plan](robustness.md).
 - a file is replaced only by an exchange, which keeps the old one; whether it happened is told by what is there, never by what is missing
 - if you cannot tell, keep every version and undo nothing
 - whatever is left to do is known with a time for it, later than now: files to look at, failed saves, displaced files
-  - after a failure the pause grows, from 0.2 s up to 1 minute; the user is told once
+  - after a failure the pause grows, from 0.2 s up to 1 minute, or 5 s for a save; the user is told once
 
 1 procedure, `Files::reconcile`, for every cause: watcher, peer, editor, rescan, end of Git, retry, timer, restart
 - not after each message while others wait, but every 50 ms: answers and peers come first

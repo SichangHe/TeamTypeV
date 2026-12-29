@@ -64,6 +64,8 @@ const SESSION_SECS: i64 = 30 * 24 * 60 * 60;
 /// The shortest and the longest pause before what failed is tried again.
 const MIN_PAUSE: Duration = Duration::from_millis(200);
 const MAX_PAUSE: Duration = Duration::from_secs(60);
+/// The longest after a save of all: until one works, nobody gets anything.
+const MAX_SAVE_PAUSE: Duration = Duration::from_secs(5);
 
 /// When to do something again.
 #[derive(Debug, Clone, Copy)]
@@ -664,6 +666,7 @@ impl Files {
         let now = self.now;
         let retry = self.save_retry.get_or_insert_with(|| Retry::at(now));
         retry.failed(now);
+        retry.at = retry.at.min(now + MAX_SAVE_PAUSE);
     }
 
     fn save_all(&mut self) -> Result<()> {
@@ -3166,6 +3169,27 @@ mod tests {
         files.put(&RelativePath::new("big"), Some(big));
         files.saved().expect("works");
         assert_eq!(files.store.n_added_bytes(), 0);
+    }
+
+    #[test]
+    fn text_leaves_soon_after_saves_work_again() {
+        let mut folder = Folder::with("one\n");
+        let path = folder.path.clone();
+        let two = Some(Shared::String("two\n".into()));
+        folder.files().fail_saves = true;
+        folder.files().put(&path, two);
+        for _ in 0..60 {
+            folder.now += Duration::from_secs(1);
+            let now = folder.now;
+            let _ = folder.files().reconcile(now, [], false);
+        }
+        folder.files().fail_saves = false;
+        let now = folder.now;
+        let at = folder.files().wake_at().expect("tries again");
+        assert!(at > now && at <= now + MAX_SAVE_PAUSE);
+        folder.now = at;
+        folder.reconcile(false).expect("works");
+        assert_eq!(folder.on_disk().as_deref(), Some("two\n"));
     }
 
     /// Prints what one typed character costs: `cargo test -- --ignored cost_of_typing --nocapture`.
