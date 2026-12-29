@@ -886,6 +886,7 @@ impl World {
             let Ok(mut saved) = daemon.files.saved() else {
                 return false;
             };
+            drop(saved.changes());
             let to_peer = saved.message(&mut daemon.sync);
             let to_daemon = self.peer.generate_sync_message(&mut self.peer_sync);
             if to_peer.is_none() && to_daemon.is_none() {

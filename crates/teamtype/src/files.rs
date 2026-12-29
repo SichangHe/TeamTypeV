@@ -205,12 +205,20 @@ impl Watching {
     }
 }
 
-/// An outside change that is in the document now.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Edit {
-    pub path: RelativePath,
-    /// `None`: the file was made or removed, or is or was no text; see the document.
-    pub delta: Option<TextDelta>,
+/// Something that others than the editors changed in the document, for the editors.
+#[derive(Debug)]
+pub enum Change {
+    Outside {
+        path: RelativePath,
+        /// `None`: the file was made or removed, or is or was no text; see the document.
+        delta: Option<TextDelta>,
+    },
+    Peer {
+        patches: Vec<Patch>,
+        /// Files that were made to keep text of this user's that a peer's file of the same name
+        /// displaced.
+        copies: Vec<RelativePath>,
+    },
 }
 
 /// The document and the files of one shared directory. Only `edit`, `put`, `receive` and
@@ -245,7 +253,7 @@ pub struct Files {
     /// Staged files that nothing needs any more once this is saved.
     drops: Vec<u64>,
     /// For the editors, once saved.
-    edits: Vec<Edit>,
+    changes: Vec<Change>,
     n_trashed: u64,
 }
 
@@ -261,11 +269,11 @@ impl Saved<'_> {
         self.0.doc.generate_sync_message(peer)
     }
 
-    /// The outside changes since the last call, in the order in which the document got them. To
-    /// send to the editors before anything that came to the document later.
+    /// What outside programs and peers changed since the last call, in the order in which the
+    /// document got it. It must reach the editors before anything that comes to the document later.
     #[must_use]
-    pub fn edits(&mut self) -> Vec<Edit> {
-        std::mem::take(&mut self.0.edits)
+    pub fn changes(&mut self) -> Vec<Change> {
+        std::mem::take(&mut self.0.changes)
     }
 
     pub const fn doc(&self) -> &Document {
@@ -350,7 +358,7 @@ impl Files {
             unsynced_bytes: vec![],
             // Staged by a process that died before it saved what for.
             drops: unknown,
-            edits: vec![],
+            changes: vec![],
             n_trashed: 0,
         };
         files.drop_unneeded();
@@ -408,17 +416,12 @@ impl Files {
         self.mark(path.clone());
     }
 
-    /// Takes a peer's message: what it changed, for the editors, and the files that were made to
-    /// keep text of this user's that a peer's file of the same name displaced.
+    /// Takes a peer's message. What it changed is in [`Saved::changes`].
     ///
     /// # Errors
     ///
     /// When the document refuses the message; nothing changed then.
-    pub fn receive(
-        &mut self,
-        message: Message,
-        peer: &mut SyncState,
-    ) -> Result<(Vec<Patch>, Vec<RelativePath>)> {
+    pub fn receive(&mut self, message: Message, peer: &mut SyncState) -> Result<()> {
         let patches = self
             .doc
             .try_receive_sync_message_log_patches(message, peer)?;
@@ -433,7 +436,8 @@ impl Files {
         for copy in &copies {
             self.mark(copy.clone());
         }
-        Ok((patches, copies))
+        self.changes.push(Change::Peer { patches, copies });
+        Ok(())
     }
 
     /// Every file may have changed: after a Git command, lost events, or a finished first join. The
@@ -1040,7 +1044,7 @@ impl Files {
         }
         self.keep_text_before_loss(path, content.as_deref());
         let delta = put(&mut self.doc, path, content.map(decoded));
-        self.edits.push(Edit {
+        self.changes.push(Change::Outside {
             path: path.clone(),
             delta,
         });
@@ -2290,6 +2294,48 @@ mod tests {
         folder.restart();
         folder.settle();
         folder.assert_has("a\npeer\n", "after a restart");
+    }
+
+    /// Editors get what outside programs and peers changed, once, in order, and only when it is saved.
+    #[test]
+    fn editors_get_the_changes_of_others_in_order() {
+        let mut folder = Folder::with("a\n");
+        drop(folder.files().saved().expect("works").changes());
+        fs::write(folder.file(), "a\nb\n").expect("written");
+        folder.settle();
+        let (mut peer, mut to_peer, mut to_us) =
+            (Document::default(), SyncState::new(), SyncState::new());
+        for _ in 0..10 {
+            let message = folder.files().saved().expect("works").message(&mut to_peer);
+            if let Some(message) = message {
+                drop(peer.receive_sync_message_log_patches(message, &mut to_us));
+            }
+            if peer.file_exists(&folder.path) {
+                peer.update_text("a\nb\nc\n", &folder.path);
+            }
+            if let Some(message) = peer.generate_sync_message(&mut to_us) {
+                let files = folder.files();
+                files.receive(message, &mut to_peer).expect("fits");
+            }
+        }
+        folder.settle();
+        fs::remove_file(folder.file()).expect("removed");
+        folder.settle();
+        let mut changes = folder.files().saved().expect("works").changes();
+        changes.retain(|it| !matches!(it, Change::Peer { patches, .. } if patches.is_empty()));
+        assert!(
+            matches!(
+                &changes[..],
+                [
+                    Change::Outside { delta: Some(_), .. },
+                    Change::Peer { .. },
+                    Change::Outside { delta: None, .. }
+                ]
+            ),
+            "{changes:?}"
+        );
+        let again = folder.files().saved().expect("works").changes();
+        assert!(again.is_empty());
     }
 
     /// A deleted directory is named by its own name only.

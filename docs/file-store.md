@@ -36,19 +36,20 @@ interface for `daemon.rs`: `Files` owns the document
 | `edit(path, delta, (session, n))`, `put(path, content)`, `receive(message, peer)` | an editor, the daemon itself, a peer changes the document |
 | `reconcile(now, seen, joining)` | the watcher named files (`seen`), or `wake_at()` came; not while Git runs or the folder is gone |
 | `look_at_all()`, then `reconcile` with all files on the disk | after start, Git, lost events, a finished first join |
-| `saved()` | before anything leaves; gives `message(peer)`, `edits()` for the editors, `applied(session)` for the answer |
+| `saved()` | before anything leaves; gives `message(peer)`, `changes()` of others for the editors, in order, `applied(session)` for the answer |
 | `wake_at()`, `doc()` | the timer; reading |
 
 mistakes that the types rule out
 - send, answer or tell editors what is not saved: only `Saved` gives it, and the document cannot change while it exists
 - save the document elsewhere so that the store misses it: nobody else gets it to change, and the store saves from its own heads
+- tell editors a peer's and another program's changes in the wrong order: they are 1 list
 - forget which files a peer or an editor changed, or what failed: `Files` knows
 - apply a numbered edit twice
 - write to `.git` or outside of the folder
 
 mistakes that they do not rule out
-- call `reconcile` while Git runs, or from the wrong clock; not to call it at `wake_at()`; to throw away what `message` or `edits` gave
-- answer before calling `saved()` with something else than `applied`
+- call `reconcile` while Git runs, or from the wrong clock; not to call it at `wake_at()`; to throw away what `message` or `changes` gave
+- answer an editor on its own, without `applied()`
 - `doc()` shows text that is not saved yet; `heads()` for Git therefore is in `Saved`
 
 states
