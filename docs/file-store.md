@@ -183,7 +183,7 @@ conversion, once (`start.rs`)
 - `displaced-*` not marked as merged, and `removed-*`: staged, in `displaced` with their base
   - without a base nobody knows what was changed: kept as `.teamtypev/lost-*`, and the user is told
 - a damaged `pending-writes`: taken as none, as the older program did
-- the old files stay until the first orderly stop
+- the old files stay for 30 days after the conversion, for [the way back](../book/src/offline-support.md); the next start then removes them
 - then remove `.teamtype/base/` and `.teamtype/merged/` from the document
 - killed old daemon, then an outside change, then the update: may double text once; the old files do not tell
 

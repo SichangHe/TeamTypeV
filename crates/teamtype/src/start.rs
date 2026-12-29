@@ -6,17 +6,18 @@
 //! program saved, sets a damaged store aside. Design: `docs/file-store.md`.
 //!
 //! The conversion only reads the old files and builds a whole store next to them. 1 step puts it in
-//! their place, so a kill leaves either all old or all new. The old files are removed at the first
-//! orderly stop.
+//! their place, so a kill leaves either all old or all new. The old files stay for
+//! 30 days.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::iter::repeat_with;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use rand::RngExt;
@@ -34,6 +35,8 @@ use crate::store::{self, Changed, Changes, Damaged, Displaced, Entry, Origin, St
 const META_DIR: &str = ".teamtypev";
 /// The document of older programs, as it was before its conversion.
 const BACKUP: &str = "doc.before-store";
+/// For so long the older program can be put back.
+const KEEP_BACKUP: Duration = Duration::from_hours(30 * 24);
 /// While the conversion builds it; right after it, the old document.
 const NEW: &str = "doc.new";
 /// Entries that older programs kept in the shared document. Each daemon has its own under its id:
@@ -60,14 +63,16 @@ pub fn open(
     if is_fresh {
         store::remove(base_dir)?;
     }
-    match Files::open(base_dir, now, actor, label) {
+    let files = match Files::open(base_dir, now, actor, label) {
         Err(error) if error.is::<Damaged>() => {
             error!("{error:#}.");
             set_aside(base_dir)?;
             Files::open(base_dir, now, actor, label)
         }
         result => result,
-    }
+    }?;
+    remove_backup(base_dir, KEEP_BACKUP);
+    Ok(files)
 }
 
 /// Never crash-loop on damaged data: it is kept, and the files on the disk are shared as they are.
@@ -129,11 +134,17 @@ pub fn load_id(base_dir: &Path) -> Result<String> {
     Ok(id)
 }
 
-/// Removes what the conversion left of the older program's files. Only after an orderly run: until
-/// then, going back is possible by hand.
-pub fn remove_backup(base_dir: &Path) {
+/// Removes what the conversion left of the older program's files, if that is longer ago than `keep`.
+/// Until then, going back is possible by hand: `book/src/offline-support.md` says how.
+fn remove_backup(base_dir: &Path, keep: Duration) {
     let dir = base_dir.join(META_DIR);
-    if !dir.join(BACKUP).exists() {
+    // Of its renaming by the conversion. The time of its last change is the older program's.
+    let Ok(renamed) = dir.join(BACKUP).symlink_metadata() else {
+        return;
+    };
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let now = now.map_or(0, |now| now.as_secs());
+    if now.saturating_sub(renamed.ctime().unsigned_abs()) < keep.as_secs() {
         return;
     }
     let is_old = |file: &PathBuf| {
@@ -389,7 +400,6 @@ fn parse_kept(kind: &str, name: &str) -> Option<RelativePath> {
 mod tests {
     use std::collections::BTreeMap;
     use std::os::unix::net::UnixListener;
-    use std::time::Duration;
 
     use tempfile::{TempDir, tempdir};
 
@@ -637,7 +647,7 @@ mod tests {
         settle(&mut files, dir.path()).expect("works");
         assert_ends(&files, dir.path(), "at the next start");
         assert!(dir.path().join(META_DIR).join(BACKUP).exists());
-        remove_backup(dir.path());
+        remove_backup(dir.path(), Duration::ZERO);
         assert_eq!(tree(&dir.path().join(META_DIR)), Tree::new());
         drop(files);
         let files = start(dir.path()).expect("starts without the old files");
@@ -688,7 +698,11 @@ mod tests {
             settle(&mut files, dir.path()).expect("works");
             assert_ends(&files, dir.path(), &format!("after a kill at {first}"));
             drop(files);
-            remove_backup(dir.path());
+            let kept = tree(&meta);
+            remove_backup(dir.path(), KEEP_BACKUP);
+            assert_eq!(tree(&meta), kept, "after a kill at {first}");
+            assert!(kept.contains_key(&meta.join(BACKUP)), "{:?}", kept.keys());
+            remove_backup(dir.path(), Duration::ZERO);
             assert_eq!(tree(&meta), Tree::new(), "after a kill at {first}");
         }
         assert!(n_kept.iter().all(|n| *n > 0), "{n_kept:?}");

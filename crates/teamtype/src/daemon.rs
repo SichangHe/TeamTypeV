@@ -1373,8 +1373,9 @@ impl DocumentActor {
             self.write_what_is_asked_for();
             self.reconcile();
         }
-        if self.stopping.is_some() && !self.base_lost && self.files.saved().is_ok() {
-            start::remove_backup(&self.app_config.base_dir);
+        if self.stopping.is_some() && !self.base_lost {
+            // Failures are told and tried again elsewhere; here is no later.
+            let _ = self.files.saved();
         }
         debug!("The document's task ends (probably shutting down).");
     }
