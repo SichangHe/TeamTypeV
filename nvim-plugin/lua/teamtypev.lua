@@ -306,7 +306,7 @@ local function connect(client)
             release_open_guard(buf, session)
         end
         client.sessions = {}
-        for buf, state in pairs(client.files) do
+        for _, state in pairs(client.files) do
             if not state.pending then
                 -- Not from the text of the buffer: the daemon would take out of it what it lacks. An edit that it
                 -- saved, but was killed before it could answer, is there twice afterwards.
