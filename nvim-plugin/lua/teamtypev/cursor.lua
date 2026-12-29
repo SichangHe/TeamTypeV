@@ -104,7 +104,7 @@ function M.set_cursor(uri, user_id, name, ranges)
 
             -- If the range is empty, expand the highlighted range by 1 to make it visible.
             if start_row == end_row and start_col == end_col then
-                local bytes_in_end_row = vim.fn.strlen(vim.fn.getline(end_row + 1))
+                local bytes_in_end_row = #(vim.api.nvim_buf_get_lines(bufnr, end_row, end_row + 1, false)[1] or "")
                 if bytes_in_end_row > end_col then
                     -- Note: Instead of 1, we should actually add the byte length of the character at this position.
                     end_col = end_col + 1

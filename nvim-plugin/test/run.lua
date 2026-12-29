@@ -655,6 +655,25 @@ do
     transport.connect = original
 end
 
+-- A cursor at the end of a line is drawn on its last character, also in a buffer that is not current.
+do
+    local buf = new_buf("sentence.\n")
+    vim.api.nvim_buf_set_name(buf, vim.fn.tempname())
+    new_buf("")
+    local position = { line = 0, character = 9 }
+    require("teamtypev.cursor").set_cursor(
+        vim.uri_from_bufnr(buf),
+        "ana",
+        "Ana",
+        { { start = position, ["end"] = position } }
+    )
+    local mark = vim.api.nvim_buf_get_extmarks(buf, -1, 0, -1, { details = true })[1]
+    check(
+        mark and mark[3] == 8 and mark[4].end_col == 9,
+        "cursor at a line end in another buffer: " .. vim.inspect(mark)
+    )
+end
+
 -- A wiped buffer that showed someone's cursor does not break their later cursors.
 do
     local cursor = require("teamtypev.cursor")
