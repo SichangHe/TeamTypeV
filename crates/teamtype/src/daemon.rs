@@ -563,10 +563,10 @@ impl DocumentActor {
     /// Whether the path of the shared directory no longer leads to the directory the daemon
     /// started in: it was moved or its disk went away, and the path is missing or names another
     /// directory (an empty mount point, a fresh copy). Every file would then look deleted or
-    /// changed, and the others would get that as this user's doing.
+    /// changed, and the others would get that as this user's doing. Also when it could not be
+    /// told at the start which directory that is.
     fn base_is_gone(&self) -> bool {
-        self.base_id
-            .is_some_and(|id| sandbox::directory_id(&self.app_config.base_dir) != Some(id))
+        self.base_id.is_none() || sandbox::directory_id(&self.app_config.base_dir) != self.base_id
     }
 
     /// Stops for good when the shared directory is gone: no message is handled any more, so
@@ -2811,6 +2811,14 @@ impl Daemon {
     // Launch the daemon. Optionally, connect to given peer.
     pub async fn new(app_config: AppConfig, init: bool, persist: bool) -> Result<Self> {
         let is_host = app_config.is_host();
+
+        // Before anything is read: without it nothing can tell a directory put in its place.
+        sandbox::pin_base_dir(&app_config.base_dir).with_context(|| {
+            format!(
+                "TeamTypeV does not start, because it cannot open the directory '{}'. Check that it exists and that you may read it",
+                app_config.base_dir.display()
+            )
+        })?;
 
         let timer = perf::timer("daemon.document_actor");
         let document_handle = DocumentActorHandle::new(&app_config, init, is_host, persist);
