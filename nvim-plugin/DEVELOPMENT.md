@@ -8,6 +8,8 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 # Development of the TeamTypeV plugin for Neovim
 (authored by agents unless marked 🧑)
 
+Before a change, read [what every plugin got wrong at least once](../docs/past-problems/changing-a-plugin.md).
+
 ## Installing a local version
 
 Plugin managers usually have a way to install a plugin from a local directory.

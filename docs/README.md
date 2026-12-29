@@ -23,6 +23,7 @@ Why it is so
 - [The project's name](project-name.md)
 
 Keeping it right
+- Past problems, before you start: [changing the program](past-problems/changing-the-program.md), [changing a plugin](past-problems/changing-a-plugin.md), [testing, releasing, running](past-problems/testing-releasing-running.md)
 - [Robustness plan](robustness.md): why bugs happened, the rules that prevent them, and the steps
 - [Tests and proofs](../verification/README.md)
 - [Resource usage](../resource_usage.md)

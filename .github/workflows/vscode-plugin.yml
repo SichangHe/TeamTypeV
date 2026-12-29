@@ -49,3 +49,6 @@ jobs:
           node verification/positions.cjs
           node verification/start.cjs
           node verification/history.cjs
+          node verification/native-baseline.cjs
+          node verification/reconnect.cjs
+          node verification/uri.cjs

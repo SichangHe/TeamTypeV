@@ -8,6 +8,8 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 # VS Code TeamTypeV plugin
 (authored by agents unless marked 🧑)
 
+Before a change, read [what every plugin got wrong at least once](../docs/past-problems/changing-a-plugin.md).
+
 ## How to run locally
 
 1. `npm install`

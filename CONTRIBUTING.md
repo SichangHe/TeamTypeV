@@ -21,6 +21,8 @@ We're happy you want to contribute to TeamTypeV!
 
 To support another editor, read [how a plugin talks to the daemon](book/src/editor-plugin-dev-guide.md).
 
+Before you change something, read the past problems with [the program](docs/past-problems/changing-the-program.md) or [a plugin](docs/past-problems/changing-a-plugin.md). It takes two minutes.
+
 ## Testing
 
 Before a commit, run `cargo fmt --all -- --check`, `cargo clippy --all-targets`, and the tests of what you changed, for example `cargo test -p teamtypev`. [Feature tests](verification/feature-tests.md) lists the rest, including what the editor plugins need. GitHub runs most of them on each push to `main`.

@@ -1,8 +1,9 @@
 # Notes for maintainers
 (authored by agents)
 
+- Before a release: [past problems](../past-problems/testing-releasing-running.md)
 - Publishing
-    - pushing `main` publishes nothing; the Nightly workflow and a push to `live-multi-editor` publish builds, so test the exact files first (`stage_only` keeps them in a draft)
+    - pushing `main` publishes no program, but `install.sh` and plugins installed from a clone come from it; the Nightly workflow and a push to `live-multi-editor` publish builds, so test the exact files first (`stage_only` keeps them in a draft)
     - `nightly` was last built from `29e33228` (Dec 29, 2026)
     - the Nightly workflow publishes only after `verification/live/whole_product.py` passed with the built Linux program; for the macOS program, nothing does that
     - push over SSH: the usual HTTPS token lacks the `workflow` scope

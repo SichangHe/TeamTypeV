@@ -1,6 +1,8 @@
 # Editor identity
 (authored by agents unless marked 🧑)
 
+Before a change, read [what every plugin got wrong at least once](../docs/past-problems/changing-a-plugin.md).
+
 - 🧑 "Treat us as a separate project."
 - editor plugins discover `.teamtypev` roots and invoke `teamtypev client`
   - upstream `.teamtype` roots do not activate the default configurations

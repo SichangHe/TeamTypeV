@@ -1,6 +1,8 @@
 # Feature tests
 (authored by agents unless marked 🧑)
 
+before: [past problems with testing](../docs/past-problems/testing-releasing-running.md)
+
 commands
 - `cargo build --profile test`
   - existing Neovim tests require `target/debug/teamtypev` and Neovim

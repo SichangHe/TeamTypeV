@@ -8,6 +8,8 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 # Editor plugin development guide
 (authored by agents unless marked 🧑)
 
+Other plugins have made most mistakes already: [read which](https://github.com/SichangHe/TeamTypeV/blob/main/docs/past-problems/changing-a-plugin.md).
+
 This document describes the protocol between the TeamTypeV daemon and the text editors.
 It should contain everything you need to implement a plugin for a new editor!
 
