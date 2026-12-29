@@ -486,7 +486,7 @@ do
     local buf = new_buf("ab\n")
     vim.api.nvim_buf_set_name(buf, vim.fn.tempname())
     local uri = vim.uri_from_bufnr(buf)
-    local client = { name = "offline", files = {}, buffers = { buf }, sessions = {} }
+    local client = { name = "offline", files = {}, buffers = { buf }, sessions = {}, waiting = {} }
     plugin._internal.connect(client)
     plugin._internal.track_edits(client, buf, uri, changetracker.get_all_lines_respecting_eol(buf))
     local function drop()
@@ -577,6 +577,149 @@ do
     vim.cmd("bwipeout!")
     vim.fn.delete(path)
     transport.connect = original
+end
+
+-- The daemon is killed before it answers `open`, or was not up: the file is shared once it is, with what was typed.
+do
+    local transport = require("teamtypev.connection")
+    local original, defer = transport.connect, vim.defer_fn
+    local handlers, retry
+    local requests = {}
+    vim.defer_fn = function(fn)
+        retry = fn
+    end
+    transport.connect = function(_, _, dispatchers)
+        handlers, requests = dispatchers, {}
+        return {
+            send_notification = function() end,
+            send_request = function(_, method, params, reply)
+                if method ~= "cursor" then
+                    table.insert(requests, { method = method, params = params, reply = reply })
+                end
+            end,
+        }
+    end
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir, "p")
+    dir = vim.fn.resolve(dir)
+    plugin.config("killed", {
+        cmd = {},
+        root_dir = function(_, start)
+            start(dir)
+        end,
+    })
+    plugin.enable("killed")
+    local function edit_file(name, text)
+        if text then
+            vim.fn.writefile({ text }, dir .. "/" .. name)
+        end
+        vim.cmd("silent edit " .. vim.fn.fnameescape(dir .. "/" .. name))
+        return vim.api.nvim_get_current_buf()
+    end
+    local function type_at_start(buf, text)
+        vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { text })
+    end
+    local function kill()
+        retry = nil
+        handlers.on_exit(0)
+        check(
+            vim.wait(500, function()
+                return retry ~= nil
+            end),
+            "tries to connect again"
+        )
+    end
+    -- Answers all requests; returns the content that each file was opened with, and the texts sent as edits.
+    local function answer()
+        local opened, sent = {}, {}
+        local i = 1
+        while requests[i] do
+            local request = requests[i]
+            local name = request.params.uri and vim.fs.basename(request.params.uri)
+            if request.method == "open" then
+                check(opened[name] == nil, "opened once: " .. name)
+                opened[name] = request.params.content
+            elseif request.method == "edit" then
+                sent[name] = (sent[name] or "") .. request.params.delta[1].replacement
+            end
+            request.reply("success")
+            i = i + 1
+        end
+        requests = {}
+        return opened, sent
+    end
+
+    vim.o.hidden = true
+    local shared = edit_file("shared", "one")
+    answer()
+    local killed = edit_file("killed", "two")
+    requests[1].reply("success")
+    check(requests[2].method == "open", "asked to open")
+    type_at_start(killed, "a")
+    kill()
+    type_at_start(killed, "b")
+    type_at_start(shared, "c")
+    local late = edit_file("late", "three")
+    type_at_start(late, "d")
+    local saved = edit_file("saved", "four")
+    type_at_start(saved, "e")
+    vim.cmd("silent write")
+    check(vim.fn.readfile(dir .. "/saved")[1] == "efour", "a waiting file is written")
+    type_at_start(saved, "f")
+    vim.cmd("bwipeout! " .. edit_file("gone", "five"))
+    check(plugin.status() == "TeamTypeV: offline", "status while files wait")
+    retry()
+    kill()
+    retry()
+    local opened, sent = answer()
+    check(
+        vim.deep_equal(opened, { shared = "one\n", killed = "two\n", late = "three\n", saved = "efour\n" }),
+        "opened with the text of the file: " .. vim.inspect(opened)
+    )
+    check(
+        vim.deep_equal(sent, { shared = "c", killed = "ba", late = "d", saved = "f" }),
+        "sent what was typed since: " .. vim.inspect(sent)
+    )
+    check(logical(killed) == "batwo\n" and not vim.bo[killed].modified, "in step after the reconnect")
+    type_at_start(killed, "g")
+    local _, again = answer()
+    check(vim.deep_equal(again, { killed = "g" }), "shared as usual then")
+    local before = vim.fn.readfile(dir .. "/killed")[1]
+    vim.cmd("silent buffer " .. killed .. " | silent write")
+    check(vim.fn.readfile(dir .. "/killed")[1] == before, "the daemon writes it then")
+    for _, buf in ipairs({ shared, killed, late, saved }) do
+        vim.cmd("bwipeout! " .. buf)
+    end
+
+    -- No daemon at all when the first files are opened.
+    plugin.enable("killed", false)
+    plugin.config("none", {
+        cmd = {},
+        root_dir = function(_, start)
+            start(dir .. "/none")
+        end,
+    })
+    plugin.enable("none")
+    local first = edit_file("first", "six")
+    kill()
+    type_at_start(first, "h")
+    vim.cmd("silent edit!")
+    type_at_start(first, "i")
+    local empty = edit_file("empty")
+    type_at_start(empty, "j")
+    vim.cmd("silent write")
+    local on_disk = io.open(dir .. "/empty", "rb"):read("*a")
+    retry()
+    opened, sent = answer()
+    check(
+        vim.deep_equal(opened, { first = "six\n", empty = on_disk }),
+        "shared once a daemon runs: " .. vim.inspect(opened) .. vim.inspect(on_disk)
+    )
+    check(sent.first == "i", "with what was typed: " .. vim.inspect(sent))
+    plugin.enable("none", false)
+    vim.cmd("bwipeout! " .. first .. " | bwipeout! " .. empty)
+    vim.fn.delete(dir, "rf")
+    transport.connect, vim.defer_fn = original, defer
 end
 
 -- Writing a shared buffer to another path, and renaming it.

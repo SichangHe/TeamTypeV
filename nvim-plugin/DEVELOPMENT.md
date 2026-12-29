@@ -35,6 +35,15 @@ For example, this is a suitable configuration block for Lazy:
         - the daemon transforms concurrent edits against the replay
     - a daemon killed after it saved an edit and before its answer got out has the edit twice afterwards
 
+## Files waiting for a daemon
+
+- every opened file is shared once a daemon answers, whatever happened before
+    - opened while no daemon runs, or during an outage
+    - or the daemon was killed before it answered `open`: nothing typed until then was sent
+- until then it is an ordinary file: Neovim writes it and reloads it
+- keep the text last read or saved, open with that, then send the difference to the buffer
+- a daemon that refuses the file ends this: the error is shown
+
 ## Rejected edits
 
 - a remote edit that cannot be applied is answered with an empty edit, and the daemon sends it again
