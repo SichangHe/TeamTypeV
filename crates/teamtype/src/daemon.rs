@@ -39,9 +39,10 @@ use crate::editor::{self, EditorId};
 use crate::editor_connection::EditorConnection;
 use crate::editor_protocol::{
     EditorProtocolMessageError, EditorProtocolMessageFromEditor, EditorProtocolMessageToEditor,
-    IncomingMessage, JSONRPCResponse, OutgoingMessage,
+    IncomingMessage, JSONRPCId, JSONRPCResponse, OutgoingMessage,
 };
 use crate::git_forward;
+use crate::named_edits::NamedEdits;
 use crate::outbox::{EditorOutbox, MAX_WAITING_BYTES, PeerOutbox};
 use crate::path::{AbsolutePath, FileUri, RelativePath};
 use crate::peer;
@@ -381,6 +382,7 @@ pub struct DocumentActor {
     doc_message_rx: mpsc::Receiver<DocMessage>,
     doc_changed_ping_tx: DocChangedSender,
     editor_connections: HashMap<EditorId, EditorConnection>,
+    named_edits: NamedEdits<RelativePath>,
     /// Also of editors that were disconnected but have not taken everything yet: one that lacked
     /// the answer to an edit would send it again, or give the text up, when it reconnects.
     editor_outboxes: HashMap<EditorId, EditorOutbox>,
@@ -512,6 +514,7 @@ impl DocumentActor {
             doc_message_rx,
             doc_changed_ping_tx,
             editor_connections: HashMap::default(),
+            named_edits: NamedEdits::new(),
             editor_outboxes: HashMap::default(),
             stopping: None,
             peers: HashMap::default(),
@@ -1368,7 +1371,10 @@ impl DocumentActor {
         editor_id: EditorId,
         message: &EditorProtocolMessageFromEditor,
     ) -> Result<Vec<EditorProtocolMessageToEditor>, EditorProtocolMessageError> {
-        if matches!(message, EditorProtocolMessageFromEditor::DaemonWriter {}) {
+        if matches!(
+            message,
+            EditorProtocolMessageFromEditor::DaemonWriter { .. }
+        ) {
             return Ok(vec![]);
         }
         if let EditorProtocolMessageFromEditor::Save { uri } = message {
@@ -1437,6 +1443,7 @@ impl DocumentActor {
         self.send_disk_edits();
         // Proof assumption: an editor's message sees every document change already broadcast.
         debug_assert_eq!(self.disk_edits.len(), 0);
+        self.check_edit_name(editor_id, message)?;
         // First, convert the editor message into a component message (+ transformed edits from the
         // OT server).
         let (inside_message, mut messages_to_editor) = self
@@ -1444,6 +1451,7 @@ impl DocumentActor {
             .get_mut(&editor_id)
             .expect("Could not get editor connection")
             .message_from_editor(!self.git_running, message)?;
+        self.record_edit_name(editor_id, message);
 
         // Then, forward them to the "core", and get back component messages that should be
         // returned to the editor (because, for example, it opened a file with a not up-to-date
@@ -1459,6 +1467,96 @@ impl DocumentActor {
         messages_to_editor.append(&mut more_messages_to_editor);
 
         Ok(messages_to_editor)
+    }
+
+    fn path_of_uri(&self, uri: &str) -> Option<RelativePath> {
+        let uri = FileUri::try_from(uri.to_owned()).ok()?;
+        RelativePath::try_from_absolute(&self.app_config.base_dir, &uri.to_absolute_path()).ok()
+    }
+
+    /// Refuses an edit that is not the next one of its session, and an `open` whose session was
+    /// asked about already. Neither changes anything.
+    fn check_edit_name(
+        &mut self,
+        editor_id: EditorId,
+        message: &EditorProtocolMessageFromEditor,
+    ) -> Result<(), EditorProtocolMessageError> {
+        let fits = match message {
+            EditorProtocolMessageFromEditor::Open {
+                session: Some(session),
+                ..
+            } => self.named_edits.may_open(session),
+            EditorProtocolMessageFromEditor::Edit {
+                uri, session, n, ..
+            } => match (session, n, self.path_of_uri(uri)) {
+                (None, None, _) => true,
+                (Some(session), Some(n), Some(path)) => {
+                    let fits = self.named_edits.may_edit(session, *n, &path, editor_id);
+                    if !fits && let Some(connection) = self.editor_connections.get_mut(&editor_id) {
+                        // As after any refused edit, the editor has to open the file again.
+                        connection.invalidate_file(&path);
+                    }
+                    fits
+                }
+                _ => false,
+            },
+            _ => true,
+        };
+        if fits {
+            return Ok(());
+        }
+        Err(EditorProtocolMessageError {
+            code: -1,
+            message: "This is not the next message of its session; open the file again".into(),
+            data: None,
+        })
+    }
+
+    fn record_edit_name(&mut self, editor_id: EditorId, message: &EditorProtocolMessageFromEditor) {
+        match message {
+            EditorProtocolMessageFromEditor::Open {
+                uri,
+                session: Some(session),
+                ..
+            } => {
+                if let Some(path) = self.path_of_uri(uri) {
+                    self.named_edits.opened(session, path, editor_id);
+                }
+            }
+            EditorProtocolMessageFromEditor::Edit {
+                session: Some(session),
+                n: Some(n),
+                ..
+            } => self.named_edits.edited(session, *n),
+            EditorProtocolMessageFromEditor::Close { uri } => {
+                if let Some(path) = self.path_of_uri(uri) {
+                    self.named_edits.closed(&path, editor_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The answer waits for the save that holds the edits it tells of, as all in the outbox do.
+    fn answer_applied(&mut self, editor_id: EditorId, id: JSONRPCId, uri: &str, session: &str) {
+        let response = match self.path_of_uri(uri) {
+            Some(path) => JSONRPCResponse::RequestSuccess {
+                id,
+                result: serde_json::json!({
+                    "n": self.named_edits.applied(session, path, editor_id)
+                }),
+            },
+            None => JSONRPCResponse::RequestError {
+                id: Some(id),
+                error: EditorProtocolMessageError {
+                    code: -1,
+                    message: "This file is not in the shared directory".into(),
+                    data: None,
+                },
+            },
+        };
+        self.editor_outbox(editor_id)
+            .put(OutgoingMessage::Response(response));
     }
 
     #[must_use]
@@ -1488,6 +1586,10 @@ impl DocumentActor {
                         }));
                     return;
                 }
+                if let EditorProtocolMessageFromEditor::Applied { uri, session } = &payload {
+                    self.answer_applied(editor_id, id, uri, session);
+                    return;
+                }
                 let result = self.react_to_message_from_editor(editor_id, &payload);
                 match result {
                     Err(error) => {
@@ -1509,13 +1611,24 @@ impl DocumentActor {
                         }
                     }
                     Ok(messages) => {
-                        let result = "success".into();
+                        let names_edits = matches!(
+                            payload,
+                            EditorProtocolMessageFromEditor::DaemonWriter { named_edits: true }
+                        );
+                        let result = if names_edits {
+                            serde_json::json!({ "namedEdits": 1 })
+                        } else {
+                            "success".into()
+                        };
                         let response = OutgoingMessage::Response(JSONRPCResponse::RequestSuccess {
                             id,
                             result,
                         });
                         let outbox = self.editor_outbox(editor_id);
-                        if matches!(payload, EditorProtocolMessageFromEditor::DaemonWriter {}) {
+                        if matches!(
+                            payload,
+                            EditorProtocolMessageFromEditor::DaemonWriter { .. }
+                        ) {
                             outbox.put_at_once(response);
                         } else {
                             outbox.put(response);
@@ -1527,6 +1640,10 @@ impl DocumentActor {
                 }
             }
             IncomingMessage::Notification { payload } => {
+                // A question without an `id` cannot be answered.
+                if matches!(payload, EditorProtocolMessageFromEditor::Applied { .. }) {
+                    return;
+                }
                 let _ = self.react_to_message_from_editor(editor_id, &payload);
             }
         }
@@ -3804,6 +3921,7 @@ mod tests {
                             content: "content1".into(),
                             saves_file: false,
                             daemon_writes: true,
+                            session: None,
                         },
                     )
                     .expect("open");
@@ -3850,6 +3968,7 @@ mod tests {
                     content: content.into(),
                     saves_file: false,
                     daemon_writes: true,
+                    session: None,
                 };
                 actor.react_to_message_from_editor(id, &open).expect("open");
             }
@@ -3861,6 +3980,8 @@ mod tests {
                 uri: uri_a.clone(),
                 revision,
                 delta,
+                session: None,
+                n: None,
             };
             // Editor 1's edit is out of range: only editor 1 forgets `file1`.
             let bad = edit(
@@ -3910,6 +4031,7 @@ mod tests {
                             content: "content1".into(),
                             saves_file: false,
                             daemon_writes: true,
+                            session: None,
                         },
                     )
                     .expect("open");
@@ -3990,6 +4112,7 @@ mod tests {
                         content: "content1".into(),
                         saves_file: false,
                         daemon_writes: true,
+                        session: None,
                     },
                 )
                 .expect("open");
@@ -4013,6 +4136,8 @@ mod tests {
                             revision: n,
                             delta: crate::types::EditorTextDelta::try_from_delta(delta, &old)
                                 .expect("editor delta"),
+                            session: None,
+                            n: None,
                         },
                     )
                     .expect("local edit before watcher delivery");
@@ -4048,6 +4173,8 @@ mod tests {
                     uri,
                     revision: 20,
                     delta: crate::types::EditorTextDelta(vec![]),
+                    session: None,
+                    n: None,
                 },
             ] {
                 assert!(actor.react_to_message_from_editor(1, &message).is_err());
@@ -4057,7 +4184,10 @@ mod tests {
                 );
             }
             actor
-                .react_to_message_from_editor(1, &EditorProtocolMessageFromEditor::DaemonWriter {})
+                .react_to_message_from_editor(
+                    1,
+                    &EditorProtocolMessageFromEditor::DaemonWriter { named_edits: false },
+                )
                 .expect("actor remains alive");
         }
     }

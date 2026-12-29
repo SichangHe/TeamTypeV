@@ -100,7 +100,7 @@ pub enum EditorProtocolMessageToEditor {
 pub enum JSONRPCResponse {
     RequestSuccess {
         id: JSONRPCId,
-        result: String,
+        result: serde_json::Value,
     },
     RequestError {
         // id must be Null if there was an error detecting the id in the Request Object.
@@ -119,7 +119,15 @@ pub struct EditorProtocolMessageError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
 pub enum EditorProtocolMessageFromEditor {
-    DaemonWriter {},
+    DaemonWriter {
+        #[serde(default, rename = "namedEdits", skip_serializing_if = "is_false")]
+        named_edits: bool,
+    },
+    /// Which edits of `session` the document has, asked after a connection ended. See `named_edits`.
+    Applied {
+        uri: DocumentUri,
+        session: String,
+    },
     Save {
         uri: DocumentUri,
     },
@@ -131,6 +139,8 @@ pub enum EditorProtocolMessageFromEditor {
         saves_file: bool,
         #[serde(default, rename = "daemonWrites")]
         daemon_writes: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
     },
     Close {
         uri: DocumentUri,
@@ -139,11 +149,20 @@ pub enum EditorProtocolMessageFromEditor {
         uri: DocumentUri,
         revision: usize,
         delta: EditorTextDelta,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        n: Option<u64>,
     },
     Cursor {
         uri: DocumentUri,
         ranges: Vec<Range>,
     },
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[cfg(test)]
@@ -167,6 +186,7 @@ mod test_serde {
                     content: "initial content".to_string(),
                     saves_file: false,
                     daemon_writes: false,
+                    session: None,
                 }
             }
         );
@@ -186,6 +206,7 @@ mod test_serde {
                     content: "initial content".to_string(),
                     saves_file: false,
                     daemon_writes: false,
+                    session: None,
                 }
             }
         );
@@ -238,7 +259,7 @@ mod test_serde {
     fn success() {
         let message = OutgoingMessage::Response(JSONRPCResponse::RequestSuccess {
             id: 1.into(),
-            result: "success".to_string(),
+            result: "success".into(),
         });
         let jsonrpc = message.to_jsonrpc();
         assert_eq!(
@@ -251,7 +272,7 @@ mod test_serde {
     fn success_with_string_id() {
         let message = OutgoingMessage::Response(JSONRPCResponse::RequestSuccess {
             id: "1".to_string().into(),
-            result: "success".to_string(),
+            result: "success".into(),
         });
         let jsonrpc = message.to_jsonrpc();
         assert_eq!(

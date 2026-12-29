@@ -149,6 +149,7 @@ impl EditorConnection {
                 content,
                 saves_file,
                 daemon_writes,
+                ..
             } => {
                 if *saves_file || !*daemon_writes {
                     return Err(EditorProtocolMessageError {
@@ -236,6 +237,7 @@ impl EditorConnection {
                 uri,
                 revision,
                 delta,
+                ..
             } => {
                 debug!(
                     "Handling RevDelta from editor: revision {:#?}, delta {:#?}",
@@ -324,7 +326,8 @@ impl EditorConnection {
                     vec![],
                 ))
             }
-            EditorProtocolMessageFromEditor::DaemonWriter {}
+            EditorProtocolMessageFromEditor::DaemonWriter { .. }
+            | EditorProtocolMessageFromEditor::Applied { .. }
             | EditorProtocolMessageFromEditor::Save { .. } => {
                 unreachable!("Handled by document actor")
             }
@@ -362,6 +365,7 @@ mod tests {
                             content: "stale".into(),
                             saves_file,
                             daemon_writes,
+                            session: None,
                         }
                     )
                     .is_err()
@@ -379,6 +383,7 @@ mod tests {
                         content: "decoded".into(),
                         saves_file: false,
                         daemon_writes: true,
+                        session: None,
                     }
                 )
                 .is_err()
@@ -401,6 +406,8 @@ mod tests {
             uri: uri.clone(),
             revision,
             delta,
+            session: None,
+            n: None,
         };
         // Editing a file that is not open is an error and does not open it.
         assert!(
@@ -417,6 +424,7 @@ mod tests {
                     content: "hello".into(),
                     saves_file: false,
                     daemon_writes: true,
+                    session: None,
                 },
             )
             .expect("open");
@@ -438,6 +446,7 @@ mod tests {
                         content: "hello".into(),
                         saves_file: false,
                         daemon_writes: true,
+                        session: None,
                     },
                 )
                 .expect("reopen");
@@ -464,6 +473,7 @@ mod tests {
             content: "hello".into(),
             saves_file: false,
             daemon_writes: true,
+            session: None,
         };
         connection.message_from_editor(true, &open).expect("open");
         // An edit with two operations is rejected (not supported), yet the editor applied it.
@@ -473,6 +483,8 @@ mod tests {
             uri,
             revision: 0,
             delta: two_ops,
+            session: None,
+            n: None,
         };
         assert!(connection.message_from_editor(true, &bad).is_err());
         // Another peer's change arrives. It must not be forwarded to a buffer the daemon cannot
@@ -506,6 +518,7 @@ mod tests {
                 content: String::new(),
                 saves_file: false,
                 daemon_writes: true,
+                session: None,
             },
         );
 
@@ -533,6 +546,7 @@ mod tests {
                 content: "initial content".to_string(),
                 saves_file: false,
                 daemon_writes: true,
+                session: None,
             },
         );
         assert_eq!(
@@ -568,6 +582,8 @@ mod tests {
                 uri: format!("file://{}", file.display()),
                 revision: 0,
                 delta: ed_delta_single((0, 3), (0, 3), "y"),
+                session: None,
+                n: None,
             },
         );
         let (inside_message, messages_to_editor) = result.unwrap();

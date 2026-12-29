@@ -196,6 +196,7 @@ async fn exchange(
                 content: disk.clone(),
                 saves_file: false,
                 daemon_writes: true,
+                session: None,
             },
         ),
         (
@@ -289,6 +290,8 @@ async fn exchange(
                         uri: uri.clone(),
                         revision: state.seen,
                         delta: EditorTextDelta(vec![op]),
+                        session: None,
+                        n: None,
                     },
                 };
                 let request = serde_json::to_string(&edit)?;

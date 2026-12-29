@@ -543,6 +543,7 @@ impl World {
                         content: content.clone(),
                         saves_file: false,
                         daemon_writes: true,
+                        session: None,
                     },
                 },
             ));
@@ -646,6 +647,8 @@ impl World {
                         uri,
                         revision,
                         delta,
+                        session: None,
+                        n: None,
                     },
                 },
             ));
@@ -1044,6 +1047,7 @@ impl World {
                 content,
                 saves_file: self.rng.random_bool(0.3),
                 daemon_writes: self.rng.random_bool(0.7),
+                session: None,
             },
             2 | 3 => EditorProtocolMessageFromEditor::Edit {
                 uri,
@@ -1054,6 +1058,8 @@ impl World {
                         .map(|range| EditorTextOp { range, replacement: replacement.clone() })
                         .collect(),
                 ),
+                session: None,
+                n: None,
             },
             4 => EditorProtocolMessageFromEditor::Close { uri },
             5 => EditorProtocolMessageFromEditor::Save { uri },

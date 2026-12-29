@@ -91,6 +91,7 @@
 -            content,
 -            saves_file,
 -            daemon_writes,
+-            ..
 -        } => {
 +        FromEditor::Open { uri, content, saves_file, daemon_writes } => {
              if *saves_file || !*daemon_writes {
@@ -286,6 +287,7 @@
 -            uri,
 -            revision,
 -            delta,
+-            ..
 -        } => {
 -            debug!(
 -                "Handling RevDelta from editor: revision {:#?}, delta {:#?}",
@@ -362,7 +364,8 @@
 -                vec![],
 -            ))
 -        }
--        EditorProtocolMessageFromEditor::DaemonWriter {}
+-        EditorProtocolMessageFromEditor::DaemonWriter { .. }
+-        | EditorProtocolMessageFromEditor::Applied { .. }
 -        | EditorProtocolMessageFromEditor::Save { .. } => {
 -            unreachable!("Handled by document actor")
 +            }, Vec::new()))

@@ -82,12 +82,13 @@ The protocol uses a couple of basic data types (we're using the same syntax to s
 
 These should be sent as JSON-RPC requests, so that the daemon can send back errors.
 
-#### `"daemonWriter" {}`
+#### `"daemonWriter" {namedEdits?: true}`
 
 - Send this once after connecting. A daemon that writes shared files itself, as this protocol requires, answers with success.
   If the answer is an error, the daemon is too old: do not share any file with it.
+- With `namedEdits: true`, a daemon that can name edits answers `{"namedEdits": 1}`. Only then use `session`, `n` and `"applied"` below: an older daemon ends the connection at `"applied"`.
 
-#### `"open" {uri: DocumentUri, content: String, daemonWrites: true}`
+#### `"open" {uri: DocumentUri, content: String, daemonWrites: true, session?: String}`
 
 - Sent when the editor opens a document.
   The daemon will respond either with a success, or with an error describing why the file could not be opened (for example, because it is an ignored file, or if it's not part of the daemons shared project).
@@ -97,6 +98,15 @@ These should be sent as JSON-RPC requests, so that the daemon can send back erro
 - The editor has to initialize its editor revision and daemon revision for that document to 0.
 - `daemonWrites` must be `true`: the plugin promises that it leaves writing the file to the daemon.
   Without it, or with `savesFile: true` from older versions of the protocol, the daemon refuses to open the file.
+
+- `session` is a new random name for each `open`. It lets you ask which of its edits arrived, see `"applied"`.
+
+#### `"applied" {uri: DocumentUri, session: String}`
+
+- Ask this after a connection ended while an `edit` had no answer, before you open the file again. The answer `{"n": number | null}` comes once those edits are saved.
+- `n` is the last edit of that session that the daemon has: open the file with your text right after that edit as `content`, and send only what was typed since. Sending an edit again that the daemon has would insert it twice.
+- With `null` the daemon does not know the session, for example because it started anew: open the file from the last confirmed text.
+- After this question the daemon takes nothing more of that session, even if the old connection still had something on its way.
 
 #### `"save" {uri: DocumentUri}`
 
@@ -108,7 +118,7 @@ These should be sent as JSON-RPC requests, so that the daemon can send back erro
 - Sent when the editor closes the file.
   It is no longer interested in receiving updates.
 
-#### `"edit" {uri: DocumentUri, revision: number, delta: Delta}`
+#### `"edit" {uri: DocumentUri, revision: number, delta: Delta, session?: String, n?: number}`
 
 - Sent when the user edits an open document, or when the text editor makes a change to a text buffer content for any reason.
 - **Pitfall:** Make sure to not send these messages when you incorporate a remote edit into the buffer content.
@@ -119,6 +129,7 @@ These should be sent as JSON-RPC requests, so that the daemon can send back erro
 - When the connection ends, open the file again from the last text that an answer or an edit of the daemon confirmed, and send what was typed since.
 - The daemon disconnects an editor that does not read what it is sent.
 - When the daemon answers an `edit` with an error, the editor is no longer in sync with it and has to `open` the file again.
+- If the file was opened with a `session`, name it in each edit and number the edits `n` = 1, 2, 3 and so on. The daemon refuses one that is not the next.
 - The `revision` is the last revision seen from the daemon.
   This means that this edit is *intended for* that daemon revision.
 - After each user edit, the editor must increase its editor revision.

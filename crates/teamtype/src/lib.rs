@@ -39,6 +39,7 @@ pub mod jsonrpc_forwarder;
 #[cfg(not(target_family = "wasm"))]
 pub mod logging;
 #[cfg(not(target_family = "wasm"))]
+mod named_edits;
 pub mod ot;
 #[cfg(not(target_family = "wasm"))]
 mod ot_core;

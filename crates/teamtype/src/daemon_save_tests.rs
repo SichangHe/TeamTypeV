@@ -63,6 +63,7 @@ async fn opening_missing_file_during_git_requires_retry_without_creating_it() ->
         content: "new content".into(),
         saves_file: false,
         daemon_writes: true,
+        session: None,
     };
     let error = actor
         .react_to_message_from_editor(1, &request)
@@ -134,6 +135,7 @@ fn open_test_editor(
                 content: "content1".into(),
                 saves_file: false,
                 daemon_writes: true,
+                session: None,
             },
         )
         .expect("open");
@@ -159,6 +161,8 @@ async fn binary_round_trip_requires_editor_reopen() -> Result<()> {
                     uri: uri.clone(),
                     revision: 0,
                     delta: crate::types::EditorTextDelta::try_from_delta(edit, "content1")?,
+                    session: None,
+                    n: None,
                 }
             )
             .is_err(),
@@ -183,6 +187,7 @@ async fn binary_round_trip_requires_editor_reopen() -> Result<()> {
                 content: "different text".into(),
                 saves_file: false,
                 daemon_writes: true,
+                session: None,
             },
         )
         .expect("reopen replacement");
@@ -770,6 +775,8 @@ async fn open_of_an_already_open_file_restarts_its_session() -> Result<()> {
             old,
         )
         .unwrap(),
+        session: None,
+        n: None,
     };
     actor
         .react_to_message_from_editor(1, &edit("content1", "Xcontent1", 0))
@@ -784,6 +791,7 @@ async fn open_of_an_already_open_file_restarts_its_session() -> Result<()> {
                 content: "content1".into(),
                 saves_file: false,
                 daemon_writes: true,
+                session: None,
             },
         )
         .expect("second open");
@@ -896,7 +904,6 @@ fn records_left_beside_an_unreadable_document_are_void() -> Result<()> {
 
 /// The number of the request that `message` answers, and whether with success.
 fn answered(message: &OutgoingMessage) -> Option<(usize, bool)> {
-    use crate::editor_protocol::JSONRPCId;
     match message {
         OutgoingMessage::Response(JSONRPCResponse::RequestSuccess {
             id: JSONRPCId::Usize(id),
@@ -911,7 +918,7 @@ fn answered(message: &OutgoingMessage) -> Option<(usize, bool)> {
 }
 
 fn request(actor: &mut DocumentActor, editor_id: EditorId, id: usize, payload: EditorProtocolMessageFromEditor) {
-    let id = crate::editor_protocol::JSONRPCId::Usize(id);
+    let id = JSONRPCId::Usize(id);
     actor.handle_message(DocMessage::FromEditor(editor_id, IncomingMessage::Request { id, payload }));
 }
 
@@ -920,6 +927,8 @@ fn insert_at_start(uri: &str, revision: usize, text: &str) -> EditorProtocolMess
         uri: uri.into(),
         revision,
         delta: crate::types::factories::ed_delta_single((0, 0), (0, 0), text),
+        session: None,
+        n: None,
     }
 }
 
@@ -979,6 +988,7 @@ async fn an_editor_that_does_not_read_is_disconnected_with_all_its_answers() {
         content: "content1".into(),
         saves_file: false,
         daemon_writes: true,
+        session: None,
     };
     request(&mut actor, 2, 0, open);
     actor.app_config.max_waiting_bytes = Some(1000);
@@ -1123,7 +1133,7 @@ async fn an_editor_that_sends_no_more_still_gets_its_answers() {
     for id in [1, 2] {
         let mut reader = connect_test_editor(&mut actor, id);
         for n in 0..3 {
-            request(&mut actor, id, n, EditorProtocolMessageFromEditor::DaemonWriter {});
+            request(&mut actor, id, n, EditorProtocolMessageFromEditor::DaemonWriter { named_edits: false });
         }
         actor.handle_message(DocMessage::CloseEditorConnection(id));
         if id == 1 {
@@ -1134,5 +1144,99 @@ async fn an_editor_that_sends_no_more_still_gets_its_answers() {
             actor.handle_message(DocMessage::LostEditor(id));
         }
         assert!(actor.editor_outboxes.is_empty());
+    }
+}
+
+/// An editor whose client died learns which of its edits the document has, once they are saved, and
+/// what the dead client still had on the way changes nothing after that.
+#[tokio::test]
+async fn an_editor_learns_which_edits_arrived_before_its_client_died() {
+    let dir = setup_filesystem_for_testing();
+    let mut actor = DocumentActor::setup_for_testing(&dir);
+    actor.persist = true;
+    let path = RelativePath::new("file1");
+    let uri = actor.absolute_path_for_file_path(&path).to_file_uri().to_string();
+    let open = |session: &str| EditorProtocolMessageFromEditor::Open {
+        uri: uri.clone(),
+        content: "content1".into(),
+        saves_file: false,
+        daemon_writes: true,
+        session: Some(session.into()),
+    };
+    let edit = |edit_n: u64, text: &str| EditorProtocolMessageFromEditor::Edit {
+        uri: uri.clone(),
+        revision: 0,
+        delta: crate::types::factories::ed_delta_single((0, 0), (0, 0), text),
+        session: Some("s".into()),
+        n: Some(edit_n),
+    };
+    let applied = |session: &str| EditorProtocolMessageFromEditor::Applied {
+        uri: uri.clone(),
+        session: session.into(),
+    };
+    let results = |messages: &[OutgoingMessage]| -> Vec<serde_json::Value> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                OutgoingMessage::Response(JSONRPCResponse::RequestSuccess { result, .. }) => Some(result.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let text = |actor: &DocumentActor| match actor.current_file_content(&path) {
+        Some(document::Content::String(text)) => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    let _dead = connect_test_editor(&mut actor, 1);
+    let mut alive = connect_test_editor(&mut actor, 2);
+    request(&mut actor, 2, 1, EditorProtocolMessageFromEditor::DaemonWriter { named_edits: true });
+    assert_eq!(results(&received(&mut actor, &mut alive)), [serde_json::json!({"namedEdits": 1})]);
+    request(&mut actor, 1, 1, open("s"));
+    request(&mut actor, 1, 2, edit(1, "a"));
+    actor.persist_successes_left = Some(0);
+    request(&mut actor, 1, 3, edit(2, "b"));
+    request(&mut actor, 2, 2, applied("s"));
+    assert!(received(&mut actor, &mut alive).is_empty(), "edit 2 is not saved yet");
+    actor.persist_successes_left = None;
+    actor.retry_save().expect("saving works again");
+    actor.handle_message(DocMessage::RescanFiles);
+    assert_eq!(results(&received(&mut actor, &mut alive)), [serde_json::json!({"n": 2})]);
+
+    request(&mut actor, 1, 4, edit(3, "c"));
+    request(&mut actor, 2, 3, applied("unread"));
+    assert_eq!(results(&received(&mut actor, &mut alive)), [serde_json::json!({"n": null})]);
+    request(&mut actor, 1, 5, open("unread"));
+    assert_eq!(text(&actor), "bacontent1");
+    assert!(!actor.editor_connections[&1].owns(&path));
+}
+
+/// Of the edits of one session, one that comes twice or too early is refused and changes nothing.
+#[tokio::test]
+async fn a_named_edit_out_of_turn_changes_nothing() {
+    for bad_n in [1, 3] {
+        let dir = setup_filesystem_for_testing();
+        let mut actor = DocumentActor::setup_for_testing(&dir);
+        let path = RelativePath::new("file1");
+        let uri = actor.absolute_path_for_file_path(&path).to_file_uri().to_string();
+        let mut reader = connect_test_editor(&mut actor, 1);
+        request(&mut actor, 1, 0, EditorProtocolMessageFromEditor::Open {
+            uri: uri.clone(),
+            content: "content1".into(),
+            saves_file: false,
+            daemon_writes: true,
+            session: Some("s".into()),
+        });
+        for (id, edit_n) in [(1, 1), (2, bad_n)] {
+            request(&mut actor, 1, id, EditorProtocolMessageFromEditor::Edit {
+                uri: uri.clone(),
+                revision: 0,
+                delta: crate::types::factories::ed_delta_single((0, 0), (0, 0), "x"),
+                session: Some("s".into()),
+                n: Some(edit_n),
+            });
+        }
+        let answers: Vec<_> = received(&mut actor, &mut reader).iter().filter_map(answered).collect();
+        assert_eq!(answers, [(0, true), (1, true), (2, false)]);
+        assert_eq!(actor.current_file_content(&path), Some(&document::Content::String("xcontent1".into())));
     }
 }
