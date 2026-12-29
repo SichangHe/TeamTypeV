@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // Checks, on the real Automerge sync state machine as `peer/sync.rs` drives it, the assumptions of
-// the liveness proof (`teamtype_probe/liveness_proof`): peers connected by reliable FIFO streams
+// the liveness proof (`verification/liveness_proof`): peers connected by reliable FIFO streams
 // whose connections may drop (dropping the messages in flight and resetting both ends' sync state),
 // editing at random and generating a message after every change, converge once edits and drops
 // stop, within a bounded number of messages. `RECONNECT_KEEPS_STATE=1` (negative control) keeps the

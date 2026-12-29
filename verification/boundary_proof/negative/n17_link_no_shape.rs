@@ -1101,7 +1101,7 @@ pub proof fn pipeline_correct(k: K, own0: Set<(nat, nat)>, disk0: View, ps: Seq<
 
 }
 }
-// (authored by agents) tv3 item 5: boundary's ASSUMED patch semantics (bnd::step_view / bnd::replay)
+// (authored by agents) boundary's ASSUMED patch semantics (bnd::step_view / bnd::replay)
 // follow from the trusted Automerge patch contract of ../automerge_proof/patch_fidelity.rs (am::am_contract),
 // for every file key, plus one shape condition (`shape`) that am_contract does not state.
 mod lnk {

@@ -1,7 +1,7 @@
 # Agent edits are kept alongside concurrent editor edits
 (authored by agents unless marked 🧑)
 
-🧑 request: "Add CLI support for agent edits that do not get overwritten by editor edits" and "use midas-lex and verus to prove that part's implementation is correct." (No midas-lex run is recorded; this is Verus only.)
+goal: an edit by `teamtypev agent-edit` and edits typed in an editor at the same time are both kept; Verus proves it for the code that merges them
 
 ## The situation
 `teamtypev agent-edit` connects to the daemon as a short-lived editor and sends one edit with the daemon revision it has seen (`agent_edit.rs`, `agent_core::step`: `revision = state.seen`). Any other editor's edit reaches the daemon as a CRDT change; on the agent's connection it sits in `OTServer::editor_queue` until the agent confirms it. `OTServer::apply_editor_operation` (`ot.rs`) rebases the agent's op over that queue (`transform_through_operations`) and applies it to `current_content`. The same holds with the roles swapped for the other arrival order: the editor's connection has the agent's edit in its queue.

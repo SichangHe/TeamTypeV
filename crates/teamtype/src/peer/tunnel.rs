@@ -2,8 +2,6 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// 🧑 "can you tunnel it together with TT? Let's leave security alone for now and have a prototype
-// that works"
 //! Forwards TCP connections from a guest's localhost to a port on the sharer's machine, over the
 //! sharer's Iroh endpoint, for example to reach a web editor running next to the sharer.
 //!

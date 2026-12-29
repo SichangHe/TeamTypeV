@@ -2523,7 +2523,7 @@ pub proof fn lemma_merge_no_panic_w(base: Seq<char>, cur: Seq<char>, sh: int, ou
     axiom_len_tr(sh, out);
 }
 
-// ---- tv3: three editor connections on one document (non-vacuity of the N-editor invariant) ----
+// ---- three editor connections on one document (non-vacuity of the N-editor invariant) ----
 // Three connections open f (the first creates it from c, the others find it equal), editor 1 edits
 // with op o that fits c: every step is allowed, the CRDT and every other server accept the op
 // (`inside_fits`), and afterwards all three servers hold the document text.
@@ -2588,7 +2588,7 @@ pub proof fn example_three_editors(f: int, c: Seq<char>, o: int)
     lemma_reachable_dinv(s7);
 }
 
-// ---- tv3: peer removal decision extracted from daemon.rs (`ReceiveSyncMessage`, FileRemoval) ----
+// ---- peer removal decision extracted from daemon.rs (`ReceiveSyncMessage`, FileRemoval) ----
 // corr: crates/teamtype/src/daemon.rs :: enum RemovalPlan
 /// What a peer's removal of a file does (`PatchEffect::FileRemoval` in `ReceiveSyncMessage`).
 #[derive(PartialEq, Eq, Debug)]

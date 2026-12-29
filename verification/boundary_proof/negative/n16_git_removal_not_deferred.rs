@@ -1,4 +1,4 @@
-// (authored by agents) tv3: one shared path (no editor has it open, not excluded) while git runs and at
+// (authored by agents) one shared path (no editor has it open, not excluded) while git runs and at
 // finish_git, daemon.rs. Paths are independent here: every step below reads/writes only this path.
 // Modelled: any number of received changes to the path (sync messages, conflict copies) and any number
 // of git writes/deletes of the file, then finish_git: retry_removals, read_current_content_from_dir

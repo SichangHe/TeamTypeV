@@ -14,9 +14,9 @@ M = {
  "full_failed_save_stale_record": ("Act::FailSave => { let t = w3(s); Fl { pc: Pc::Idle, pend: true, ..t } },", "Act::FailSave => { let t = w3(s); Fl { pc: Pc::Idle, pend: true, dc: s.dc, ..t } },"),
  "full_outside_replaces_shared_text": ("c: if s.c == Some(x) { s.c } else { Some(merge(empty_t(), s.lc, x)) }, d: Some(s.lc), dc: Some(s.lc), ab: Some(x), ..s },", "c: if s.c == Some(x) { s.c } else { Some(x) }, d: Some(s.lc), dc: Some(s.lc), ab: Some(x), repl: s.repl || s.c != Some(x), ..s },"),
  "full_read_merge_replaces_shared_text": ("(Some(cur), None) => Fl { c: Some(merge(empty_t(), cur, t)), dc: Some(t), ab: Some(t), ..s },", "(Some(cur), None) => Fl { c: Some(t), dc: Some(t), ab: Some(t), repl: s.repl || cur != t, ..s },"),
- # tv3: generic loss check; a merge step that only advances the record (dc-only loss)
+ # generic loss check; a merge step that only advances the record (dc-only loss)
  "full_read_merge_record_only": ("(Some(cur), Some(b)) => Fl { c: Some(merge(b, cur, t)), dc: Some(t), ab: Some(t), ..s },", "(Some(cur), Some(b)) => Fl { dc: Some(t), ..s },"),
- # tv3: finish_git removes a deferred removal without comparing the disk to the record
+ # finish_git removes a deferred removal without comparing the disk to the record
  "full_git_finish_removal_unchecked": ("let s1 = if s.c is None { remove_or_merge(s) } else { s };", "let s1 = if s.c is None { Fl { c: None, d: None, dc: None, ..s } } else { s };"),
  "full_merge_adopt_without_shortcut": ("(Some(cur), Some(_)) if cur == t => Fl { dc: Some(t), ab: Some(t), ..s },", ""),
 }

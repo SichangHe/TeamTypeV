@@ -7,7 +7,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 # Robustness plan
 (authored by agents unless marked 🧑)
 
-🧑 "Engineer this thing instead of just throwing things at it and see what bugs we get and then fixing whatever bug we get. Make it robust from the ground up." "Do redesign as needed"
+goal: whole kinds of bugs become impossible by design, instead of being fixed one at a time
 
 evidence: the 190 bug fixes up to Dec 29, 2026, by root cause
 - which text of a file is true, and from which base to merge: 51 fixes, 45 lost, doubled or garbled text

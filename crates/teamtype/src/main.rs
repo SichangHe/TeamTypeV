@@ -212,7 +212,6 @@ async fn main() -> Result<()> {
 }
 
 async fn run_daemon(app_config: AppConfig, init_doc: bool) -> Result<Daemon> {
-    // 🧑 "Prevent this bug in the future. Should likely prioritize server history"
     // Every peer keeps its history across restarts, so that the sharer's history continues and
     // joiners can tell whether theirs belongs to it; see `peer::sync`.
     let persist = true;
@@ -500,8 +499,6 @@ fn setup_teamtypev_directory(
     Ok(())
 }
 
-// 🧑 "We should just upright refuse to connect if the user does not want the directory being
-// overwritten ... So maybe we explicitly say that we will overwrite everything."
 /// Joining replaces the directory's files with the sharer's versions. Asks before doing so to a
 /// directory that has files and was not joined before; returns whether it asked.
 fn confirm_overwrite(directory: &Path) -> Result<bool> {

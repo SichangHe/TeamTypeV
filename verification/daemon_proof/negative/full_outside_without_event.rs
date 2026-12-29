@@ -32,7 +32,7 @@ pub struct Fl {
     pub repl: bool,      // ghost: the shared text was replaced by outside bytes created concurrently with it
     pub lost: bool,      // ghost: a write displaced outside bytes (differing from the record, not the
                          // empty file without a record) without merging them into the shared text;
-                         // set by the generic check in `step` for every act (tv3)
+                         // set by the generic check in `step` for every act
     pub ab: Option<int>, // ghost: disk bytes this act absorbed into the shared text (merged, adopted,
                          // or equal to it); reset at every act
 }
@@ -122,7 +122,7 @@ pub open spec fn w3(s: Fl) -> Fl {
         }
 }
 
-// Generic loss check (tv3), applied to EVERY daemon act: when the disk holds unhandled outside
+// Generic loss check, applied to EVERY daemon act: when the disk holds unhandled outside
 // bytes (`displaced_unmerged`) and the act overwrites or deletes them, or advances the record to
 // them (so they would no longer count as outside), the act must have absorbed exactly those bytes.
 pub open spec fn step(s: Fl, a: Act) -> Fl {

@@ -1763,8 +1763,8 @@ mod tests {
     /// batch, one by one in a random order (Automerge queues changes whose dependencies are
     /// missing), or in random-sized batches, gives the same heads and the same file content,
     /// and the incrementally maintained cache equals what a reload reads from the CRDT.
-    /// This exercises Automerge's convergence, which the verification track
-    /// (`teamtype_probe/automerge`) models only abstractly.
+    /// This exercises Automerge's convergence, which the proofs
+    /// (`verification/automerge_proof`) model only abstractly.
     #[test]
     fn fuzz_batching_and_order_do_not_change_result() {
         use rand::{RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};

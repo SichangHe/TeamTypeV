@@ -1,5 +1,5 @@
-// (authored by agents) tv3 negative: swaps which target length the transformed op starts from
-// (authored by agents) tv3: discharges the trusted OT length facts of
+// (authored by agents) negative: swaps which target length the transformed op starts from
+// (authored by agents) discharges the trusted OT length facts of
 // ../concurrency/teamtype_concurrency.rs (`axiom_ap_len`,
 // `axiom_pad_len`, `axiom_tr_len`) from verified code of tp1_id.rs (source-derived copy of
 // operational-transform 0.6.1). Interpretation: an abstract op o is an `OperationSeq` x with

@@ -799,7 +799,7 @@ pub fn enumerate_non_ignored_files(app_config: &AppConfig) -> Vec<PathBuf> {
         .map(|dir_entry| dir_entry.path().to_path_buf())
         .collect();
 
-    // 🧑 "fix the ignore issue": a file that Git tracks must reach the peers, or their Git
+    // A file that Git tracks must reach the peers, or their Git
     // sees it as deleted.
     let known: std::collections::HashSet<PathBuf> = files.iter().cloned().collect();
     let config_dir = app_config.base_dir.join(".teamtypev");

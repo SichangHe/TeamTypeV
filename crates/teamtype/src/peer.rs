@@ -786,7 +786,7 @@ impl EndpointActor {
         });
     }
 
-    // 🧑 "Also not syncing after a while"
+    /// A connection that broke comes back by itself, however long it was up.
     /// Clears relay backoff while disconnected, including at the sharer. Handshakes run
     /// concurrently so a stalled incoming connection cannot delay the relay check.
     async fn run(&mut self) {
@@ -1017,7 +1017,6 @@ impl PeerMessageStream {
         Ok(())
     }
 
-    // 🧑 "Also not syncing after a while"
     /// Writes independently of document processing. Flow control may pause a write indefinitely;
     /// only the reader's time spent waiting for bytes determines peer inactivity.
     async fn write_loop(

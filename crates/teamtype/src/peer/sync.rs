@@ -225,7 +225,6 @@ impl SyncActor {
         Ok(())
     }
 
-    // 🧑 "Prevent this bug in the future. Should likely prioritize server history"
     /// At a joiner: refuses to merge a history other than the sharer's. Merging two histories
     /// replaces each file both have with one side's version wholesale, which once reverted the
     /// sharer's files to a joiner's stale copies. The sharer's history wins: the joiner drops its

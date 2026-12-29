@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Executable check, on real Automerge, of the assumption of the Verus proof
-// `teamtype_probe/drain_fable_tt/replace-proof`: the patches `Document::receive_sync_message_log_patches`
+// Executable check, on real Automerge, of an assumption of the Verus
+// proof in `verification/replace_proof`: the patches `Document::receive_sync_message_log_patches`
 // returns, read by their path-based meaning (types.rs shapes only; PutMap(Text) makes a fresh empty
 // text, SpliceText/DeleteSeq edit the text at the path, DeleteMap removes, PutMap(Bytes) sets bytes),
 // replay the visible files before the message into the visible files after it. Messages come from
