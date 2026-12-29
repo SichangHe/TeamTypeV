@@ -238,7 +238,8 @@ async fn agent_command_runs_from_a_deleted_working_directory() {
         base_dir: dir.path().into(),
         ..teamtypev::config::AppConfig::default()
     };
-    let document = teamtypev::daemon::DocumentActorHandle::new(&config, true, true, true);
+    let document =
+        teamtypev::daemon::DocumentActorHandle::new(&config, true, true).expect("starts");
     spawn_editor_listener(&dir.path().join(".teamtypev/socket"), document);
     let gone = tempfile::tempdir().expect("working directory");
 
@@ -525,7 +526,7 @@ fn assert_serves_editors(daemon: &mut std::process::Child, socket: &Path) {
 }
 
 #[test]
-fn crash_recovery_keeps_offline_saves_and_starts() {
+fn an_older_programs_crash_keeps_offline_saves_and_starts() {
     let dir = tempfile::tempdir().expect("project");
     let metadata = dir.path().join(".teamtypev");
     std::fs::create_dir(&metadata).expect("metadata");
@@ -562,11 +563,14 @@ fn crash_recovery_keeps_offline_saves_and_starts() {
     child.kill().expect("stop daemon");
     let output = child.wait_with_output().expect("daemon output");
     let log = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
-    assert!(log.contains("keeping the version on disk"), "{log}");
+    assert!(
+        log.contains("The saved data has the form of this version now"),
+        "{log}"
+    );
 }
 
 #[tokio::test]
-async fn crash_recovery_allows_matching_saved_text_without_rewriting_it() {
+async fn an_older_programs_text_that_matches_is_not_written_again() {
     let dir = tempfile::tempdir().expect("project");
     let metadata = dir.path().join(".teamtypev");
     std::fs::create_dir(&metadata).expect("metadata");
@@ -586,11 +590,8 @@ async fn crash_recovery_allows_matching_saved_text_without_rewriting_it() {
         base_dir: dir.path().into(),
         ..teamtypev::config::AppConfig::default()
     };
-    let _document = teamtypev::daemon::DocumentActorHandle::new(&config, false, true, true);
-    assert_eq!(
-        std::fs::read_to_string(metadata.join("open-files")).expect("cleared recovery list"),
-        ""
-    );
+    let _document =
+        teamtypev::daemon::DocumentActorHandle::new(&config, false, true).expect("starts");
     assert_eq!(
         std::fs::metadata(dir.path().join("note.txt"))
             .expect("metadata")
@@ -906,7 +907,8 @@ async fn outside_write_before_watcher_delivery_survives_an_editor_edit() {
         base_dir: dir.path().into(),
         ..Default::default()
     };
-    let document = teamtypev::daemon::DocumentActorHandle::new(&config, true, true, true);
+    let document =
+        teamtypev::daemon::DocumentActorHandle::new(&config, true, true).expect("starts");
     let socket = dir.path().join(".teamtypev/socket");
     spawn_editor_listener(&socket, document);
     let mut editor = std::os::unix::net::UnixStream::connect(socket).expect("editor");
@@ -935,16 +937,13 @@ async fn outside_write_before_watcher_delivery_survives_an_editor_edit() {
     writeln!(editor, "{}", serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"edit", "params":{
         "uri":uri, "revision":0, "delta":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"replacement":"typed\n"}]
     }})).expect("type concurrently");
-    writeln!(editor, "{}", serde_json::json!({"jsonrpc":"2.0", "id":3, "method":"cursor", "params":{"uri":uri,"ranges":[]}})).expect("barrier");
     let mut buffer = "typed\nbase\n".to_owned();
-    loop {
+    // The daemon takes it once the file is quiet; the timeout of the socket ends the wait.
+    while buffer != "typed\nbase\noutside\n" {
         line.clear();
         assert!(reader.read_line(&mut line).expect("message") > 0);
         let message: serde_json::Value = serde_json::from_str(&line).expect("JSON");
         assert!(message.get("error").is_none(), "{message}");
-        if message["id"] == 3 {
-            break;
-        }
         if message["method"] == "edit" && message["params"]["revision"] == 1 {
             let edit: RevisionedEditorTextDelta =
                 serde_json::from_value(message["params"].clone()).expect("delta");
@@ -955,8 +954,11 @@ async fn outside_write_before_watcher_delivery_survives_an_editor_edit() {
                 .expect("apply delta");
         }
     }
-    assert_eq!(buffer, "typed\nbase\noutside\n");
-    assert_eq!(std::fs::read_to_string(file).expect("disk"), buffer);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::fs::read_to_string(&file).expect("disk") != buffer {
+        assert!(Instant::now() < deadline, "not written");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -969,7 +971,8 @@ async fn daemon_owned_file_saves_the_agents_write_with_an_open_editor() {
         base_dir: dir.path().into(),
         ..teamtypev::config::AppConfig::default()
     };
-    let document = teamtypev::daemon::DocumentActorHandle::new(&config, true, true, true);
+    let document =
+        teamtypev::daemon::DocumentActorHandle::new(&config, true, true).expect("starts");
     let socket = dir.path().join(".teamtypev/socket");
     spawn_editor_listener(&socket, document);
     let mut editor = std::os::unix::net::UnixStream::connect(socket).expect("editor connection");
@@ -1022,7 +1025,8 @@ async fn edit_through_document_daemon_persists_and_refreshes_snapshot() {
         base_dir: dir.path().into(),
         ..teamtypev::config::AppConfig::default()
     };
-    let document = teamtypev::daemon::DocumentActorHandle::new(&config, true, true, true);
+    let document =
+        teamtypev::daemon::DocumentActorHandle::new(&config, true, true).expect("starts");
     spawn_editor_listener(&dir.path().join(".teamtypev/socket"), document);
     successful(agent(
         dir.path(),
@@ -1071,7 +1075,8 @@ async fn a_stopped_editor_delays_nobody_and_is_disconnected() {
         max_waiting_bytes: Some(100_000),
         ..teamtypev::config::AppConfig::default()
     };
-    let document = teamtypev::daemon::DocumentActorHandle::new(&config, true, true, true);
+    let document =
+        teamtypev::daemon::DocumentActorHandle::new(&config, true, true).expect("starts");
     let socket = dir.path().join(".teamtypev/socket");
     spawn_editor_listener(&socket, document);
     let uri = format!("file://{}", file.display());
@@ -1339,7 +1344,8 @@ async fn history_lists_shows_and_restores_an_emptied_file() {
         username: Some("alice".into()),
         ..teamtypev::config::AppConfig::default()
     };
-    let document = teamtypev::daemon::DocumentActorHandle::new(&config, true, true, true);
+    let document =
+        teamtypev::daemon::DocumentActorHandle::new(&config, true, true).expect("starts");
     spawn_editor_listener(&dir.path().join(".teamtypev/socket"), document);
     successful(agent(
         dir.path(),

@@ -240,71 +240,6 @@ pub fn write_file(
     Ok(())
 }
 
-/// Atomically replaces a file and returns the bytes it replaced.
-/// Keeping the displaced file prevents a concurrent Git checkout from disappearing between
-/// the daemon's last read and its write. Existing permissions are preserved.
-pub fn replace_file(
-    absolute_base_dir: &Path,
-    absolute_file_path: &Path,
-    content: &[u8],
-) -> Result<Option<Vec<u8>>> {
-    io_point(absolute_base_dir)?;
-    replace_file_keeping(absolute_base_dir, absolute_file_path, content, None, None)
-        .map(|(displaced, _)| displaced)
-}
-
-/// What the staged name of `replace_file_keeping` holds.
-#[derive(PartialEq, Eq)]
-enum Staged {
-    /// The new bytes: nothing was exchanged.
-    New,
-    /// The bytes the file had.
-    Displaced,
-    /// Nothing: the staged file was moved to a name that had no file.
-    Gone,
-}
-
-/// Like `replace_file`. With a `keep_prefix`, the displaced file also stays in `.teamtypev` under
-/// a name starting with it, and its path is returned: a kill before the caller has saved the
-/// displaced bytes elsewhere then cannot lose them. `base` (the content the caller last read) is
-/// stored next to it as `<name>.base` before the swap. The caller removes both afterwards
-/// (`remove_displaced`).
-pub fn replace_file_keeping(
-    absolute_base_dir: &Path,
-    absolute_file_path: &Path,
-    content: &[u8],
-    keep_prefix: Option<&str>,
-    base: Option<&[u8]>,
-) -> Result<(Option<Vec<u8>>, Option<PathBuf>)> {
-    io_point(absolute_base_dir)?;
-    let path = check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
-    let parent = path.parent().context("File has no parent")?;
-    create_dir_all(absolute_base_dir, parent)?;
-    // Kept until removed below: a process that dies half-way leaves what it had staged.
-    let (meta, file, mut staged) = create_in_metadata_dir(absolute_base_dir, ".tmp")?;
-    let mut holds = Staged::New;
-    let result = exchange(
-        absolute_base_dir,
-        &path,
-        content,
-        file,
-        (&meta, &mut staged),
-        keep_prefix.map(|prefix| (prefix, base)),
-        &mut holds,
-    );
-    // Displaced bytes the caller asked to keep stay also when they could not be read back: they
-    // may be the only copy of what another program wrote.
-    let keep = keep_prefix.is_some() && holds == Staged::Displaced;
-    if !keep && mid_point(absolute_base_dir).is_ok() {
-        let _ = rustix::fs::unlinkat(&meta, &staged, AtFlags::empty());
-        let _ = rustix::fs::unlinkat(&meta, sidecar_of(&staged), AtFlags::empty());
-    }
-    result.map(|displaced| {
-        let kept = keep.then(|| absolute_base_dir.join(".teamtypev").join(&staged));
-        (displaced, kept)
-    })
-}
-
 /// Creates a new empty file, named `prefix` and random characters, in `.teamtypev` (made if
 /// missing). Returns that directory, opened without following a symbolic link, the file, and its
 /// name: whatever the caller then does with the name it does relative to the directory, so a
@@ -352,7 +287,7 @@ fn create_in_metadata_dir(
 pub const STORE_DIR: &str = ".teamtypev/doc";
 pub const STAGED_DIR: &str = ".teamtypev/doc/staged";
 
-fn staged_name(name: u64) -> String {
+pub fn staged_name(name: u64) -> String {
     format!("{name:016x}")
 }
 
@@ -657,6 +592,31 @@ pub fn exchange_staged(_: &Path, _: u64, _: &Path, _: Move) -> Result<bool> {
     bail!("Atomic file exchange is unsupported on this platform")
 }
 
+/// The files or directories at the two paths, which must be there, change places in one step.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "redox"
+))]
+pub fn exchange_paths(base_dir: &Path, a: &Path, b: &Path) -> Result<()> {
+    io_point(base_dir)?;
+    let (a_dir, a) = open_parent_beneath(base_dir, a)?;
+    let (b_dir, b) = open_parent_beneath(base_dir, b)?;
+    let flags = rustix::fs::RenameFlags::EXCHANGE;
+    Ok(rustix::fs::renameat_with(&a_dir, &a, &b_dir, &b, flags)?)
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "redox"
+)))]
+pub fn exchange_paths(_: &Path, _: &Path, _: &Path) -> Result<()> {
+    bail!("Atomic file exchange is unsupported on this platform")
+}
+
 /// Renames a file unless the new name is taken, which `false` says.
 #[cfg(any(
     target_os = "linux",
@@ -803,7 +763,7 @@ pub fn staged_names(base_dir: &Path) -> Result<Vec<u64>> {
     Ok(names)
 }
 
-/// Tries on files of its own in `.teamtypev` what `exchange` and `put_back` need. Some file systems,
+/// Tries on files of its own in `.teamtypev` what [`exchange_staged`] and [`rename_to_free_name`] need. Some file systems,
 /// such as NFS, refuse it, and then nothing that others type could be saved here.
 ///
 /// # Errors
@@ -835,144 +795,6 @@ pub fn check_can_exchange(absolute_base_dir: &Path) -> Result<()> {
         result?;
     }
     Ok(())
-}
-
-fn sidecar_of(staged: &OsStr) -> OsString {
-    let mut name = staged.to_owned();
-    name.push(".base");
-    name
-}
-
-/// Fills the staged file and exchanges it with the file at `path`; the bytes that were there.
-///
-/// With `keep` (the prefix of the name the displaced file keeps, and the base to store next to
-/// it), the staged file gets that name once it holds all its bytes: a process that dies between
-/// creating and filling it leaves a neutral `.tmp` file, not an empty file that a restart takes
-/// for the displaced text of a user.
-fn exchange(
-    absolute_base_dir: &Path,
-    path: &Path,
-    content: &[u8],
-    mut file: File,
-    (meta, staged): (&OwnedFd, &mut OsString),
-    keep: Option<(&str, Option<&[u8]>)>,
-    holds: &mut Staged,
-) -> Result<Option<Vec<u8>>> {
-    file.write_all(content)?;
-    if let Some((prefix, base)) = keep {
-        let unique = staged
-            .to_str()
-            .and_then(|name| name.strip_prefix(".tmp"))
-            .context("A staged file with an unexpected name")?;
-        let named = OsString::from(format!("{prefix}{unique}"));
-        mid_point(absolute_base_dir)?;
-        // The random part is unique enough that no other file has this name.
-        rustix::fs::renameat(meta, &*staged, meta, &named)?;
-        *staged = named;
-        if let Some(base) = base {
-            mid_point(absolute_base_dir)?;
-            let fd = rustix::fs::openat(
-                meta,
-                sidecar_of(staged),
-                OFlags::WRONLY
-                    | OFlags::CREATE
-                    | OFlags::TRUNC
-                    | OFlags::NOFOLLOW
-                    | OFlags::CLOEXEC,
-                Mode::from_raw_mode(0o600),
-            )?;
-            File::from(fd).write_all(base)?;
-        }
-    }
-    let staged = &*staged;
-    let (dir, name) = open_parent_beneath(absolute_base_dir, path)?;
-    if let Ok(stat) = rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
-        // `st_mode` is `u16` on macOS and `u32` elsewhere.
-        #[cfg(target_vendor = "apple")]
-        let mode = u32::from(stat.st_mode);
-        #[cfg(not(target_vendor = "apple"))]
-        let mode = stat.st_mode;
-        file.set_permissions(fs::Permissions::from_mode(mode & 0o7777))?;
-    }
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_vendor = "apple",
-        target_os = "redox"
-    ))]
-    loop {
-        mid_point(absolute_base_dir)?;
-        match rustix::fs::renameat_with(
-            meta,
-            staged,
-            &dir,
-            &name,
-            rustix::fs::RenameFlags::EXCHANGE,
-        ) {
-            Ok(()) => {
-                *holds = Staged::Displaced;
-                mid_point(absolute_base_dir)?;
-                return read_no_follow(meta, staged).map(Some);
-            }
-            Err(rustix::io::Errno::NOENT) => {
-                mid_point(absolute_base_dir)?;
-                match rustix::fs::renameat_with(
-                    meta,
-                    staged,
-                    &dir,
-                    &name,
-                    rustix::fs::RenameFlags::NOREPLACE,
-                ) {
-                    Ok(()) => {
-                        *holds = Staged::Gone;
-                        return Ok(None);
-                    }
-                    Err(rustix::io::Errno::EXIST) => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_vendor = "apple",
-        target_os = "redox"
-    )))]
-    {
-        let _ = (dir, name, meta, staged, holds);
-        Err(anyhow::anyhow!(
-            "Atomic file exchange is unsupported on this platform"
-        ))
-    }
-}
-
-/// Reads a file the daemon moved into `.teamtypev`. What was moved may be a symbolic link that
-/// another program put in the file's place; following it would read outside the base directory.
-fn read_no_follow(dir: &OwnedFd, name: &OsStr) -> Result<Vec<u8>> {
-    let fd = rustix::fs::openat(
-        dir,
-        name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let mut bytes = Vec::new();
-    File::from(fd).read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-/// Removes a displaced file kept by `replace_file_keeping` and its stored base.
-pub fn remove_displaced(absolute_base_dir: &Path, kept: &Path) {
-    let Ok((dir, name)) = open_parent_beneath(absolute_base_dir, kept) else {
-        return;
-    };
-    if mid_point(absolute_base_dir).is_ok() {
-        let _ = rustix::fs::unlinkat(&dir, &name, AtFlags::empty());
-    }
-    if mid_point(absolute_base_dir).is_ok() {
-        let _ = rustix::fs::unlinkat(&dir, sidecar_of(name.as_os_str()), AtFlags::empty());
-    }
 }
 
 /// The entries of a directory, sorted by name; none if it cannot be read.
@@ -1029,99 +851,6 @@ pub fn remove_file(absolute_base_dir: &Path, absolute_file_path: &Path) -> Resul
     let (dir, name) = open_parent_beneath(absolute_base_dir, absolute_file_path)?;
     rustix::fs::unlinkat(&dir, &name, AtFlags::empty())?;
     Ok(())
-}
-
-/// Removes a file and returns the bytes that were removed. The file is first renamed into
-/// `.teamtypev`, so bytes an outside process writes to that name later make a new file, and the
-/// bytes returned are exactly those that were removed (unlike read-then-unlink, which loses a
-/// write landing between the two). With a `keep_prefix`, the file stays there under a name
-/// starting with it, and its path is returned: the caller removes it (`remove_displaced`) or
-/// puts it back (`restore_taken`), and a process that dies before that leaves the bytes where
-/// the next one finds them.
-pub fn remove_file_returning(
-    absolute_base_dir: &Path,
-    absolute_file_path: &Path,
-    keep_prefix: Option<&str>,
-) -> Result<(Vec<u8>, Option<PathBuf>)> {
-    io_point(absolute_base_dir)?;
-    let path = check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
-    let (dir, name) = open_parent_beneath(absolute_base_dir, &path)?;
-    // Kept until removed below: a process that dies half-way leaves what it had taken.
-    let (meta, reserved, taken) =
-        create_in_metadata_dir(absolute_base_dir, keep_prefix.unwrap_or(".removed"))?;
-    drop(reserved);
-    // Replaces the reserved empty file.
-    let moved = mid_point(absolute_base_dir)
-        .and_then(|()| Ok(rustix::fs::renameat(&dir, &name, &meta, &taken)?));
-    if let Err(error) = moved {
-        if mid_point(absolute_base_dir).is_ok() {
-            let _ = rustix::fs::unlinkat(&meta, &taken, AtFlags::empty());
-        }
-        return Err(error);
-    }
-    match mid_point(absolute_base_dir).and_then(|()| read_no_follow(&meta, &taken)) {
-        Ok(bytes) if keep_prefix.is_some() => Ok((
-            bytes,
-            Some(absolute_base_dir.join(".teamtypev").join(&taken)),
-        )),
-        Ok(bytes) => {
-            // A leftover is clutter; the caller must still get the bytes.
-            if mid_point(absolute_base_dir).is_ok() {
-                let _ = rustix::fs::unlinkat(&meta, &taken, AtFlags::empty());
-            }
-            Ok((bytes, None))
-        }
-        Err(error) => {
-            // Not a regular file we can read: put it back.
-            if mid_point(absolute_base_dir).is_ok() {
-                let _ = put_back((&meta, &taken), &dir, &name);
-            }
-            Err(error)
-        }
-    }
-}
-
-/// Moves what `remove_file_returning` took back to its name, unless a new file is there by now
-/// (where the system can tell): that one is another program's and stays.
-fn put_back(
-    (from, taken): (&OwnedFd, &OsStr),
-    dir: &OwnedFd,
-    name: &Path,
-) -> rustix::io::Result<()> {
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_vendor = "apple",
-        target_os = "redox"
-    ))]
-    let result =
-        rustix::fs::renameat_with(from, taken, dir, name, rustix::fs::RenameFlags::NOREPLACE);
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_vendor = "apple",
-        target_os = "redox"
-    )))]
-    let result = rustix::fs::renameat(from, taken, dir, name);
-    result
-}
-
-/// Puts a file taken with `remove_file_returning` back at its name; fails if a file is there by
-/// now.
-pub fn restore_taken(
-    absolute_base_dir: &Path,
-    taken: &Path,
-    absolute_file_path: &Path,
-) -> Result<()> {
-    io_point(absolute_base_dir)?;
-    let path = check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
-    create_dir_all(
-        absolute_base_dir,
-        path.parent().context("File has no parent")?,
-    )?;
-    let (dir, name) = open_parent_beneath(absolute_base_dir, &path)?;
-    let (from, taken_name) = open_parent_beneath(absolute_base_dir, taken)?;
-    Ok(put_back((&from, taken_name.as_os_str()), &dir, &name)?)
 }
 
 pub fn create_dir(absolute_base_dir: &Path, absolute_dir_path: &Path) -> Result<()> {
@@ -1258,6 +987,11 @@ pub fn exists(absolute_base_dir: &Path, absolute_file_path: &Path) -> Result<boo
 }
 
 pub fn enumerate_non_ignored_files(app_config: &AppConfig) -> Vec<PathBuf> {
+    enumerate_files(app_config).0
+}
+
+/// The files that are not ignored, and whether every directory could be read.
+pub fn enumerate_files(app_config: &AppConfig) -> (Vec<PathBuf>, bool) {
     let walk = WalkBuilder::new(&app_config.base_dir)
         .add_custom_ignore_filename(".teamtypevignore")
         .standard_filters(true)
@@ -1274,8 +1008,18 @@ pub fn enumerate_non_ignored_files(app_config: &AppConfig) -> Vec<PathBuf> {
         })
         .build();
 
+    let mut is_whole = true;
     let mut files: Vec<PathBuf> = walk
-        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            entry
+                .inspect_err(|error| {
+                    // Deleted while the directory above was listed.
+                    let is_gone =
+                        |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+                    is_whole &= error.io_error().is_some_and(is_gone);
+                })
+                .ok()
+        })
         .filter(|dir_entry| {
             !dir_entry
                 .file_type()
@@ -1305,7 +1049,7 @@ pub fn enumerate_non_ignored_files(app_config: &AppConfig) -> Vec<PathBuf> {
         }),
     );
 
-    files
+    (files, is_whole)
 }
 
 /// Whether a folder, not a link to one, is at this path in the shared directory.
@@ -1465,10 +1209,10 @@ mod tests {
         let base = root.path().join("p");
         fs::create_dir(&base).unwrap();
         assert!(pin_base_dir(&base).is_some());
-        replace_file(&base, &base.join("a.txt"), b"before").unwrap();
+        write_file(&base, &base.join("a.txt"), b"before").unwrap();
         fs::rename(&base, root.path().join("m")).unwrap();
         fs::create_dir(&base).unwrap();
-        assert!(replace_file(&base, &base.join("a.txt"), b"after").is_err());
+        assert!(write_file(&base, &base.join("a.txt"), b"after").is_err());
         assert!(create_dir(&base, &base.join("d")).is_err());
         assert!(exists(&base, &base.join("a.txt")).is_err());
         assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
@@ -1487,18 +1231,6 @@ mod tests {
         }
         let error = read_file(dir.path(), &dir.path().join("sub")).expect_err("a directory");
         assert!(!is_not_found(&error), "{error:#}");
-        Ok(())
-    }
-
-    /// Produces an ordinary replacement failure without permissions or mount setup.
-    #[test]
-    fn replacement_failure_preserves_original_bytes() -> Result<()> {
-        let dir = tempdir()?;
-        fs::write(dir.path().join(".teamtypev"), b"occupied")?;
-        let path = dir.path().join("file.txt");
-        fs::write(&path, b"original")?;
-        assert!(replace_file(dir.path(), &path, b"shared").is_err());
-        assert_eq!(fs::read(path)?, b"original");
         Ok(())
     }
 
@@ -1857,18 +1589,29 @@ mod toctou_tests {
         assert!(!escaped, "escaped: read a file outside the base directory");
     }
 
+    /// What the store does to replace, make or remove `a`; then looks at what it took.
+    fn replace(base: &Path, how: Move) -> Option<Look> {
+        if how != Move::Remove {
+            let (_, file) = stage(base, 1, b"new", &base.join("a")).ok()?;
+            sync_staged(base, &[(1, file)]).ok()?;
+        }
+        exchange_staged(base, 1, &base.join("a"), how).ok()?;
+        Some(look_staged(base, 1))
+    }
+
     /// Another program swaps a shared file for a symbolic link to a file outside the base
-    /// directory, at any point of the daemon's replacing or removing that file. The daemon
-    /// returns the bytes it took out of the way to be merged into the shared document: they must
-    /// never be those of the file outside.
+    /// directory, at any point of the daemon's replacing or removing that file. What the daemon
+    /// took out of the way is merged into the shared document: it must never be the bytes of the
+    /// file outside.
     #[test]
     fn taken_bytes_are_not_read_through_a_symlink_swapped_in() {
-        for removing in [false, true] {
+        for how in [Move::Exchange, Move::Create, Move::Remove] {
+            let mut n_links = 0;
             for after in 0..40 {
                 let dir = tempfile::tempdir().unwrap();
                 let base = dir.path().join("project");
                 let secret = dir.path().join("secret");
-                fs::create_dir(&base).unwrap();
+                fs::create_dir_all(base.join(STAGED_DIR)).unwrap();
                 fs::write(base.join("a"), b"inside").unwrap();
                 fs::write(&secret, b"SECRET").unwrap();
                 let (file, target) = (base.join("a"), secret.clone());
@@ -1881,23 +1624,19 @@ mod toctou_tests {
                         symlink(&target, &file).unwrap();
                     })),
                 );
-                let taken = if removing {
-                    remove_file_returning(&base, &base.join("a"), None)
-                        .ok()
-                        .map(|(bytes, _)| bytes)
-                } else {
-                    replace_file_keeping(&base, &base.join("a"), b"new", Some("displaced-"), None)
-                        .ok()
-                        .and_then(|(displaced, _)| displaced)
-                };
+                let taken = replace(&base, how);
                 fault::disarm();
-                assert_ne!(
-                    taken.as_deref(),
-                    Some(b"SECRET".as_slice()),
-                    "removing {removing}, swapped at point {after}"
+                n_links += u32::from(matches!(taken, Some(Look::Strange { .. })));
+                assert!(
+                    !matches!(&taken, Some(Look::File { bytes, .. }) if bytes == b"SECRET"),
+                    "{how:?}, swapped at point {after}"
                 );
                 assert_eq!(fs::read(&secret).unwrap(), b"SECRET");
             }
+            assert!(
+                n_links > 0 || how == Move::Create,
+                "{how:?} never took a link"
+            );
         }
     }
 
@@ -1906,13 +1645,13 @@ mod toctou_tests {
     /// takes may land outside.
     #[test]
     fn nothing_is_staged_outside_when_the_metadata_directory_is_swapped() {
-        for (replacing, keep) in [(true, false), (true, true), (false, false), (false, true)] {
+        for how in [Move::Exchange, Move::Create, Move::Remove] {
             for after in 0..40 {
                 let dir = tempfile::tempdir().unwrap();
                 let base = dir.path().join("project");
                 let outside = dir.path().join("outside");
-                fs::create_dir_all(base.join(".teamtypev")).unwrap();
-                fs::create_dir(&outside).unwrap();
+                fs::create_dir_all(base.join(STAGED_DIR)).unwrap();
+                fs::create_dir_all(outside.join("doc/staged")).unwrap();
                 fs::write(base.join("a"), b"inside").unwrap();
                 let (meta, moved, target) = (
                     base.join(".teamtypev"),
@@ -1927,18 +1666,12 @@ mod toctou_tests {
                         symlink(&target, &meta).unwrap();
                     })),
                 );
-                let prefix = keep.then_some("displaced-");
-                let _ = if replacing {
-                    replace_file_keeping(&base, &base.join("a"), b"new", prefix, Some(b"old"))
-                        .map(|_| ())
-                } else {
-                    remove_file_returning(&base, &base.join("a"), prefix).map(|_| ())
-                };
+                let _ = replace(&base, how);
                 fault::disarm();
-                let leaked: Vec<_> = fs::read_dir(&outside).unwrap().collect();
+                let leaked: Vec<_> = fs::read_dir(outside.join("doc/staged")).unwrap().collect();
                 assert!(
                     leaked.is_empty(),
-                    "replacing {replacing}, keep {keep}, swapped at point {after}: {leaked:?}"
+                    "{how:?}, swapped at point {after}: {leaked:?}"
                 );
             }
         }
@@ -2041,45 +1774,6 @@ mod walk_contract_tests {
 
     /// The trusted contract of the `ignore` walk used by the proof: it yields only paths below
     /// the base directory, built from directory entry names, and never descends into a symlink.
-    /// A process that dies after creating the staged file of a replacement and before filling it
-    /// leaves no file that a restart could take for the displaced text of a user: a restart reads
-    /// every file named for displaced bytes as an outside edit, and an empty one deletes the
-    /// shared text.
-    #[test]
-    fn a_death_before_the_staged_file_is_filled_leaves_nothing_named_displaced() {
-        for after in 0..8 {
-            let dir = tempfile::tempdir().unwrap();
-            let base = dir.path().to_path_buf();
-            fs::write(base.join("a"), b"old").unwrap();
-            fault::arm(&base, after, true);
-            let _ = replace_file_keeping(
-                &base,
-                &base.join("a"),
-                b"new",
-                Some("displaced-"),
-                Some(b"old"),
-            );
-            fault::disarm();
-            let on_disk = fs::read(base.join("a")).unwrap();
-            let Ok(entries) = fs::read_dir(base.join(".teamtypev")) else {
-                continue;
-            };
-            for entry in entries {
-                let path = entry.unwrap().path();
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                if name.starts_with("displaced-") && !name.ends_with("base") {
-                    // Only a file with all its bytes: the new text (killed before the swap) or
-                    // the old (displaced by it).
-                    let bytes = fs::read(&path).unwrap();
-                    assert!(
-                        bytes == b"new" || bytes == b"old",
-                        "death at change {after}: {name} holds {bytes:?}, the file {on_disk:?}"
-                    );
-                }
-            }
-        }
-    }
-
     #[test]
     fn walk_does_not_follow_symlinks() {
         let dir = tempfile::tempdir().unwrap();

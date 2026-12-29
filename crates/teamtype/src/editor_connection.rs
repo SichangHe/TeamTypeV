@@ -46,15 +46,11 @@ impl EditorConnection {
         format!("{:?}", self.ot_servers.get(file_path.as_bytes()))
     }
 
-    #[cfg(test)]
+    /// The text that the editor has once it got everything; `None` if the file is not open.
     pub fn server_text(&self, file_path: &RelativePath) -> Option<&str> {
         self.ot_servers
             .get(file_path.as_bytes())
-            .map(OTServer::current_text)
-    }
-
-    pub(crate) fn sessions(&self) -> &Sessions<OTServer> {
-        &self.ot_servers
+            .map(OTServer::current_content)
     }
 
     #[must_use]

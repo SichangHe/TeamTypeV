@@ -23,7 +23,7 @@ use anyhow::{Context, Result, bail, ensure};
 use automerge::sync::{Message, State as SyncState};
 use automerge::{ChangeHash, Patch};
 use rand::RngExt;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use crate::document::{self, Document};
 use crate::file_core::{
@@ -32,7 +32,7 @@ use crate::file_core::{
 use crate::git_forward;
 use crate::path::RelativePath;
 use crate::sandbox::{self, Move, Stamp};
-use crate::store::{Changed, Changes, Displaced, Entry, Store};
+use crate::store::{Applied, Changed, Changes, Damaged, Displaced, Entry, Store};
 use crate::trash;
 use crate::types::{PatchEffect, TextDelta, TextOp, checked_diff};
 
@@ -58,6 +58,8 @@ const SWEEP: Duration = Duration::from_millis(200);
 const ASK_AGAIN: Duration = Duration::from_secs(10);
 /// So many files are written before waiting for the disk: each is open until then.
 const MAX_UNSYNCED: usize = 256;
+/// An editor session without an edit for so long is forgotten at a start.
+const SESSION_SECS: i64 = 30 * 24 * 60 * 60;
 /// The shortest and the longest pause before what failed is tried again.
 const MIN_PAUSE: Duration = Duration::from_millis(200);
 const MAX_PAUSE: Duration = Duration::from_secs(60);
@@ -184,6 +186,8 @@ fn copy_of(look: &Look) -> Look {
 struct Watching {
     displaced: Displaced,
     sighting: Option<Sighting>,
+    /// It may have text that the document lacks and that soon counts.
+    is_waiting: bool,
     /// When it had this stamp, it was its base.
     stamp: Option<Stamp>,
     since: Instant,
@@ -197,6 +201,7 @@ impl Watching {
         Self {
             displaced,
             sighting: None,
+            is_waiting: true,
             stamp: None,
             since: now,
             is_unused: false,
@@ -208,17 +213,23 @@ impl Watching {
 /// Something that others than the editors changed in the document, for the editors.
 #[derive(Debug)]
 pub enum Change {
-    Outside {
-        path: RelativePath,
-        /// `None`: the file was made or removed, or is or was no text; see the document.
-        delta: Option<TextDelta>,
-    },
+    Outside(RelativePath, Outside),
     Peer {
         patches: Vec<Patch>,
         /// Files that were made to keep text of this user's that a peer's file of the same name
         /// displaced.
         copies: Vec<RelativePath>,
     },
+}
+
+/// What another program did to a shared file.
+#[derive(Debug)]
+pub enum Outside {
+    Edited(TextDelta),
+    /// Text where there was none: no file, or bytes that are no text.
+    Made(String),
+    MadeBytes,
+    Removed,
 }
 
 /// The document and the files of one shared directory. Only `edit`, `put`, `receive` and
@@ -231,7 +242,9 @@ pub struct Files {
     /// As in memory; a file without an entry is `Entry::NEW`.
     entries: HashMap<RelativePath, Entry>,
     displaced: HashMap<u64, Watching>,
-    applied: HashMap<String, u64>,
+    applied: HashMap<String, Applied>,
+    /// Git runs: no file is read or written.
+    is_paused: bool,
     /// When `reconcile` was last called.
     now: Instant,
     /// The files that need a look, each with the time for it.
@@ -240,6 +253,8 @@ pub struct Files {
     /// The last save failed, or moves of files may not be on the disk itself. Nothing else is done
     /// before that works.
     save_retry: Option<Retry>,
+    /// The last failure of a save that the user was told.
+    save_told: String,
     // Not saved yet: what the document has after these heads, and:
     saved_heads: Vec<ChangeHash>,
     changed_entries: HashSet<RelativePath>,
@@ -252,8 +267,10 @@ pub struct Files {
     unsynced_bytes: Vec<(u64, File)>,
     /// Staged files that nothing needs any more once this is saved.
     drops: Vec<u64>,
-    /// For the editors, once saved.
+    /// For the editors.
     changes: Vec<Change>,
+    #[cfg(test)]
+    pub fail_saves: bool,
     n_trashed: u64,
 }
 
@@ -269,21 +286,13 @@ impl Saved<'_> {
         self.0.doc.generate_sync_message(peer)
     }
 
-    /// What outside programs and peers changed since the last call, in the order in which the
-    /// document got it. It must reach the editors before anything that comes to the document later.
-    #[must_use]
-    pub fn changes(&mut self) -> Vec<Change> {
-        std::mem::take(&mut self.0.changes)
+    /// Whether the peer was sent all of the document.
+    pub fn all_sent(&mut self, peer: &SyncState) -> bool {
+        self.0.doc.all_sent(peer)
     }
 
     pub const fn doc(&self) -> &Document {
         &self.0.doc
-    }
-
-    /// All edits of this session up to this number are applied, also after a restart.
-    #[must_use]
-    pub fn applied(&self, session: &str) -> u64 {
-        self.0.applied.get(session).copied().unwrap_or(0)
     }
 
     #[must_use]
@@ -299,7 +308,7 @@ impl Files {
     ///
     /// # Errors
     ///
-    /// See [`Store::open`]; also when the saved document is damaged. Nothing is changed then.
+    /// See [`Store::open`]; [`Damaged`] also when the saved document is. Nothing is changed then.
     pub fn open(base_dir: &Path, now: Instant, actor: &str, label: Option<&str>) -> Result<Self> {
         if sandbox::pin_base_dir(base_dir).is_none() {
             bail!(
@@ -307,12 +316,11 @@ impl Files {
                 base_dir.display()
             );
         }
-        let (store, saved) = Store::open(base_dir)?;
+        let (store, mut saved) = Store::open(base_dir)?;
         let (mut doc, saved_heads) = if saved.changes.is_empty() {
             (Document::default(), vec![])
         } else {
-            let mut doc = Document::try_load(&saved.changes)
-                .context("The saved document of TeamTypeV is damaged")?;
+            let mut doc = Document::try_load(&saved.changes).context(Damaged)?;
             let heads = doc.get_heads();
             (doc, heads)
         };
@@ -336,6 +344,9 @@ impl Files {
                 );
             }
         }
+        let oldest = unix_secs() - SESSION_SECS;
+        let forgotten = saved.applied.extract_if(|_, applied| applied.at < oldest);
+        let changed_sessions = forgotten.map(|(session, _)| session).collect();
         let displaced = saved.displaced.into_iter();
         let mut files = Self {
             base_dir: base_dir.to_path_buf(),
@@ -346,19 +357,23 @@ impl Files {
                 .map(|(name, displaced)| (name, Watching::new(displaced, now)))
                 .collect(),
             applied: saved.applied,
+            is_paused: false,
             now,
             pending: HashMap::new(),
             next_sweep: Some(now),
             save_retry: None,
+            save_told: String::new(),
             saved_heads,
             changed_entries: HashSet::new(),
             changed_displaced: HashSet::new(),
-            changed_sessions: HashSet::new(),
+            changed_sessions,
             unsynced: HashSet::new(),
             unsynced_bytes: vec![],
             // Staged by a process that died before it saved what for.
             drops: unknown,
             changes: vec![],
+            #[cfg(test)]
+            fail_saves: false,
             n_trashed: 0,
         };
         files.drop_unneeded();
@@ -377,6 +392,11 @@ impl Files {
         self.entries.get(path).and_then(base_of)
     }
 
+    #[cfg(test)]
+    pub const fn doc_mut(&mut self) -> &mut Document {
+        &mut self.doc
+    }
+
     /// Applies an edit to the text of a file. `from`: the editor session and the number of the edit
     /// in it, from 1 without gaps; `false`: it was applied already, maybe before a restart.
     ///
@@ -391,26 +411,152 @@ impl Files {
         from: Option<(&str, u64)>,
     ) -> Result<bool> {
         if let Some((session, n)) = from {
-            let last = self.applied.get(session).copied().unwrap_or(0);
+            let last = self.applied(session).unwrap_or(0);
             if n <= last {
                 return Ok(false);
             }
             ensure!(n - last == 1, "edit {n} came after edit {last}");
         }
-        ensure!(
-            matches!(
-                self.doc.current_file_content(path),
-                Some(document::Content::String(_))
-            ),
-            "{path} is no shared text"
-        );
+        let Some(document::Content::String(text)) = self.doc.current_file_content(path) else {
+            bail!("{path} is no shared text");
+        };
+        let deleted = delta.0.iter().map(|op| match op {
+            TextOp::Delete(n) => *n,
+            _ => 0,
+        });
+        let deleted: usize = deleted.sum();
+        let is_loss = deleted >= trash::MIN_DELETED_CHARS
+            && trash::is_mass_deletion(text.chars().count(), deleted);
+        let text = is_loss.then(|| text.clone());
         self.doc.apply_delta_to_doc(delta, path)?;
+        if let Some(text) = text {
+            self.keep_in_trash(path, &text);
+        }
         self.mark(path.clone());
         if let Some((session, n)) = from {
-            self.applied.insert(session.to_string(), n);
-            self.changed_sessions.insert(session.to_string());
+            self.set_applied(session, n);
         }
         Ok(true)
+    }
+
+    fn set_applied(&mut self, session: &str, n: u64) {
+        let applied = Applied { n, at: unix_secs() };
+        self.applied.insert(session.to_string(), applied);
+        self.changed_sessions.insert(session.to_string());
+    }
+
+    /// Knows the session from now on, before its first edit.
+    pub fn begin_session(&mut self, session: &str) {
+        self.set_applied(session, 0);
+    }
+
+    pub fn forget_session(&mut self, session: &str) {
+        if self.applied.remove(session).is_some() {
+            self.changed_sessions.insert(session.to_string());
+        }
+    }
+
+    /// The document has all edits of this session up to this number; `None`: it is not known, or
+    /// was forgotten. An editor may be told once it is [`Saved`].
+    #[must_use]
+    pub fn applied(&self, session: &str) -> Option<u64> {
+        self.applied.get(session).map(|applied| applied.n)
+    }
+
+    /// An editor opened a file that the document does not have: it gets the editor's text. That and
+    /// the text of the file come from one another (the editor read the file; another program may have
+    /// written it since; the editor may have unsaved text), so what both have is the base. From an
+    /// empty one, it would be there twice.
+    pub fn open_text(&mut self, path: &RelativePath, text: &str) {
+        let (look, at) = sandbox::look(&self.base_dir, &self.base_dir.join(path));
+        if let Look::File { bytes, .. } = &look
+            && let Ok(on_disk) = std::str::from_utf8(bytes)
+            && !self.entries.contains_key(path)
+        {
+            let both = checked_diff(text, on_disk).into_iter();
+            let both = both.filter_map(|chunk| match chunk {
+                dissimilar::Chunk::Equal(text) => Some(text),
+                _ => None,
+            });
+            let base = Some(both.collect::<String>().into_bytes());
+            let state = State::Clean { base };
+            let elsewhere = at.is_elsewhere;
+            self.entries
+                .insert(path.clone(), Entry { state, elsewhere });
+            self.changed_entries.insert(path.clone());
+        }
+        self.put(path, Some(document::Content::String(text.to_string())));
+    }
+
+    /// What other programs and peers changed since the last call, in the order in which the
+    /// document got it. Editors must take it into account before anything that comes to the document
+    /// later; it may leave the daemon once it is [`Saved`].
+    #[must_use]
+    pub fn changes(&mut self) -> Vec<Change> {
+        std::mem::take(&mut self.changes)
+    }
+
+    /// Git runs: until `resume`, `reconcile` only saves.
+    pub const fn pause(&mut self) {
+        self.is_paused = true;
+    }
+
+    /// Any file may have changed: like `look_at_all`.
+    pub fn resume(&mut self) {
+        self.is_paused = false;
+        self.look_at_all();
+    }
+
+    /// What peers can get.
+    #[must_use]
+    pub fn saved_heads(&self) -> &[ChangeHash] {
+        &self.saved_heads
+    }
+
+    #[must_use]
+    pub const fn is_paused(&self) -> bool {
+        self.is_paused
+    }
+
+    /// Why the file is not yet the same as in the document, or not yet merged: `Err` has the last
+    /// failure, which is tried again. `Ok(false)`: soon it is.
+    ///
+    /// # Errors
+    ///
+    /// See above.
+    pub fn is_settled(&self, path: &RelativePath) -> Result<bool> {
+        ensure!(!self.is_save_failing(), "{}", self.save_told);
+        match self.pending.get(path) {
+            None => Ok(true),
+            Some(pending) if pending.retry.failing_since.is_some() => {
+                bail!("{}", pending.told)
+            }
+            Some(_) => Ok(false),
+        }
+    }
+
+    /// Whether the last save failed: nothing leaves the daemon until it works.
+    #[must_use]
+    pub const fn is_save_failing(&self) -> bool {
+        self.save_retry.is_some()
+    }
+
+    /// The files that could not be read or written, each with why.
+    pub fn failures(&self) -> impl Iterator<Item = (&RelativePath, &str)> {
+        let failing = (self.pending.iter()).filter(|(_, pending)| {
+            pending.retry.failing_since.is_some() && !pending.told.is_empty()
+        });
+        failing.map(|(path, pending)| (path, pending.told.as_str()))
+    }
+
+    /// Whether anything waits until it is quiet, and nothing failed with it: the document may get
+    /// text that is on the disk already.
+    #[must_use]
+    pub fn is_waiting(&self) -> bool {
+        let mut pending = self.pending.values();
+        let mut displaced = self.displaced.values();
+        pending.any(|pending| pending.retry.failing_since.is_none())
+            || displaced.any(|watching| watching.is_waiting)
     }
 
     /// Makes `content` the shared content of the file; `None` removes it.
@@ -443,7 +589,7 @@ impl Files {
         Ok(())
     }
 
-    /// Every file may have changed: after a Git command, lost events, or a finished first join. The
+    /// Every file may have changed: after lost events, or a finished first join. The
     /// caller also lists the files on the disk, for new ones.
     pub fn look_at_all(&mut self) {
         let known = self.entries.keys().cloned();
@@ -478,6 +624,9 @@ impl Files {
         if let Some(retry) = self.save_retry {
             return Some(retry.at);
         }
+        if self.is_paused {
+            return None;
+        }
         let pending = self.pending.values().map(|pending| pending.retry.at);
         pending.chain(self.next_sweep).min()
     }
@@ -495,22 +644,30 @@ impl Files {
 
     fn save(&mut self) -> Result<()> {
         let result = self.sync().and_then(|()| self.save_all());
-        if result.is_ok() {
-            self.save_retry = None;
-            self.drop_unneeded();
+        if let Err(error) = &result {
+            self.save_failed(error);
         } else {
-            self.save_failed();
+            self.save_retry = None;
+            self.save_told.clear();
+            self.drop_unneeded();
         }
         result
     }
 
-    fn save_failed(&mut self) {
+    fn save_failed(&mut self, error: &anyhow::Error) {
+        let text = format!("{error:#}");
+        if self.save_told != text {
+            error!("Could not save the shared document: {text}. TeamTypeV tries again.");
+            self.save_told = text;
+        }
         let now = self.now;
         let retry = self.save_retry.get_or_insert_with(|| Retry::at(now));
         retry.failed(now);
     }
 
     fn save_all(&mut self) -> Result<()> {
+        #[cfg(test)]
+        ensure!(!self.fail_saves, "told to fail");
         let heads = self.doc.get_heads();
         if self.save_retry.is_none()
             && heads == self.saved_heads
@@ -544,7 +701,7 @@ impl Files {
                 })
                 .collect(),
             applied: (self.changed_sessions.iter())
-                .map(|session| (session.as_str(), self.applied[session]))
+                .map(|session| (session.as_str(), self.applied.get(session).copied()))
                 .collect(),
         };
         self.store.save(&changed)?;
@@ -601,8 +758,8 @@ impl Files {
 
     /// Brings the document and the files together: merges what other programs changed, then puts
     /// the document's text on the disk. `seen`: what a watcher or a listing of the disk named, also
-    /// directories; what else needs a look is known here. Not to call while Git runs, or once the
-    /// shared directory is gone. `joining`: see `Event::Place`.
+    /// directories; what else needs a look is known here. Not to call once the shared directory is
+    /// gone. `joining`: see `Event::Place`.
     ///
     /// Reads every one of these files, and compares it with its base. One save for all files
     /// together; one more `fsync` for each file it writes, and one for each directory with such files.
@@ -619,6 +776,9 @@ impl Files {
     ) -> Result<()> {
         self.now = now;
         self.mark_seen(seen);
+        if self.is_paused {
+            return self.save();
+        }
         if self.save_retry.is_some() {
             // Before anything more is staged.
             self.save()?;
@@ -656,7 +816,7 @@ impl Files {
             self.note(&path, left, &mut result);
         }
         if let Err(error) = self.sync() {
-            self.save_failed();
+            self.save_failed(&error);
             result = Err(error);
         }
         result
@@ -758,6 +918,7 @@ impl Files {
                     now,
                 )
             };
+            watching.is_waiting = !is_base && !quiet && matches!(look, Look::File { .. });
             // A write in the same tick of the clock would leave the same stamp.
             watching.stamp = stamp.filter(|stamp| is_base && is_past(stamp));
             match watch(base, look, quiet, may_go) {
@@ -886,6 +1047,12 @@ impl Files {
         let (look, at) = sandbox::look(&self.base_dir, &self.base_dir.join(path));
         match look {
             Look::Unknown => bail!("cannot tell what is there"),
+            // A new directory or link: nothing to share.
+            Look::Strange { .. }
+                if !self.entries.contains_key(path) && !self.doc.file_exists(path) =>
+            {
+                Ok((Look::Nothing, at))
+            }
             Look::Strange { .. } => bail!("what is there is no file that can be read"),
             Look::Nothing if at.is_elsewhere != entry.elsewhere && base_of(entry).is_some() => {
                 bail!("the disk it was on is not there")
@@ -1047,11 +1214,19 @@ impl Files {
             return;
         }
         self.keep_text_before_loss(path, content.as_deref());
+        let was_text = matches!(
+            self.doc.current_file_content(path),
+            Some(document::Content::String(_))
+        );
         let delta = put(&mut self.doc, path, content.map(decoded));
-        self.changes.push(Change::Outside {
-            path: path.clone(),
-            delta,
-        });
+        let change = match self.doc.current_file_content(path) {
+            None => Outside::Removed,
+            Some(document::Content::Bytes(_)) => Outside::MadeBytes,
+            Some(document::Content::String(text)) => delta
+                .filter(|_| was_text)
+                .map_or_else(|| Outside::Made(text.clone()), Outside::Edited),
+        };
+        self.changes.push(Change::Outside(path.clone(), change));
     }
 
     /// `Step::unsure`: what is in the place of the file, and what was staged or displaced, get
@@ -1085,9 +1260,14 @@ impl Files {
         if let Some(document::Content::String(text)) = self.doc.current_file_content(path)
             && trash::mostly_replaced(text, &String::from_utf8_lossy(new.unwrap_or_default()))
         {
-            self.n_trashed += 1;
-            trash::keep(&self.base_dir, path, text, self.n_trashed);
+            let text = text.clone();
+            self.keep_in_trash(path, &text);
         }
+    }
+
+    fn keep_in_trash(&mut self, path: &RelativePath, text: &str) {
+        self.n_trashed += 1;
+        trash::keep(&self.base_dir, path, text, self.n_trashed);
     }
 
     /// The user's own file, which a first join found, moves next to the shared one.
@@ -1109,6 +1289,11 @@ const fn base_of(entry: &Entry) -> Option<&Vec<u8>> {
     match &entry.state {
         State::Clean { base } | State::Intent { base, .. } => base.as_ref(),
     }
+}
+
+fn unix_secs() -> i64 {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    now.map_or(0, |now| now.as_secs().cast_signed())
 }
 
 /// Whether the last change is so long ago that the next one gets another stamp.
@@ -1133,7 +1318,8 @@ fn free_copy_names(
     })
 }
 
-fn shared(doc: &Document, path: &RelativePath) -> Content {
+/// What the document has for this file.
+pub fn shared(doc: &Document, path: &RelativePath) -> Content {
     doc.current_file_content(path).map(|content| match content {
         document::Content::String(text) => text.clone().into_bytes(),
         document::Content::Bytes(bytes) => bytes.clone(),
@@ -1823,7 +2009,7 @@ mod tests {
         assert_eq!(edit(&mut folder, 1), (Some(false), 1));
         assert_eq!(edit(&mut folder, 3), (None, 1));
         assert_eq!(edit(&mut folder, 2), (Some(true), 2));
-        assert_eq!(folder.files().saved().expect("saves").applied("s"), 2);
+        assert_eq!(folder.files().applied("s"), Some(2));
         let mut far = TextDelta::default();
         far.retain(9);
         let none = RelativePath::new("none");
@@ -2702,7 +2888,7 @@ mod tests {
     #[test]
     fn editors_get_the_changes_of_others_in_order() {
         let mut folder = Folder::with("a\n");
-        drop(folder.files().saved().expect("works").changes());
+        drop(folder.files().changes());
         fs::write(folder.file(), "a\nb\n").expect("written");
         folder.settle();
         let (mut peer, mut to_peer, mut to_us) =
@@ -2723,20 +2909,20 @@ mod tests {
         folder.settle();
         fs::remove_file(folder.file()).expect("removed");
         folder.settle();
-        let mut changes = folder.files().saved().expect("works").changes();
+        let mut changes = folder.files().changes();
         changes.retain(|it| !matches!(it, Change::Peer { patches, .. } if patches.is_empty()));
         assert!(
             matches!(
                 &changes[..],
                 [
-                    Change::Outside { delta: Some(_), .. },
+                    Change::Outside(_, Outside::Edited(_)),
                     Change::Peer { .. },
-                    Change::Outside { delta: None, .. }
+                    Change::Outside(_, Outside::Removed)
                 ]
             ),
             "{changes:?}"
         );
-        let again = folder.files().saved().expect("works").changes();
+        let again = folder.files().changes();
         assert!(again.is_empty());
     }
 
@@ -2800,8 +2986,6 @@ mod tests {
             fs::write(dir.join("d/f"), "zero\none\ntwo\n").expect("written");
             let _ = settle(&mut files);
             assert_eq!(sandbox::staged_names(&dir).expect("readable").len(), 1);
-            // The daemon of today cannot either.
-            sandbox::replace_file(&dir, &dir.join("d/f"), b"x").expect_err("cannot write");
             files.saved().expect("works");
         } else {
             settle(&mut files).expect_err("the disk is gone");

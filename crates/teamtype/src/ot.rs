@@ -137,11 +137,6 @@ impl Default for OTServer {
 }
 
 impl OTServer {
-    #[cfg(test)]
-    pub fn current_text(&self) -> &str {
-        &self.core.current_content
-    }
-
     pub fn new(initial_content: String) -> Self {
         Self {
             core: OtCore::new(initial_content),

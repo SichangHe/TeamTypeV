@@ -172,7 +172,7 @@ impl GitWorld {
         git_ok(&home, &host, &["fetch", "-q", "origin"]);
         let n = world.peers.len();
         for p in 0..n {
-            world.open_editor(p, 0).await;
+            world.open_editor(p, 0);
         }
         Self {
             world,
@@ -205,7 +205,9 @@ impl GitWorld {
         message: impl FnOnce(oneshot::Sender<T>) -> DocMessage,
     ) -> Option<T> {
         let (tx, rx) = oneshot::channel();
-        self.world.peers[p].actor.handle_message(message(tx));
+        self.world.peers[p].actor.handle(message(tx));
+        // The answer waits until the files are quiet, at most `MAX_WAIT`.
+        self.world.peers[p].actor.settle();
         rx.await.ok()
     }
 
@@ -615,11 +617,11 @@ impl GitWorld {
 
     fn check_not_deferring(&mut self, when: &str) {
         let deferring = self.window.is_some() && self.jobs.front().is_some_and(|job| job.defer);
-        let actor = &self.world.peers[0].actor;
-        if actor.git_running != deferring {
+        let is_paused = self.world.peers[0].actor.files.is_paused();
+        if is_paused != deferring {
             self.world
                 .violation
-                .get_or_insert_with(|| format!("{when}: actor defers writes: {}, should: {deferring}", actor.git_running));
+                .get_or_insert_with(|| format!("{when}: actor defers writes: {is_paused}, should: {deferring}"));
         }
     }
 
@@ -864,7 +866,7 @@ async fn git_commands_lose_and_repeat_no_edit_when_disk_changes_fail_or_crash() 
 #[tokio::test]
 async fn the_git_world_commands_succeed_and_change_the_file() {
     let mut total = GitStats::new();
-    for seed in 0..10 {
+    for seed in 0..20 {
         let stats = run_git_world(64_000 + seed, 1, 150, false, false, false)
             .await
             .unwrap_or_else(|e| panic!("{e}"));

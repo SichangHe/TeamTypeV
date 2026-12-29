@@ -15,6 +15,7 @@ use std::mem;
 use tokio::sync::oneshot;
 
 use crate::editor_protocol::{EditorProtocolMessageToEditor, OutgoingMessage};
+use crate::files::Saved;
 use crate::types::{CursorId, EphemeralMessage};
 
 /// About how many bytes may wait for an editor that does not read before it is disconnected. As
@@ -60,17 +61,22 @@ impl EditorOutbox {
         self.asked = Some(writer);
     }
 
-    /// Gives the writer, if it asked, what waits; only what goes at once if the document is not
-    /// `saved`.
-    pub fn hand_over(&mut self, saved: bool) {
-        if self.at_once.is_empty() && (self.waiting.is_empty() || !saved) {
+    /// Whether the writer asked, and there is something for it.
+    pub const fn has_taker(&self) -> bool {
+        self.asked.is_some() && !(self.waiting.is_empty() && self.at_once.is_empty())
+    }
+
+    /// Gives the writer, if it asked, what waits; only what goes at once while the document cannot
+    /// be saved.
+    pub fn hand_over(&mut self, saved: Option<&Saved<'_>>) {
+        if self.at_once.is_empty() && (self.waiting.is_empty() || saved.is_none()) {
             return;
         }
         let Some(writer) = self.asked.take() else {
             return;
         };
         let mut batch = mem::take(&mut self.at_once);
-        if saved {
+        if saved.is_some() {
             batch.append(&mut self.waiting);
         }
         self.waiting_bytes = self.waiting.iter().map(size_bytes).sum();

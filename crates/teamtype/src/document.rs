@@ -1748,7 +1748,7 @@ mod tests {
                             }
                             assert_eq!(
                                 docs[other].current_file_content(&file),
-                                Some(&Content::String(ot.current_text().to_owned())),
+                                Some(&Content::String(ot.current_content().to_owned())),
                                 "seed {seed}: editor differs from CRDT: {log:#?}"
                             );
                         }

@@ -4,8 +4,8 @@
 // clients, with in-flight messages in every direction. Editor clients follow the VS Code
 // plugin's revision rules. After everything is delivered, all copies of every file must agree.
 
-use rand::{RngExt, SeedableRng, rngs::StdRng};
-use std::collections::VecDeque;
+use rand::{SeedableRng, rngs::StdRng};
+use std::collections::{HashSet, VecDeque};
 
 use crate::editor_protocol::JSONRPCId;
 use crate::document::Content;
@@ -157,7 +157,7 @@ enum Armed {
 #[expect(clippy::struct_excessive_bools)]
 struct World {
     tokens: Option<Tokens>,
-    /// Daemons keep their documents on disk and may be killed and restarted.
+    /// Daemons are killed and restarted.
     persist: bool,
     /// Forwarded Git commands start and end, and saving the document fails for a while.
     faults: bool,
@@ -209,26 +209,10 @@ fn all_texts(document: &Document) -> String {
     texts.collect()
 }
 
-fn peer_actor(dir: &TempDir, is_host: bool) -> DocumentActor {
-    peer_actor_with(dir, is_host, true, false)
-}
-
 /// A daemon actor over `dir`. With `init`, it starts from the files in `dir`; otherwise, as after a
-/// restart, from the document it saved there (`persist`).
-fn peer_actor_with(dir: &TempDir, is_host: bool, init: bool, persist: bool) -> DocumentActor {
-    let (_tx, rx) = mpsc::channel(1);
-    let (ping, _r) = broadcast::channel::<()>(1);
-    DocumentActor::new(
-        rx,
-        ping,
-        AppConfig {
-            base_dir: dir.path().to_path_buf(),
-            ..Default::default()
-        },
-        init,
-        is_host,
-        persist,
-    )
+/// restart, from what it saved there.
+fn peer_actor_with(dir: &TempDir, is_host: bool, init: bool) -> DocumentActor {
+    try_actor(dir.path(), is_host, init).unwrap()
 }
 
 impl World {
@@ -242,7 +226,7 @@ impl World {
     }
 
     /// Like `named`. With `initial_file`, peer 0 starts with the file; without, nobody has it.
-    /// With `persist`, daemons keep their documents on disk, so they can be killed and restarted.
+    /// With `persist`, daemons are killed and restarted.
     async fn with(seed: u64, peers: usize, name: &str, initial_file: bool, persist: bool) -> Self {
         let path = RelativePath::new(name);
         let mut ps = vec![];
@@ -254,18 +238,11 @@ impl World {
                 "{:08x}{i:08x}",
                 seed.wrapping_mul(0x9E37_79B9).wrapping_add(i as u64 * 0x85EB_CA6B) & 0xFFFF_FFFF
             );
-            if persist {
-                std::fs::create_dir(dir.path().join(".teamtypev")).unwrap();
-                let here = std::fs::canonicalize(dir.path()).unwrap();
-                std::fs::write(dir.path().join(".teamtypev/marker-id"), format!("{actor_id}\n{}", here.display())).unwrap();
-            }
+            set_actor_id(&dir, &actor_id);
             if i == 0 && initial_file {
                 std::fs::write(dir.path().join(name), "one\ntwo\nthree\n").unwrap();
             }
-            let mut actor = peer_actor_with(&dir, i == 0, true, persist);
-            if !persist {
-                actor.crdt_doc.set_actor_from_hex(&actor_id);
-            }
+            let actor = peer_actor_with(&dir, i == 0, true);
             ps.push(Peer {
                 dir,
                 actor,
@@ -303,15 +280,18 @@ impl World {
             violation: None,
         };
         w.set_up_connections();
+        w.settle();
         w.sync_all().await;
-        // A joined peer that dies before it ever saved its document starts a new join and takes
-        // the sharer's files; every peer here has joined.
-        for peer in &mut w.peers {
-            if persist {
-                peer.actor.persist().unwrap();
-            }
-        }
+        w.settle();
         w
+    }
+
+    /// Every daemon does what it waits to do.
+    fn settle(&mut self) {
+        for peer in &mut self.peers {
+            peer.actor.settle();
+        }
+        self.check_inside();
     }
 
     /// Records the first moment a daemon's file cache stops matching its CRDT.
@@ -322,7 +302,7 @@ impl World {
         for p in 0..self.peers.len() {
             let actor = &mut self.peers[p].actor;
             let cache = actor.current_file_content(&self.path).cloned();
-            let real = Document::load(&actor.crdt_doc.save_copy())
+            let real = Document::load(&actor.files.doc_mut().save_copy())
                 .current_file_content(&self.path)
                 .cloned();
             if cache != real {
@@ -352,7 +332,7 @@ impl World {
                 self.wire[i][j].clear();
                 self.states[i][j] = SyncState::new();
                 let (outbox, alive) = PeerOutbox::new();
-                self.peers[i].actor.handle_message(DocMessage::NewPeer(j, outbox));
+                self.peers[i].actor.handle(DocMessage::NewPeer(j, outbox));
                 self.connections[i][j] = Some(alive);
             }
         }
@@ -361,10 +341,10 @@ impl World {
     /// The cursor of a user of daemon `p` moves. Its name is what the document held by then.
     fn move_cursor(&mut self, p: usize) {
         self.n_cursor_moves += 1;
-        let heads = self.peers[p].actor.get_heads();
+        let heads = self.peers[p].actor.files.doc_mut().get_heads();
         let heads: Vec<String> = heads.iter().map(ToString::to_string).collect();
         self.trace.push(format!("cursor {p} number {}", self.n_cursor_moves));
-        self.peers[p].actor.handle_message(DocMessage::ReceiveEphemeral(EphemeralMessage {
+        self.peers[p].actor.handle(DocMessage::ReceiveEphemeral(EphemeralMessage {
             cursor_id: p.to_string(),
             sequence_number: self.n_cursor_moves,
             cursor_state: CursorState {
@@ -380,7 +360,7 @@ impl World {
         let state = std::mem::replace(&mut self.states[i][j], SyncState::new());
         self.peers[i]
             .actor
-            .handle_message(DocMessage::GenerateSyncMessage {
+            .handle(DocMessage::GenerateSyncMessage {
                 peer_id: j,
                 state,
                 response_tx: tx,
@@ -398,23 +378,23 @@ impl World {
             Some(PeerWire::Cursor(cursor)) => {
                 let text = cursor.cursor_state.name.as_deref().unwrap_or_default();
                 let heads: Vec<ChangeHash> = text.split_whitespace().map(|head| head.parse().unwrap()).collect();
-                if !self.peers[j].actor.crdt_doc.has_changes(&heads) {
+                if !self.peers[j].actor.files.doc_mut().has_changes(&heads) {
                     self.violation.get_or_insert_with(|| format!(
                         "cursor {} came from {i} to {j} before its text",
                         cursor.sequence_number
                     ));
                 }
-                self.peers[j].actor.handle_message(DocMessage::ReceiveEphemeral(cursor));
+                self.peers[j].actor.handle(DocMessage::ReceiveEphemeral(cursor));
                 return;
             }
         };
         let (tx, rx) = oneshot::channel();
-        let h0 = self.peers[j].actor.crdt_doc.get_heads().len();
+        let h0 = self.peers[j].actor.files.doc_mut().get_heads().len();
         let c0 = self.peers[j].actor.current_file_content(&self.path).cloned();
         let state = std::mem::replace(&mut self.states[j][i], SyncState::new());
         self.peers[j]
             .actor
-            .handle_message(DocMessage::ReceiveSyncMessage {
+            .handle(DocMessage::ReceiveSyncMessage {
                 message,
                 state,
                 response_tx: tx,
@@ -423,7 +403,7 @@ impl World {
         self.verify_cache(&format!("deliver {i}->{j}"));
         if self.verbose {
             let c1 = self.peers[j].actor.current_file_content(&self.path).cloned();
-            let h1 = self.peers[j].actor.crdt_doc.get_heads();
+            let h1 = self.peers[j].actor.files.doc_mut().get_heads();
             self.trace.push(format!("  deliver {i}->{j}: heads {h0}->{} {:?} crdt {c0:?} -> {c1:?}", h1.len(), &h1[0].to_string()[..6]));
         }
     }
@@ -511,7 +491,7 @@ impl World {
         true
     }
 
-    async fn open_editor(&mut self, p: usize, e: usize) {
+    fn open_editor(&mut self, p: usize, e: usize) {
         if self.peers[p].editors[e].is_some() || !self.peers[p].dir.path().join(&self.name).exists() {
             return;
         }
@@ -525,7 +505,7 @@ impl World {
     fn open_editor_with(&mut self, p: usize, e: usize, content: String) -> bool {
         let path = self.path.clone();
         let actor = &mut self.peers[p].actor;
-        let uri = plugin_uri(&actor.absolute_path_for_file_path(&path));
+        let uri = plugin_uri(&absolute(actor, &path));
         actor.app_config.max_waiting_bytes = self.max_waiting_bytes;
         let mut reader = connect_test_editor(actor, e + 1);
         // The cursors that a new editor is told; `max_waiting_bytes` may be too small for more.
@@ -534,7 +514,7 @@ impl World {
         let id = 0;
         self.peers[p]
             .actor
-            .handle_message(DocMessage::FromEditor(
+            .handle(DocMessage::FromEditor(
                 e + 1,
                 IncomingMessage::Request {
                     id: JSONRPCId::Usize(id),
@@ -552,7 +532,7 @@ impl World {
             // The daemon refused (it could not look at the file): the plugin does not share the
             // buffer.
             self.trace.push("the open failed".to_owned());
-            self.peers[p].actor.handle_message(DocMessage::CloseEditorConnection(e + 1));
+            self.peers[p].actor.handle(DocMessage::CloseEditorConnection(e + 1));
             return false;
         }
         self.peers[p].editors[e] = Some(EditorClient {
@@ -625,7 +605,7 @@ impl World {
         self.trace.push(format!("edit {p} at {at} del {del} ins {ins:?}"));
     }
 
-    async fn send_to_daemon(&mut self, p: usize, e: usize) {
+    fn send_to_daemon(&mut self, p: usize, e: usize) {
         let Some(ed) = self.peers[p].editors[e].as_mut() else {
             return;
         };
@@ -639,7 +619,7 @@ impl World {
         ));
         self.peers[p]
             .actor
-            .handle_message(DocMessage::FromEditor(
+            .handle(DocMessage::FromEditor(
                 e + 1,
                 IncomingMessage::Request {
                     id: JSONRPCId::Usize(id),
@@ -654,7 +634,7 @@ impl World {
             ));
     }
 
-    async fn apply_one_inbox(&mut self, p: usize, e: usize) {
+    fn apply_one_inbox(&mut self, p: usize, e: usize) {
         let Some(ed) = self.peers[p].editors[e].as_mut() else {
             return;
         };
@@ -687,7 +667,7 @@ impl World {
             // that cannot apply an edit disconnects, and reconnects later.
             self.trace.push(format!("editor {p}.{e} cannot apply rev {revision}: disconnects"));
             self.peers[p].editors[e] = None;
-            self.peers[p].actor.handle_message(DocMessage::CloseEditorConnection(e + 1));
+            self.peers[p].actor.handle(DocMessage::CloseEditorConnection(e + 1));
             return;
         }
         ed.buffer = apply_editor_delta(&ed.buffer, &delta);
@@ -697,7 +677,7 @@ impl World {
         self.trace.push(format!("editor {p} applies rev {revision}"));
     }
 
-    async fn disk_write(&mut self, p: usize) {
+    fn disk_write(&mut self, p: usize) {
         let text = self.random_text();
         let file = self.peers[p].dir.path().join(&self.name);
         let old = std::fs::read_to_string(&file).unwrap_or_default();
@@ -744,10 +724,10 @@ impl World {
 
     /// The file is deleted and written again, as an editor-less tool or `git checkout` does:
     /// the daemon sees the removal first, so the shared file gets a new text (or bytes) object.
-    async fn disk_replace(&mut self, p: usize, binary: bool) {
+    fn disk_replace(&mut self, p: usize, binary: bool) {
         let file = self.peers[p].dir.path().join("a");
         if std::fs::remove_file(&file).is_ok() {
-            self.fire(p, WatcherEventType::Removed).await;
+            self.fire(p, WatcherEventType::Removed);
         }
         let content: Vec<u8> = if binary {
             vec![0xff, 0xfe, self.rng.random_range(0..=255)]
@@ -757,24 +737,31 @@ impl World {
         self.trace.push(format!("replace {p} with {content:?}"));
         std::fs::write(&file, content).unwrap();
         if self.rng.random_bool(0.7) {
-            self.fire(p, WatcherEventType::Created).await;
+            self.fire(p, WatcherEventType::Created);
         } else {
             self.peers[p].watcher.push_back(WatcherEventType::Created);
         }
     }
 
-    async fn fire(&mut self, p: usize, event_type: WatcherEventType) {
+    fn fire(&mut self, p: usize, event_type: WatcherEventType) {
         let file_path = self.peers[p].dir.path().join("a");
         self.peers[p]
             .actor
-            .handle_message(DocMessage::FromWatcher(WatcherEvent {
+            .handle(DocMessage::FromWatcher(WatcherEvent {
                 file_path,
                 event_type,
             }));
         self.verify_cache("fire");
     }
 
-    async fn close_editor(&mut self, p: usize, e: usize) {
+    /// The watcher says that something happened to this file.
+    fn changed(&mut self, p: usize, path: &RelativePath) {
+        let file_path = self.peers[p].dir.path().join(path);
+        let event_type = WatcherEventType::Changed;
+        self.peers[p].actor.handle(DocMessage::FromWatcher(WatcherEvent { file_path, event_type }));
+    }
+
+    fn close_editor(&mut self, p: usize, e: usize) {
         // The editor's stream is ordered: its edits reach the daemon before the close does. If the
         // daemon disconnects the editor before that, it reconnects and sends them again.
         while self.tokens.is_some() {
@@ -784,7 +771,7 @@ impl World {
             };
             if ed.reader.disconnected {
                 while self.peers[p].editors[e].as_ref().is_some_and(|ed| !ed.inbox.is_empty()) {
-                    self.apply_one_inbox(p, e).await;
+                    self.apply_one_inbox(p, e);
                 }
                 if !self.reconnect_if_disconnected(p, e) {
                     return;
@@ -795,7 +782,7 @@ impl World {
             } else if ed.to_daemon.is_empty() {
                 break;
             } else {
-                self.send_to_daemon(p, e).await;
+                self.send_to_daemon(p, e);
             }
         }
         let Some(ed) = self.peers[p].editors[e].take() else {
@@ -804,17 +791,17 @@ impl World {
         self.trace.push(format!("close {p}"));
         self.peers[p]
             .actor
-            .handle_message(DocMessage::FromEditor(
+            .handle(DocMessage::FromEditor(
                 e + 1,
                 IncomingMessage::Request {
                     id: JSONRPCId::Usize(9999),
                     payload: EditorProtocolMessageFromEditor::Close { uri: ed.uri },
                 },
             ));
-        self.peers[p].actor.handle_message(DocMessage::CloseEditorConnection(e + 1));
+        self.peers[p].actor.handle(DocMessage::CloseEditorConnection(e + 1));
     }
 
-    async fn watcher(&mut self, p: usize) {
+    fn watcher(&mut self, p: usize) {
         let Some(kind) = self.peers[p].watcher.pop_front() else {
             return;
         };
@@ -822,29 +809,35 @@ impl World {
         self.trace.push(format!("watcher {p}"));
         self.peers[p]
             .actor
-            .handle_message(DocMessage::FromWatcher(WatcherEvent {
+            .handle(DocMessage::FromWatcher(WatcherEvent {
                 file_path,
                 event_type: kind,
             }));
         self.verify_cache("watcher");
     }
 
+    /// Daemon `p` goes, and its lock with it.
+    fn stop(&mut self, p: usize) {
+        let nowhere = tempdir().unwrap();
+        self.peers[p].actor = try_actor(nowhere.path(), true, true).unwrap();
+    }
+
     /// Kills daemon `p` and starts a new one on its directory, as after a crash. With `mid_write`,
-    /// the daemon is killed at the moment it would replace a file with a peer's change, after
-    /// saving its document.
+    /// it is killed at any of its disk accesses while it takes in a peer's change.
     async fn kill_restart(&mut self, p: usize, mid_write: bool) {
         self.trace.push(format!("kill {p} mid_write {mid_write}"));
         self.restarts[p] += 1;
         if mid_write {
-            KILL_BEFORE_SWAP.with(|kill| kill.set(true));
+            let after = self.rng.random_range(0..30);
+            sandbox::fault::arm_at_any_point(self.peers[p].dir.path(), after, sandbox::fault::Action::Crash);
             for q in (0..self.peers.len()).filter(|q| *q != p) {
                 if !self.wire[q][p].is_empty() {
                     self.deliver(q, p).await;
                     break;
                 }
             }
-            self.watcher(p).await;
-            KILL_BEFORE_SWAP.with(|kill| kill.set(false));
+            self.watcher(p);
+            self.peers[p].actor.settle();
         }
         if self.tokens.is_some() {
             // Edits that did not reach the daemon, or that it could not save before the process died,
@@ -854,12 +847,12 @@ impl World {
                 while let Some(ed) = &self.peers[p].editors[e]
                     && !ed.inbox.is_empty()
                 {
-                    self.apply_one_inbox(p, e).await;
+                    self.apply_one_inbox(p, e);
                 }
             }
-            let saved = std::fs::read(self.peers[p].dir.path().join(".teamtypev/doc")).unwrap_or_default();
+            let saved = crate::store::read_document(self.peers[p].dir.path()).unwrap_or_default();
             let saved = all_texts(&Document::try_load(&saved).unwrap_or_default());
-            let live = all_texts(&self.peers[p].actor.crdt_doc);
+            let live = all_texts(self.peers[p].actor.files.doc());
             let typed_here = |tokens: &Tokens, c: &char| tokens.from_editors.get(c) == Some(&p);
             if let Some(tokens) = &mut self.tokens {
                 let buffers = self.peers[p].editors.iter().flatten().map(|ed| ed.buffer.as_str());
@@ -902,36 +895,20 @@ impl World {
         self.peers[p].git = false;
         // The new process starts on a working disk.
         sandbox::fault::disarm();
-        if std::env::var_os("RACE_DEBUG").is_some() {
-            let dir = self.peers[p].dir.path().to_path_buf();
-            let saved = std::fs::read(dir.join(".teamtypev/doc")).unwrap_or_default();
-            let disk = std::fs::read_to_string(dir.join(&self.name)).ok();
-            let actor = &mut self.peers[p].actor;
-            let pending: Vec<_> = actor
-                .read_pending()
-                .into_iter()
-                .map(|(path, base)| {
-                    (path.display().to_string(), base.map(|b| String::from_utf8_lossy(&b).into_owned()))
-                })
-                .collect();
-            let record = actor.disk_content.get(&self.path).map(|b| String::from_utf8_lossy(b).into_owned());
-            eprintln!(
-                "KILL {p}: live {:?} saved {:?} disk {disk:?} record {record:?} pending {pending:?}",
-                actor.current_file_content(&self.path),
-                Document::try_load(&saved).unwrap_or_default().current_file_content(&self.path),
-            );
-        }
+        self.stop(p);
         // The new process may die too, anywhere in its recovery, before the one that stays.
         while self.any_point_faults && self.rng.random_range(0..3) == 0 {
             let after = self.rng.random_range(0..60);
             self.trace.push(format!("restart of {p} dies at disk access {after}"));
             sandbox::fault::arm_at_any_point(self.peers[p].dir.path(), after, sandbox::fault::Action::Crash);
-            drop(peer_actor_with(&self.peers[p].dir, p == 0, false, true));
+            if let Ok(mut actor) = try_actor(self.peers[p].dir.path(), p == 0, false) {
+                actor.settle();
+            }
             if !sandbox::fault::disarm() {
                 self.trace.push("it did not get that far".to_owned());
             }
         }
-        self.peers[p].actor = peer_actor_with(&self.peers[p].dir, p == 0, false, true);
+        self.peers[p].actor = peer_actor_with(&self.peers[p].dir, p == 0, false);
         self.connect_daemon(p);
         self.verify_cache("restart");
     }
@@ -950,14 +927,16 @@ impl World {
             let (finished_tx, finished_rx) = oneshot::channel();
             self.peers[p]
                 .actor
-                .handle_message(DocMessage::GitFinished {
+                .handle(DocMessage::GitFinished {
                     response_tx: finished_tx,
                 });
+            self.peers[p].actor.settle();
             let _ = finished_rx.await;
             self.peers[p].git = false;
             return;
         };
-        self.peers[p].actor.handle_message(message);
+        self.peers[p].actor.handle(message);
+        self.peers[p].actor.settle();
         if response_rx.await.is_ok_and(|started| started.unwrap_or(false)) {
             self.peers[p].git = true;
         }
@@ -971,13 +950,11 @@ impl World {
             let start = !self.peers[p].git;
             self.trace.push(format!("git {} {p}", if start { "starts" } else { "ends" }));
             self.git(p, start).await;
-        } else if self.peers[p].actor.persist_successes_left.take().is_some() {
+        } else if std::mem::take(&mut self.peers[p].actor.files.fail_saves) {
             self.trace.push(format!("saving works again {p}"));
-            // The daemon's retry timer.
-            self.peers[p].actor.handle_message(DocMessage::RescanFiles);
         } else {
             self.trace.push(format!("saving fails {p}"));
-            self.peers[p].actor.persist_successes_left = Some(0);
+            self.peers[p].actor.files.fail_saves = true;
         }
     }
 
@@ -990,11 +967,11 @@ impl World {
             tokens.inserted.retain(|inserted| *inserted != token);
         }
         for p in 0..self.peers.len() {
-            self.peers[p].actor.persist_successes_left = None;
+            self.peers[p].actor.files.fail_saves = false;
             if self.peers[p].git {
                 self.git(p, false).await;
             }
-            self.peers[p].actor.handle_message(DocMessage::RescanFiles);
+            self.peers[p].actor.handle(DocMessage::RescanFiles);
         }
     }
 
@@ -1002,11 +979,11 @@ impl World {
     /// never existed, ranges outside the text, messages in any order, from editors that are not
     /// connected. The daemon may refuse it; it must neither crash nor let it break its
     /// invariants.
-    async fn hostile_message(&mut self, p: usize, e: usize) {
+    fn hostile_message(&mut self, p: usize, e: usize) {
         let dir = self.peers[p].dir.path().display().to_string();
         let uris = [
             self.peers[p].editors[e].as_ref().map(|ed| ed.uri.clone()).unwrap_or_default(),
-            plugin_uri(&self.peers[p].actor.absolute_path_for_file_path(&self.path)),
+            plugin_uri(&absolute(&self.peers[p].actor, &self.path)),
             format!("file://{dir}/b"),
             format!("file://{dir}/sub/dir/c"),
             format!("file://{dir}/.teamtypev/key"),
@@ -1069,7 +1046,7 @@ impl World {
         let id = self.rng.random_range(0..3);
         self.peers[p]
             .actor
-            .handle_message(DocMessage::FromEditor(
+            .handle(DocMessage::FromEditor(
                 e + 1,
                 IncomingMessage::Request {
                     id: JSONRPCId::Usize(id),
@@ -1146,7 +1123,7 @@ impl World {
     async fn step_without_io_faults(&mut self) {
         if self.hostile && self.rng.random_range(0..5) == 0 {
             let (p, e) = (self.rng.random_range(0..self.peers.len()), self.rng.random_range(0..2));
-            self.hostile_message(p, e).await;
+            self.hostile_message(p, e);
             self.verify_cache("hostile message");
             self.check_inside();
             return;
@@ -1170,12 +1147,12 @@ impl World {
         let p = self.rng.random_range(0..n);
         let e = self.rng.random_range(0..2);
         match self.rng.random_range(0..18) {
-            0 => self.open_editor(p, e).await,
+            0 => self.open_editor(p, e),
             1..=3 => self.local_edit(p, e),
-            4 => self.send_to_daemon(p, e).await,
+            4 => self.send_to_daemon(p, e),
             5 => {
                 self.pull(p, e);
-                self.apply_one_inbox(p, e).await;
+                self.apply_one_inbox(p, e);
                 self.reconnect_if_disconnected(p, e);
             }
             6 | 7 => {
@@ -1191,28 +1168,33 @@ impl World {
                     self.deliver(p, q).await;
                 }
             }
-            10 if self.disk_writes && !self.creations_only => self.disk_write(p).await,
-            11 if self.disk_writes => self.watcher(p).await,
+            10 if self.disk_writes && !self.creations_only => self.disk_write(p),
+            11 if self.disk_writes => self.watcher(p),
             12 if self.disk_writes && self.tokens.is_none() => self.disk_remove(p),
             13 if self.disk_writes => self.disk_create(p),
-            14 if self.disk_writes => self.close_editor(p, e).await,
+            14 if self.disk_writes => self.close_editor(p, e),
             15 | 16 if self.replace => {
                 let binary = self.rng.random_range(0..4) == 0;
-                self.disk_replace(p, binary).await;
+                self.disk_replace(p, binary);
             }
             _ => {}
         }
         self.verify_cache(&format!("step {}", self.trace.last().cloned().unwrap_or_default()));
         self.check_inside();
-        // The daemons' retry timers.
-        if self.io_faults {
-            for peer in self.peers.iter_mut().filter(|peer| peer.actor.last_save == LastSave::Failed) {
-                peer.actor.handle_message(DocMessage::RescanFiles);
+        self.let_time_pass();
+    }
+
+    /// The daemons' timers go off, late or in time.
+    fn let_time_pass(&mut self) {
+        for p in 0..self.peers.len() {
+            if self.rng.random_range(0..3) == 0 {
+                let ms = [1, 50, 100, 200, 300, 1000, 2500][self.rng.random_range(0..7)];
+                self.peers[p].actor.pass(Duration::from_millis(ms));
             }
         }
     }
 
-    /// Between actor messages (`disk_edits` is drained), every file an editor connection has
+    /// Between actor messages, every file an editor connection has
     /// open has the daemon's shared text as its OT server text.
     fn check_inside(&mut self) {
         if self.violation.is_some() {
@@ -1224,8 +1206,10 @@ impl World {
                 let Some(server) = conn.server_text(&self.path) else {
                     continue;
                 };
-                let shared = actor.current_file_content(&self.path);
-                if shared != Some(&Content::String(server.to_string())) {
+                // A file that was deleted while it is open has no text in the editor.
+                let empty = Content::String(String::new());
+                let shared = actor.current_file_content(&self.path).unwrap_or(&empty);
+                if shared != &Content::String(server.to_string()) {
                     self.violation = Some(format!(
                         "inside_ok: peer {p} editor {id} server {server:?} != shared {shared:?}"
                     ));
@@ -1238,9 +1222,10 @@ impl World {
     async fn quiesce(&mut self) {
         for _ in 0..500 {
             let mut busy = false;
+            self.settle();
             for p in 0..self.peers.len() {
                 if !self.peers[p].watcher.is_empty() {
-                    self.watcher(p).await;
+                    self.watcher(p);
                     busy = true;
                 }
                 for e in 0..2 {
@@ -1249,7 +1234,7 @@ impl World {
                         .as_ref()
                         .is_some_and(|c| !c.to_daemon.is_empty())
                     {
-                        self.send_to_daemon(p, e).await;
+                        self.send_to_daemon(p, e);
                         busy = true;
                     }
                     self.pull(p, e);
@@ -1257,7 +1242,7 @@ impl World {
                         .as_ref()
                         .is_some_and(|c| !c.inbox.is_empty())
                     {
-                        self.apply_one_inbox(p, e).await;
+                        self.apply_one_inbox(p, e);
                         busy = true;
                     }
                     busy |= self.reconnect_if_disconnected(p, e);
@@ -1272,6 +1257,7 @@ impl World {
                 .map(|p| self.peers[p].actor.current_file_content(&self.path).cloned())
                 .collect();
             self.sync_all().await;
+            self.settle();
             if self.unsettled {
                 return;
             }
@@ -1303,7 +1289,7 @@ impl World {
             let actor = &mut self.peers[p].actor;
             let cache = actor.current_file_content(&self.path).cloned();
             // The cache must equal what the CRDT really holds.
-            let bytes = actor.crdt_doc.save_copy();
+            let bytes = actor.files.doc_mut().save_copy();
             let fresh = Document::load(&bytes);
             let real = fresh.current_file_content(&self.path).cloned();
             if cache != real {
@@ -1335,13 +1321,7 @@ impl World {
                         return Err(format!("peer {p} editor {e}: editor {:?} != crdt {text:?}; rev_daemon {} rev_editor {} ot {ot}", ed.buffer, ed.rev_daemon, ed.rev_editor));
                     }
                 }
-                // The daemon only keeps the disk of files no editor owns in step.
-                if !self.replace && self.peers[p].editors.iter().any(Option::is_some) {
-                    continue;
-                }
-                // A file the user deleted under an open editor stays deleted while its text is empty.
                 let disk = std::fs::read_to_string(self.peers[p].dir.path().join(&self.name))
-                    .or_else(|e| if text.is_empty() { Ok(String::new()) } else { Err(e) })
                     .map_err(|e| format!("peer {p}: disk: {e}"))?;
                 if &disk != text {
                     return Err(format!("peer {p}: disk {disk:?} != crdt {text:?}"));
@@ -1363,7 +1343,7 @@ impl World {
             _ => None,
         };
         let mut copies: Vec<RelativePath> = actor
-            .crdt_doc
+            .files.doc_mut()
             .files()
             .into_iter()
             .filter(|file| file.display().to_string().starts_with(&format!("{name}.conflict-")))
@@ -1501,7 +1481,7 @@ async fn run_token_world(
             .map(|p| {
                 let actor = &mut w.peers[p].actor;
                 let heads: Vec<String> = actor
-                    .crdt_doc
+                    .files.doc_mut()
                     .get_heads()
                     .iter()
                     .map(|h| h.to_string()[..6].to_owned())
@@ -1582,19 +1562,19 @@ async fn unsaved_text_goes_nowhere_and_survives_a_kill_once() {
     for start_over in [false, true] {
         let mut w = World::with(1, 2, "a", true, true).await;
         w.tokens = Some(Tokens::default());
-        w.open_editor(0, 0).await;
-        w.open_editor(0, 1).await;
-        w.open_editor(1, 0).await;
+        w.open_editor(0, 0);
+        w.open_editor(0, 1);
+        w.open_editor(1, 0);
         w.quiesce().await;
-        w.peers[0].actor.persist_successes_left = Some(0);
+        w.peers[0].actor.files.fail_saves = true;
         w.local_edit(0, 0);
         let token = w.tokens.as_ref().expect("tokens").inserted[0];
-        w.send_to_daemon(0, 0).await;
+        w.send_to_daemon(0, 0);
         w.move_cursor(0);
         if start_over {
             w.peers[0].editors[1] = None;
-            w.peers[0].actor.handle_message(DocMessage::CloseEditorConnection(2));
-            w.peers[0].actor.handle_message(DocMessage::NewEditorConnection(2));
+            w.peers[0].actor.handle(DocMessage::CloseEditorConnection(2));
+            w.peers[0].actor.handle(DocMessage::NewEditorConnection(2));
         }
         w.sync_all().await;
         for (p, e) in [(0, 0), (0, 1), (1, 0)] {
@@ -1603,15 +1583,15 @@ async fn unsaved_text_goes_nowhere_and_survives_a_kill_once() {
                 assert!(editor.inbox.is_empty(), "editor {p}.{e} got {:?}", editor.inbox);
             }
         }
-        assert!(all_texts(&w.peers[0].actor.crdt_doc).contains(token));
-        assert!(!all_texts(&w.peers[1].actor.crdt_doc).contains(token));
+        assert!(all_texts(w.peers[0].actor.files.doc()).contains(token));
+        assert!(!all_texts(w.peers[1].actor.files.doc()).contains(token));
         assert!(!w.peers[1].actor.ephemeral_states.contains_key("0"), "the cursor came");
         w.kill_restart(0, false).await;
-        assert!(!all_texts(&w.peers[0].actor.crdt_doc).contains(token));
+        assert!(!all_texts(w.peers[0].actor.files.doc()).contains(token));
         w.quiesce().await;
         assert_eq!(w.violation, None);
         w.check().and_then(|()| w.check_tokens()).unwrap();
-        assert!(all_texts(&w.peers[1].actor.crdt_doc).contains(token));
+        assert!(all_texts(w.peers[1].actor.files.doc()).contains(token));
     }
 }
 
@@ -1685,7 +1665,7 @@ async fn hostile_editor_messages_do_not_crash_or_corrupt_the_daemon() {
         let reference = w.peers[0].actor.current_file_content(&w.path).cloned();
         for p in 0..w.peers.len() {
             let cache = w.peers[p].actor.current_file_content(&w.path).cloned();
-            let real = Document::load(&w.peers[p].actor.crdt_doc.save_copy())
+            let real = Document::load(&w.peers[p].actor.files.doc_mut().save_copy())
                 .current_file_content(&w.path)
                 .cloned();
             assert!(cache == real, "{}", fail(&w, format!("peer {p}: cache {cache:?} != crdt {real:?}")));
@@ -1762,7 +1742,7 @@ async fn run_seed_with(seed: u64, peers: usize, steps: usize, disk_writes: bool,
             for p in 0..peers {
                 let actor = &mut w.peers[p].actor;
                 let cache = actor.current_file_content(&w.path).cloned();
-                let real = Document::load(&actor.crdt_doc.save_copy()).current_file_content(&w.path).cloned();
+                let real = Document::load(&actor.files.doc_mut().save_copy()).current_file_content(&w.path).cloned();
                 if cache != real {
                     return Err(format!("step check: peer {p} cache {cache:?} crdt {real:?}\ntrace:\n{}", w.trace.join("\n")));
                 }
@@ -1781,8 +1761,8 @@ async fn run_seed_with(seed: u64, peers: usize, steps: usize, disk_writes: bool,
             for p in 0..peers {
                 let c = w.peers[p].actor.current_file_content(&w.path).cloned();
                 let d = std::fs::read_to_string(w.peers[p].dir.path().join(&w.name)).ok();
-                let heads = w.peers[p].actor.crdt_doc.get_heads();
-                let files = w.peers[p].actor.crdt_doc.files();
+                let heads = w.peers[p].actor.files.doc_mut().get_heads();
+                let files = w.peers[p].actor.files.doc_mut().files();
                 w.trace.push(format!("round {round} peer {p}: crdt {c:?} disk {d:?} editor {} heads {heads:?} files {files:?}", w.peers[p].editors.iter().any(Option::is_some)));
             }
         }
@@ -1871,37 +1851,18 @@ async fn recreated_file_is_not_deleted_by_peer_that_removed_it() {
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "one\ntwo\nthree\n");
     std::fs::remove_file(&a).unwrap();
     w.peers[0].watcher.push_back(WatcherEventType::Removed);
-    w.watcher(0).await;
+    w.watcher(0);
+    w.settle();
     w.sync_all().await;
+    w.settle();
     assert!(!b.exists(), "deletion reaches the other peer");
     std::fs::write(&a, "new\n").unwrap();
     w.peers[0].watcher.push_back(WatcherEventType::Created);
-    w.watcher(0).await;
-    w.sync_all().await;
+    w.watcher(0);
+    w.quiesce().await;
     w.check().unwrap();
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "new\n");
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "new\n");
-}
-
-// An outside process can write the very text a peer's edit has just made shared, between the
-// daemon's disk read and its comparison. The daemon then finds the bytes equal and does not write,
-// but must still record them as the last bytes seen: with the old record, the watcher event for
-// that write merged the text as a concurrent outside edit and duplicated it.
-#[test]
-fn found_equal_bytes_are_recorded_as_last_seen_on_disk() {
-    let dir = tempdir().unwrap();
-    std::fs::write(dir.path().join("a"), "ab").unwrap();
-    let mut actor = peer_actor(&dir, true);
-    let path = RelativePath::new("a");
-    actor.disk_content.insert(path.clone(), b"a".to_vec());
-    actor.crdt_doc.update_text("ab", &path);
-    actor.ensure_file_has_bytes(&path, b"ab").unwrap();
-    assert_eq!(actor.disk_content.get(&path), Some(&b"ab".to_vec()));
-    actor.file_created_or_changed(&path);
-    assert_eq!(
-        actor.current_file_content(&path),
-        Some(&Content::String("ab".into()))
-    );
 }
 
 // The plugin protocol has no session id: an editor applies a daemon edit iff its revision equals
@@ -1930,35 +1891,6 @@ fn reopened_session_applies_stale_daemon_edit_unless_old_messages_are_drained() 
     assert_eq!(new_server.current_content(), "xa");
 }
 
-// Property behind the disk-coherence proof (daemon_proof/daemon_proof/disk_full.rs, `axiom_merge_clean`):
-// when the shared text still equals the last bytes seen on disk, an outside change is merged to
-// exactly the outside text, so shared text and disk agree again without a write.
-#[test]
-fn merging_an_outside_change_into_unchanged_shared_text_gives_the_outside_text() {
-    let mut rng = StdRng::seed_from_u64(7);
-    let alphabet = ["x", "y", "z", "\n", "é", "🥕", " "];
-    let random = |rng: &mut StdRng| -> String {
-        let n = rng.random_range(0..12);
-        repeat_with(|| alphabet[rng.random_range(0..alphabet.len())])
-            .take(n)
-            .collect()
-    };
-    let dir = tempdir().unwrap();
-    let mut actor = peer_actor(&dir, true);
-    let path = RelativePath::new("m");
-    for _ in 0..400 {
-        let (base, outside) = (random(&mut rng), random(&mut rng));
-        actor.crdt_doc.update_text(&base, &path);
-        actor.disk_content.insert(path.clone(), base.clone().into_bytes());
-        actor.merge_disk_content(&path, outside.clone().into_bytes());
-        assert_eq!(
-            actor.current_file_content(&path),
-            Some(&Content::String(outside.clone())),
-            "base {base:?} outside {outside:?}"
-        );
-    }
-}
-
 // File names with URI-reserved characters: the editor's `open` and `edit` must land in that very
 // file, the shared document must key it by that name, and the other peer must write that file.
 #[tokio::test]
@@ -1967,10 +1899,10 @@ async fn reserved_character_file_names_survive_editor_to_daemon_to_peer() {
         let mut w = World::named(0, 2, name).await;
         let (a, b) = (w.peers[0].dir.path().join(name), w.peers[1].dir.path().join(name));
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "one\ntwo\nthree\n", "{name}");
-        w.open_editor(0, 0).await;
+        w.open_editor(0, 0);
         w.local_edit(0, 0);
-        w.send_to_daemon(0, 0).await;
-        w.sync_all().await;
+        w.send_to_daemon(0, 0);
+        w.quiesce().await;
         let expected = w.peers[0].editors[0].as_ref().unwrap().buffer.clone();
         w.check().unwrap();
         assert_eq!(std::fs::read_to_string(&b).unwrap(), expected, "{name}");
@@ -1986,35 +1918,9 @@ async fn reserved_character_file_names_survive_editor_to_daemon_to_peer() {
     }
 }
 
-// An outside process creates a file that the daemon has never seen (no `disk_content` record)
-// while a peer creates the same path. If the daemon writes the peer's text before the watcher
-// event for the outside file arrives, the displaced outside bytes must still reach the shared
-// document; the later watcher event only sees the daemon's own bytes.
-#[test]
-fn outside_created_file_displaced_before_its_watcher_event_is_merged() {
-    for persist in [false, true] {
-        let dir = tempdir().unwrap();
-        let mut actor = peer_actor(&dir, true);
-        actor.persist = persist;
-        let path = RelativePath::new("n");
-        actor.crdt_doc.update_text("peer\n", &path);
-        std::fs::write(dir.path().join("n"), "local\n").unwrap();
-        assert!(!actor.disk_content.contains_key(&path));
-        actor.write_file(&path);
-        actor.file_created_or_changed(&path);
-        let shared = match actor.current_file_content(&path) {
-            Some(Content::String(text)) => text.clone(),
-            other => panic!("unexpected {other:?}"),
-        };
-        assert!(shared.contains("local"), "outside text lost: {shared:?}");
-        assert!(shared.contains("peer"), "shared text replaced by the outside file: {shared:?}");
-        assert_eq!(std::fs::read_to_string(dir.path().join("n")).unwrap(), shared);
-    }
-}
-
 // A peer deletes a file while an outside process on this peer has rewritten it and the watcher
 // event for that write is not yet handled. Applying the peer's delete removes the disk file
-// without comparing it to `disk_content`, so the outside text is gone from disk and from every
+// without looking at it, so the outside text is gone from disk and from every
 // document; the late watcher event finds no file. (On restart the same race is resolved the other
 // way: "Changed on disk while peers deleted it: the edit wins and is shared again.")
 // Failed before the fix on branch tvd-review.
@@ -2026,12 +1932,13 @@ async fn peer_delete_keeps_an_unhandled_outside_write() {
     // Peer 0 deletes the file.
     std::fs::remove_file(w.peers[0].dir.path().join("a")).unwrap();
     let path = w.path.clone();
-    w.peers[0].actor.file_created_or_changed(&path);
+    w.changed(0, &path);
     // Peer 1: an outside write whose watcher event is still queued.
+    w.peers[0].actor.settle();
     std::fs::write(&file1, "one\ntwo\nthree\nunsaved work\n").unwrap();
     w.sync_all().await;
-    w.peers[1].actor.file_created_or_changed(&path);
-    w.sync_all().await;
+    w.changed(1, &path);
+    w.quiesce().await;
     let on_disk = std::fs::read_to_string(&file1).ok();
     let shared = w.peers[1].actor.current_file_content(&path).cloned();
     assert!(
@@ -2042,25 +1949,26 @@ async fn peer_delete_keeps_an_unhandled_outside_write() {
 }
 
 // Same race while a Git command runs: the peer's delete is deferred, and an outside write to the
-// file during the command is not yet read. `finish_git` applied deferred removals before its
-// rescan and without comparing to `disk_content`, so the outside text was lost.
+// file during the command is not yet read. The end of the command applied deferred removals before its
+// rescan and without looking at the file, so the outside text was lost.
 // Failed before the fix on branch tvd-git-removal.
 #[tokio::test]
 async fn deferred_git_removal_keeps_an_outside_write() {
     let mut w = World::new(1, 2).await;
     let file1 = w.peers[1].dir.path().join("a");
     assert_eq!(std::fs::read_to_string(&file1).unwrap(), "one\ntwo\nthree\n");
-    w.peers[1].actor.git_running = true;
+    w.git(1, true).await;
     std::fs::remove_file(w.peers[0].dir.path().join("a")).unwrap();
     let path = w.path.clone();
-    w.peers[0].actor.file_created_or_changed(&path);
+    w.changed(0, &path);
+    w.peers[0].actor.settle();
     w.sync_all().await;
     assert!(file1.exists(), "removal must be deferred while Git runs");
     // Outside write (e.g. by the Git command) while Git runs.
     std::fs::write(&file1, "one\ntwo\nthree\nunsaved work\n").unwrap();
-    w.peers[1].actor.finish_git().unwrap();
-    w.peers[1].actor.file_created_or_changed(&path);
-    w.sync_all().await;
+    w.git(1, false).await;
+    w.changed(1, &path);
+    w.quiesce().await;
     let on_disk = std::fs::read_to_string(&file1).ok();
     let shared = w.peers[1].actor.current_file_content(&path).cloned();
     assert!(
@@ -2137,8 +2045,9 @@ async fn opening_a_file_new_to_the_document_keeps_its_text_once() {
             std::fs::write(&rewritten, "hello\nworld\n").unwrap();
         })),
     );
-    w.open_editor(0, 0).await;
+    w.open_editor(0, 0);
     assert!(sandbox::fault::disarm());
+    w.settle();
     assert_eq!(
         w.peers[0].actor.current_file_content(&w.path),
         Some(&Content::String("hello\nworld\n".into()))
@@ -2230,7 +2139,7 @@ async fn emptied_files_seeds(first: u64) {
         }
         for p in 0..w.peers.len() {
             let path = w.path.clone();
-            let versions = w.peers[p].actor.crdt_doc.file_versions(&path);
+            let versions = w.peers[p].actor.files.doc_mut().file_versions(&path);
             let all: String = versions.iter().filter_map(|v| v.text.clone()).collect();
             for token in &typed_before {
                 assert!(all.contains(*token), "seed {seed}: peer {p}'s history lacks {token:?}");
@@ -2266,7 +2175,7 @@ fn shared_directory(w: &World, p: usize, context: &str) -> std::collections::BTr
         .collect();
     let actor = &w.peers[p].actor;
     let shared: std::collections::BTreeMap<String, Vec<u8>> = actor
-        .crdt_doc
+        .files.doc()
         .files()
         .into_iter()
         .filter(|path| !path.display().to_string().starts_with(".teamtype"))
@@ -2300,22 +2209,19 @@ async fn joining_from_a_directory_with_files_keeps_the_shared_files_and_a_copy_o
             std::fs::write(sharer.join("same"), "equal on both sides\n").unwrap();
             std::fs::write(sharer.join("theirs"), "only the sharer has this\n").unwrap();
             std::fs::write(sharer.join("data"), [0xFF, 0, 1]).unwrap();
-            w.peers[0].actor.handle_message(DocMessage::RescanFiles);
+            w.peers[0].actor.handle(DocMessage::RescanFiles);
+            w.settle();
 
             let dir = tempdir().unwrap();
-            if persist {
-                std::fs::create_dir(dir.path().join(".teamtypev")).unwrap();
-            }
+            set_actor_id(&dir, &format!("{:08x}00000001", seed.wrapping_mul(0x9E37_79B9) & 0xFFFF_FFFF));
             let differs = seed % 4 != 0;
             std::fs::write(dir.path().join("a"), if differs { OWN } else { SHARED }).unwrap();
             std::fs::write(dir.path().join("same"), "equal on both sides\n").unwrap();
             std::fs::write(dir.path().join("mine"), "only the joiner has this\n").unwrap();
             std::fs::write(dir.path().join("data"), [0xFE, 7]).unwrap();
-            let mut actor = peer_actor_with(&dir, false, true, persist);
-            if !persist {
-                actor.crdt_doc.set_actor_from_hex(&format!("{:08x}00000001", seed.wrapping_mul(0x9E37_79B9) & 0xFFFF_FFFF));
-            }
+            let actor = peer_actor_with(&dir, false, true);
             w.peers.push(Peer { dir, actor, editors: [None, None], watcher: VecDeque::new(), git: false });
+            w.restarts.push(0);
             w.set_up_connections();
 
             let mut theirs = "only the sharer has this\n".to_string();
@@ -2326,40 +2232,34 @@ async fn joining_from_a_directory_with_files_keeps_the_shared_files_and_a_copy_o
                     7 => {
                         theirs.push_str("and more\n");
                         std::fs::write(sharer.join("theirs"), &theirs).unwrap();
-                        w.peers[0].actor.handle_message(DocMessage::RescanFiles);
+                        w.peers[0].actor.handle(DocMessage::RescanFiles);
                     }
                     8 => {
                         made_during_the_join = true;
                         std::fs::write(w.peers[1].dir.path().join("new"), "made during the join\n").unwrap();
-                        w.peers[1].actor.file_created_or_changed(&RelativePath::new("new"));
+                        w.changed(1, &RelativePath::new("new"));
                     }
                     0 => w.gen_sync(0, 1).await,
                     1 => w.gen_sync(1, 0).await,
                     2 => w.deliver(0, 1).await,
                     3 => w.deliver(1, 0).await,
-                    4 => w.peers[1].actor.handle_message(DocMessage::RescanFiles),
+                    4 => w.peers[1].actor.handle(DocMessage::RescanFiles),
                     5 => {
                         let name = ["a", "same", "mine", "data"][w.rng.random_range(0..4)];
-                        w.peers[1].actor.file_created_or_changed(&RelativePath::new(name));
+                        w.changed(1, &RelativePath::new(name));
                     }
-                    _ if persist => {
-                        // Stopped, with or without the document saved since the last change.
-                        if w.rng.random_bool(0.5) {
-                            w.peers[1].actor.persist().unwrap();
-                        }
-                        w.peers[1].actor = peer_actor_with(&w.peers[1].dir, false, false, true);
-                        w.connect_daemon(1);
-                    }
+                    _ if persist => w.kill_restart(1, false).await,
                     _ => {}
                 }
+                w.let_time_pass();
             }
             for _ in 0..2 {
-                w.sync_all().await;
+                w.quiesce().await;
                 for peer in &mut w.peers {
-                    peer.actor.handle_message(DocMessage::RescanFiles);
+                    peer.actor.handle(DocMessage::RescanFiles);
                 }
             }
-            w.sync_all().await;
+            w.quiesce().await;
             w.check().unwrap_or_else(|error| panic!("{context}: {error}"));
 
             let files = shared_directory(&w, 0, &context);
@@ -2395,17 +2295,17 @@ async fn joining_from_a_directory_with_files_keeps_the_shared_files_and_a_copy_o
             // Not even for a moment did the joiner's text become the shared file or part of it.
             for p in 0..2 {
                 let path = w.path.clone();
-                for version in w.peers[p].actor.crdt_doc.file_versions(&path) {
+                for version in w.peers[p].actor.files.doc_mut().file_versions(&path) {
                     let text = version.text.unwrap_or_default();
                     assert!(!text.contains("joiner"), "{context}: peer {p}'s history of the file has {text:?}");
                 }
             }
             // The join is over, also for a daemon started later.
-            assert!(!w.peers[1].actor.joining, "{context}: the join did not complete");
+            assert!(w.peers[1].actor.joining == Joining::No, "{context}: the join did not complete");
             if persist {
                 assert!(!w.peers[1].dir.path().join(".teamtypev/joining").exists(), "{context}");
-                w.peers[1].actor = peer_actor_with(&w.peers[1].dir, false, false, true);
-                assert!(!w.peers[1].actor.joining, "{context}: a restart began the join again");
+                w.kill_restart(1, false).await;
+                assert!(w.peers[1].actor.joining == Joining::No, "{context}: a restart began the join again");
             }
         }
     }
@@ -2418,17 +2318,12 @@ async fn joining_from_a_directory_with_files_keeps_the_shared_files_and_a_copy_o
 async fn joiner_with_an_unreadable_saved_document_joins_again_without_merging() {
     let mut w = World::with(32_000, 2, "a", true, true).await;
     let dir = w.peers[1].dir.path().to_path_buf();
-    std::fs::write(dir.join(".teamtypev/doc"), b"not a document").unwrap();
+    w.stop(1);
+    std::fs::write(dir.join(".teamtypev/doc/store"), "not a store, ".repeat(1000)).unwrap();
     std::fs::write(dir.join("a"), "edited while the document was broken\n").unwrap();
-    w.peers[1].actor = peer_actor_with(&w.peers[1].dir, false, false, true);
-    w.connect_daemon(1);
-    assert!(w.peers[1].actor.joining);
-    for _ in 0..2 {
-        for peer in &mut w.peers {
-            peer.actor.handle_message(DocMessage::RescanFiles);
-        }
-        w.sync_all().await;
-    }
+    w.kill_restart(1, false).await;
+    assert!(w.peers[1].actor.joining == Joining::Yes);
+    w.quiesce().await;
     w.check().unwrap();
     let files = shared_directory(&w, 0, "sharer");
     assert_eq!(files, shared_directory(&w, 1, "joiner"));
@@ -2453,7 +2348,7 @@ async fn a_death_while_swapping_in_a_peers_file_keeps_the_unseen_file() {
         std::fs::write(w.peers[0].dir.path().join("a"), "mine\n").unwrap();
         std::fs::write(w.peers[1].dir.path().join("a"), "yours\n").unwrap();
         w.peers[1].watcher.push_back(WatcherEventType::Created);
-        w.watcher(1).await;
+        w.watcher(1);
         w.gen_sync(1, 0).await;
         sandbox::fault::arm_at_any_point(w.peers[0].dir.path(), after, sandbox::fault::Action::Crash);
         w.deliver(1, 0).await;

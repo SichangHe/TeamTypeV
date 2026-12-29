@@ -14,8 +14,6 @@ pub mod config;
 mod conn_core;
 #[cfg(not(target_family = "wasm"))]
 pub mod daemon;
-#[cfg(not(target_family = "wasm"))]
-mod disk_core;
 pub mod document;
 #[cfg(not(target_family = "wasm"))]
 pub mod editor;
@@ -59,13 +57,13 @@ mod patch_shape_tests;
 pub mod path;
 #[cfg(not(target_family = "wasm"))]
 pub mod peer;
-#[cfg(not(target_family = "wasm"))]
-mod pending_core;
 #[cfg_attr(target_family = "wasm", path = "perf_off.rs")]
 pub mod perf;
 mod position_core;
 #[cfg(not(target_family = "wasm"))]
 pub mod sandbox;
+#[cfg(not(target_family = "wasm"))]
+mod start;
 #[cfg(not(target_family = "wasm"))]
 pub mod store;
 #[cfg(test)]

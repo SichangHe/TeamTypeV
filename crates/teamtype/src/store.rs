@@ -9,19 +9,22 @@
 //! A finished save survives a killed process and a power cut: one `fsync` per save.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OpenFlags, Transaction, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, params};
 
 use crate::file_core::{Content, Staged, State};
 use crate::path::RelativePath;
 use crate::sandbox;
 
 const STORE_FILE: &str = "store";
-const LOCK_FILE: &str = "lock";
+const WAL_FILE: &str = "store-wal";
+pub const LOCK_FILE: &str = "lock";
 /// `TTyV`, in the file's header: another program's SQLite file is not taken for a store.
 const APPLICATION_ID: i32 = 0x5454_7956;
 /// Counts up when an older program could no longer read the store correctly.
@@ -39,7 +42,11 @@ const SCHEMA: &str = "
         id INTEGER               -- identity of the file that moves
     ) STRICT;
     CREATE TABLE displaced (name INTEGER PRIMARY KEY, path TEXT NOT NULL, base BLOB) STRICT;
-    CREATE TABLE applied (session TEXT PRIMARY KEY, n INTEGER NOT NULL) STRICT, WITHOUT ROWID;
+    CREATE TABLE applied (
+        session TEXT PRIMARY KEY,
+        n INTEGER NOT NULL,      -- last applied edit; 0: opened
+        at INTEGER NOT NULL      -- when, in seconds since 1970
+    ) STRICT, WITHOUT ROWID;
 ";
 
 /// What is saved about a shared file.
@@ -67,6 +74,15 @@ pub struct Displaced {
     pub base: Content,
 }
 
+/// How far the edits of one editor session are in the document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Applied {
+    /// The number of the last edit; 0: the session was opened.
+    pub n: u64,
+    /// When that was, in seconds since 1970.
+    pub at: i64,
+}
+
 /// Everything a store has.
 #[derive(Debug, Default)]
 pub struct Saved {
@@ -77,8 +93,7 @@ pub struct Saved {
     pub files: HashMap<RelativePath, Entry>,
     /// By the name of the staged file.
     pub displaced: HashMap<u64, Displaced>,
-    /// The number of the last applied edit of each editor session.
-    pub applied: HashMap<String, u64>,
+    pub applied: HashMap<String, Applied>,
 }
 
 /// One save: what changed since the last one.
@@ -88,7 +103,8 @@ pub struct Changed<'a> {
     pub files: Vec<(&'a RelativePath, &'a Entry)>,
     /// `None`: it is not watched any more.
     pub displaced: Vec<(u64, Option<&'a Displaced>)>,
-    pub applied: Vec<(&'a str, u64)>,
+    /// `None`: the session is forgotten.
+    pub applied: Vec<(&'a str, Option<Applied>)>,
 }
 
 /// The document's part of a save.
@@ -113,14 +129,95 @@ pub struct Store {
     n_added_bytes: usize,
     n_saves: u64,
     /// Held while the store is open: one daemon at a time.
-    _lock: File,
+    _lock: Arc<Lock>,
 }
 
 fn open_files(dir: &Path) -> OpenFiles {
-    [STORE_FILE, "store-wal", LOCK_FILE].map(|name| {
+    [STORE_FILE, WAL_FILE, LOCK_FILE].map(|name| {
         let metadata = std::fs::symlink_metadata(dir.join(name)).ok()?;
         Some((metadata.dev(), metadata.ino()))
     })
+}
+
+/// The store cannot be read, and never will: its files have other bytes than were written.
+#[derive(Debug)]
+pub struct Damaged;
+
+impl fmt::Display for Damaged {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "The saved data of TeamTypeV is damaged")
+    }
+}
+
+#[derive(Debug)]
+pub struct Lock(File);
+
+impl Drop for Lock {
+    /// Not just closed: a program that is being started has all open files for a moment, and
+    /// would keep the lock.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Only one program at a time uses the store in `dir`: the one that has this lock.
+pub fn lock(base_dir: &Path, dir: &Path) -> Result<Arc<Lock>> {
+    let lock = File::create(dir.join(LOCK_FILE))?;
+    lock.try_lock().with_context(|| {
+        format!(
+            "Another TeamTypeV already shares '{}'. Only one at a time can",
+            base_dir.display()
+        )
+    })?;
+    Ok(Arc::new(Lock(lock)))
+}
+
+/// Removes the saved data, for a fresh start. What is staged stays.
+///
+/// # Errors
+///
+/// When another daemon has the store.
+pub fn remove(base_dir: &Path) -> Result<()> {
+    let dir = base_dir.join(sandbox::STORE_DIR);
+    if !dir.exists() {
+        return Ok(());
+    }
+    let _lock = lock(base_dir, &dir)?;
+    discard(base_dir)
+}
+
+/// The same, by the daemon that has the store, right before it ends.
+pub fn discard(base_dir: &Path) -> Result<()> {
+    let dir = base_dir.join(sandbox::STORE_DIR);
+    // The log first: SQLite would add a log to a store that it does not belong to.
+    for name in [WAL_FILE, STORE_FILE] {
+        match sandbox::remove_file(base_dir, &dir.join(name)) {
+            Err(error) if !sandbox::is_not_found(&error) => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The saved document of `base_dir`, for `Document::try_load`, whether a daemon runs or not.
+///
+/// # Errors
+///
+/// When there is none, or it cannot be read.
+pub fn read_document(base_dir: &Path) -> Result<Vec<u8>> {
+    let dir = std::fs::canonicalize(base_dir)?.join(sandbox::STORE_DIR);
+    if dir.is_file() {
+        // An older program saved it, and no daemon of this version ran since.
+        return sandbox::read_file(base_dir, &dir);
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let connection = Connection::open_with_flags(dir.join(STORE_FILE), flags)?;
+    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+    let mut changes = connection.prepare("SELECT bytes FROM change ORDER BY id")?;
+    let changes = changes.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+    Ok(changes.collect::<rusqlite::Result<Vec<_>>>()?.concat())
 }
 
 impl Store {
@@ -128,24 +225,32 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// When another daemon has it. Also when the store is of a newer version, damaged, or still to
-    /// be converted from the files of an older program; changes nothing then.
+    /// When another daemon has it. Also when the store is of a newer version, [`Damaged`], or still
+    /// to be converted from the files of an older program; changes nothing then.
     pub fn open(base_dir: &Path) -> Result<(Self, Saved)> {
-        // SQLite is told to follow no link, also none on the way to the base directory.
-        let dir = std::fs::canonicalize(base_dir)?.join(sandbox::STORE_DIR);
+        let dir = base_dir.join(sandbox::STORE_DIR);
         ensure!(
             !dir.is_file(),
             "'{}' was saved by an older TeamTypeV and is to be converted first",
             dir.display()
         );
         sandbox::create_dir_all(base_dir, &base_dir.join(sandbox::STAGED_DIR))?;
-        let lock = File::create(dir.join(LOCK_FILE))?;
-        lock.try_lock().with_context(|| {
-            format!(
-                "Another TeamTypeV already shares '{}'. Only one at a time can",
-                base_dir.display()
-            )
-        })?;
+        let lock = lock(base_dir, &dir)?;
+        Self::open_in(base_dir, &dir, lock).map_err(|error| match error.downcast_ref() {
+            Some(rusqlite::Error::SqliteFailure(cause, _)) => match cause.code {
+                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => error.context(Damaged),
+                _ => error,
+            },
+            // Something is not there, or not what this version writes.
+            Some(_) => error.context(Damaged),
+            None => error,
+        })
+    }
+
+    /// The store in the directory `dir`, which must be there.
+    pub fn open_in(base_dir: &Path, dir: &Path, lock: Arc<Lock>) -> Result<(Self, Saved)> {
+        // SQLite is told to follow no link, also none on the way to the base directory.
+        let dir = std::fs::canonicalize(dir)?;
         let file = dir.join(STORE_FILE);
         let mut connection = Connection::open_with_flags(
             &file,
@@ -261,12 +366,16 @@ impl Store {
                 Displaced { path, base },
             );
         }
-        let mut applied = self.connection.prepare("SELECT session, n FROM applied")?;
+        let mut applied = self
+            .connection
+            .prepare("SELECT session, n, at FROM applied")?;
         let mut rows = applied.query([])?;
         while let Some(row) = rows.next()? {
-            saved
-                .applied
-                .insert(row.get(0)?, row.get::<_, i64>(1)?.cast_unsigned());
+            let applied = Applied {
+                n: row.get::<_, i64>(1)?.cast_unsigned(),
+                at: row.get(2)?,
+            };
+            saved.applied.insert(row.get(0)?, applied);
         }
         Ok(saved)
     }
@@ -330,11 +439,15 @@ impl Store {
                 transaction.execute("DELETE FROM displaced WHERE name = ?", [name])?;
             }
         }
-        for (session, n) in &changed.applied {
-            transaction.execute(
-                "INSERT OR REPLACE INTO applied VALUES (?, ?)",
-                params![session, n.cast_signed()],
-            )?;
+        for (session, applied) in &changed.applied {
+            if let Some(Applied { n, at }) = applied {
+                transaction.execute(
+                    "INSERT OR REPLACE INTO applied VALUES (?, ?, ?)",
+                    params![session, n.cast_signed(), at],
+                )?;
+            } else {
+                transaction.execute("DELETE FROM applied WHERE session = ?", [session])?;
+            }
         }
         if self.n_saves.is_multiple_of(N_SAVES_BETWEEN_CLEANING) {
             transaction.execute(
@@ -404,6 +517,11 @@ mod tests {
         )
     }
 
+    #[expect(clippy::unnecessary_wraps)]
+    fn at(n: u64) -> Option<Applied> {
+        Some(Applied { n, at: 7 })
+    }
+
     fn changes(changes: Changes) -> Changed {
         Changed {
             changes,
@@ -428,12 +546,12 @@ mod tests {
                 .save(&Changed {
                     files: entries.iter().collect(),
                     displaced: vec![(3, Some(&displaced)), (u64::MAX, Some(&displaced))],
-                    applied: vec![("s", 1), ("t", u64::MAX)],
+                    applied: vec![("s", at(1)), ("t", at(u64::MAX))],
                     ..changes(Changes::Added(b"ab"))
                 })
                 .expect("saves");
             let gone = vec![(3, None)];
-            let applied = vec![("s", 2)];
+            let applied = vec![("s", at(2))];
             let changed = Changed {
                 displaced: gone,
                 applied,
@@ -452,7 +570,9 @@ mod tests {
         assert_eq!(saved.displaced, HashMap::from([(u64::MAX, displaced)]));
         assert_eq!(
             saved.applied,
-            HashMap::from([("s".into(), 2), ("t".into(), u64::MAX)])
+            HashMap::from(
+                [("s".into(), 2), ("t".into(), u64::MAX)].map(|(s, n)| (s, Applied { n, at: 7 }))
+            )
         );
         let files = entries.keys().map(|path| (path, &Entry::NEW)).collect();
         store
@@ -483,7 +603,7 @@ mod tests {
         let dir = folder();
         let (mut store, _) = Store::open(dir.path()).expect("opens");
         let small = Changed {
-            applied: vec![("s", 1)],
+            applied: vec![("s", at(1))],
             ..changes(Changes::Added(b"a"))
         };
         store.save(&small).expect("saves");
@@ -504,7 +624,7 @@ mod tests {
         store
             .save(&Changed {
                 files: vec![(&path, &big)],
-                applied: vec![("s", 2)],
+                applied: vec![("s", at(2))],
                 ..changes(Changes::Added(b"b"))
             })
             .expect_err("the disk is full");
@@ -513,7 +633,10 @@ mod tests {
         let (_, saved) = Store::open(dir.path()).expect("opens");
         assert_eq!(saved.changes, b"ac");
         assert!(saved.files.is_empty());
-        assert_eq!(saved.applied, HashMap::from([("s".into(), 1)]));
+        assert_eq!(
+            saved.applied,
+            HashMap::from([("s".into(), Applied { n: 1, at: 7 })])
+        );
     }
 
     #[test]
@@ -557,7 +680,7 @@ mod tests {
     /// Without its log, or with another store in its place, SQLite would say that it saved.
     #[test]
     fn a_store_without_its_files_saves_nothing() {
-        for name in [STORE_FILE, "store-wal", LOCK_FILE] {
+        for name in [STORE_FILE, WAL_FILE, LOCK_FILE] {
             let dir = folder();
             let (mut store, _) = Store::open(dir.path()).expect("opens");
             store.save(&changes(Changes::Added(b"a"))).expect("saves");

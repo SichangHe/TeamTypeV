@@ -247,7 +247,7 @@ impl SyncActor {
             "The sharer started a new history, so your changes here cannot be merged with theirs. Nothing was overwritten. Save any changes you made since you were last connected elsewhere, then run `teamtypev join` again; it asks before replacing this directory's files with the sharer's."
         );
         let teamtypev_dir = self.document_handle.base_dir().join(".teamtypev");
-        let _ = std::fs::remove_file(teamtypev_dir.join("doc"));
+        let _ = crate::store::discard(self.document_handle.base_dir());
         // So that the next join asks before overwriting.
         let _ = std::fs::remove_file(teamtypev_dir.join("joined"));
         std::process::exit(1);
@@ -503,7 +503,7 @@ mod tests {
             ..AppConfig::default()
         };
         SyncActor::new(
-            DocumentActorHandle::new(&config, false, is_host, true),
+            DocumentActorHandle::new(&config, false, is_host).expect("starts"),
             Box::new(UnusedConnection),
             true,
         )
@@ -571,6 +571,8 @@ mod tests {
         });
         let document = syncer.document_handle.clone();
         let sync = tokio::spawn(syncer.run());
+        // Waits until the file is shared.
+        document.git_heads().await;
         for n in 1..=N_MOVES {
             document.send_message(DocMessage::RandomEdit).await;
             let heads = document.git_heads().await;
@@ -657,7 +659,7 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(!directory.path().join(".teamtypev/doc").exists());
+            assert!(!directory.path().join(".teamtypev/doc/store").exists());
             assert!(!directory.path().join(".teamtypev/joined").exists());
             assert_eq!(
                 std::fs::read_to_string(directory.path().join("local.txt"))?,

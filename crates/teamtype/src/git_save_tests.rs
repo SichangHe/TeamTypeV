@@ -75,7 +75,7 @@ async fn forwarded_git_retains_typing_and_rejects_saves_until_writer_stops() -> 
             base_dir: root.path().to_path_buf(),
             ..Default::default()
         };
-        let handle = DocumentActorHandle::new(&config, true, true, false);
+        let handle = DocumentActorHandle::new(&config, true, true).expect("starts");
         let (mut editor, uri) = test_editor(&handle, "text", "content1").await?;
         start(handle.clone())?;
         let (input, mut writer) = Input::new()?;
@@ -264,7 +264,7 @@ async fn checkout_refuses_saved_typing_but_explicit_restore_deletes_it() -> Resu
         base_dir: root.path().to_path_buf(),
         ..Default::default()
     };
-    let handle = DocumentActorHandle::new(&config, true, true, false);
+    let handle = DocumentActorHandle::new(&config, true, true).expect("starts");
     let (mut editor, uri) = test_editor(&handle, "text", "content1").await?;
     start(handle.clone())?;
     let edited = test_editor_request(
@@ -347,7 +347,7 @@ async fn forwarded_git_waits_for_background_writers_before_reconciling() -> Resu
         base_dir: root.path().to_path_buf(),
         ..Default::default()
     };
-    let handle = DocumentActorHandle::new(&config, true, true, false);
+    let handle = DocumentActorHandle::new(&config, true, true).expect("starts");
     let (mut editor, uri) = test_editor(&handle, "text", "content1").await?;
     start(handle.clone())?;
     assert_eq!(

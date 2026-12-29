@@ -212,10 +212,6 @@ async fn main() -> Result<()> {
 }
 
 async fn run_daemon(app_config: AppConfig, init_doc: bool) -> Result<Daemon> {
-    // Every peer keeps its history across restarts, so that the sharer's history continues and
-    // joiners can tell whether theirs belongs to it; see `peer::sync`.
-    let persist = true;
-
     config::ensure_teamtypev_is_ignored(&app_config.base_dir)?;
 
     debug!("Starting TeamTypeV on {}.", app_config.base_dir.display());
@@ -223,7 +219,7 @@ async fn run_daemon(app_config: AppConfig, init_doc: bool) -> Result<Daemon> {
     // Setup a new daemon from the derived config. Immediately join the handle because that's what
     // actually starts the local socket and any configured network connections. Return the result
     // so the calling context can determine when to terminate.
-    Daemon::new(app_config, init_doc, persist)
+    Daemon::new(app_config, init_doc)
         .await
         .context("Could not start TeamTypeV here")
 }

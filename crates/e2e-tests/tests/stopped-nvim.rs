@@ -73,7 +73,7 @@ async fn typed_text_is_kept_once(max_waiting_bytes: Option<usize>) {
         max_waiting_bytes,
         ..AppConfig::default()
     };
-    let document = DocumentActorHandle::new(&config, true, true, true);
+    let document = DocumentActorHandle::new(&config, true, true).expect("starts");
     let socket = base_dir.join(".teamtypev/socket");
     spawn_socket_listener(&socket, document.clone()).expect("listens");
 

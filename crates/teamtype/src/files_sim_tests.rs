@@ -568,6 +568,10 @@ impl World {
         world
     }
 
+    fn files(&mut self) -> &mut Files {
+        &mut self.daemon.as_mut().expect("runs").files
+    }
+
     fn dir(&self) -> PathBuf {
         self.root.join("shared")
     }
@@ -715,7 +719,7 @@ impl World {
 
     /// Calls `reconcile` for the files that the watcher named by now, and judges what it did.
     fn reconcile(&mut self) {
-        if self.git_runs || !self.start() {
+        if !self.start() {
             return;
         }
         let is_rescan = self.rescan_at.is_some_and(|at| at <= self.now);
@@ -843,7 +847,7 @@ impl World {
                 .chain(self.rescan_at)
                 .chain(files.and_then(Files::wake_at))
                 .min()
-                .filter(|_| !self.git_runs && !self.is_busy);
+                .filter(|_| !self.is_busy);
             let is_job = job
                 .as_ref()
                 .is_some_and(|(at, _)| call.is_none_or(|call| *at <= call));
@@ -892,7 +896,6 @@ impl World {
             let Ok(mut saved) = daemon.files.saved() else {
                 return false;
             };
-            drop(saved.changes());
             let to_peer = saved.message(&mut daemon.sync);
             let to_daemon = self.peer.generate_sync_message(&mut self.peer_sync);
             if to_peer.is_none() && to_daemon.is_none() {
@@ -1095,8 +1098,8 @@ impl World {
             true
         });
         self.n_edits -= n_refused;
-        if let Ok(saved) = daemon.files.saved() {
-            let last = saved.applied("editor");
+        if daemon.files.saved().is_ok() {
+            let last = daemon.files.applied("editor").unwrap_or(0);
             self.unanswered.retain(|(n, ..)| *n > last);
         }
     }
@@ -1200,7 +1203,10 @@ impl World {
             10 if self.daemon.is_some() => {
                 self.git_runs = !self.git_runs;
                 self.note("Git starts or ends", &self.git_runs.to_string());
-                if !self.git_runs {
+                if self.git_runs {
+                    self.files().pause();
+                } else {
+                    self.files().resume();
                     self.rescan_at = Some(self.now);
                 }
             }
@@ -1240,6 +1246,7 @@ impl World {
         self.end_trouble();
         if self.git_runs {
             self.git_runs = false;
+            self.files().resume();
             self.rescan_at = Some(self.now);
         }
         if self.rng.random_range(0..3) == 0 {

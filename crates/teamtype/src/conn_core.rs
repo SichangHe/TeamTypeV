@@ -43,11 +43,6 @@ pub struct Sessions<S> {
     hist: Ghost<Seq<(bool, Seq<u8>)>>,
 }
 
-/// The editors that hold `f`, as an `N`-editor fact.
-pub open spec fn held(doms: Seq<ISet<Seq<u8>>>, f: Seq<u8>) -> bool {
-    exists|i: int| 0 <= i < doms.len() && #[trigger] doms[i].contains(f)
-}
-
 impl<S> Sessions<S> {
     /// This editor's log of opens and drops.
     pub closed spec fn log(&self) -> Seq<(bool, Seq<u8>)> {
@@ -234,74 +229,9 @@ pub fn same(a: &[u8], b: &[u8]) -> (r: bool)
     true
 }
 
-pub open spec fn doms_of<S>(eds: Seq<&Sessions<S>>) -> Seq<ISet<Seq<u8>>> {
-    eds.map_values(|e: &Sessions<S>| e.dom())
-}
-
-/// Whether any of the `N` editors holds a server for `f` (the daemon then holds back writes).
-pub fn held_by_any<S>(eds: &[&Sessions<S>], f: &[u8]) -> (r: bool)
-    requires forall|i: int| 0 <= i < eds@.len() ==> (#[trigger] eds@[i]).wf(),
-    ensures r == held(doms_of(eds@), f@),
-{
-    let mut i: usize = 0;
-    while i < eds.len()
-        invariant
-            i <= eds@.len(),
-            forall|i: int| 0 <= i < eds@.len() ==> (#[trigger] eds@[i]).wf(),
-            forall|k: int| 0 <= k < i ==> !(#[trigger] eds@[k]).dom().contains(f@),
-        decreases eds@.len() - i,
-    {
-        if eds[i].contains(f) {
-            assert(doms_of(eds@)[i as int].contains(f@));
-            return true;
-        }
-        i += 1;
-    }
-    assert(!held(doms_of(eds@), f@)) by {
-        if held(doms_of(eds@), f@) {
-            let k = choose|k: int| 0 <= k < doms_of(eds@).len() && #[trigger] doms_of(eds@)[k].contains(f@);
-            assert(eds@[k].dom().contains(f@));
-        }
-    }
-    false
-}
-
-/// `N` editors: dropping one editor's file (rejected edit, close) or the whole editor (connection
-/// closed) leaves every other editor's sessions as they were, so `f` stays held iff another
-/// editor still holds it.
-pub proof fn lemma_drop_one(doms: Seq<ISet<Seq<u8>>>, k: int, d: ISet<Seq<u8>>, f: Seq<u8>)
-    requires 0 <= k < doms.len(), !d.contains(f),
-    ensures
-        held(doms.update(k, d), f) == exists|j: int| 0 <= j < doms.len() && j != k && #[trigger] doms[j].contains(f),
-        held(doms.remove(k), f) == exists|j: int| 0 <= j < doms.len() && j != k && #[trigger] doms[j].contains(f),
-{
-    let u = doms.update(k, d);
-    let v = doms.remove(k);
-    if held(u, f) {
-        let j = choose|j: int| 0 <= j < u.len() && #[trigger] u[j].contains(f);
-        assert(j != k && doms[j].contains(f));
-    }
-    if held(v, f) {
-        let j = choose|j: int| 0 <= j < v.len() && #[trigger] v[j].contains(f);
-        if j < k { assert(doms[j].contains(f)); } else { assert(doms[j + 1].contains(f)); }
-    }
-    if exists|j: int| 0 <= j < doms.len() && j != k && #[trigger] doms[j].contains(f) {
-        let j = choose|j: int| 0 <= j < doms.len() && j != k && #[trigger] doms[j].contains(f);
-        assert(u[j].contains(f));
-        if j < k { assert(v[j].contains(f)); } else { assert(v[j - 1].contains(f)); }
-    }
-}
-
-/// `N` editors: invalidating `f` in every editor (binary replacement) leaves nobody holding it.
-pub proof fn lemma_invalidate_all(doms: Seq<ISet<Seq<u8>>>, f: Seq<u8>)
-    ensures !held(doms.map_values(|d: ISet<Seq<u8>>| d.remove(f)), f),
-{
-}
-
 } // verus!
 
 impl<S> Sessions<S> {
-    #[cfg(test)]
     /// The server of `f`. Trusted glue: only reads `vals`, never changes which files are held.
     pub fn get(&self, f: &[u8]) -> Option<&S> {
         self.find(f).map(|i| &self.vals[i])
