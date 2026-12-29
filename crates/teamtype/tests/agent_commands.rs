@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #![cfg(feature = "cli")]
+#![expect(clippy::disallowed_methods, reason = "a test starts programs itself")]
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};

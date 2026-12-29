@@ -238,11 +238,10 @@ async fn checkout_refuses_saved_typing_but_explicit_restore_deletes_it() -> Resu
         vec!["commit", "-qm", "base"],
         vec!["checkout", "-qb", "other"],
     ] {
-        let output = Command::new(git_program()?)
+        let output = exec::git()?
             .args(args)
             .current_dir(root.path())
-            .output()
-            .await?;
+            .output()?;
         assert!(
             output.status.success(),
             "{}",
@@ -251,11 +250,10 @@ async fn checkout_refuses_saved_typing_but_explicit_restore_deletes_it() -> Resu
     }
     std::fs::write(root.path().join("text"), "other branch")?;
     for args in [vec!["commit", "-qam", "other"], vec!["checkout", "base"]] {
-        let output = Command::new(git_program()?)
+        let output = exec::git()?
             .args(args)
             .current_dir(root.path())
-            .output()
-            .await?;
+            .output()?;
         assert!(
             output.status.success(),
             "{}",

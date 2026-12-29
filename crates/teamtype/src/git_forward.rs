@@ -20,11 +20,11 @@ use anyhow::{Context, Result, bail};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
 
 use crate::daemon::DocumentActorHandle;
+use crate::exec;
 use crate::git_queue::Running;
 use tracing::warn;
 
@@ -217,20 +217,6 @@ pub fn excluded(path: &Path) -> bool {
                     .iter()
                     .any(|name| component.as_os_str() == *name)
         })
-}
-
-/// The real Git, never our wrapper: in an activated shell `git` on the PATH is `teamtypev git`, so
-/// running that from here would start itself without end.
-fn git_program() -> Result<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .filter(|path| !path.ends_with(".teamtypev/bin") && !path.ends_with(".teamtype/bin"))
-        .map(|path| path.join("git"))
-        .filter_map(|path| path.canonicalize().ok())
-        .find(|path| {
-            std::fs::metadata(path)
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
-        .context("Git is not installed on the sharer")
 }
 
 pub fn remove_old_hook(root: &Path) {
@@ -605,7 +591,7 @@ async fn execute(handle: &DocumentActorHandle, job: &Job, group_pid: &AtomicU32)
         bail!("Git working directory must be inside the shared directory");
     }
     if let Some(terminal) = &job.request.terminal {
-        let code = terminal::execute(job, git_program()?, &root, &cwd, terminal, group_pid).await?;
+        let code = terminal::execute(job, &root, &cwd, terminal, group_pid).await?;
         // Reaped: a later failure must not signal a group id that another process may get.
         group_pid.store(0, Ordering::SeqCst);
         handle.git_finished().await?;
@@ -614,12 +600,7 @@ async fn execute(handle: &DocumentActorHandle, job: &Job, group_pid: &AtomicU32)
             .await?;
         return Ok(());
     }
-    let mut command = group_command(git_program()?);
-    for (key, _) in std::env::vars_os() {
-        if key.as_bytes().starts_with(b"GIT_") {
-            command.env_remove(key);
-        }
-    }
+    let mut command = exec::forwarded_git()?;
     match crate::git_identity::decide(&handle.git.policy, job.request.identity.as_ref()) {
         crate::git_identity::Decision::Use(who) => {
             command
@@ -793,9 +774,7 @@ pub async fn client(directory: Option<&Path>, args: Vec<OsString>) -> Result<i32
         cwd: cwd.as_os_str().as_bytes().to_vec(),
         heads: vec![],
         terminal: Terminal::detect()?,
-        identity: git_program()
-            .ok()
-            .and_then(|git| crate::git_identity::from_local_git_config(&git, &current)),
+        identity: crate::git_identity::from_local_git_config(&current),
     };
     let (started, running) = tokio::sync::watch::channel(false);
     let mut terminal = request
@@ -972,12 +951,6 @@ impl Drop for ProcessGroup {
     fn drop(&mut self) {
         self.terminate();
     }
-}
-
-fn group_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    let mut command = Command::new(program);
-    command.process_group(0);
-    command
 }
 
 /// Sends Git output to one client without ever blocking Git on it for long. A client that does
@@ -1705,6 +1678,7 @@ mod tests {
         let pid = std::fs::read_to_string(root.path().join(".git/held.pid"))?
             .trim()
             .parse::<i32>()?;
+        #[expect(clippy::disallowed_methods, reason = "a test starts programs itself")]
         let alive = || {
             let stat = std::process::Command::new("ps")
                 .args(["-o", "stat=", "-p", &pid.to_string()])
@@ -1891,7 +1865,9 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_escalates_only_after_grace() -> Result<()> {
-        let mut child = group_command("sh")
+        #[expect(clippy::disallowed_methods, reason = "a test starts programs itself")]
+        let mut child = tokio::process::Command::new("sh")
+            .process_group(0)
             .args(["-c", "trap '' TERM; echo ready; sleep 30"])
             .stdout(Stdio::piped())
             .spawn()?;
@@ -1963,41 +1939,6 @@ mod tests {
             PathBuf::from("/bin/teamtypev")
         );
         assert!(validate_args(&[b"-h".to_vec()]).is_ok());
-    }
-
-    #[test]
-    fn git_program_skips_both_projects_wrappers() -> Result<()> {
-        if let Some(expected) = std::env::var_os("TEAMTYPEV_TEST_REAL_GIT") {
-            assert_eq!(git_program()?, PathBuf::from(expected));
-            let identity =
-                crate::git_identity::from_local_git_config(&git_program()?, Path::new("/"));
-            assert_eq!(identity.context("identity")?.name, "Ada");
-            return Ok(());
-        }
-        let real_git = git_program()?;
-        let root = tempfile::tempdir()?;
-        let mut paths = Vec::new();
-        for name in [".teamtype", ".teamtypev"] {
-            let bin = root.path().join(name).join("bin");
-            std::fs::create_dir_all(&bin)?;
-            std::fs::write(bin.join("git"), "#!/bin/sh\nexit 1\n")?;
-            std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755))?;
-            paths.push(bin);
-        }
-        let config = root.path().join("gitconfig");
-        std::fs::write(&config, "[user]\nname = Ada\nemail = ada@example.org\n")?;
-        paths.push(real_git.parent().context("Git directory")?.to_path_buf());
-        let status = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "git_forward::tests::git_program_skips_both_projects_wrappers",
-            ])
-            .env("PATH", std::env::join_paths(paths)?)
-            .env("TEAMTYPEV_TEST_REAL_GIT", real_git)
-            .env("GIT_CONFIG_GLOBAL", config)
-            .status()?;
-        assert!(status.success());
-        Ok(())
     }
 
     #[test]

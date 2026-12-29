@@ -46,6 +46,7 @@ impl Neovim {
             "Before running e2e tests you must build {TEAMTYPEV_DEBUG_BINARY}"
         );
         let handler = Dummy::new();
+        #[expect(clippy::disallowed_methods, reason = "a test starts programs itself")]
         let mut cmd = Command::new("nvim");
         cmd.arg("--headless");
         cmd.arg("--embed");

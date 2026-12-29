@@ -27,6 +27,7 @@ const GIT_BRANCHES: [&str; 3] = ["main", "side", "other"];
 /// that serves as `HOME` and `XDG_CONFIG_HOME`: `GIT_CONFIG_GLOBAL` does not cover the global
 /// ignore and attributes files, and the template directory is cut off by `--template=` on `init`
 /// and `clone`, so nothing of the developer's machine reaches the world.
+#[expect(clippy::disallowed_methods, reason = "a test starts programs itself")]
 fn run_git(home: &Path, dir: &Path, args: &[&str]) -> (bool, String) {
     let mut command = std::process::Command::new("git");
     for (key, _) in std::env::vars_os() {

@@ -9,7 +9,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -18,12 +18,13 @@ use nix::sys::signal::{Signal, killpg};
 use nix::sys::termios::{
     SetArg, SpecialCharacterIndices, Termios, cfmakeraw, tcgetattr, tcsetattr,
 };
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use portable_pty::{PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use tokio::io::unix::AsyncFd;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::signal::unix::{Signal as SignalStream, SignalKind, signal};
 
+use crate::exec;
 use crate::wire::Terminal;
 
 use super::{INPUT_CHUNK, InputReader, Job, Output, ProcessGroup, Response, write_frame};
@@ -65,7 +66,7 @@ enum Event {
 }
 
 fn size() -> Result<[u16; 2]> {
-    let output = std::process::Command::new("stty")
+    let output = exec::stty()
         .arg("size")
         .stdin(std::process::Stdio::inherit())
         .output()?;
@@ -221,19 +222,13 @@ async fn read_event(input: &mut InputReader, pending: &mut Vec<u8>) -> Result<Ev
 
 pub(super) async fn execute(
     job: &Job,
-    program: PathBuf,
     root: &Path,
     cwd: &Path,
     terminal: &Terminal,
     group_pid: &std::sync::atomic::AtomicU32,
 ) -> Result<i32> {
     let pair = native_pty_system().openpty(terminal.pty_size())?;
-    let mut command = CommandBuilder::new(program);
-    for (key, _) in std::env::vars_os() {
-        if key.as_encoded_bytes().starts_with(b"GIT_") {
-            command.env_remove(key);
-        }
-    }
+    let mut command = exec::forwarded_git_in_terminal()?;
     command.args(
         job.request
             .args

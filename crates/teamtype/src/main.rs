@@ -606,6 +606,7 @@ async fn history_command(directory: &Path, action: cli::HistoryAction) -> Result
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "a test starts programs itself")]
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};

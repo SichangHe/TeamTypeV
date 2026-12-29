@@ -397,6 +397,7 @@ impl SyncActor {
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "a test starts programs itself")]
 mod tests {
     use super::*;
     use crate::config::AppConfig;

@@ -4,3 +4,8 @@
 
 avoid-breaking-exported-api = false
 doc-valid-idents = ["TeamTypeV", ".."]
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "start programs through `exec.rs`" },
+    { path = "tokio::process::Command::new", reason = "start programs through `exec.rs`" },
+    { path = "portable_pty::CommandBuilder::new", reason = "start programs through `exec.rs`", allow-invalid = true },
+]
