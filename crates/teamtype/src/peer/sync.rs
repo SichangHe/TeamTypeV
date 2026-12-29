@@ -334,6 +334,11 @@ impl SyncActor {
                 ephemeral_message = ephemeral_messages_rx.recv() => {
                     match ephemeral_message {
                         Ok(ephemeral_message) => {
+                            // The text this cursor stands in goes first. Otherwise the peer
+                            // draws the cursor in the older text, and it stays there.
+                            if !doc_changed_ping_rx.is_empty() {
+                                self.generate_sync_message().await?;
+                            }
                             self.connection.send(PeerMessage::Ephemeral(ephemeral_message)).await?;
                         }
                         Err(RecvError::Closed) => {
@@ -397,6 +402,7 @@ mod tests {
     use crate::config::AppConfig;
     use crate::document::{Content, Document};
     use crate::path::RelativePath;
+    use crate::types::{CursorState, EphemeralMessage};
     use std::process::Command;
 
     fn from_hex(hex: &str) -> Vec<u8> {
@@ -513,6 +519,69 @@ mod tests {
             Box::new(UnusedConnection),
             true,
         )
+    }
+
+    /// Hands over each message with a way to let its sending finish, and never receives anything.
+    struct SlowSender(tokio::sync::mpsc::UnboundedSender<(PeerMessage, oneshot::Sender<()>)>);
+
+    #[async_trait]
+    impl Connection<PeerMessage> for SlowSender {
+        async fn send(&mut self, message: PeerMessage) -> Result<()> {
+            let (finish, finished) = oneshot::channel();
+            self.0.send((message, finish))?;
+            Ok(finished.await?)
+        }
+
+        async fn next(&mut self) -> Result<PeerMessage> {
+            std::future::pending().await
+        }
+    }
+
+    /// A cursor that arrived before the last typed letters stayed inside the finished word.
+    #[tokio::test]
+    async fn the_text_is_sent_before_the_cursor_that_stands_in_it() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        fixture(directory.path(), Some("history"), true)?;
+        std::fs::write(directory.path().join("text"), "text")?;
+        let mut syncer = actor(directory.path(), true);
+        let (sending_tx, mut sending) = tokio::sync::mpsc::unbounded_channel();
+        syncer.connection = Box::new(SlowSender(sending_tx));
+        let document = syncer.document_handle.clone();
+        let sync = tokio::spawn(syncer.run());
+        for _hello_and_first_sync in 0..2 {
+            let (_, finish) = sending.recv().await.context("sync ended")?;
+            let _ = finish.send(());
+        }
+        for n in 1..=30 {
+            document.send_message(DocMessage::RandomEdit).await;
+            let (_, finish) = sending.recv().await.context("sync ended")?;
+            // While that edit is being sent, another edit and its cursor queue up.
+            document.send_message(DocMessage::RandomEdit).await;
+            document
+                .send_message(DocMessage::ReceiveEphemeral(EphemeralMessage {
+                    cursor_id: "typist".into(),
+                    sequence_number: n,
+                    cursor_state: CursorState {
+                        name: None,
+                        file_path: RelativePath::new("text"),
+                        ranges: vec![],
+                    },
+                }))
+                .await;
+            document.history_id().await; // Both were handled.
+            let _ = finish.send(());
+            let (first, finish) = sending.recv().await.context("sync ended")?;
+            assert!(
+                matches!(first, PeerMessage::Sync(_)),
+                "edit {n}: the cursor was sent before the text"
+            );
+            let _ = finish.send(());
+            let (second, finish) = sending.recv().await.context("sync ended")?;
+            assert!(matches!(second, PeerMessage::Ephemeral(_)));
+            let _ = finish.send(());
+        }
+        sync.abort();
+        Ok(())
     }
 
     /// A web guest or any other peer that connects to a joiner must not make it drop its history.
