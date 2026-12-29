@@ -19,6 +19,9 @@ use crate::sandbox;
 use crate::wormhole::get_secret_address_from_wormhole;
 
 pub const DOC_FILE: &str = "doc";
+/// In a directory that joined a sharer: the files here share a history with the sharer's, so
+/// joining again merges them and does not ask. Written once the histories were compared.
+pub const JOINED_MARKER: &str = ".teamtypev/joined";
 pub const DEFAULT_SOCKET_NAME: &str = "socket";
 // 🧑 "Treat us as a separate project. We can do it differently to the dot files, etc. too"
 pub const CONFIG_DIR: &str = ".teamtypev";

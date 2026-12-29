@@ -182,12 +182,9 @@ async fn main() -> Result<()> {
             let timer = teamtypev::perf::timer("join.resolve_peer");
             let join_config = parse_join_config(cli.command, directory.clone()).await?;
             timer.done(&[]);
-            let marker = join_marker(&join_config.base_dir);
             let timer = teamtypev::perf::timer("join.daemon_start");
             let daemon = run_daemon(join_config, false).await?;
             timer.done(&[]);
-            // Only a join that connected counts, so that a failed one asks again.
-            sandbox::write_file(&directory, &marker, b"")?;
             Ok(daemon)
         }
         Commands::Share { init, .. } => {
@@ -521,7 +518,7 @@ fn confirm_overwrite(directory: &Path) -> Result<bool> {
 }
 
 fn join_marker(directory: &Path) -> PathBuf {
-    directory.join(config::CONFIG_DIR).join("joined")
+    directory.join(config::JOINED_MARKER)
 }
 
 fn get_current_directory() -> Result<PathBuf> {
