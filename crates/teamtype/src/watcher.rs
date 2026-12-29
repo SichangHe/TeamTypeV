@@ -223,7 +223,10 @@ impl Watcher {
             // Files made in it before the system watched it have no events.
             EventKind::Create(CreateKind::Folder) => {
                 for path in &event.paths {
-                    self.add_pending(path, WatcherEventType::Lost);
+                    // macOS also tells that the shared directory was made, if that was just now.
+                    if *path != self.app_config.base_dir {
+                        self.add_pending(path, WatcherEventType::Lost);
+                    }
                 }
             }
             EventKind::Remove(RemoveKind::File) => {
@@ -756,6 +759,8 @@ mod tests {
         );
         let task = tokio::spawn(async move { watcher.run().await });
         std::fs::write(dir_path.join(".ignore"), "build").expect("written");
+        let itself = Event::new(EventKind::Create(CreateKind::Folder)).add_path(dir_path.clone());
+        tx.send(Ok(itself)).await.expect("sent");
         for name in ["build", "empty", "new"] {
             let folder = dir_path.join(name);
             std::fs::create_dir(&folder).expect("made");
