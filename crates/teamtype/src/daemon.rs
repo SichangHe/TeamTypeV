@@ -403,6 +403,7 @@ impl DocumentActor {
             // With the next message. Otherwise each one costs a look and a write.
             return;
         }
+        self.write_what_is_asked_for();
         self.reconcile();
         if self.joining == Joining::CaughtUp && !self.files.is_waiting() {
             self.finish_joining();
@@ -412,6 +413,19 @@ impl DocumentActor {
         self.hand_over();
         self.tell_peers();
         self.peers.retain(|_, outbox| outbox.is_connected());
+    }
+
+    /// Files that somebody waits for do not rest any longer.
+    fn write_what_is_asked_for(&mut self) {
+        let is_of_git = |(request, _): &(Request, _)| !matches!(request, Request::Save(..));
+        if self.stopping.is_some() || self.waiting.iter().any(is_of_git) {
+            self.files.write_at_once(None);
+        }
+        for (request, _) in &self.waiting {
+            if let Request::Save(_, _, path) = request {
+                self.files.write_at_once(Some(path));
+            }
+        }
     }
 
     /// When to call `handle_message` if no message comes until then.
@@ -922,6 +936,11 @@ impl DocumentActor {
             ComponentMessage::Close { file_path } => {
                 let forgotten = self.named_edits.closed(file_path, editor_id);
                 self.forget_sessions(forgotten);
+                // `agent-edit` ends with the answer, and whoever called it reads the file.
+                self.files.write_at_once(Some(file_path));
+                if self.files.needs_look(file_path) {
+                    self.reconcile();
+                }
             }
             ComponentMessage::Edit { file_path, delta } => {
                 let name = match message {
@@ -1349,6 +1368,10 @@ impl DocumentActor {
                     self.handle_message(None);
                 }
             }
+        }
+        if self.stopping.is_some() && !self.stop_if_base_is_gone() {
+            self.write_what_is_asked_for();
+            self.reconcile();
         }
         if self.stopping.is_some() && !self.base_lost && self.files.saved().is_ok() {
             start::remove_backup(&self.app_config.base_dir);

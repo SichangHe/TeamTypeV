@@ -28,7 +28,7 @@ use crate::files::{Files, shared};
 use crate::git_forward;
 use crate::path::RelativePath;
 use crate::sandbox;
-use crate::store::{self, Changed, Changes, Damaged, Displaced, Entry, Store};
+use crate::store::{self, Changed, Changes, Damaged, Displaced, Entry, Origin, Store};
 
 const META_DIR: &str = ".teamtypev";
 /// The document of older programs, as it was before its conversion.
@@ -341,6 +341,13 @@ fn read_old(base_dir: &Path, mut doc: Document, id: &str) -> Result<Converted> {
         let has_no_id = name.starts_with(BASE_DIR) && path.components().count() == 3;
         if name.starts_with(&own_markers) || has_no_id {
             doc.remove_file(&path);
+        }
+    }
+    let heads = doc.get_heads();
+    for (path, entry) in &mut files {
+        let (State::Clean { base } | State::Intent { base, .. }) = &entry.state;
+        if base.is_some() && *base == shared(&doc, path) {
+            entry.base_from = Some(Origin::text_at(heads.clone()));
         }
     }
     Ok(Converted {

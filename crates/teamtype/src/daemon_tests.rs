@@ -60,6 +60,7 @@ impl DocumentActor {
         self.handle_message(None);
         for _ in 0..60 {
             let is_busy = self.files.is_waiting()
+                || self.files.has_unwritten()
                 || self.files.is_save_failing()
                 || self.files.failures().next().is_some()
                 || !self.waiting.is_empty();
@@ -626,9 +627,69 @@ fn files_wait_for_waiting_messages_but_not_long() {
     actor.handle_message(None);
     assert_eq!(on_disk(&dir, "file1").as_deref(), Some("content1 3"));
     actor.put("file1", "content1 4");
+    actor.files.write_at_once(None);
     let _ = actor.doc_message_rx.try_recv().expect("waits");
     actor.handle_message(None);
     assert_eq!(on_disk(&dir, "file1").as_deref(), Some("content1 4"));
+}
+
+/// Typing does not write the whole file with each key; whoever is about to read it gets all.
+#[tokio::test]
+async fn a_file_that_rests_is_written_for_whoever_reads_it() {
+    let dir = setup_filesystem_for_testing();
+    let mut actor = started(&dir);
+    let uri = uri_of(&actor, "file1");
+    let mut reader = connect_test_editor(&mut actor, 1);
+    request(&mut actor, 1, 0, open_with(&uri, "content1"));
+    let mut n = 0;
+    let mut types = |actor: &mut DocumentActor, is_written: bool| {
+        let old = on_disk(&dir, "file1");
+        n += 1;
+        request(actor, 1, n, insert_at_start(&uri, 0, "x"));
+        let there = if is_written {
+            actor.text("file1").map(str::to_string)
+        } else {
+            old
+        };
+        assert_eq!(on_disk(&dir, "file1"), there, "{n}");
+    };
+    let is_written =
+        |actor: &DocumentActor| on_disk(&dir, "file1").as_deref() == actor.text("file1");
+    types(&mut actor, true);
+    types(&mut actor, false);
+    assert!(save(&mut actor, &mut reader, &uri));
+    assert!(is_written(&actor));
+
+    types(&mut actor, false);
+    let git = ask(&mut actor, |response_tx| DocMessage::GitHeads {
+        response_tx,
+    });
+    actor.settle();
+    drop(git);
+    assert!(is_written(&actor));
+
+    // Nothing rests while Git waits.
+    types(&mut actor, true);
+    types(&mut actor, false);
+    actor.settle();
+    assert!(is_written(&actor));
+
+    types(&mut actor, false);
+    // More messages wait, so that nothing but the answer to this one could write it.
+    let (tx, rx) = mpsc::channel(1);
+    let old = std::mem::replace(&mut actor.doc_message_rx, rx);
+    tx.try_send(DocMessage::RescanFiles).expect("has room");
+    let close = EditorProtocolMessageFromEditor::Close { uri: uri.clone() };
+    request(&mut actor, 1, 100, close);
+    assert!(is_written(&actor));
+    actor.doc_message_rx = old;
+
+    request(&mut actor, 1, 101, open_with(&uri, "xxxxcontent1"));
+    types(&mut actor, false);
+    let (stopped, _answer) = oneshot::channel();
+    actor.stopping = Some(stopped);
+    actor.handle_message(None);
+    assert!(is_written(&actor));
 }
 
 /// On a Mac or a busy computer. In between a peer types, and the daemon may be killed: the next one

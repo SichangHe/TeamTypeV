@@ -580,6 +580,15 @@ impl World {
         self.others.borrow_mut().note(kind, detail);
     }
 
+    /// The document has text that waits for the write of its file.
+    fn note_behind(&self, what: &str) {
+        if let Some(daemon) = &self.daemon
+            && daemon.files.has_unwritten()
+        {
+            self.note(&format!("{what} while a file is behind"), "");
+        }
+    }
+
     fn path(&mut self) -> RelativePath {
         // Mostly the same ones, so that things meet.
         RelativePath::new(PATHS[[0, 0, 0, 1, 1, 1, 2, 3][self.rng.random_range(0..8)]])
@@ -652,6 +661,7 @@ impl World {
             .into_iter()
             .filter_map(|file| Some((fs::read(&file).ok()?, file)))
             .collect();
+        self.note_behind("kill");
         if self.daemon.take().is_some() {
             for name in ["store", "store-wal", "store-shm"] {
                 let _ = fs::remove_file(store.join(name));
@@ -1194,6 +1204,7 @@ impl World {
         match self.rng.random_range(0..12) {
             0..=4 => {
                 let action = self.action();
+                self.note_behind("outside");
                 self.others.borrow_mut().act(&self.root, action);
             }
             5..=7 => self.peer_edits(),
@@ -1218,6 +1229,12 @@ impl World {
                 self.is_busy = false;
             }
             _ => {}
+        }
+        if self.rng.random_range(0..6) == 0
+            && let Some(daemon) = &mut self.daemon
+        {
+            // Someone is about to read the files.
+            daemon.files.write_at_once(None);
         }
         if self.rng.random_range(0..4) != 0 {
             // Something else wakes the daemon.
@@ -1382,6 +1399,8 @@ fn everything_typed_is_there_exactly_once() {
     println!("{seen:#?}");
     for kind in [
         "kill",
+        "kill while a file is behind",
+        "outside while a file is behind",
         "fault went off",
         "edit sent again",
         "editor saves without daemon",

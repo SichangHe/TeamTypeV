@@ -40,7 +40,7 @@ mut absence_is_evidence file_core.rs 's/holds(&stage, &base) \&\& base.is_some()
 mut late_write_dropped file_core.rs 's/File { .. } => if holds(&look, base) {/File { .. } => if true {/'
 # how the glue finds out
 mut quiet_at_once files.rs 's/QUIET: Duration = Duration::from_millis(200)/QUIET: Duration = Duration::from_millis(0)/'
-mut open_files_not_asked files.rs 's/let open = sandbox::staged_open_to_write(.*;/let open: Vec<u64> = vec![];/'
+mut open_files_not_asked files.rs 's/let open = sandbox::staged_open_to_write(.*;/let open = Some(vec![]);/'
 mut no_lock store.rs 's/lock\.try_lock()/Ok::<(), std::io::Error>(())/'
 mut kept_only_while_open files.rs 's/^const KEEP: Duration = Duration::from_secs(120)/const KEEP: Duration = Duration::from_secs(0)/'
 mut one_look_after_a_pause files.rs 's/duration_since(last\.seen) <= MAX_BUSY/duration_since(last.seen) <= KEEP * 9999/'
@@ -57,8 +57,11 @@ mut displaced_files_never_wake files.rs 's/pending\.chain(self\.next_sweep)\.min
 mut failures_never_wake files.rs 's/^        self\.at = now + now\.duration_since(since).*/        self.at = now + (now.duration_since(since) + KEEP) * 9999;/'
 mut asks_for_the_past files.rs 's/pending\.chain(self\.next_sweep)\.min()/pending.chain(self.next_sweep).min().map(|at| at - QUIET)/'
 mut unused_files_pile_up files.rs 's/^                Duration::ZERO$/                KEEP/'
-mut peers_change_not_marked files.rs 's/PatchEffect::FileChange(delta) => self\.mark(delta\.file_path)/PatchEffect::FileChange(_) => {}/'
+mut peers_change_not_marked files.rs 's/PatchEffect::FileChange(delta) => self\.mark_changed(delta\.file_path)/PatchEffect::FileChange(_) => {}/'
 mut new_files_are_private sandbox.rs 's/0o600 } else { 0o666/0o600 } else { 0o600/'
+mut never_rests files.rs 's/let Some(until) = self\.rests_until(path)$/let Some(until) = self.rests_until(path).filter(|_| false)/'
+mut the_end_of_a_rest_never_wakes files.rs 's/retry: Retry::at(until),/retry: Retry::at(until + KEEP * 9999),/'
+mut another_text_taken_for_the_base store.rs 's/ensure!(is_it(&content),/ensure!(true,/'
 # the order: nothing happens before it is saved
 mut exchange_without_save files.rs 's/^        self\.save()?;$/        let _ = self.save();/'
 # one save has all that belongs together

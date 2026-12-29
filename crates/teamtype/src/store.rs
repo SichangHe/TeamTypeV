@@ -19,6 +19,7 @@ use anyhow::{Context, Result, bail, ensure};
 use automerge::ChangeHash;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, params};
 
+use crate::document::{self, Document};
 use crate::file_core::{Content, Staged, State};
 use crate::path::RelativePath;
 use crate::sandbox;
@@ -32,8 +33,10 @@ the one that made it: update it.\n";
 /// `TTyV`, in the file's header: another program's SQLite file is not taken for a store.
 const APPLICATION_ID: i32 = 0x5454_7956;
 /// Counts up when an older program could no longer read the store correctly.
-const VERSION: i32 = 1;
-// A content is there once, however many states have it: a write moves one new content through all.
+const VERSION: i32 = 2;
+/// Less than this is not worth to be written again, or removed.
+const MIN_ADDED_BYTES: usize = 256 * 1024;
+// The bytes of a content are there only if the saved document cannot give them (`Origin::is_text`).
 const SCHEMA: &str = "
     CREATE TABLE change (id INTEGER PRIMARY KEY, bytes BLOB NOT NULL) STRICT;
     CREATE TABLE content (hash BLOB PRIMARY KEY, bytes BLOB NOT NULL) STRICT;
@@ -64,6 +67,12 @@ pub struct Origin {
 }
 
 impl Origin {
+    /// Whether the content is the very text that the document had at `heads`.
+    fn is_text(&self) -> bool {
+        let stays = |op: &TextOp| matches!(op, TextOp::Retain(_));
+        self.changes.0.iter().all(stays)
+    }
+
     /// Of the document's own text.
     pub fn text_at(heads: Vec<ChangeHash>) -> Self {
         let changes = TextDelta::default();
@@ -152,6 +161,81 @@ pub struct Saved {
     /// By the name of the staged file.
     pub displaced: HashMap<u64, Displaced>,
     pub applied: HashMap<String, Applied>,
+    /// Contents that only the document has: empty until `find_contents`.
+    unread: Vec<Unread>,
+}
+
+/// A content of which only the hash is saved, and who has it.
+#[derive(Debug)]
+struct Unread {
+    owner: Owner,
+    hash: [u8; 32],
+    heads: Vec<ChangeHash>,
+}
+
+#[derive(Debug)]
+enum Owner {
+    Base(RelativePath),
+    New(RelativePath),
+    Displaced(u64),
+}
+
+impl Saved {
+    /// Takes the contents that the store does not have from its document, which `changes` gave.
+    ///
+    /// # Errors
+    ///
+    /// When the document has another content than was saved: without its base a file cannot be merged.
+    pub fn find_contents(&mut self, doc: &Document) -> Result<()> {
+        for Unread { owner, hash, heads } in std::mem::take(&mut self.unread) {
+            let path = match &owner {
+                Owner::Base(path) | Owner::New(path) => path,
+                Owner::Displaced(name) => &self.displaced[name].path,
+            };
+            let is_it = |content: &Content| {
+                let hash_of = |bytes: &Vec<u8>| *blake3::hash(bytes).as_bytes();
+                content.as_ref().map(hash_of) == Some(hash)
+            };
+            // Most files are as they were written last.
+            let now = doc.current_file_content(path).map(bytes_of);
+            let content = if is_it(&now) {
+                now
+            } else if doc.has_changes(&heads) {
+                let text = doc.file_content_at(path, &heads).map(String::into_bytes);
+                text.or_else(|_| doc.get_bytes_at(path, &heads)).ok()
+            } else {
+                None
+            };
+            ensure!(is_it(&content), "The document lacks a text of {path}");
+            let state = |files: &mut HashMap<_, _>, path, set: fn(&mut State, Content)| {
+                let entry: &mut Entry = files.get_mut(path).expect("was read");
+                set(&mut entry.state, content.clone());
+            };
+            match &owner {
+                Owner::Base(path) => state(&mut self.files, path, |state, content| {
+                    let (State::Clean { base } | State::Intent { base, .. }) = state;
+                    *base = content;
+                }),
+                Owner::New(path) => state(&mut self.files, path, |state, content| {
+                    if let State::Intent { new, .. } = state {
+                        *new = content;
+                    }
+                }),
+                Owner::Displaced(name) => {
+                    let displaced = self.displaced.get_mut(name).expect("was read");
+                    displaced.base = content;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn bytes_of(content: &document::Content) -> Vec<u8> {
+    match content {
+        document::Content::String(text) => text.as_bytes().to_vec(),
+        document::Content::Bytes(bytes) => bytes.clone(),
+    }
 }
 
 /// One save: what changed since the last one.
@@ -185,7 +269,8 @@ pub struct Store {
     open: OpenFiles,
     n_full_bytes: usize,
     n_added_bytes: usize,
-    n_saves: u64,
+    /// How many bytes of contents were saved since those that nobody needs were removed.
+    n_unclean_bytes: usize,
     /// Held while the store is open: one daemon at a time.
     _lock: Arc<Lock>,
 }
@@ -329,6 +414,13 @@ impl Store {
                 "'{}' is no TeamTypeV store",
                 file.display()
             );
+            // Version 1 was never published.
+            ensure!(
+                version >= VERSION,
+                "'{}' was made by a test version of TeamTypeV, which this one cannot read. Move '{}' away: the files are then shared as they are on the disk",
+                file.display(),
+                dir.display()
+            );
             if version > VERSION {
                 bail!(
                     "'{}' was made by a newer TeamTypeV; update this one",
@@ -336,7 +428,15 @@ impl Store {
                 );
             }
         }
+        if is_new {
+            // A saved key changes 2 or 3 pages, and each save writes them to the disk.
+            connection.pragma_update(None, "page_size", 1024)?;
+            connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        }
         connection.pragma_update(None, "journal_mode", "WAL")?;
+        // The log stays small; it is as long as the biggest save, and then cut again.
+        connection.pragma_update(None, "wal_autocheckpoint", 512)?;
+        connection.pragma_update(None, "journal_size_limit", 512 * 1024)?;
         // FULL: a peer or an editor may be told of a save as soon as it is done, and must not
         // know more than this computer after a power cut.
         connection.pragma_update(None, "synchronous", "FULL")?;
@@ -358,7 +458,8 @@ impl Store {
             dir,
             n_full_bytes: 0,
             n_added_bytes: 0,
-            n_saves: 0,
+            // Cleans with the first save.
+            n_unclean_bytes: usize::MAX,
             _lock: lock,
         };
         let saved = Saved {
@@ -390,22 +491,34 @@ impl Store {
         let mut find = self
             .connection
             .prepare("SELECT bytes FROM content WHERE hash = ?")?;
-        let mut content = |hash: Option<[u8; 32]>| -> Result<Content> {
-            hash.map(|hash| Ok(find.query_row([hash], |row| row.get(0))?))
-                .transpose()
-        };
+        let mut unread = vec![];
+        let mut content =
+            |hash: Option<[u8; 32]>, from: &Option<Origin>, owner| -> Result<Content> {
+                let Some(hash) = hash else {
+                    return Ok(None);
+                };
+                if let Some(from) = from
+                    && from.is_text()
+                {
+                    let heads = from.heads.clone();
+                    unread.push(Unread { owner, hash, heads });
+                    return Ok(Some(vec![]));
+                }
+                Ok(Some(find.query_row([hash], |row| row.get(0))?))
+            };
         let mut files = self.connection.prepare(
             "SELECT path, base, elsewhere, new, staged, id, base_from, new_from FROM file",
         )?;
         let mut rows = files.query([])?;
         while let Some(row) = rows.next()? {
             let path = RelativePath::try_new(row.get_ref(0)?.as_str()?)?;
-            let base = content(row.get(1)?)?;
+            let (base_from, new_from) = (from(row.get(6)?), from(row.get(7)?));
+            let base = content(row.get(1)?, &base_from, Owner::Base(path.clone()))?;
             let state = match row.get::<_, Option<i64>>(4)? {
                 None => State::Clean { base },
                 Some(name) => State::Intent {
                     base,
-                    new: content(row.get(3)?)?,
+                    new: content(row.get(3)?, &new_from, Owner::New(path.clone()))?,
                     staged: Staged {
                         name: name.cast_unsigned(),
                         id: row.get::<_, i64>(5)?.cast_unsigned(),
@@ -414,8 +527,8 @@ impl Store {
             };
             let entry = Entry {
                 state,
-                base_from: from(row.get(6)?),
-                new_from: from(row.get(7)?),
+                base_from,
+                new_from,
                 elsewhere: row.get(2)?,
             };
             saved.files.insert(path, entry);
@@ -426,13 +539,12 @@ impl Store {
         let mut rows = displaced.query([])?;
         while let Some(row) = rows.next()? {
             let path = RelativePath::try_new(row.get_ref(1)?.as_str()?)?;
-            let base = content(row.get(2)?)?;
+            let name = row.get::<_, i64>(0)?.cast_unsigned();
             let from = from(row.get(3)?);
-            saved.displaced.insert(
-                row.get::<_, i64>(0)?.cast_unsigned(),
-                Displaced { path, base, from },
-            );
+            let base = content(row.get(2)?, &from, Owner::Displaced(name))?;
+            saved.displaced.insert(name, Displaced { path, base, from });
         }
+        saved.unread = unread;
         let mut applied = self
             .connection
             .prepare("SELECT session, n, at FROM applied")?;
@@ -452,7 +564,6 @@ impl Store {
     /// far more time and memory to load.
     #[must_use]
     pub fn wants_all(&self, n_bytes: usize) -> bool {
-        const MIN_ADDED_BYTES: usize = 256 * 1024;
         self.n_added_bytes + n_bytes > self.n_full_bytes.max(MIN_ADDED_BYTES)
     }
 
@@ -464,7 +575,6 @@ impl Store {
     /// Saves all of it or nothing. After an error it may still have been saved: save the same
     /// again. Writes each content that the store does not have yet, and waits for one `fsync`.
     pub fn save(&mut self, changed: &Changed) -> Result<()> {
-        const N_SAVES_BETWEEN_CLEANING: u64 = 64;
         sandbox::io_point(&self.base_dir)?;
         self.check_is_open()?;
         let transaction = self.connection.transaction()?;
@@ -479,6 +589,7 @@ impl Store {
         if !bytes.is_empty() {
             transaction.execute("INSERT INTO change (bytes) VALUES (?)", [bytes])?;
         }
+        let mut n_unclean = self.n_unclean_bytes;
         let json = |from: &Option<Origin>| from.as_ref().map(Origin::to_json);
         for (path, entry) in &changed.files {
             let path = path.display().to_string();
@@ -494,10 +605,10 @@ impl Store {
                 "INSERT OR REPLACE INTO file VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     path,
-                    put(&transaction, base)?,
+                    put(&transaction, base, entry.base_from.as_ref(), &mut n_unclean)?,
                     entry.elsewhere,
                     json(&entry.base_from),
-                    put(&transaction, new)?,
+                    put(&transaction, new, entry.new_from.as_ref(), &mut n_unclean)?,
                     json(&entry.new_from),
                     staged.map(|staged| staged.name.cast_signed()),
                     staged.map(|staged| staged.id.cast_signed()),
@@ -512,7 +623,7 @@ impl Store {
                     params![
                         name,
                         path.display().to_string(),
-                        put(&transaction, base)?,
+                        put(&transaction, base, from.as_ref(), &mut n_unclean)?,
                         json(from)
                     ],
                 )?;
@@ -530,7 +641,9 @@ impl Store {
                 transaction.execute("DELETE FROM applied WHERE session = ?", [session])?;
             }
         }
-        if self.n_saves.is_multiple_of(N_SAVES_BETWEEN_CLEANING) {
+        let cleans = n_unclean > MIN_ADDED_BYTES;
+        if cleans {
+            n_unclean = 0;
             transaction.execute(
                 "DELETE FROM content WHERE hash NOT IN (
                     SELECT base FROM file WHERE base IS NOT NULL
@@ -539,10 +652,13 @@ impl Store {
                 [],
             )?;
         }
+        if cleans || matches!(changed.changes, Changes::All(_)) {
+            give_back(&transaction)?;
+        }
         transaction.commit().context("Could not save the store")?;
         // Also afterwards: only what is in the files with these names is saved.
         self.check_is_open()?;
-        self.n_saves += 1;
+        self.n_unclean_bytes = n_unclean;
         (self.n_full_bytes, self.n_added_bytes) = (n_full_bytes, n_added_bytes);
         sandbox::mid_point(&self.base_dir)
     }
@@ -558,17 +674,40 @@ impl Store {
     }
 }
 
-/// Saves the content, if it is new, and gives its hash.
-fn put(transaction: &Transaction, content: &Content) -> Result<Option<[u8; 32]>> {
+/// Gives the hash of the content, and saves its bytes if the document cannot give them. `n_bytes`: how
+/// many were saved since the last cleaning.
+fn put(
+    transaction: &Transaction,
+    content: &Content,
+    from: Option<&Origin>,
+    n_bytes: &mut usize,
+) -> Result<Option<[u8; 32]>> {
     let Some(bytes) = content else {
         return Ok(None);
     };
     let hash: [u8; 32] = blake3::hash(bytes).into();
-    transaction.execute(
-        "INSERT OR IGNORE INTO content VALUES (?, ?)",
-        params![hash, bytes],
-    )?;
+    if !from.is_some_and(Origin::is_text) {
+        let n = transaction.execute(
+            "INSERT OR IGNORE INTO content VALUES (?, ?)",
+            params![hash, bytes],
+        )?;
+        *n_bytes = n_bytes.saturating_add(n * bytes.len());
+    }
     Ok(Some(hash))
+}
+
+/// Makes the file smaller, if much of it is unused.
+fn give_back(transaction: &Transaction) -> Result<()> {
+    let ask = |what: &str| -> rusqlite::Result<i64> {
+        transaction.query_row(&format!("PRAGMA {what}"), [], |row| row.get(0))
+    };
+    let (n_pages, n_free) = (ask("page_count")?, ask("freelist_count")?);
+    if n_free * ask("page_size")? > MIN_ADDED_BYTES as i64 && 2 * n_free > n_pages {
+        let mut vacuum = transaction.prepare("PRAGMA incremental_vacuum")?;
+        let mut rows = vacuum.query([])?;
+        while rows.next()?.is_some() {}
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -635,7 +774,10 @@ mod tests {
         let displaced = Displaced {
             path: RelativePath::new("d"),
             base: Some(vec![1]),
-            from: Some(Origin::text_at(vec![ChangeHash([1; 32])])),
+            from: Some(Origin {
+                heads: vec![ChangeHash([1; 32])],
+                changes: TextDelta(vec![TextOp::Insert("\u{1}".into())]),
+            }),
         };
         {
             let (mut store, saved) = Store::open(dir.path()).expect("opens");
@@ -656,7 +798,7 @@ mod tests {
                 ..changes(Changes::Added(b"c"))
             };
             store.save(&changed).expect("saves");
-            store.n_saves = 0;
+            store.n_unclean_bytes = usize::MAX;
             store
                 .save(&changes(Changes::Added(b"")))
                 .expect("saves and cleans up");
@@ -680,7 +822,7 @@ mod tests {
                 ..changes(Changes::All(b"d"))
             })
             .expect("saves");
-        store.n_saves = 0;
+        store.n_unclean_bytes = usize::MAX;
         store
             .save(&changes(Changes::Added(b"")))
             .expect("saves and cleans up");
@@ -737,6 +879,57 @@ mod tests {
         );
     }
 
+    /// A text that the document has is not saved again, only which one it is.
+    #[test]
+    fn a_text_of_the_document_is_found_there() {
+        let dir = folder();
+        let path = RelativePath::new("f");
+        let mut doc = Document::default();
+        let mut text_at = |text: &str| {
+            doc.set_file(document::Content::String(text.into()), &path);
+            Origin::text_at(doc.get_heads())
+        };
+        let (old, new) = (text_at("old"), text_at("new"));
+        text_at("newer");
+        let content = |text: &str| Some(text.as_bytes().to_vec());
+        let entry = Entry {
+            state: State::Intent {
+                base: content("old"),
+                new: content("new"),
+                staged: Staged { name: 1, id: 2 },
+            },
+            base_from: Some(old.clone()),
+            new_from: Some(new),
+            ..Entry::NEW
+        };
+        let displaced = Displaced {
+            path: path.clone(),
+            base: content("old"),
+            from: Some(old),
+        };
+        let (mut store, _) = Store::open(dir.path()).expect("opens");
+        let changed = Changed {
+            files: vec![(&path, &entry)],
+            displaced: vec![(3, Some(&displaced))],
+            ..changes(Changes::Added(b""))
+        };
+        store.save(&changed).expect("saves");
+        let count = "SELECT count(*) FROM content";
+        let n: i64 = (store.connection.query_row(count, [], |row| row.get(0))).expect("counted");
+        assert_eq!(n, 0);
+        drop(store);
+        let (store, mut saved) = Store::open(dir.path()).expect("opens");
+        saved.find_contents(&doc).expect("there");
+        assert_eq!(saved.files[&path], entry);
+        assert_eq!(saved.displaced[&3], displaced);
+        drop(store);
+        let (_store, mut saved) = Store::open(dir.path()).expect("opens");
+        let others = Document::default();
+        saved
+            .find_contents(&others)
+            .expect_err("a base that nobody knows");
+    }
+
     #[test]
     fn other_stores_are_refused_and_left_alone() {
         let dir = folder();
@@ -752,7 +945,8 @@ mod tests {
             assert_eq!(before, std::fs::read(&file).expect("there"));
             error
         };
-        assert!(set("PRAGMA user_version = 2").contains("newer"));
+        assert!(set("PRAGMA user_version = 3").contains("newer"));
+        assert!(set("PRAGMA user_version = 1").contains("test version"));
         assert!(set("PRAGMA application_id = 1").contains("no TeamTypeV store"));
         std::fs::write(&file, vec![b'x'; 5000]).expect("written");
         Store::open(dir.path()).expect_err("damaged");

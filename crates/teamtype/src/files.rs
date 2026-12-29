@@ -17,6 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -64,11 +65,23 @@ const ASK_SHARE: u32 = 50;
 const MAX_UNSYNCED: usize = 256;
 /// An editor session without an edit for so long is forgotten at a start.
 const SESSION_SECS: i64 = 30 * 24 * 60 * 60;
+/// A file rests after the daemon wrote it: each write is of the whole file, and people type for hours.
+/// The shortest and the longest rest, and how many bytes per second are written to a big file. What was
+/// typed is safe before: it is in the store.
+const MIN_REST: Duration = Duration::from_millis(1500);
+const MAX_REST: Duration = Duration::from_secs(10);
+const BYTES_PER_SEC: u64 = 150_000;
 /// The shortest and the longest pause before what failed is tried again.
 const MIN_PAUSE: Duration = Duration::from_millis(200);
 const MAX_PAUSE: Duration = Duration::from_secs(60);
 /// The longest after a save of all: until one works, nobody gets anything.
 const MAX_SAVE_PAUSE: Duration = Duration::from_secs(5);
+
+/// How long a file of this size rests after it was written.
+fn rest_after(content: &Content) -> Duration {
+    let n_bytes = content.as_ref().map_or(0, Vec::len) as u64;
+    Duration::from_millis(n_bytes * 1000 / BYTES_PER_SEC).clamp(MIN_REST, MAX_REST)
+}
 
 /// When to do something again.
 #[derive(Debug, Clone, Copy)]
@@ -96,6 +109,8 @@ impl Retry {
 #[derive(Debug)]
 struct Pending {
     retry: Retry,
+    /// Nothing is left to do but to write the file, once it rested.
+    only_rests: bool,
     /// Its content does not count yet.
     sighting: Option<Sighting>,
     /// The last failure that the user was told.
@@ -107,6 +122,8 @@ enum Left {
     Nothing,
     /// The exchange, once all is saved.
     Exchange,
+    /// The write: the file was written a short time ago.
+    Rest(Instant),
     /// It may be quiet then.
     Until(Instant),
 }
@@ -239,6 +256,13 @@ pub enum Outside {
     Removed,
 }
 
+/// Which of these files are open: the answer is on its way, with how long it took.
+#[derive(Debug)]
+struct Asking {
+    names: Vec<u64>,
+    answer: Receiver<(Option<Vec<u64>>, Duration)>,
+}
+
 /// The document and the files of one shared directory. Only `edit`, `put`, `receive` and
 /// `reconcile` change the document, and only this struct saves it.
 #[derive(Debug)]
@@ -257,6 +281,9 @@ pub struct Files {
     /// The files that need a look, each with the time for it.
     pending: HashMap<RelativePath, Pending>,
     next_sweep: Option<Instant>,
+    asking: Option<Asking>,
+    /// Until when a file is not written again.
+    rests: HashMap<RelativePath, Instant>,
     /// Not earlier it is asked which files are open, but for the ones that were never used, which
     /// failures leave: they would pile up.
     ask_after: Instant,
@@ -335,6 +362,7 @@ impl Files {
             let heads = doc.get_heads();
             (doc, heads)
         };
+        saved.find_contents(&doc).context(Damaged)?;
         let n_saved_operations = doc.n_operations();
         doc.set_actor_from_hex(actor);
         if let Some(label) = label {
@@ -373,6 +401,8 @@ impl Files {
             now,
             pending: HashMap::new(),
             next_sweep: Some(now),
+            rests: HashMap::new(),
+            asking: None,
             ask_after: now,
             save_retry: None,
             save_told: String::new(),
@@ -446,7 +476,7 @@ impl Files {
         if let Some(text) = text {
             self.keep_in_trash(path, &text);
         }
-        self.mark(path.clone());
+        self.mark_changed(path.clone());
         if let Some((session, n)) = from {
             self.set_applied(session, n);
         }
@@ -566,19 +596,31 @@ impl Files {
     }
 
     /// Whether anything waits until it is quiet, and nothing failed with it: the document may get
-    /// text that is on the disk already.
+    /// text that is on the disk already. A write that waits because the file rests does not count.
     #[must_use]
     pub fn is_waiting(&self) -> bool {
         let mut pending = self.pending.values();
         let mut displaced = self.displaced.values();
-        pending.any(|pending| pending.retry.failing_since.is_none())
+        pending.any(|pending| pending.retry.failing_since.is_none() && !pending.only_rests)
             || displaced.any(|watching| watching.is_waiting)
+    }
+
+    /// Whether there may be something to do for this file.
+    #[must_use]
+    pub fn needs_look(&self, path: &RelativePath) -> bool {
+        self.pending.contains_key(path)
+    }
+
+    /// Whether the document has text that waits for the write of its file.
+    #[cfg(test)]
+    pub fn has_unwritten(&self) -> bool {
+        self.pending.values().any(|pending| pending.only_rests)
     }
 
     /// Makes `content` the shared content of the file; `None` removes it.
     pub fn put(&mut self, path: &RelativePath, content: Option<document::Content>) {
         put(&mut self.doc, path, content);
-        self.mark(path.clone());
+        self.mark_changed(path.clone());
     }
 
     /// Takes a peer's message. What it changed is in [`Saved::changes`].
@@ -593,7 +635,7 @@ impl Files {
         let copies = self.doc.take_conflict_copies();
         for effect in PatchEffect::from_crdt_patches(&patches) {
             match effect {
-                PatchEffect::FileChange(delta) => self.mark(delta.file_path),
+                PatchEffect::FileChange(delta) => self.mark_changed(delta.file_path),
                 PatchEffect::FileRemoval(path) | PatchEffect::FileBytes(path, _) => self.mark(path),
                 PatchEffect::NoEffect => {}
             }
@@ -622,15 +664,47 @@ impl Files {
             return;
         }
         let now = self.now;
-        self.pending
-            .entry(path)
-            .or_insert_with(|| Pending {
-                retry: Retry::at(now),
-                sighting: None,
-                told: String::new(),
-            })
-            .retry
-            .at = now;
+        let pending = (self.pending.entry(path)).or_insert_with(|| Pending {
+            retry: Retry::at(now),
+            only_rests: false,
+            sighting: None,
+            told: String::new(),
+        });
+        pending.retry.at = now;
+        pending.only_rests = false;
+    }
+
+    /// The document has another text for the file: it needs a write, once it rested.
+    fn mark_changed(&mut self, path: RelativePath) {
+        let Some(until) = self.rests_until(&path) else {
+            return self.mark(path);
+        };
+        self.pending.entry(path).or_insert_with(|| Pending {
+            retry: Retry::at(until),
+            only_rests: true,
+            sighting: None,
+            told: String::new(),
+        });
+    }
+
+    fn rests_until(&self, path: &RelativePath) -> Option<Instant> {
+        self.rests
+            .get(path)
+            .copied()
+            .filter(|until| *until > self.now)
+    }
+
+    /// Lets the next `reconcile` write this file, or all, without a rest: a program is about to read
+    /// it, or the daemon ends.
+    pub fn write_at_once(&mut self, path: Option<&RelativePath>) {
+        let is_asked = |it: &RelativePath| path.is_none_or(|path| path == it);
+        self.rests.retain(|path, _| !is_asked(path));
+        for (path, pending) in &mut self.pending {
+            if pending.only_rests && is_asked(path) {
+                pending.retry.at = self.now;
+                pending.only_rests = false;
+            }
+        }
     }
 
     /// When to call `reconcile` if nothing else happens until then: something waits, failed, or is
@@ -799,6 +873,7 @@ impl Files {
         joining: bool,
     ) -> Result<()> {
         self.now = now;
+        self.rests.retain(|_, until| *until > now);
         self.mark_seen(seen);
         if self.is_paused {
             return self.save();
@@ -894,6 +969,10 @@ impl Files {
         };
         match left {
             Ok(Left::Until(at)) => pending.retry = Retry::at(at),
+            Ok(Left::Rest(at)) => {
+                pending.retry = Retry::at(at);
+                pending.only_rests = true;
+            }
             // If it fails, or is not reached.
             Ok(Left::Nothing | Left::Exchange) => pending.retry.failed(self.now),
             Err(error) => {
@@ -997,25 +1076,56 @@ impl Files {
                 due.push((*name, is_full && is_too_many && age >= KEEP));
             }
         }
-        if due.is_empty() || now < self.ask_after && !has_unused {
+        let due: HashMap<u64, bool> = due.into_iter().collect();
+        let may_ask = now >= self.ask_after || has_unused;
+        if self.asking.is_none() && may_ask && !due.is_empty() {
+            self.ask_what_is_open(due.keys().copied().collect());
+        }
+        let Some(Asking { names, answer }) = &self.asking else {
             return HashSet::new();
-        }
-        let names: Vec<_> = due.iter().map(|(name, _)| *name).collect();
-        let started = Instant::now();
-        let open = sandbox::staged_open_to_write(&self.base_dir, &names);
-        self.ask_after = now + ASK_AGAIN.max(ASK_SHARE * started.elapsed());
-        for name in &names {
-            let watching = self.displaced.get_mut(name).expect("listed");
-            watching.ask_after = self.ask_after;
-        }
-        let may_go = |(name, is_too_many): &(u64, bool)| {
-            open.as_ref()
-                .map_or(*is_too_many, |open| !open.contains(name))
         };
-        due.into_iter()
-            .filter(may_go)
-            .map(|(name, _)| name)
-            .collect()
+        let (open, took) = match answer.try_recv() {
+            Err(TryRecvError::Empty) => return HashSet::new(),
+            Ok(answer) => answer,
+            Err(TryRecvError::Disconnected) => (None, Duration::ZERO),
+        };
+        // A later answer is as good: nobody opens them under their new names, so who has one open now
+        // had it open then.
+        let may_go = |name: &u64| {
+            let is_too_many = *due.get(name)?;
+            (open.as_ref())
+                .map_or(is_too_many, |open| !open.contains(name))
+                .then_some(*name)
+        };
+        let may_go = names.iter().filter_map(may_go).collect();
+        self.ask_after = now + ASK_AGAIN.max(ASK_SHARE * took);
+        for name in names {
+            if let Some(watching) = self.displaced.get_mut(name) {
+                watching.ask_after = self.ask_after;
+            }
+        }
+        self.asking = None;
+        may_go
+    }
+
+    /// Asks on another thread: it can take seconds.
+    fn ask_what_is_open(&mut self, names: Vec<u64>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (base_dir, asked) = (self.base_dir.clone(), names.clone());
+        let ask = move || {
+            let started = Instant::now();
+            let open = sandbox::staged_open_to_write(&base_dir, &names);
+            let _ = tx.send((open, started.elapsed()));
+        };
+        // The tests need the answer at the same step each time.
+        #[cfg(test)]
+        ask();
+        #[cfg(not(test))]
+        std::thread::spawn(ask);
+        self.asking = Some(Asking {
+            names: asked,
+            answer: rx,
+        });
     }
 
     fn exchange(&mut self, path: &RelativePath) -> Result<Left> {
@@ -1047,6 +1157,8 @@ impl Files {
         if !is_done {
             return Ok(Left::Exchange);
         }
+        let rest = rest_after(new);
+        self.rests.insert(path.clone(), self.now + rest);
         self.advance(path, Event::Exchanged);
         Ok(Left::Nothing)
     }
@@ -1139,6 +1251,13 @@ impl Files {
                 (Look::Nothing, None) => !self.doc.file_exists(path),
                 _ => false,
             };
+            if is_base
+                && let Some(until) = self.rests_until(path)
+                && let text @ Some(_) = shared(&self.doc, path)
+                && text.as_ref() != base_of(entry)
+            {
+                return Ok(Left::Rest(until));
+            }
             let had_file = base_of(entry).is_some();
             let (quiet, counts_at) = if is_base {
                 (false, self.now)
@@ -1825,6 +1944,8 @@ mod tests {
 
         fn reconcile(&mut self, joining: bool) -> Result<()> {
             let files = self.files.as_mut().expect("runs");
+            // Most tests are not about the rest.
+            files.write_at_once(None);
             let result = files.reconcile(self.now, [self.path.clone()], joining);
             let wake_at = files.wake_at();
             assert!(wake_at.is_none_or(|at| at > self.now), "asks for the past");
@@ -1835,6 +1956,7 @@ mod tests {
         fn stage(&mut self) {
             let files = self.files.as_mut().expect("runs");
             files.now = self.now;
+            files.write_at_once(None);
             files.mark(self.path.clone());
             let left = files.prepare(&self.path, false);
             assert!(matches!(left, Ok(Left::Exchange)));
@@ -2811,6 +2933,97 @@ mod tests {
                 .join(folder.doc().conflict_copy(&folder.path, n));
             assert_eq!(fs::read_to_string(copy).expect("kept"), text);
         }
+    }
+
+    /// The document has more than the file, and another program saves it, or the daemon is killed.
+    #[test]
+    fn a_file_behind_the_document() {
+        for (is_killed, outside) in [
+            (false, None),
+            (true, None),
+            (false, Some("x\none\n")),
+            (true, Some("x\none\n")),
+        ] {
+            let mut folder = Folder::with("old\n");
+            let path = folder.path.clone();
+            let reconcile = |folder: &mut Folder| {
+                let now = folder.now;
+                folder.files().reconcile(now, [], false).expect("works");
+            };
+            folder.shares("one\n");
+            reconcile(&mut folder);
+            assert_eq!(folder.on_disk().as_deref(), Some("one\n"), "at once");
+            for text in ["one\nt", "one\ntw", "one\ntwo\n"] {
+                folder.now += Duration::from_millis(200);
+                folder.shares(text);
+                reconcile(&mut folder);
+                assert_eq!(folder.on_disk().as_deref(), Some("one\n"), "it rests");
+                assert!(folder.files().changed_entries.is_empty());
+                let files = folder.files();
+                assert_eq!(files.saved_heads, files.doc.get_heads());
+            }
+            let at = folder.files().wake_at().expect("not forgotten");
+            assert!(at > folder.now && at <= folder.now + MIN_REST);
+            if let Some(text) = outside {
+                fs::write(folder.file(), text).expect("written");
+            }
+            if is_killed {
+                folder.restart();
+            }
+            if outside.is_some() {
+                let now = folder.now;
+                let files = folder.files();
+                files.reconcile(now, [path], false).expect("works");
+            }
+            only_wake(&mut folder, Duration::from_secs(3));
+            let all = if outside.is_some() {
+                "x\none\ntwo\n"
+            } else {
+                "one\ntwo\n"
+            };
+            assert_eq!(
+                folder.on_disk().as_deref(),
+                Some(all),
+                "{is_killed} {outside:?}"
+            );
+            let shared = folder.shared();
+            assert_eq!(shared, Some(&Shared::String(all.into())));
+        }
+    }
+
+    #[test]
+    fn a_big_file_rests_longer() {
+        let rest = |n| rest_after(&Some(vec![0; n])).as_millis();
+        assert_eq!(
+            [0, 200_000, 900_000, 9_000_000].map(rest),
+            [1500, 1500, 6000, 10_000]
+        );
+    }
+
+    /// Typing for long in a big file: neither the store nor what is written to it grows with the file.
+    #[test]
+    fn the_store_has_no_text_twice() {
+        let text = "a line of text\n".repeat(70_000);
+        let mut folder = Folder::with(&text);
+        let size = |folder: &Folder| -> u64 {
+            let dir = fs::read_dir(folder.dir().join(sandbox::STORE_DIR)).expect("there");
+            let sizes = dir.map(|file| file.and_then(|file| file.metadata()).expect("there").len());
+            sizes.sum()
+        };
+        let before = size(&folder);
+        for n in 0..60 {
+            folder.now += Duration::from_millis(100);
+            folder.shares(&format!("{text}{}", "x".repeat(n)));
+            folder.reconcile(false).expect("works");
+        }
+        let after = size(&folder);
+        assert!(before < 1_000_000 && after < 1_500_000, "{before} {after}");
+        folder.restart();
+        folder.settle();
+        assert_eq!(
+            folder.on_disk().map(|text| text.len()),
+            Some(text.len() + 59)
+        );
     }
 
     /// While it waits to find out whether an exchange happened, a late write to an older file of the

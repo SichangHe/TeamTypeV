@@ -29,6 +29,20 @@ Step 3 of the [robustness plan](robustness.md).
 - whatever is left to do is known with a time for it, later than now: files to look at, failed saves, displaced files
   - after a failure the pause grows, from 0.2 s up to 1 minute, or 5 s for a save; the user is told once
 
+a file rests after the daemon wrote it: 1.5 s, big ones longer (size / 150 KB per s, at most 10 s)
+- each write is of the whole file; before, each key was one
+- the first write after a rest comes at once; what comes while it rests is saved, answered and sent as always, and 1 write later has it all
+- at once all the same: Git asks (its command waits), an orderly stop, an editor saves or closes the file (`agent-edit` does), a start
+- until then the file is behind the document, which is nothing new to the rules: the base is what the file has
+  - another program's save is merged from that base, and killed or not, the next look writes the rest
+- it is decided before `file_core.rs` is asked (`Files::prepare`): the proof is the same, since it says nothing about when
+- `wake_at` knows the end of each rest
+
+what the store has of a file: hashes, and the heads at which the document has that text
+- the bytes only of a content that the document never had as it is (`Origin::is_text`): merged from other programs, or binary; until the next write
+- it finds the texts when it opens, by their hash; if one is missing, the store is damaged
+- unneeded contents go once 256 KB were added; free pages go back to the disk once they are more than half
+
 1 procedure, `Files::reconcile`, for every cause: watcher, peer, editor, rescan, end of Git, retry, timer, restart
 - not after each message while others wait, but every 50 ms: answers and peers come first
 
@@ -74,7 +88,7 @@ states
 - displaced file: `base`; watched like a shared one, for 2 minutes, and as long as a program has it open to write
   - so late writes through a handle are merged
   - more than 64 MB or 1000 of them: the oldest go after 5 s, if nobody has them open
-  - who has it open: `/proc` on Linux (10 ms), `lsof` on macOS (up to 1 s); asked every 10 s at most, and for at most 1/50 of the time
+  - who has it open: `/proc` on Linux (10 ms), `lsof` on macOS (seconds); asked only when one is about to go, on a thread of its own, every 10 s at most, and for at most 1/50 of the time; the next look takes the answer
   - it does not tell: none go until there are too many; then the oldest that are older than 2 minutes, and a program that still writes to one of these loses that. Cost: up to 64 MB or 1000 files, looked at 5 times per s
 
 look at the shared file (`Clean`)
@@ -139,6 +153,7 @@ limits
 - a program that has read the file, and writes it whole after a peer's text came: takes that text away
   - Neovim without the plugin does (1 line every 3 to 10 saves, while a peer types 30 per second); Vim refuses, Emacs and VS Code should too (not tried)
 - a save that leaves the file missing or empty for over 2 s: it is so for others too, for a moment; a peer's change to a file missing for so long makes it there twice
+- a program that reads a file while someone types sees it as it was up to 1.5 s ago, a file of over 1.5 MB up to 10 s; after a kill, until the next start
 - a late write by a program of another user, or through memory-mapped files, or on macOS, after 2 minutes: lost
 - 2 people type the same at the same place at the same moment: it is there once
 - both sides have the same change, and one typed on in its last line: that line is there twice (losing `- a` because of `- apple` would be worse)
