@@ -9,45 +9,86 @@
 //! A finished save survives a killed process and a power cut: one `fsync` per save.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, Transaction, params};
 
-use crate::file_core::{Staged, State};
+use crate::file_core::{Content, Staged, State};
 use crate::path::RelativePath;
 use crate::sandbox;
 
 const STORE_FILE: &str = "store";
+const LOCK_FILE: &str = "lock";
 /// `TTyV`, in the file's header: another program's SQLite file is not taken for a store.
 const APPLICATION_ID: i32 = 0x5454_7956;
 /// Counts up when an older program could no longer read the store correctly.
 const VERSION: i32 = 1;
+// A content is there once, however many states have it: a write moves one new content through all.
 const SCHEMA: &str = "
     CREATE TABLE change (id INTEGER PRIMARY KEY, bytes BLOB NOT NULL) STRICT;
+    CREATE TABLE content (hash BLOB PRIMARY KEY, bytes BLOB NOT NULL) STRICT;
     CREATE TABLE file (
         path TEXT PRIMARY KEY,
-        base BLOB,       -- NULL: no file
-        new BLOB,        -- NULL: the file is to go; meaningless without staged
-        staged INTEGER,  -- name of the staged file; NULL: the state is Clean
-        inode INTEGER    -- of the staged file
+        base BLOB,               -- hash of the content; NULL: no file
+        elsewhere INTEGER NOT NULL,
+        new BLOB,                -- hash; NULL: the file is to go; meaningless without staged
+        staged INTEGER,          -- name of the staged file; NULL: the state is Clean
+        id INTEGER               -- identity of the file that moves
     ) STRICT;
-    CREATE TABLE home (device INTEGER NOT NULL, inode INTEGER NOT NULL) STRICT;  -- one row
+    CREATE TABLE displaced (name INTEGER PRIMARY KEY, path TEXT NOT NULL, base BLOB) STRICT;
     CREATE TABLE applied (session TEXT PRIMARY KEY, n INTEGER NOT NULL) STRICT, WITHOUT ROWID;
 ";
+
+/// What is saved about a shared file.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub state: State,
+    /// The file was on another disk than the shared directory. If that is not so for a missing
+    /// file, its disk came or went, and the file is not deleted.
+    pub elsewhere: bool,
+}
+
+impl Entry {
+    /// A file never seen.
+    pub const NEW: Self = Self {
+        state: State::Clean { base: None },
+        elsewhere: false,
+    };
+}
+
+/// A file that the daemon took out of the place of a shared one; the document has all text up to
+/// `base`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Displaced {
+    pub path: RelativePath,
+    pub base: Content,
+}
 
 /// Everything a store has.
 #[derive(Debug, Default)]
 pub struct Saved {
+    /// The store was made just now.
+    pub is_new: bool,
     /// For `Document::try_load`; empty in a new store.
     pub changes: Vec<u8>,
-    pub files: HashMap<RelativePath, State>,
+    pub files: HashMap<RelativePath, Entry>,
+    /// By the name of the staged file.
+    pub displaced: HashMap<u64, Displaced>,
     /// The number of the last applied edit of each editor session.
     pub applied: HashMap<String, u64>,
-    /// The directory of the staged files is not the one of the last save: the shared directory was
-    /// copied or restored, and inode numbers in the states mean nothing.
-    pub copied: bool,
+}
+
+/// One save: what changed since the last one.
+#[derive(Debug)]
+pub struct Changed<'a> {
+    pub changes: Changes<'a>,
+    pub files: Vec<(&'a RelativePath, &'a Entry)>,
+    /// `None`: it is not watched any more.
+    pub displaced: Vec<(u64, Option<&'a Displaced>)>,
+    pub applied: Vec<(&'a str, u64)>,
 }
 
 /// The document's part of a save.
@@ -59,22 +100,27 @@ pub enum Changes<'a> {
     All(&'a [u8]),
 }
 
+/// The files that SQLite has open, and the lock, by device and inode number.
+type OpenFiles = [Option<(u64, u64)>; 3];
+
 #[derive(Debug)]
 pub struct Store {
     connection: Connection,
     base_dir: PathBuf,
-    file: PathBuf,
-    /// The file that `connection` has open: a store deleted meanwhile would take saves for nothing.
-    id: Option<(u64, u64)>,
-    /// The directory of the staged files, until it is saved.
-    new_home: Option<(u64, u64)>,
+    dir: PathBuf,
+    open: OpenFiles,
     n_full_bytes: usize,
     n_added_bytes: usize,
+    n_saves: u64,
+    /// Held while the store is open: one daemon at a time.
+    _lock: File,
 }
 
-fn file_id(path: &Path) -> Option<(u64, u64)> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    Some((metadata.dev(), metadata.ino()))
+fn open_files(dir: &Path) -> OpenFiles {
+    [STORE_FILE, "store-wal", LOCK_FILE].map(|name| {
+        let metadata = std::fs::symlink_metadata(dir.join(name)).ok()?;
+        Some((metadata.dev(), metadata.ino()))
+    })
 }
 
 impl Store {
@@ -82,8 +128,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Also when the store is of a newer version, damaged, or still to be converted from the
-    /// files of an older program. Changes nothing then.
+    /// When another daemon has it. Also when the store is of a newer version, damaged, or still to
+    /// be converted from the files of an older program; changes nothing then.
     pub fn open(base_dir: &Path) -> Result<(Self, Saved)> {
         // SQLite is told to follow no link, also none on the way to the base directory.
         let dir = std::fs::canonicalize(base_dir)?.join(sandbox::STORE_DIR);
@@ -93,6 +139,13 @@ impl Store {
             dir.display()
         );
         sandbox::create_dir_all(base_dir, &base_dir.join(sandbox::STAGED_DIR))?;
+        let lock = File::create(dir.join(LOCK_FILE))?;
+        lock.try_lock().with_context(|| {
+            format!(
+                "Another TeamTypeV already shares '{}'. Only one at a time can",
+                base_dir.display()
+            )
+        })?;
         let file = dir.join(STORE_FILE);
         let mut connection = Connection::open_with_flags(
             &file,
@@ -136,27 +189,19 @@ impl Store {
         let mut store = Self {
             connection,
             base_dir: base_dir.to_path_buf(),
-            id: file_id(&file),
-            file,
-            new_home: None,
+            open: [None; 3],
+            dir,
             n_full_bytes: 0,
             n_added_bytes: 0,
+            n_saves: 0,
+            _lock: lock,
         };
-        let mut saved = store.load()?;
-        let home = file_id(&dir.join("staged"));
-        let saved_home = store
-            .connection
-            .query_row("SELECT device, inode FROM home", [], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?.cast_unsigned(),
-                    row.get::<_, i64>(1)?.cast_unsigned(),
-                ))
-            })
-            .optional()?;
-        if saved_home != home {
-            saved.copied = true;
-            store.new_home = home;
-        }
+        let saved = Saved {
+            is_new,
+            ..store.load()?
+        };
+        // Reading made SQLite open its log.
+        store.open = open_files(&store.dir);
         Ok((store, saved))
     }
 
@@ -175,25 +220,46 @@ impl Store {
             }
             saved.changes.extend_from_slice(bytes);
         }
+        // A missing content would read as a missing file: better no store than that.
+        let mut find = self
+            .connection
+            .prepare("SELECT bytes FROM content WHERE hash = ?")?;
+        let mut content = |hash: Option<[u8; 32]>| -> Result<Content> {
+            hash.map(|hash| Ok(find.query_row([hash], |row| row.get(0))?))
+                .transpose()
+        };
         let mut files = self
             .connection
-            .prepare("SELECT path, base, new, staged, inode FROM file")?;
+            .prepare("SELECT path, base, elsewhere, new, staged, id FROM file")?;
         let mut rows = files.query([])?;
         while let Some(row) = rows.next()? {
             let path = RelativePath::try_new(row.get_ref(0)?.as_str()?)?;
-            let base = row.get(1)?;
-            let state = match row.get::<_, Option<i64>>(3)? {
+            let base = content(row.get(1)?)?;
+            let state = match row.get::<_, Option<i64>>(4)? {
                 None => State::Clean { base },
                 Some(name) => State::Intent {
                     base,
-                    new: row.get(2)?,
+                    new: content(row.get(3)?)?,
                     staged: Staged {
                         name: name.cast_unsigned(),
-                        id: row.get::<_, Option<i64>>(4)?.map(i64::cast_unsigned),
+                        id: row.get::<_, i64>(5)?.cast_unsigned(),
                     },
                 },
             };
-            saved.files.insert(path, state);
+            let elsewhere = row.get(2)?;
+            saved.files.insert(path, Entry { state, elsewhere });
+        }
+        let mut displaced = self
+            .connection
+            .prepare("SELECT name, path, base FROM displaced")?;
+        let mut rows = displaced.query([])?;
+        while let Some(row) = rows.next()? {
+            let path = RelativePath::try_new(row.get_ref(1)?.as_str()?)?;
+            let base = content(row.get(2)?)?;
+            saved.displaced.insert(
+                row.get::<_, i64>(0)?.cast_unsigned(),
+                Displaced { path, base },
+            );
         }
         let mut applied = self.connection.prepare("SELECT session, n FROM applied")?;
         let mut rows = applied.query([])?;
@@ -214,41 +280,26 @@ impl Store {
     }
 
     /// Saves all of it or nothing. After an error it may still have been saved: save the same
-    /// again. Writes the two contents of each file, and waits for one `fsync`.
-    pub fn save<'a>(
-        &mut self,
-        changes: Changes,
-        files: impl IntoIterator<Item = (&'a RelativePath, &'a State)>,
-        applied: impl IntoIterator<Item = (&'a str, u64)>,
-    ) -> Result<()> {
+    /// again. Writes each content that the store does not have yet, and waits for one `fsync`.
+    pub fn save(&mut self, changed: &Changed) -> Result<()> {
+        const N_SAVES_BETWEEN_CLEANING: u64 = 64;
         sandbox::io_point(&self.base_dir)?;
-        ensure!(
-            self.id.is_some() && file_id(&self.file) == self.id,
-            "'{}' was removed or replaced",
-            self.file.display()
-        );
+        self.check_is_open()?;
         let transaction = self.connection.transaction()?;
-        if let Some((device, inode)) = self.new_home {
-            transaction.execute("DELETE FROM home", [])?;
-            transaction.execute(
-                "INSERT INTO home VALUES (?, ?)",
-                [device.cast_signed(), inode.cast_signed()],
-            )?;
-        }
-        let (n_full_bytes, n_added_bytes) = match changes {
+        let (n_full_bytes, n_added_bytes) = match changed.changes {
             Changes::Added(bytes) => (self.n_full_bytes, self.n_added_bytes + bytes.len()),
             Changes::All(bytes) => {
                 transaction.execute("DELETE FROM change", [])?;
                 (bytes.len(), 0)
             }
         };
-        let (Changes::Added(bytes) | Changes::All(bytes)) = changes;
+        let (Changes::Added(bytes) | Changes::All(bytes)) = changed.changes;
         if !bytes.is_empty() {
             transaction.execute("INSERT INTO change (bytes) VALUES (?)", [bytes])?;
         }
-        for (path, state) in files {
+        for (path, entry) in &changed.files {
             let path = path.display().to_string();
-            let (base, new, staged) = match state {
+            let (base, new, staged) = match &entry.state {
                 State::Clean { base: None } => {
                     transaction.execute("DELETE FROM file WHERE path = ?", [path])?;
                     continue;
@@ -257,27 +308,73 @@ impl Store {
                 State::Intent { base, new, staged } => (base, new, Some(staged)),
             };
             transaction.execute(
-                "INSERT OR REPLACE INTO file VALUES (?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO file VALUES (?, ?, ?, ?, ?, ?)",
                 params![
                     path,
-                    base,
-                    new,
+                    put(&transaction, base)?,
+                    entry.elsewhere,
+                    put(&transaction, new)?,
                     staged.map(|staged| staged.name.cast_signed()),
-                    staged.and_then(|staged| staged.id).map(u64::cast_signed),
+                    staged.map(|staged| staged.id.cast_signed()),
                 ],
             )?;
         }
-        for (session, n) in applied {
+        for (name, displaced) in &changed.displaced {
+            let name = name.cast_signed();
+            if let Some(Displaced { path, base }) = displaced {
+                transaction.execute(
+                    "INSERT OR REPLACE INTO displaced VALUES (?, ?, ?)",
+                    params![name, path.display().to_string(), put(&transaction, base)?],
+                )?;
+            } else {
+                transaction.execute("DELETE FROM displaced WHERE name = ?", [name])?;
+            }
+        }
+        for (session, n) in &changed.applied {
             transaction.execute(
                 "INSERT OR REPLACE INTO applied VALUES (?, ?)",
                 params![session, n.cast_signed()],
             )?;
         }
+        if self.n_saves.is_multiple_of(N_SAVES_BETWEEN_CLEANING) {
+            transaction.execute(
+                "DELETE FROM content WHERE hash NOT IN (
+                    SELECT base FROM file WHERE base IS NOT NULL
+                    UNION SELECT new FROM file WHERE new IS NOT NULL
+                    UNION SELECT base FROM displaced WHERE base IS NOT NULL)",
+                [],
+            )?;
+        }
         transaction.commit().context("Could not save the store")?;
+        // Also afterwards: only what is in the files with these names is saved.
+        self.check_is_open()?;
+        self.n_saves += 1;
         (self.n_full_bytes, self.n_added_bytes) = (n_full_bytes, n_added_bytes);
-        self.new_home = None;
         sandbox::mid_point(&self.base_dir)
     }
+
+    fn check_is_open(&self) -> Result<()> {
+        ensure!(
+            self.open.iter().all(Option::is_some) && open_files(&self.dir) == self.open,
+            "The files in '{}' were removed or replaced. Nothing can be saved until TeamTypeV is \
+             started again",
+            self.dir.display()
+        );
+        Ok(())
+    }
+}
+
+/// Saves the content, if it is new, and gives its hash.
+fn put(transaction: &Transaction, content: &Content) -> Result<Option<[u8; 32]>> {
+    let Some(bytes) = content else {
+        return Ok(None);
+    };
+    let hash: [u8; 32] = blake3::hash(bytes).into();
+    transaction.execute(
+        "INSERT OR IGNORE INTO content VALUES (?, ?)",
+        params![hash, bytes],
+    )?;
+    Ok(Some(hash))
 }
 
 #[cfg(test)]
@@ -288,75 +385,96 @@ mod tests {
         tempfile::tempdir().expect("a folder")
     }
 
-    fn states() -> HashMap<RelativePath, State> {
+    fn entries() -> HashMap<RelativePath, Entry> {
         let staged = Staged {
             name: u64::MAX,
-            id: Some(u64::MAX - 1),
+            id: u64::MAX - 1,
         };
-        let removal = Staged { name: 7, id: None };
-        HashMap::from([
-            (
-                RelativePath::new("clean ü\n"),
-                State::Clean {
-                    base: Some(vec![0xff, 0]),
-                },
-            ),
-            (
-                RelativePath::new("empty"),
-                State::Clean { base: Some(vec![]) },
-            ),
-            (
-                RelativePath::new("new"),
-                State::Intent {
-                    base: None,
-                    new: Some(vec![]),
-                    staged,
-                },
-            ),
-            (
-                RelativePath::new("gone"),
-                State::Intent {
-                    base: Some(vec![1]),
-                    new: None,
-                    staged: removal,
-                },
-            ),
-        ])
+        let removal = Staged { name: 7, id: 0 };
+        let clean = |base| State::Clean { base: Some(base) };
+        let intent = |base, new, staged| State::Intent { base, new, staged };
+        HashMap::from(
+            [
+                ("clean ü\n", clean(vec![0xff, 0]), true),
+                ("empty", clean(vec![]), false),
+                ("new", intent(None, Some(vec![]), staged), false),
+                ("gone", intent(Some(vec![1]), None, removal), false),
+            ]
+            .map(|(path, state, elsewhere)| (RelativePath::new(path), Entry { state, elsewhere })),
+        )
+    }
+
+    fn changes(changes: Changes) -> Changed {
+        Changed {
+            changes,
+            files: vec![],
+            displaced: vec![],
+            applied: vec![],
+        }
     }
 
     #[test]
     fn a_store_gives_back_what_was_saved() {
         let dir = folder();
-        let states = states();
+        let entries = entries();
+        let displaced = Displaced {
+            path: RelativePath::new("d"),
+            base: Some(vec![1]),
+        };
         {
             let (mut store, saved) = Store::open(dir.path()).expect("opens");
-            assert!(saved.changes.is_empty() && saved.files.is_empty() && saved.applied.is_empty());
+            assert!(saved.is_new && saved.changes.is_empty() && saved.files.is_empty());
             store
-                .save(Changes::Added(b"ab"), &states, [("s", 1), ("t", u64::MAX)])
+                .save(&Changed {
+                    files: entries.iter().collect(),
+                    displaced: vec![(3, Some(&displaced)), (u64::MAX, Some(&displaced))],
+                    applied: vec![("s", 1), ("t", u64::MAX)],
+                    ..changes(Changes::Added(b"ab"))
+                })
                 .expect("saves");
+            let gone = vec![(3, None)];
+            let applied = vec![("s", 2)];
+            let changed = Changed {
+                displaced: gone,
+                applied,
+                ..changes(Changes::Added(b"c"))
+            };
+            store.save(&changed).expect("saves");
+            store.n_saves = 0;
             store
-                .save(Changes::Added(b"c"), [], [("s", 2)])
-                .expect("saves");
+                .save(&changes(Changes::Added(b"")))
+                .expect("saves and cleans up");
         }
         let (mut store, saved) = Store::open(dir.path()).expect("opens");
+        assert!(!saved.is_new);
         assert_eq!(saved.changes, b"abc");
-        assert_eq!(saved.files, states);
+        assert_eq!(saved.files, entries);
+        assert_eq!(saved.displaced, HashMap::from([(u64::MAX, displaced)]));
         assert_eq!(
             saved.applied,
             HashMap::from([("s".into(), 2), ("t".into(), u64::MAX)])
         );
-        let unseen = State::Clean { base: None };
+        let files = entries.keys().map(|path| (path, &Entry::NEW)).collect();
         store
-            .save(
-                Changes::All(b"d"),
-                states.keys().map(|path| (path, &unseen)),
-                [],
-            )
+            .save(&Changed {
+                files,
+                displaced: vec![(u64::MAX, None)],
+                ..changes(Changes::All(b"d"))
+            })
             .expect("saves");
+        store.n_saves = 0;
+        store
+            .save(&changes(Changes::Added(b"")))
+            .expect("saves and cleans up");
+        let n_contents: i64 = store
+            .connection
+            .query_row("SELECT count(*) FROM content", [], |row| row.get(0))
+            .expect("counted");
+        assert_eq!(n_contents, 0);
         drop(store);
         let (_, saved) = Store::open(dir.path()).expect("opens");
         assert_eq!(saved.changes, b"d");
-        assert!(saved.files.is_empty());
+        assert!(saved.files.is_empty() && saved.displaced.is_empty());
     }
 
     /// A disk without space for it: nothing of the save is there, and the next one works.
@@ -364,21 +482,33 @@ mod tests {
     fn a_full_disk_saves_all_or_nothing() {
         let dir = folder();
         let (mut store, _) = Store::open(dir.path()).expect("opens");
-        store
-            .save(Changes::Added(b"a"), [], [("s", 1)])
-            .expect("saves");
+        let small = Changed {
+            applied: vec![("s", 1)],
+            ..changes(Changes::Added(b"a"))
+        };
+        store.save(&small).expect("saves");
         store
             .connection
-            .pragma_update(None, "max_page_count", 12)
+            .pragma_update(None, "max_page_count", 16)
             .expect("limited");
-        let big = State::Clean {
+        let state = State::Clean {
             base: Some(vec![1; 1_000_000]),
         };
-        let path = RelativePath::new("big");
+        let (path, big) = (
+            RelativePath::new("big"),
+            Entry {
+                state,
+                elsewhere: false,
+            },
+        );
         store
-            .save(Changes::Added(b"b"), [(&path, &big)], [("s", 2)])
+            .save(&Changed {
+                files: vec![(&path, &big)],
+                applied: vec![("s", 2)],
+                ..changes(Changes::Added(b"b"))
+            })
             .expect_err("the disk is full");
-        store.save(Changes::Added(b"c"), [], []).expect("saves");
+        store.save(&changes(Changes::Added(b"c"))).expect("saves");
         drop(store);
         let (_, saved) = Store::open(dir.path()).expect("opens");
         assert_eq!(saved.changes, b"ac");
@@ -412,5 +542,34 @@ mod tests {
             .expect_err("to be converted")
             .to_string();
         assert!(error.contains("older"), "{error}");
+    }
+
+    #[test]
+    fn a_second_daemon_is_refused() {
+        let dir = folder();
+        let (store, _) = Store::open(dir.path()).expect("opens");
+        let error = Store::open(dir.path()).expect_err("is open").to_string();
+        assert!(error.contains("already shares"), "{error}");
+        drop(store);
+        Store::open(dir.path()).expect("opens");
+    }
+
+    /// Without its log, or with another store in its place, SQLite would say that it saved.
+    #[test]
+    fn a_store_without_its_files_saves_nothing() {
+        for name in [STORE_FILE, "store-wal", LOCK_FILE] {
+            let dir = folder();
+            let (mut store, _) = Store::open(dir.path()).expect("opens");
+            store.save(&changes(Changes::Added(b"a"))).expect("saves");
+            let file = dir.path().join(sandbox::STORE_DIR).join(name);
+            std::fs::remove_file(&file).expect("removed");
+            store
+                .save(&changes(Changes::Added(b"b")))
+                .expect_err("gone");
+            std::fs::write(&file, b"").expect("another one");
+            store
+                .save(&changes(Changes::Added(b"b")))
+                .expect_err("another one");
+        }
     }
 }

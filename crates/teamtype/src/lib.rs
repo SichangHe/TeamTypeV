@@ -30,6 +30,8 @@ pub mod file_core;
 #[cfg(not(target_family = "wasm"))]
 pub mod files;
 #[cfg(test)]
+mod files_real_tests;
+#[cfg(test)]
 mod files_sim_tests;
 #[cfg(not(target_family = "wasm"))]
 pub mod git_forward;

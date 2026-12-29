@@ -21,27 +21,31 @@ mut() { # name, sed expression
     echo "ok mutant $1 rejected: $out"
 }
 # Broken code.
-# what another program wrote right before the exchange is thrown away
-mut displaced_is_dropped 's/let merge = if same(&base, &displaced) {/let merge = if true {/'
-# a restart takes an exchanged file for one that was not
-mut exchange_not_noticed 's/Event::Stage(Look::File { id, bytes }) => if is(staged.id, id) {/Event::Stage(Look::File { id, bytes }) => if true {/'
-# a restart takes a file that was not exchanged for one that was
-mut exchange_assumed 's/Event::Stage(Look::File { id, bytes }) => if is(staged.id, id) {/Event::Stage(Look::File { id, bytes }) => if false {/'
-# the same, after a new file was moved to its place
-mut new_file_not_noticed 's/Some(_) => exchanged(base, new, None, staged.name),/Some(_) => unchanged(State::Clean { base }),/'
-# a look that failed is taken for a missing file
-mut unknown_is_nothing 's/Event::Stage(Look::Nothing) => match/Event::Stage(Look::Nothing | Look::Unknown) => match/'
+# what another program changed counts in the middle of a save
+mut no_wait 's/^    if !quiet {$/    if false {/'
+# the same for a file that is away for a moment, when a peer made one with its name
+mut no_wait_to_create 's/base.is_none() \&\& !quiet/false/'
 # an outside change becomes the base without being merged
 mut outside_not_merged 's/merge: Some(Merge { base, outside }),/merge: None,/'
 # an outside change is merged, and stays to be merged again
 mut merged_twice 's/state: State::Clean { base: place },/state: State::Clean { base: copy(\&base) },/'
-# an unreadable file after the exchange leaves the old base
-mut strange_keeps_base 's/{ base } else { new } },/{ new } else { base } },/'
 # a joiner's own file is merged into the shared one
-mut join_merges 's/if first \&\& own \&\& !same(&place, &shared) {/if false {/'
+mut join_merges 's/if first \&\& own \&\& !holds(&look, &shared) {/if false {/'
+# a restart takes an exchanged file for one that was not
+mut exchange_not_noticed 's/step_to(State::Clean { base: new }, Act::Watch { name, base });/step_to(State::Clean { base }, Act::Watch { name, base: new });/'
+# a restart takes a file that was not exchanged for one that was
+mut exchange_assumed 's/step_to(State::Clean { base }, Act::Watch { name, base: new });/step_to(State::Clean { base: new }, Act::Watch { name, base });/'
+# a staged file that is missing counts as exchanged
+mut absence_is_evidence 's/is(&place, staged.id) || holds(&stage, &base) \&\& base.is_some()/is(\&place, staged.id) || matches!(stage, Look::Nothing)/'
+mut nothing_is_evidence 's/holds(&stage, &base) \&\& base.is_some()/holds(\&stage, \&base)/'
+# a guess where nothing tells
+mut guess_the_place 's/known_stage \&\& (holds(&place, &new) || holds(&place, &base))/known_stage/'
+mut guess_the_staged 's/if known_stage \&\& (holds/if true \&\& (holds/'
+# a late write is thrown away
+mut late_write_dropped 's/File { .. } => if holds(&look, base) {/File { .. } => if true {/'
+mut deleted_while_open 's/if may_go { Watched::Forget } else { Watched::Keep }$/Watched::Forget/'
 # Broken order of actions: the rules that the glue must keep are needed.
-drop_line() { mut "$1" "/^proof fn $2/,/^{/{/$3/d}"; }
+drop_line() { mut "$1" "/^proof fn $2(/,/^{/{/$3/d}"; }
 drop_line exchange_before_save exchange 'w.mem == w.saved,'
-drop_line exchange_twice exchange '!was_exchanged('
-drop_line drop_before_save drop_loses_nothing 'w.saved.state, name'
-drop_line drop_what_is_needed drop_loses_nothing 'w.mem.state, name'
+drop_line exchange_twice exchange '!w.exchanged.contains'
+drop_line drop_before_save drop_loses_nothing 'names(w.saved, name'

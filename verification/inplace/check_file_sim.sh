@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Steven Hé (Sīchàng) <stevensichanghe@gmail.com>
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Breaks one rule of the saved files at a time in a copy of the last commit, and checks that the
-# simulation (crates/teamtype/src/files_sim_tests.rs) notices. Needs a few minutes, and as much
+# simulation (crates/teamtype/src/files_sim_tests.rs) or the tests of `files.rs` notice. Needs a few minutes, and as much
 # memory as a build. CARGO is the command to use; CARGO_TARGET_DIR should name a directory of its own.
 set -eu
 CARGO=${CARGO:-cargo}
@@ -12,7 +12,7 @@ git archive HEAD | tar -x -C "$tmp"
 src=$tmp/crates/teamtype/src
 run() {
     (cd "$tmp" && $CARGO test --locked -p teamtypev --lib --no-default-features \
-        --config profile.test.package.teamtypev.opt-level=1 -- files_sim >"$tmp/log" 2>&1)
+        --config profile.test.package.teamtypev.opt-level=1 -- files_sim files::tests store::tests >"$tmp/log" 2>&1)
 }
 run || { echo "BAD the simulation fails without a broken rule"; tail -30 "$tmp/log"; exit 1; }
 bad=0
@@ -26,18 +26,24 @@ mut() { # name, file, sed expression
     cp "$tmp/kept" "$src/$2"
 }
 # the rules of the core
-mut displaced_is_dropped file_core.rs 's/let merge = if same(&base, &displaced) {/let merge = if true {/'
-mut exchange_not_noticed file_core.rs 's/Event::Stage(Look::File { id, bytes }) => if is(staged.id, id) {/Event::Stage(Look::File { id, bytes }) => if true {/'
-mut exchange_assumed file_core.rs 's/Event::Stage(Look::File { id, bytes }) => if is(staged.id, id) {/Event::Stage(Look::File { id, bytes }) => if false {/'
-mut new_file_not_noticed file_core.rs 's/Some(_) => exchanged(base, new, None, staged.name),/Some(_) => unchanged(State::Clean { base }),/'
+mut no_wait file_core.rs 's/^    if !quiet {$/    if false {/'
 mut outside_not_merged file_core.rs 's/merge: Some(Merge { base, outside }),/merge: None,/'
 mut merged_twice file_core.rs 's/state: State::Clean { base: place },/state: State::Clean { base: copy(\&base) },/'
+mut exchange_not_noticed file_core.rs 's/step_to(State::Clean { base: new }, Act::Watch { name, base });/step_to(State::Clean { base }, Act::Watch { name, base: new });/'
+mut exchange_assumed file_core.rs 's/step_to(State::Clean { base }, Act::Watch { name, base: new });/step_to(State::Clean { base: new }, Act::Watch { name, base });/'
+mut absence_is_evidence file_core.rs 's/holds(&stage, &base) \&\& base.is_some()/matches!(stage, Look::Nothing)/'
+mut late_write_dropped file_core.rs 's/File { .. } => if holds(&look, base) {/File { .. } => if true {/'
+# how the glue finds out
+mut quiet_at_once files.rs 's/QUIET: Duration = Duration::from_millis(200)/QUIET: Duration = Duration::from_millis(0)/'
+mut open_files_not_asked files.rs 's/let open = sandbox::staged_open_to_write(.*;/let open: Vec<u64> = vec![];/'
+mut no_lock store.rs 's/lock\.try_lock()/Ok::<(), std::io::Error>(())/'
+mut same_place_twice files.rs 's/let theirs = without_repeats(&ours, delta(outside));/let theirs = delta(outside);/'
 # the order: nothing happens before it is saved
-mut exchange_without_save files.rs '/let mut directories/i let _ = ();
-s/^        self\.save(doc)?;$/        let _ = self.save(doc);/'
-mut drop_before_save files.rs 's/Act::Drop(name) => self.drops.push(name),/Act::Drop(name) => drop(sandbox::drop_staged(\&self.base_dir, name)),/'
+mut exchange_without_save files.rs 's/^        self\.save(doc)?;$/        let _ = self.save(doc);/'
+mut drop_before_save files.rs 's/self\.drops\.push(name);/drop(sandbox::drop_staged(\&self.base_dir, name));/'
 # one save has all that belongs together
-mut failed_save_forgotten files.rs 's/^            self\.store\.save(changes, files, applied)?;/            let saved = self.store.save(changes, files, applied); self.changes.clear(); saved?;/'
-mut states_not_saved store.rs 's/for (path, state) in files {/for (path, state) in files.into_iter().take(0) {/'
+mut failed_save_forgotten files.rs 's/^            self\.store\.save(&changed)?;/            let saved = self.store.save(\&changed); self.changes.clear(); saved?;/'
+mut entries_not_saved store.rs 's/for (path, entry) in &changed\.files {/for (path, entry) in changed.files.iter().take(0) {/'
+mut displaced_not_saved store.rs 's/for (name, displaced) in &changed\.displaced {/for (name, displaced) in changed.displaced.iter().take(0) {/'
 mut applied_not_saved files.rs 's/^        self\.changed_sessions\.insert.*$//'
 exit $bad
