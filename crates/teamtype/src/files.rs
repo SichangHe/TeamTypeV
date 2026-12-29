@@ -202,10 +202,11 @@ impl Files {
     ) -> Result<()> {
         let mut result = Ok(());
         let mut paths: VecDeque<RelativePath> = paths.into_iter().collect();
-        let mut staged = vec![];
+        // Each once, also if it was asked for twice: a second exchange would undo the first.
+        let mut staged = HashSet::new();
         while let Some(path) = paths.pop_front() {
             match self.prepare(doc, &path, joining, &mut paths) {
-                Ok(true) => staged.push(path),
+                Ok(true) => drop(staged.insert(path)),
                 Ok(false) => {}
                 Err(error) => result = Err(error.context(format!("Shared file {path}"))),
             }
@@ -692,6 +693,20 @@ mod tests {
         assert_eq!(folder.shared(), Some(&Shared::String(String::new())));
         let trash = fs::read_dir(folder.root.path().join("s/.teamtypev/trash")).expect("there");
         assert_eq!(trash.count(), 1);
+    }
+
+    #[test]
+    fn a_file_asked_for_twice_is_exchanged_once() {
+        let mut folder = Folder::new();
+        fs::write(folder.file(), "one").expect("written");
+        folder.reconcile(false).expect("works");
+        folder.shares("one two");
+        let paths = [folder.path.clone(), folder.path.clone()];
+        folder
+            .files
+            .reconcile(&mut folder.doc, paths, false)
+            .expect("works");
+        assert_eq!(fs::read_to_string(folder.file()).expect("there"), "one two");
     }
 
     #[test]
