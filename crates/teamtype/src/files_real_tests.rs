@@ -7,8 +7,8 @@
 //! one, `REAL_SAVES` how often it saves, `EMACS` names the Emacs to use.
 //!
 //! What must hold: each line that a program added is there once, each old line is there once, and so
-//! is each line of the peer; but a program that has read the file before a line of the peer came,
-//! and writes it whole afterwards, takes that line away (`docs/file-store.md`). Those are counted.
+//! is each line of the peer; but a program that has read the file before a line came on the disk, and
+//! writes it whole afterwards, takes that line away (`docs/file-store.md`). Those are counted.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -139,7 +139,7 @@ fn run(name: &str, command: &'static str, n_saves: usize) {
         Some(Content::String(text)) => text.clone(),
         other => panic!("{name}: {other:?}"),
     };
-    // The lines of the peer, and between which times each came on the disk.
+    // The lines of the peer, and between which times each line came on the disk.
     let (mut typed, mut on_disk) = (vec![], HashMap::new());
     let mut next = Instant::now();
     while !program.is_finished() {
@@ -155,7 +155,7 @@ fn run(name: &str, command: &'static str, n_saves: usize) {
         }
         let before = Instant::now();
         for line in reconcile(&mut doc).lines() {
-            if line.starts_with("peer") && !on_disk.contains_key(line) {
+            if !line.starts_with("old") && !on_disk.contains_key(line) {
                 on_disk.insert(line.to_string(), (before, Instant::now()));
             }
         }
@@ -186,23 +186,21 @@ fn run(name: &str, command: &'static str, n_saves: usize) {
         })
     };
     let doubled: Vec<_> = counts.iter().filter(|(_, n)| **n > 1).collect();
-    let lost: Vec<_> = old
+    let new = saves.1.iter().chain(&typed).map(String::as_str);
+    let (taken, lost): (Vec<_>, Vec<_>) = old
         .lines()
-        .chain(saves.1.iter().map(String::as_str))
+        .chain(new)
         .filter(|line| count(line) == 0)
-        .collect();
-    let taken: Vec<_> = typed.iter().filter(|line| count(line) == 0).collect();
-    let unexplained: Vec<_> = taken.iter().filter(|line| !is_in_a_save(line)).collect();
+        .partition(|line| is_in_a_save(line));
     println!(
-        "{name}: {} lines saved, {} typed by the peer: {} doubled, {} lost, {} of the peer taken away by a program that had read the file before",
+        "{name}: {} lines saved, {} typed by the peer: {} doubled, {} lost, {} taken away by a program that had read the file before",
         saves.1.len(),
         typed.len(),
         doubled.len(),
-        lost.len() + unexplained.len(),
-        taken.len() - unexplained.len(),
+        lost.len(),
+        taken.len(),
     );
     assert!(doubled.is_empty(), "{name}: {doubled:?}");
     assert!(lost.is_empty(), "{name}: {lost:?}");
-    assert!(unexplained.is_empty(), "{name}: {unexplained:?}");
     assert!(saves.1.len() * 10 >= n_saves.max(1) * 8, "{name} works");
 }

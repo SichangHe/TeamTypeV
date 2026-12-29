@@ -781,13 +781,15 @@ fn merge(Merge { base, outside }: Merge, shared: Content) -> Merged {
     );
     if let (Ok(base), Ok(outside), Ok(shared)) = texts {
         let delta = |to| TextDelta::from(checked_diff(base, to));
-        let ours = delta(shared);
-        let theirs = without_repeats(&ours, delta(outside));
+        let (mut ours, mut theirs) = (delta(shared), delta(outside));
+        drop_beginnings(&mut theirs, &ours);
+        drop_beginnings(&mut ours, &theirs);
+        let shared = ours.apply_to(base).expect("made from the base");
         let (_, change) = operational_transform::OperationSeq::from(ours)
             .transform(&theirs.into())
             .expect("both are made from the same base");
         let text = TextDelta::from(change)
-            .apply_to(shared)
+            .apply_to(&shared)
             .expect("the transformed change fits the shared text");
         only(Some(text.into_bytes()))
     } else {
@@ -798,41 +800,35 @@ fn merge(Merge { base, outside }: Merge, shared: Content) -> Merged {
     }
 }
 
-/// The insertions of each side at one place of the base are one change, as far as one starts with
-/// the other: Git brought a peer's text, and the peer typed on. (Two people who type the same there
-/// at the same time get it once.) What `ours` has already goes from `theirs`.
-fn without_repeats(ours: &TextDelta, theirs: TextDelta) -> TextDelta {
-    let mut inserted: HashMap<usize, &str> = HashMap::new();
+/// Drops from `delta` each insertion that is the beginning of what `other` inserts at the same place
+/// of the base, up to a last line break. The two are one change, which one side has further: Git
+/// brought a peer's line, and the peer typed on. (Two people who type the same there at the same
+/// time get it once.)
+fn drop_beginnings(delta: &mut TextDelta, other: &TextDelta) {
+    let insertions = |delta: &TextDelta| {
+        let mut at = 0;
+        let mut insertions = HashMap::new();
+        for op in &delta.0 {
+            match op {
+                TextOp::Retain(n) | TextOp::Delete(n) => at += n,
+                TextOp::Insert(text) => drop(insertions.insert(at, text.clone())),
+            }
+        }
+        insertions
+    };
+    let other = insertions(other);
     let mut at = 0;
-    for op in &ours.0 {
-        match op {
-            TextOp::Retain(n) | TextOp::Delete(n) => at += n,
-            TextOp::Insert(text) => drop(inserted.insert(at, text)),
+    delta.0.retain(|op| match op {
+        TextOp::Retain(n) | TextOp::Delete(n) => {
+            at += n;
+            true
         }
-    }
-    let mut rest = TextDelta::default();
-    at = 0;
-    for op in theirs.0 {
-        match op {
-            TextOp::Retain(n) => {
-                rest.retain(n);
-                at += n;
-            }
-            TextOp::Delete(n) => {
-                rest.delete(n);
-                at += n;
-            }
-            TextOp::Insert(text) => {
-                let ours = inserted.get(&at).copied().unwrap_or_default();
-                if let Some(more) = text.strip_prefix(ours) {
-                    rest.insert(more);
-                } else if !ours.starts_with(&text) {
-                    rest.insert(&text);
-                }
-            }
+        TextOp::Insert(text) => {
+            let line = text.strip_suffix('\n').filter(|line| !line.is_empty());
+            let start = line.unwrap_or(text);
+            !other.get(&at).is_some_and(|whole| whole.starts_with(start))
         }
-    }
-    rest
+    });
 }
 
 #[cfg(test)]
@@ -993,6 +989,18 @@ mod tests {
                 text("bar\n"),
                 text("bar\nx\n"),
                 same(text("bar\nx\n")),
+            ),
+            (
+                text("a\n"),
+                text("a\nb\n"),
+                text("a\nb c\n"),
+                same(text("a\nb c\n")),
+            ),
+            (
+                text("a\n"),
+                text("a\nb c\n"),
+                text("a\nb\n"),
+                same(text("a\nb c\n")),
             ),
             // Both changed, or made the file.
             (

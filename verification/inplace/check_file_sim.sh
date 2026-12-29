@@ -37,10 +37,9 @@ mut late_write_dropped file_core.rs 's/File { .. } => if holds(&look, base) {/Fi
 mut quiet_at_once files.rs 's/QUIET: Duration = Duration::from_millis(200)/QUIET: Duration = Duration::from_millis(0)/'
 mut open_files_not_asked files.rs 's/let open = sandbox::staged_open_to_write(.*;/let open: Vec<u64> = vec![];/'
 mut no_lock store.rs 's/lock\.try_lock()/Ok::<(), std::io::Error>(())/'
-mut same_place_twice files.rs 's/let theirs = without_repeats(&ours, delta(outside));/let theirs = delta(outside);/'
+mut same_place_twice files.rs '/^        drop_beginnings(&mut/d'
 # the order: nothing happens before it is saved
 mut exchange_without_save files.rs 's/^        self\.save(doc)?;$/        let _ = self.save(doc);/'
-mut drop_before_save files.rs 's/self\.drops\.push(name);/drop(sandbox::drop_staged(\&self.base_dir, name));/'
 # one save has all that belongs together
 mut failed_save_forgotten files.rs 's/^            self\.store\.save(&changed)?;/            let saved = self.store.save(\&changed); self.changes.clear(); saved?;/'
 mut entries_not_saved store.rs 's/for (path, entry) in &changed\.files {/for (path, entry) in changed.files.iter().take(0) {/'

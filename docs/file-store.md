@@ -7,11 +7,11 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 # Shared files and the store
 (authored by agents unless marked 🧑)
 
-Step 3 of the [robustness plan](robustness.md). Built and tested; the daemon does not use it yet.
+Step 3 of the [robustness plan](robustness.md). The daemon does not use it yet.
 
 🧑 "find the smallest set of simple rules that covers every case, instead of adding a special rule per bug"
 
-- rules: `file_core.rs`, pure, proved; `store.rs`: SQLite; `files.rs`: looks, asks the rules, acts
+- `file_core.rs`: rules, pure, proved; `store.rs`: SQLite; `files.rs`: looks, asks, acts
 
 5 rules
 - 1 saved base per file, shared or displaced: the saved document has all text up to it
@@ -61,25 +61,26 @@ was it exchanged? (`Intent` after a kill or an error; else the system said so)
 | new store | staged files go to `.teamtypev/lost-*` |
 
 killed
-- before the save of an edit: not answered, so the editor sends it again; its number tells whether it was applied
-- while staging: a staged file that the store does not know is deleted; only the daemon wrote it
+- before the save of an edit: not answered, so sent again; its number tells whether it was applied
+- while staging: a staged file that the store does not know is deleted
 - between the save of `Intent` and the next save: see above
 - after a merge, before its save: neither is saved; done again from the same base
 
 power cut
-- assumed: the disk keeps what `fsync` returned for
 - WAL, `synchronous=FULL` (macOS also `fullfsync`): a finished save stays
 - not tested: no power was cut
 
 times, measured
 - from emptying or renaming a file to its new text: Vim, Neovim, Emacs, shell under 1 ms (`strace`); so 200 ms has room for a slow disk
-- TYPING_COST
+- one typed character, on a busy server with a SATA SSD (`fsync` 0.4 ms), at 20 per second; `cost_of_typing`
+  - can be answered after 0.5 ms; 1 MB of text: 2.7 ms
+  - is in the file after 2.5 ms; 50 KB: 2.9 ms; 1 MB: 25 ms
 - estimate, not measured: 5 ms per `fsync` make that 25 ms, a hard disk 60 ms or more
 - another program's change reaches the document 0.2 s later than today; a peer's new file is on the disk 0.2 s later
 
 limits
 - a program that has read the file, and writes it whole after a peer's text came: takes that text away
-  - Neovim without the plugin does (REAL_NVIM); Vim, VS Code and Emacs ask first
+  - Neovim without the plugin does (about 1 save in 5 while a peer types 20 lines per second); Vim, VS Code and Emacs ask first
 - a save that pauses longer than 200 ms while the file is missing or empty: others see it deleted or empty for a moment; a peer's change to a file missing for so long makes it there twice
 - a late write by a program of another user, or through memory-mapped files, or on macOS, after 2 minutes: lost
 - 2 people type the same at the same place at the same moment: it is there once
@@ -93,14 +94,13 @@ replaces
 - `.teamtype/base/`, `.teamtype/merged/`, `record_merged_base`: base in the same transaction
 - `was_written`, `own_text_on_disk`: identity
 - `disk_content`: base; `deferred_writes`, `deferred_removals`: derived
-- `open-files`, `check_files_left_open`: only warned
+- `open-files`: only for a warning
 - `disk_core.rs`, `pending_core.rs`
 
 kept: `trash`, `.teamtypev/joining`, `marker-id`, `base_is_gone`, merging same-name files of 2 peers (`document.rs`)
 
 changed on purpose
-- deleted on one side, changed on the other: the whole changed text stays; before, a deletion noticed late took it, or left fragments
-- text replaced by bytes: unseen text goes to a conflict copy, not only to the history
+- deleted on one side, changed on the other: the whole changed text stays
 
 - `record_common_base` (an editor opens a file nobody has seen): look at the file first, then open; not built
 
@@ -115,12 +115,11 @@ conversion, once, not built yet
 - then remove `.teamtype/base/` and `.teamtype/merged/` from the document
 - killed old daemon, then an outside change, then the update: may double text once; the old files do not tell
 
-for step 4: `applied(session, last n)`, in the transaction of the edit; `is_applied` before applying; forgetting old sessions is open
+for step 4: `applied(session, last n)`, in the edit's transaction; edits come in order, without gaps; forgetting old sessions is open
 
 checks
 - `verification/inplace/check_file.sh`: proof, and 16 broken versions that it rejects
   - each change merged once, from its base, in shared and displaced files; nothing deleted that is unmerged or open; from any kill 1 quiet look ends in `Clean`
-  - its other programs save in several steps, keep files open, delete staged files, copy the folder
   - assumes: a quiet look is no half save; `files.rs` keeps the order; merging, which is tested against a model
 - `files_sim_tests.rs`: real files, store, document; the same programs, kills, failures, a first join, a second daemon between any 2 disk accesses; each typed character is there once unless deleted
 - `files_real_tests.rs`: Vim, Neovim, Emacs, `sed -i`, Git, shells save hundreds of times while a peer types
