@@ -54,6 +54,7 @@ steps, each a working product
   - a plugin reports changes, applies a patch only when it has reported nothing newer, and sends its full text when unsure
   - without a daemon, a plugin must not guess what the file already holds: it gives its named edits to a command that opens the store under the daemon's lock, applies them, writes the file and ends
     - needs the store of step 3; the edits' numbers tell which are applied already, and a starting daemon waits for the lock
+    - takes the text on standard input, and ends by itself if the editor is gone
     - else 2 guesses stay (Obsidian saves the note itself): which unanswered edits an ended daemon had written, and whether a starting one merged the same text
   - stays in plugins: undo, write guards, buffer lifecycle
   - order: Emacs, Neovim, `agent-edit`, VS Code; each move deletes the plugin's own copy
