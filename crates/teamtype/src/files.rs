@@ -2958,9 +2958,10 @@ mod tests {
         ] {
             let mut folder = Folder::with("old\n");
             let path = folder.path.clone();
+            // The watcher also names what the daemon wrote itself.
             let reconcile = |folder: &mut Folder| {
-                let now = folder.now;
-                folder.files().reconcile(now, [], false).expect("works");
+                let (now, seen) = (folder.now, [folder.path.clone()]);
+                folder.files().reconcile(now, seen, false).expect("works");
             };
             folder.shares("one\n");
             reconcile(&mut folder);

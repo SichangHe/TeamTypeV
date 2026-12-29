@@ -45,11 +45,12 @@ mut no_lock store.rs 's/lock\.try_lock()/Ok::<(), std::io::Error>(())/'
 mut kept_only_while_open files.rs 's/^const KEEP: Duration = Duration::from_secs(120)/const KEEP: Duration = Duration::from_secs(0)/'
 mut one_look_after_a_pause files.rs 's/duration_since(last\.seen) <= MAX_BUSY/duration_since(last.seen) <= KEEP * 9999/'
 # merging
-mut same_place_twice files.rs '/^        drop_common(&mut/d'
-mut part_of_a_line_dropped files.rs "s/text\.ends_with('.n') \&\& //"
-mut typed_here_twice files.rs 's/^        let base = &with_own_text(.*$//'
-mut text_of_others_taken_for_own files.rs 's/new\.iter()\.filter(|(\.\., author)| \*author == 0)/new.iter()/'
-mut age_not_asked files.rs 's/n_old > 0 \&\& \*n <= numbers\[i\]\[n_old - 1\]/n_old > 0/'
+mut same_place_twice files.rs 's/Some((j, common(&change\.inserted, &is_own, &theirs)?))/None::<(usize, Common)>/'
+mut part_of_a_line_dropped files.rs 's/(long\.len() == short\.len() || .*$/(true || has_word(short))/'
+mut blank_lines_are_the_same_text files.rs 's/ \&\& has_word(short))$/)/'
+mut typed_here_twice files.rs 's/&theirs, &is_own())/\&theirs, \&[])/'
+mut text_of_others_taken_for_own files.rs 's/is_own\.then_some(\*c)/Some(*c)/'
+mut typed_since_guessed files.rs 's/^        let since = from\.and_then(|from| {$/        let since = from.filter(|_| false).and_then(|from| {/'
 mut half_a_character_counts files.rs 's/ \&\& std::str::from_utf8(bytes)\.is_ok()//'
 mut edit_after_a_gap files.rs 's/^            ensure!(n - last == 1.*$//'
 # whatever is left to do has its time
