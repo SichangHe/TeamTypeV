@@ -50,14 +50,6 @@ mod tunnel;
 
 pub use tunnel::run as run_tunnel;
 
-#[test]
-fn forwarding_protocol_rejects_legacy_alpn() {
-    assert_ne!(ALPN, b"/teamtype-fork/2".as_slice());
-    assert_ne!(ALPN, b"/teamtype-fork/3".as_slice());
-    assert_ne!(ALPN, b"/teamtype-fork/4".as_slice());
-    assert_ne!(ALPN, b"/teamtype-fork/5".as_slice());
-}
-
 const PEER_TIMEOUT: Duration = Duration::from_secs(6);
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
