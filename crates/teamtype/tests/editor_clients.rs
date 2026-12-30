@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 Sichang He
+//
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The messages of an editor plugin that is kept in another repository, sent through the real
