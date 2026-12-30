@@ -4,15 +4,13 @@
 read before you do one of these; each: what one saw, why, what to do
 
 testing
-- end-to-end and live tests judged an old program
-    - they run `target/debug/teamtypev`, which `cargo test` for another package does not rebuild
-    - first `cargo build --profile test`
 - a network test with cuts and packet loss tested nothing
     - the peers connected directly, past the proxy
     - disable address exchange, and see dropped packets and differing files during the cut
 - the random test passed although a line could be lost
-    - its judge stopped requiring a line after a refused deletion, or accepted it from the wrong file
-    - after changing the judge, corrupt files on purpose; it must report it (`e307d13d`, `c5078165`)
+    - after changing its judge, add the corruption it must report to `verification/live/test_chaos.py` (`e307d13d`)
+- live shell and Python tests other than `chaos.py`'s and `whole_product.py` can still judge an old program
+    - first `cargo build --profile test`
 
 releasing
 - a push to `main` reaches users at once, though no Nightly ran
@@ -21,14 +19,6 @@ releasing
 - work aimed at the publishing branch `live-multi-editor`
     - clones made before the default branch changed still have `origin/HEAD` there
     - `git remote set-head origin -a`; PRs go to `main`
-- a tag `v…` publishes through `release.yml`, without the whole-product check of the Nightly
-- the published files were not the tested ones
-    - a second run without `stage_only` builds anew
-    - test the draft's files, upload these to the release `nightly`, move the tag `nightly`, set its notes, delete the draft
-- a second Nightly run cancels the first, maybe halfway through publishing: 1 at a time
-- failed or cancelled runs leave `build-…` releases and tags: delete them
-- commits with `[skip ci]` left `main` unchecked until a later push
-    - before a release, see all checks pass on the very commit (`48ff24b3`, `b9fec4cd`)
 - changing a published file broke an installer that checks its sum
     - `nightly` assets are replaced in place
     - pin installers to a release of their own, as `mac-…`, with SHA-256

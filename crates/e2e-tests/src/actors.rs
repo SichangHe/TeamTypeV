@@ -7,6 +7,7 @@
 use std::fs;
 use std::iter::repeat_with;
 use std::path::PathBuf;
+use std::sync::Once;
 
 use async_trait::async_trait;
 pub use nvim_rs::{compat::tokio::Compat, create::tokio::new_child_cmd, rpc::handler::Dummy};
@@ -18,9 +19,25 @@ use tokio::process::{ChildStdin, Command};
 
 use crate::socket::MockSocket;
 
-// This is the bin artifact Cargo is building for us so we can test the actual code at the time of
-// testing, not something that may be mix-matched from the system path.
-pub const TEAMTYPEV_DEBUG_BINARY: &str = env!("TEAMTYPEV_DEBUG_BINARY");
+/// The `teamtypev` of the source as it is now, not one of the system path or of an earlier build:
+/// `cargo test -p e2e-tests` alone does not build it, so this does.
+///
+/// # Panics
+///
+/// Will panic if it does not build.
+pub fn teamtypev_binary() -> &'static str {
+    static BUILD: Once = Once::new();
+    BUILD.call_once(|| {
+        #[expect(clippy::disallowed_methods, reason = "a test starts programs itself")]
+        let status = std::process::Command::new(env!("CARGO"))
+            .args(["build", "--locked", "--profile", "test", "-p", "teamtypev"])
+            .current_dir(env!("CARGO_WORKSPACE_DIR"))
+            .status()
+            .expect("cargo runs");
+        assert!(status.success(), "teamtypev does not build");
+    });
+    env!("TEAMTYPEV_DEBUG_BINARY")
+}
 
 // TODO: Consider renaming this, to avoid confusion with tokio "actors".
 #[async_trait]
@@ -41,10 +58,7 @@ impl Neovim {
     ///
     /// Will panic if Neovim cannot be started or if the file cannot be opened.
     pub async fn new(file_path: Option<PathBuf>) -> Self {
-        assert!(
-            fs::exists(TEAMTYPEV_DEBUG_BINARY).unwrap(),
-            "Before running e2e tests you must build {TEAMTYPEV_DEBUG_BINARY}"
-        );
+        let binary = teamtypev_binary();
         let handler = Dummy::new();
         #[expect(clippy::disallowed_methods, reason = "a test starts programs itself")]
         let mut cmd = Command::new("nvim");
@@ -65,7 +79,7 @@ impl Neovim {
             "source {workspace_root}/nvim-plugin/plugin/teamtypev.lua"
         ));
         // Use binary built for *this* test run, not the system path one
-        cmd.env("TEAMTYPEV_BINARY", TEAMTYPEV_DEBUG_BINARY);
+        cmd.env("TEAMTYPEV_BINARY", binary);
         let (nvim, _, _) = new_child_cmd(&mut cmd, handler).await.unwrap();
 
         // We canonicalize the path here, because on macOS, TempDir gives us paths in /var/, which

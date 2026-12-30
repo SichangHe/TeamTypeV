@@ -24,9 +24,9 @@ jobs:
       archive: teamtypev-${{ matrix.arch }}-apple-darwin
     steps:
       - uses: actions/checkout@v6
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - run: cargo +stable build --locked --release --bin teamtypev
+      - run: cargo build --locked --release --bin teamtypev
       - name: Check native binary and package it
         working-directory: target/release
         run: |

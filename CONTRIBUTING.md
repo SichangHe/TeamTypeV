@@ -25,11 +25,13 @@ Before you change something, read the past problems with [the program](docs/past
 
 ## Testing
 
-Before a commit, run `cargo fmt --all -- --check`, `cargo clippy --all-targets`, and the tests of what you changed, for example `cargo test -p teamtypev`. [Feature tests](verification/feature-tests.md) lists the rest, including what the editor plugins need. GitHub runs most of them on each push to `main`.
+Before a commit, run `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features`, and the tests of what you changed, for example `cargo test -p teamtypev`. [Feature tests](verification/feature-tests.md) lists the rest, including what the editor plugins need. GitHub runs most of them on each push to `main`.
 
 ## Compiling the daemon from source
 
-You will need Rust's `cargo` tool.
+You will need Rust's `cargo` tool, installed with [rustup](https://rustup.rs): it then takes the version in `rust-toolchain.toml`, which GitHub's workflows use too, so that your Clippy and GitHub's agree.
+
+Raise that version by hand, in a commit of its own, when a new Rust is out and you want it: change `channel`, run Clippy as above, fix the new lints, and run `python3 -I verification/correspondence/corr.py check --repo .` (moved lines need `corr.py update`). The proofs have their own version, in `.github/workflows/proofs.yml`.
 
 1. Clone this repository.
 2. Enter the cloned directory and run
