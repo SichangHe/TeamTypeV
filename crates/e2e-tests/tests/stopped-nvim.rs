@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! A real Neovim, with the plugin and a real `teamtypev client`, is stopped (SIGSTOP) while others
+//! A real Neovim, with the plugin and a real `teamtypev client`, both stopped (SIGSTOP) while others
 //! edit its file, against the daemon's real document actor and editor socket in this process.
 
 #![expect(clippy::disallowed_methods, reason = "a test starts programs itself")]
@@ -22,9 +22,13 @@ use teamtypev::editor::spawn_socket_listener;
 const N_EDITS: usize = 3000;
 const TYPED: &str = "typed-after-the-stop";
 
+/// Signals Neovim and the `teamtypev client` that it started, as `Ctrl+Z` in a terminal does. The
+/// daemon drops the client that does not read.
 fn signal(name: &str, pid: &str) {
     let sent = Command::new("kill").args([name, pid]).status();
     assert!(sent.expect("kill runs").success());
+    let sent = Command::new("pkill").args([name, "-P", pid]).status();
+    assert!(sent.expect("pkill runs").success(), "Neovim has no client");
 }
 
 /// Another editor adds `N_EDITS` lines at the top, each once the one before is answered. Returns

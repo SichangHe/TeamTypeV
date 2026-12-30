@@ -23,41 +23,37 @@ For example, this is a suitable configuration block for Lazy:
     }
 ```
 
-## Offline edits
+## The session
 
-- peer loss leaves the editor connected to the local daemon
-- local daemon loss keeps tracked buffers editable
-    - keep each buffer open until sync finishes
-    - retain the last text that the daemon confirmed and all edits since then in memory
-    - retry the local connection after 1 s, doubling up to 15 s
-    - reopen from the confirmed text
-        - replay each edit at daemon revision 0
-        - the daemon transforms concurrent edits against the replay
-    - a daemon killed after it saved an edit and before its answer got out has the edit twice afterwards
+`teamtypev client --session` ([docs/editor-session.md](../docs/editor-session.md)) keeps what the daemon knows,
+unanswered edits, reconnecting and saving without a daemon.
+The plugin (`lua/teamtypev.lua`) keeps per buffer the tab, `turn`, `seen` and the `changedtick` last reported.
 
-## Files waiting for a daemon
+- a change is reported as the whole text with where the new text ends, once per command (`vim.schedule` after `on_bytes`)
+- a patch applies only if nothing is unreported; the buffer keeps its `modified` state, as the daemon writes the file
+- a line that others put exactly at a cursor in column 0 goes before it, in every window: Neovim does so itself,
+  except for the current window in insert mode, where an extmark does
+- a patch that does not apply is asked for again, 5 times, each later than the one before
+- a client that ended is started again, and each buffer resumes; more than 3 in a minute end the sharing
+- quitting: `close` each tab, then wait for an answer to a last request, so that all of it is in the pipe
+    - `discard` only for a modified buffer that the user dropped, not at a signal (`v:dying`)
 
-- every opened file is shared once a daemon answers, whatever happened before
-    - opened while no daemon runs, or during an outage
-    - or the daemon was killed before it answered `open`: nothing typed until then was sent
-- until then it is an ordinary file: Neovim writes it and reloads it
-- keep the text last read or saved, open with that, then send the difference to the buffer
-- a daemon that refuses the file ends this: the error is shown
+## Buffers that are not shared
 
-## Rejected edits
-
-- a remote edit that cannot be applied is answered with an empty edit, and the daemon sends it again
-    - `nomodifiable` buffers are made modifiable while applying
-    - the third failure in a row ends the sharing of the buffer
-- an `edit` the daemon answers with an error means it forgot the file
-    - reopen from the last acknowledged or received text and replay the difference, as after a lost daemon
-    - a second error before any acknowledgement ends the sharing
-- ending the sharing keeps the text and leaves `:w` a no-op, so it cannot overwrite what others typed
+- shared only from `opened` on; until then, and after `stopped`, an ordinary file that Neovim writes
+    - saved before `opened`: close and open again, or the daemon would take the `open` for the older text
+    - reloaded before `opened`: the same
+- `stopped`: `:w` writes it, asking first if the file holds neither the buffer's text nor the last one known to be
+  there, then tries to share it again
+- not shared: an encoding other than UTF-8, `mac` line ends
 
 ## Writing and renaming
 
-- writing a shared buffer to its own path does nothing: the daemon writes that file
-    - another path is written as Neovim would
+- `:w` of a shared buffer asks the session to save: the daemon, or without one the client, writes the file
+    - `modified` stays set until then, as in any buffer
+    - a save that fails or gets no answer in 16 s: Neovim writes the file, asking as above; Ctrl-C ends the wait
+    - a save that did not happen leaves the buffer `modified`, so `:wq` does not quit
+- another path is written as Neovim would
 - `:saveas` and `:file` close the old file, then open the new name
 
 ## Line ends
@@ -65,8 +61,14 @@ For example, this is a suitable configuration block for Lazy:
 - the daemon's lines end at `\n` only, so a CR belongs to its line
 - a `dos` buffer keeps CRLF out of its lines: the plugin adds the CRs to what it sends and takes them out of what it applies
     - remote text with a bare LF turns the buffer `unix`, with visible CRs, rather than differ from the daemon
-- a `:set` of `fileformat` or `endofline` is sent at once
-- `mac` buffers are not handled
+- the byte order mark of a `bomb` buffer is part of the shared text
+- a `:set` of `fileformat`, `endofline` or `bomb` is sent at once
+
+## Undo takes back others' text
+
+`u` also takes back what others typed since the text it returns to, and that is then shared.
+Neovim offers no way to change its undo history: `undolevels=-1` drops all of it, `undojoin` joins others' text to
+the user's own. A second undo system is not worth its faults.
 
 ## Deployment
 

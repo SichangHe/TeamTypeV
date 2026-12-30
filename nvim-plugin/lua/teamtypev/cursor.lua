@@ -161,8 +161,17 @@ function M.set_cursor(uri, user_id, name, ranges)
     end
 end
 
+local tracked = vim.api.nvim_create_augroup("TeamtypevCursor", {})
+
+function M.untrack_cursor(bufnr)
+    if vim.api.nvim_buf_is_valid(bufnr) then
+        vim.api.nvim_clear_autocmds({ group = tracked, buffer = bufnr })
+    end
+end
+
 function M.track_cursor(bufnr, callback)
     vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "ModeChanged" }, {
+        group = tracked,
         buffer = bufnr,
         callback = function(ev)
             local ranges = {}
@@ -263,7 +272,9 @@ function M.track_cursor(bufnr, callback)
         end,
     })
     -- Trigger the callback above once, to send initial cursor position.
-    vim.api.nvim_exec_autocmds("CursorMoved", {})
+    if vim.api.nvim_get_current_buf() == bufnr then
+        vim.api.nvim_exec_autocmds("CursorMoved", { group = tracked, buffer = bufnr })
+    end
 end
 
 local on_key_nsid = nil

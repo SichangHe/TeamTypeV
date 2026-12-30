@@ -623,10 +623,11 @@ CASES = [
 ]
 
 
-def main() -> int:
+def run_cases(cases: list[Callable[[], None]]) -> int:
+    """Runs those of `cases` whose names have an argument of the command line in them, or all."""
     wanted = sys.argv[1:]
     failed = 0
-    for case in CASES:
+    for case in cases:
         name = case.__name__
         if name == "<lambda>":
             name = " ".join([*case.__code__.co_names, *map(str, case.__defaults__ or ())])
@@ -651,4 +652,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_cases(CASES))

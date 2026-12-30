@@ -14,6 +14,8 @@ use tokio::{
     time::Duration,
 };
 
+const RECEIVE_LIMIT: Duration = Duration::from_secs(20);
+
 pub struct MockSocket {
     writer_tx: mpsc::Sender<String>,
     reader_rx: mpsc::Receiver<String>,
@@ -77,11 +79,14 @@ impl MockSocket {
             .expect("Could not send message");
     }
 
+    /// # Panics
+    ///
+    /// Will panic if nothing comes in 20 s, so that a test whose stand-in does not answer as the
+    /// client expects fails and says where.
     pub async fn recv(&mut self) -> JSONValue {
-        let line = self
-            .reader_rx
-            .recv()
+        let line = tokio::time::timeout(RECEIVE_LIMIT, self.reader_rx.recv())
             .await
+            .expect("No message from `teamtypev client` in 20 s")
             .expect("Could not receive message");
         serde_json::from_str(&line).expect("Could not parse JSON")
     }
@@ -94,7 +99,7 @@ impl MockSocket {
         {
             self.send(&format!(
                 "{}\n",
-                serde_json::json!({"jsonrpc":"2.0", "id":json["id"], "result":"success"})
+                serde_json::json!({"jsonrpc":"2.0", "id":json["id"], "result":{"namedEdits":1}})
             ))
             .await;
             json = self.recv().await;

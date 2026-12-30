@@ -152,7 +152,17 @@ async fn assert_nvim_input_yields_replacements(
                 {
                     let input = input.to_string();
                     tokio::spawn(async move {
-                        nvim.input(&input).await;
+                        // Key by key, as a person types: the client gets 1 report for what 1 input changes.
+                        let mut rest = input.as_str();
+                        while let Some(first) = rest.chars().next() {
+                            let n_bytes = match rest.find('>') {
+                                Some(end) if first == '<' => end + 1,
+                                _ => first.len_utf8(),
+                            };
+                            nvim.input(&rest[..n_bytes]).await;
+                            rest = &rest[n_bytes..];
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
                     });
                 }
 
@@ -286,12 +296,7 @@ async fn nvim_sends_correct_delta() {
     assert_nvim_input_yields_replacements(
         "hello\nworld\n",
         "llvjd",
-        vec![
-            replace_ed((0, 2), (0, 5), ""), // d: llo
-            replace_ed((1, 0), (1, 3), ""), // d: wor
-            replace_ed((0, 2), (0, 2), "ld"),
-            replace_ed((1, 0), (2, 0), ""), // d: ld\n
-        ],
+        vec![replace_ed((0, 2), (1, 3), "")],
     )
     .await;
 
@@ -328,7 +333,8 @@ async fn nvim_sends_correct_delta() {
         .await;
     assert_nvim_input_yields_replacements("🥕\n", "yyp", vec![replace_ed((1, 0), (1, 0), "🥕\n")])
         .await;
-    assert_nvim_input_yields_replacements("a", "yyp", vec![replace_ed((0, 1), (0, 1), "\na")])
+    // The client places whole words with what ends them: here the same text either way.
+    assert_nvim_input_yields_replacements("a", "yyp", vec![replace_ed((0, 0), (0, 0), "a\n")])
         .await;
 
     assert_nvim_input_yields_replacements(
@@ -354,28 +360,10 @@ async fn nvim_sends_correct_delta() {
     )
     .await;
 
-    // Tests where Neovim behaves a bit weirdly.
-
-    // A direct replace_ed((0, 1), (1, 0), " ") would be nicer.
-    assert_nvim_input_yields_replacements(
-        "a\nb\n",
-        "J",
-        vec![
-            replace_ed((0, 1), (0, 1), " b"),
-            replace_ed((1, 0), (2, 0), ""),
-        ],
-    )
-    .await;
-
-    assert_nvim_input_yields_replacements(
-        "a\nb",
-        "J",
-        vec![
-            replace_ed((0, 1), (0, 1), " b"),
-            replace_ed((0, 3), (1, 1), ""),
-        ],
-    )
-    .await;
+    // Neovim joins in 2 steps; the client gets 1 report.
+    assert_nvim_input_yields_replacements("a\nb\n", "J", vec![replace_ed((0, 1), (1, 0), " ")])
+        .await;
+    assert_nvim_input_yields_replacements("a\nb", "J", vec![replace_ed((0, 1), (1, 0), " ")]).await;
 
     // Visual on multiple lines.
     assert_nvim_input_yields_replacements(

@@ -8,13 +8,10 @@ append to the same files. They start again at once or after some seconds. Run by
 
 What must hold in the end
 - all files and editors agree, and no line is lost
-- `CLOSED_FILES`, where only `Editor` and shells write: each line is there once, and nothing else
+- `CLOSED_FILES` and `OPEN_FILES`, which Neovim has open too: each line is there once, and nothing else
 - `SAME_FILE`, where both people type at the same place of 1 line, key by key: so is each word, but a
   word of the other one can be inside it. Automerge puts what one person typed there, not knowing
   the next key of the other one, right after the key that it knew
-- `OPEN_FILES`, with Neovim: its plugin does not ask yet which edits arrived before a kill, and sends
-  those without an answer again, with what the daemon had sent since (docs/robustness.md, step 4).
-  Text can be there twice, at most once for each kill
 """
 
 import argparse
@@ -217,11 +214,9 @@ def is_garbled(line: str, text: str) -> bool:
     return any(map(has, map("".join, itertools.pairwise(text.split("\n")))))
 
 
-async def problems(world: Chaos, editors: list[Editor]) -> tuple[list[str], int]:
-    """And how much is twice where Neovim types."""
+async def problems(world: Chaos, editors: list[Editor]) -> list[str]:
     found = [f"the daemon of {person} ended; see its log" for person, daemon in world.daemons.items()
              if daemon.returncode is not None or "panicked" in (world.work / f"{person}.log").read_text()]
-    n_twice = 0
     for name in FILES:
         text = world.text("a", name)
         found += [f"{name} of a and b differ"] if world.text("b", name) != text else []
@@ -236,20 +231,19 @@ async def problems(world: Chaos, editors: list[Editor]) -> tuple[list[str], int]
             found += [f"{name}: too many or too few of {difference}"] if difference else []
         for line, of in world.present.items():
             is_lost = of == name and line not in rest
-            if is_lost and (name in CLOSED_FILES or not is_garbled(line, text)):
+            if is_lost and (name != SAME_FILE or not is_garbled(line, text)):
                 found.append(f"{name}: lost {line}")
             rest = rest.replace(line, "", 1)
         odd = [word for word in rest.split() if word not in PLACES]
-        found += [f"{name}: twice, or nobody wrote it: {line}" for line in odd if name in CLOSED_FILES]
-        n_twice += len(odd) if name in OPEN_FILES else 0
+        found += [f"{name}: twice, or nobody wrote it: {line}" for line in odd if name != SAME_FILE]
     if found:
-        return found, n_twice
+        return found
     for person, name in itertools.product(world.editors, OPEN_FILES):
         buffer = await world.lua(person, f'return table.concat(vim.api.nvim_buf_get_lines('
                                          f'vim.fn.bufnr("{name}"), 0, -1, true), "\\n")')
         if buffer is None or buffer.rstrip("\n") != world.text(person, name).rstrip("\n"):
             found.append(f"{name} differs in the Neovim of {person}")
-    return found, n_twice
+    return found
 
 
 async def play(world: Chaos, rng: random.Random, n_kills: int) -> str:
@@ -310,19 +304,18 @@ async def play(world: Chaos, rng: random.Random, n_kills: int) -> str:
         now = [world.text(person, name) for person in world.people for name in FILES]
         if now != texts:
             texts, moved = now, time.monotonic()
-        found, n_twice = await problems(world, editors)
-        if not found and n_twice <= n_kills:
+        found = await problems(world, editors)
+        if not found:
             break
         world.log(f"not yet: {len(found)} problems, {found[:3]}")
         # On a busy computer Neovim can take minutes to catch up. That is late, not lost: only wait for rest.
         if time.monotonic() - moved > SETTLE_LIMIT_S:
-            raise AssertionError(f"of {len(world.present)} lines, {len(found)} problems, {n_twice} twice with Neovim "
-                                 f"after {n_kills} kills:\n" + "\n".join(found[:20]))
+            raise AssertionError(f"of {len(world.present)} lines, {len(found)} problems after {n_kills} kills:\n" + "\n".join(found[:20]))
         await asyncio.sleep(0.5)
     for task in running:
         _ = task.cancel()
     return (f"{len(world.present)} lines, {n_kills} kills, {sum(editor.n_again for editor in editors)} named edits "
-            f"sent again, {n_twice} twice with Neovim, all agree after {time.monotonic() - began:.1f} s")
+            f"sent again, all agree after {time.monotonic() - began:.1f} s")
 
 
 async def main() -> None:
