@@ -177,6 +177,8 @@ def environment(work: Path, binary: Path) -> dict[str, str]:
     }
     if emacs := os.environ.get("TEAMTYPEV_EMACS_BINARY"):
         env["TEAMTYPEV_EMACS_BINARY"] = emacs
+    if plugin := os.environ.get("TEAMTYPEV_NVIM_PLUGIN"):
+        env["TEAMTYPEV_NVIM_PLUGIN"] = plugin
     return env
 
 
