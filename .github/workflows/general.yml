@@ -63,7 +63,7 @@ jobs:
         run: cargo test --locked -p teamtypev --bin teamtypev --test agent_commands
       - name: Run default e2e tests
         run: cargo test --locked --no-default-features -p e2e-tests
-      - if: ${{ matrix.nvim-version == 'v0.11.2' }}
+      - if: ${{ matrix.nvim-version == 'v0.11.7' }}
         name: Run e2e fuzzer
         run: cargo test --locked --no-default-features -p e2e-tests --test fuzzer
 
