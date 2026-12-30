@@ -289,7 +289,7 @@ fn line_starts(content: &str) -> (Vec<usize>, usize) {
 
 impl Position {
     /// The conversion logic lives in the verified `position_core`.
-    fn try_from_offset(full_offset: usize, content: &str) -> Result<Self> {
+    pub(crate) fn try_from_offset(full_offset: usize, content: &str) -> Result<Self> {
         let (starts, total) = line_starts(content);
         let Some((line, character)) = position_core::from_offset(&starts, total, full_offset)
         else {
@@ -298,7 +298,7 @@ impl Position {
         Ok(Self { line, character })
     }
 
-    fn try_to_offset(&self, content: &str) -> Result<usize> {
+    pub(crate) fn try_to_offset(&self, content: &str) -> Result<usize> {
         let (starts, total) = line_starts(content);
         // Ropey is built without its `cr_lines` and `unicode_lines` features, so a line ends
         // at `\n` only, as in every editor. Every line except the last ends with that one
@@ -1224,6 +1224,121 @@ fn char_diff<'a>(a: &'a str, b: &'a str) -> Option<Vec<Chunk<'a>>> {
         chunks.push(Chunk::Equal(&a_rest[a_rest.len() - end..]));
     }
     Some(chunks)
+}
+
+/// The script for a text `b` that others made from `a`, to be merged with changes made to `a`
+/// meanwhile: what one of those deletes must stay deleted, and what one of those adds to a word
+/// must not be cut off it. So it keeps the words that both have, whole, and in the stretches
+/// between them every character that both have. `checked_diff` replaces whole lines that it finds
+/// too different, which brings back what was deleted in them.
+#[must_use]
+pub fn kept_diff<'a>(a: &'a str, b: &'a str) -> Vec<Chunk<'a>> {
+    words_diff(a, b)
+        .filter(|chunks| chunks_reconstruct(chunks, a, b))
+        .unwrap_or_else(|| checked_diff(a, b))
+}
+
+/// The words that both texts have, each with the white space after it, chosen for the most
+/// characters; a word that holds the other counts too, as one that was typed into does.
+/// `char_diff` for the pairs and between them. `None` if there are too many words for the table.
+fn words_diff<'a>(a: &'a str, b: &'a str) -> Option<Vec<Chunk<'a>>> {
+    let words =
+        |text: &'a str| -> Vec<&'a str> { text.split_inclusive(char::is_whitespace).collect() };
+    let (old_words, new_words) = (words(a), words(b));
+    // Words equal at the start and the end need no table.
+    let n_start = old_words
+        .iter()
+        .zip(&new_words)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let n_end = (old_words[n_start..].iter().rev())
+        .zip(new_words[n_start..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (old_mid, new_mid) = (
+        &old_words[n_start..old_words.len() - n_end],
+        &new_words[n_start..new_words.len() - n_end],
+    );
+    if old_mid.len().saturating_mul(new_mid.len()) > EXACT_DIFF_CELLS {
+        return None;
+    }
+    let weight = |a: &str, b: &str| {
+        let (a_stem, b_stem) = (a.trim_end(), b.trim_end());
+        if a == b {
+            2 * a.len() + 1
+        } else if !a_stem.is_empty() && !b_stem.is_empty() {
+            let is_typed_on = a_stem.contains(b_stem) || b_stem.contains(a_stem);
+            usize::from(is_typed_on) * 2 * a_stem.len().min(b_stem.len())
+        } else {
+            0
+        }
+    };
+    let width = new_mid.len() + 1;
+    let mut table = vec![0; (old_mid.len() + 1) * width];
+    for in_old in (0..old_mid.len()).rev() {
+        for in_new in (0..new_mid.len()).rev() {
+            let skipped =
+                table[(in_old + 1) * width + in_new].max(table[in_old * width + in_new + 1]);
+            table[in_old * width + in_new] = match weight(old_mid[in_old], new_mid[in_new]) {
+                0 => skipped,
+                weight => skipped.max(table[(in_old + 1) * width + in_new + 1] + weight),
+            };
+        }
+    }
+    let mut chunks: Vec<Chunk<'a>> = old_words[..n_start]
+        .iter()
+        .map(|w| Chunk::Equal(w))
+        .collect();
+    // Where the stretch without a pair starts, in words and in bytes.
+    let n_bytes = |words: &[&str]| words.iter().map(|w| w.len()).sum::<usize>();
+    let (mut in_old, mut in_new) = (0, 0);
+    let (mut a_at, mut b_at) = (
+        n_bytes(&old_words[..n_start]),
+        n_bytes(&new_words[..n_start]),
+    );
+    let (mut a_from, mut b_from) = (a_at, b_at);
+    while in_old < old_mid.len() || in_new < new_mid.len() {
+        let best = table[in_old * width + in_new];
+        let paired = (in_old < old_mid.len() && in_new < new_mid.len())
+            .then(|| weight(old_mid[in_old], new_mid[in_new]))
+            .filter(|w| *w > 0 && best == w + table[(in_old + 1) * width + in_new + 1]);
+        if paired.is_some() {
+            between_words(&a[a_from..a_at], &b[b_from..b_at], &mut chunks)?;
+            between_words(old_mid[in_old], new_mid[in_new], &mut chunks)?;
+            a_at += old_mid[in_old].len();
+            b_at += new_mid[in_new].len();
+            (a_from, b_from) = (a_at, b_at);
+            in_old += 1;
+            in_new += 1;
+        } else if in_old < old_mid.len()
+            && (in_new == new_mid.len() || best == table[(in_old + 1) * width + in_new])
+        {
+            a_at += old_mid[in_old].len();
+            in_old += 1;
+        } else {
+            b_at += new_mid[in_new].len();
+            in_new += 1;
+        }
+    }
+    let a_end = a.len() - n_bytes(&old_words[old_words.len() - n_end..]);
+    let b_end = b.len() - n_bytes(&new_words[new_words.len() - n_end..]);
+    between_words(&a[a_from..a_end], &b[b_from..b_end], &mut chunks)?;
+    chunks.extend(
+        old_words[old_words.len() - n_end..]
+            .iter()
+            .map(|w| Chunk::Equal(w)),
+    );
+    Some(chunks)
+}
+
+fn between_words<'a>(a: &'a str, b: &'a str, chunks: &mut Vec<Chunk<'a>>) -> Option<()> {
+    match (a.is_empty(), b.is_empty()) {
+        _ if a == b => chunks.extend((!a.is_empty()).then_some(Chunk::Equal(a))),
+        (false, true) => chunks.push(Chunk::Delete(a)),
+        (true, false) => chunks.push(Chunk::Insert(b)),
+        _ => chunks.extend(char_diff(a, b)?),
+    }
+    Some(())
 }
 
 /// The script of `exact_diff` with its result checked: equal texts give no edit (a lone `Equal` chunk), and

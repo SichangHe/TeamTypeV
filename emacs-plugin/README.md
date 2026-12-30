@@ -39,7 +39,7 @@ Check `M-: (executable-find "teamtypev")`. It must return the installed executab
 
 Run [`teamtypev share` or `teamtypev join CODE`](../README.md#share-or-join) in a terminal and leave it running. In Emacs, use `C-x C-f` to open a UTF-8 text file in that directory. The plugin connects automatically; there is no mode to enable. If the file was already open before loading the plugin or starting the daemon, close its buffer and reopen it.
 
-Look for `TeamTypeV: tracking` followed by the filename in `*Messages*`. Type in the same file from another connected editor to check that edits appear in both without saving. `C-x C-s` asks the daemon to save. If the daemon stops, shared buffers become read-only; restart it, close those buffers, and reopen the files.
+Look for `TeamTypeV: tracking` followed by the filename in `*Messages*`. Type in the same file from another connected editor to check that edits appear in both without saving. `C-x C-s` asks the daemon to save. If the daemon stops, keep typing and saving: what you type is shared once it runs again. A file that the daemon ignores or refuses is an ordinary Emacs file.
 
 ## Automated test
 

@@ -876,7 +876,7 @@ impl Document {
                 panic!("Failed to get {file_path} text object");
             };
 
-            let chunks = crate::types::checked_diff(current_text, desired_text);
+            let chunks = crate::types::kept_diff(current_text, desired_text);
             if let [] | [Chunk::Equal(_)] = chunks.as_slice() {
                 return None;
             }
@@ -1074,6 +1074,38 @@ impl Document {
         };
         changes.retain(text.chars().count().checked_sub(done)?);
         Some(changes)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    /// The changes that take `content` to the file's shared text, if `content` with the edits of
+    /// `ahead` is the file's text at `heads`: the edits, then what was typed since. `None` if this
+    /// document does not have that version, or had another text then.
+    pub fn since_version(
+        &mut self,
+        file_path: &RelativePath,
+        content: &str,
+        version: &crate::editor_protocol::Version,
+    ) -> Option<Vec<TextDelta>> {
+        let heads = (version.heads.iter())
+            .map(|head| head.parse().ok())
+            .collect::<Option<Vec<ChangeHash>>>()?;
+        if !self.has_changes(&heads) {
+            return None;
+        }
+        let mut text = content.to_string();
+        let mut deltas = vec![];
+        // The places of 1 edit are all in the text before it: from the end, they stay.
+        for op in version.ahead.iter().flat_map(|edit| edit.0.iter().rev()) {
+            let delta =
+                TextDelta::try_from_ed_delta(EditorTextDelta(vec![op.clone()]), &text).ok()?;
+            text = delta.apply_to(&text).ok()?;
+            deltas.push(delta);
+        }
+        if self.file_content_at(file_path, &heads).ok()? != text {
+            return None;
+        }
+        deltas.push(self.changes_since(file_path, &heads)?);
+        Some(deltas)
     }
 
     fn text_obj_at(&self, file_path: &RelativePath, heads: &[ChangeHash]) -> Result<ObjId> {

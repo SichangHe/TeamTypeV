@@ -27,6 +27,7 @@ use rand::RngExt;
 use tracing::{debug, error, warn};
 
 use crate::document::{self, Document};
+use crate::editor_protocol::Version;
 use crate::file_core::{
     Act, Content, Event, Look, Merge, Staged, State, Watched, same, step, watch,
 };
@@ -38,6 +39,7 @@ use crate::store::{
     Origin, Store, UNSYNCED,
 };
 use crate::trash;
+use crate::types::EditorTextDelta;
 use crate::types::{PatchEffect, TextDelta, TextOp, checked_diff};
 use crate::written::Written;
 
@@ -462,6 +464,16 @@ impl Files {
         &self.doc
     }
 
+    /// As [`Document::since_version`].
+    pub fn since_version(
+        &mut self,
+        path: &RelativePath,
+        content: &str,
+        version: &Version,
+    ) -> Option<Vec<TextDelta>> {
+        self.doc.since_version(path, content, version)
+    }
+
     /// The text of a file up to which the document has everything: the last one written or merged.
     #[cfg(test)]
     pub fn base(&self, path: &RelativePath) -> Option<&Vec<u8>> {
@@ -516,7 +528,12 @@ impl Files {
     }
 
     fn set_applied(&mut self, session: &str, n: u64) {
-        let applied = Applied { n, at: unix_secs() };
+        let version = Some(Version {
+            heads: vec![],
+            ahead: vec![],
+        });
+        let at = unix_secs();
+        let applied = Applied { n, at, version };
         self.applied.insert(session.to_string(), applied);
         self.changed_sessions.insert(session.to_string());
     }
@@ -524,6 +541,28 @@ impl Files {
     /// Knows the session from now on, before its first edit.
     pub fn begin_session(&mut self, session: &str) {
         self.set_applied(session, 0);
+    }
+
+    /// As [`Applied::sent`]; `is_current`: the editor's text is then the document's.
+    pub fn sent(
+        &mut self,
+        session: &str,
+        is_current: bool,
+        deltas: impl Iterator<Item = EditorTextDelta>,
+    ) {
+        let heads = is_current.then(|| {
+            let heads = self.doc.get_heads();
+            heads.iter().map(ToString::to_string).collect()
+        });
+        if let Some(applied) = self.applied.get_mut(session) {
+            applied.sent(heads, deltas);
+            self.changed_sessions.insert(session.to_string());
+        }
+    }
+
+    /// The answer to `applied`.
+    pub fn answer(&self, session: &str) -> serde_json::Value {
+        Applied::answer(self.applied.get(session))
     }
 
     pub fn forget_session(&mut self, session: &str) {
@@ -821,7 +860,7 @@ impl Files {
                 })
                 .collect(),
             applied: (self.changed_sessions.iter())
-                .map(|session| (session.as_str(), self.applied.get(session).copied()))
+                .map(|session| (session.as_str(), self.applied.get(session).cloned()))
                 .collect(),
             ends_other_boot: self.suspects.is_empty(),
         };
@@ -1668,21 +1707,12 @@ impl Files {
         outside: Merge,
         from: Option<Origin>,
     ) -> Option<Origin> {
-        let before = shared(&self.doc, path);
-        let since = from.and_then(|from| {
-            let since = self.doc.changes_since(path, &from.heads)?;
-            let mut all = OperationSeq::from(from.changes);
-            let since = OperationSeq::from(since);
-            // No changes at all have no length.
-            all.retain(since.base_len().saturating_sub(all.target_len()) as u64);
-            Some(all.compose(&since).ok()?.into())
-        });
-        let is_own = || self.doc.typed_here(path).unwrap_or_default();
+        let (before, merged) = merged_outside(&mut self.doc, path, outside, from);
         let Merged {
             content,
             copy,
             ours,
-        } = merge(outside, before.clone(), || since, is_own);
+        } = merged;
         if let Some(copy) = copy {
             self.add_copy(path, copy);
         }
@@ -2047,6 +2077,48 @@ pub fn shared(doc: &Document, path: &RelativePath) -> Content {
         document::Content::String(text) => text.clone().into_bytes(),
         document::Content::Bytes(bytes) => bytes.clone(),
     })
+}
+
+/// The part of `Files::take_in` that needs no disk: the shared content of the document, and what
+/// merging the outside change into it makes.
+fn merged_outside(
+    doc: &mut Document,
+    path: &RelativePath,
+    outside: Merge,
+    from: Option<Origin>,
+) -> (Content, Merged) {
+    let before = shared(doc, path);
+    let since = from.and_then(|from| {
+        let since = doc.changes_since(path, &from.heads)?;
+        let mut all = OperationSeq::from(from.changes);
+        let since = OperationSeq::from(since);
+        // No changes at all have no length.
+        all.retain(since.base_len().saturating_sub(all.target_len()) as u64);
+        Some(all.compose(&since).ok()?.into())
+    });
+    let is_own = || doc.typed_here(path).unwrap_or_default();
+    let merged = merge(outside, before.clone(), || since, is_own);
+    (before, merged)
+}
+
+/// A file that was `base`, the document's text at `heads`, is `outside` now: the daemon's merge of
+/// that into the document, for the simulation of editor sessions.
+#[cfg(test)]
+pub(crate) fn merge_file_into(
+    doc: &mut Document,
+    path: &RelativePath,
+    base: &str,
+    heads: Vec<ChangeHash>,
+    outside: &str,
+) {
+    let merge = Merge {
+        base: Some(base.as_bytes().to_vec()),
+        outside: Some(outside.as_bytes().to_vec()),
+    };
+    let (before, merged) = merged_outside(doc, path, merge, Some(Origin::text_at(heads)));
+    if !same(&merged.content, &before) {
+        put(doc, path, merged.content.map(decoded));
+    }
 }
 
 fn decoded(content: Vec<u8>) -> document::Content {

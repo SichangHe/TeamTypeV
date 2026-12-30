@@ -1,0 +1,150 @@
+<!--
+SPDX-FileCopyrightText: 2026 TeamTypeV contributors
+
+SPDX-License-Identifier: CC-BY-SA-4.0
+-->
+
+# One editor session
+(authored by agents unless marked 🧑)
+
+Step 4 of the [robustness plan](robustness.md): `teamtypev client --session` keeps what each plugin kept itself.
+
+- `editor_session.rs`: every decision, pure (event in, actions out), as `peer/links.rs`
+- `editor_session_shell.rs`: stdin, socket, journal files, timers
+- `editor_session_sim_tests.rs`: seeded deaths and delays around the real core and the daemon's OT and named edits
+- the peer protocol does not change (to the daemon, the client is an editor that names its edits); the daemon also saves a version for `applied` (below), and for the `open` of a named session and a file changed while it was down it compares texts word by word (`kept_diff`), so that a line that stays is not deleted and typed again, which would bring back what a peer deleted meanwhile
+
+## The plugin's part
+4 values per shared buffer: `tab` (a random name per open), `turn` (changes reported), `seen` (patches applied), whether the buffer changed since the last report
+
+3 rules
+- a buffer is shared only from `opened` on: until then, and for a file that is ignored or refused, the editor treats it as its own, and no journal holds its text
+- report each change as the changed region `{from, n, text, length}` in characters, `length` of the whole text after it, or as the whole text when unsure; a region that does not fit is answered with `resend`
+- apply a patch iff its `turn` is yours and nothing is unreported, then say `applied`; else report what is unreported, and drop it
+  - a patch that fails to apply: report the text, also if unchanged; the patch comes again
+- client gone: start a new one and `open` each buffer with `resume`, its `turn`, `seen` and present text; ignore all that still comes from the old one
+
+it keeps undo and the buffer's life; it never stops the user from saving
+- a change that no hook told of (seen before the next one by the tick): report the whole text
+
+## Messages
+JSON-RPC with `Content-Length`, as before. Notifications, except `hello` and `save`.
+
+| plugin to client | |
+|---|---|
+| `hello {pid}` | first |
+| `open {tab, uri, text, resume?: {turn, seen}}` | |
+| `change {tab, region or text, point?}` | `point` (cursor) tells where among equal characters the change was |
+| `applied {tab, seen}` | after each patch that was applied |
+| `save {tab, text}` | an error if the client has another `text`: then report the whole text and save again |
+| `cursor {tab, ranges}` | |
+| `close {tab, discard}` | `discard`: the user chose to leave the buffer unsaved; a signal that ends the editor is no such choice |
+
+| client to plugin | |
+|---|---|
+| `opened {tab}` | the daemon shares it |
+| `patch {tab, turn, delta}`, `resend {tab}` | |
+| `stopped {tab, why}` | no longer shared: an ordinary buffer again; say why, try again at the next save |
+| `connected {up, why?}` | `why`: the daemon is too old; the tabs wait for the one that replaces it |
+| `copied {uri, file}` | what an ended editor left was not put into the file; it is in `file` |
+| `cursor {…}` | as from the daemon |
+
+versions
+- old plugin, new client: without `--session` it passes bytes on; new plugin, old client: it refuses `--session`, and the plugin says to update TeamTypeV
+- new client, old daemon: `connected` says that the daemon needs an update
+
+## Which version the text is
+A text alone does not tell which of equal characters is meant, so `open` names the version of the document that its text came from.
+- the daemon saves per session, in the transaction that saves `n`: the `heads` that the editor's text had after edit `n`, and the edits it has sent the editor since (`ahead`, at most 64 KiB; else no version). Removed with the session
+- `applied` with `version: true` answers `{n, version: {heads, ahead}}`; the client drops the edits of `ahead` that `base` already has, journals the rest, and names it in the next `open`
+- the daemon sends what was typed since that version; without it, or if the text there differs (another share, a folder made anew), it compares the texts
+- store layout 4; the unreleased layouts before are refused
+- old plugins do not ask, and are answered as before
+
+## Who numbers edits
+The client: a new session name for each `open` it sends the daemon, edits 1, 2, … 1 change of the plugin is 1 edit for each separate place that it changed (at most 32), and at least 1: an empty one makes the daemon send again what that change crossed.
+
+## What the client keeps
+per tab
+- `base`: the editor's text as of the last edit that the daemon has answered
+- `log`: what happened in the editor after `base`, in order: typed changes and applied patches
+- patches sent to the plugin and not yet applied or crossed
+- `session`, `turn`, `seen`
+- a journal file `.teamtypev/tabs/<tab>`, appended **before** anything it describes leaves the client
+  - not synced to disk: it has to outlive the process, not the computer
+  - a torn last record is dropped: nothing that depends on it has left
+  - rewritten as 1 record once it has grown past the text
+
+What an editor that is gone left is sent by a core and a daemon connection of its own: the daemon transforms 1 file of 1 connection, and the client's editor may have the same file open.
+
+## The fact it rests on
+A patch is passed on only if the daemon made it after all edits sent, and the daemon sends only what it has saved. So a patch that the editor applied before change `n+1` was made by a daemon that had saved at most `n`, and after a change that the daemon has not saved, the editor got no patch. So with `applied = n`: the text before change `n+1` is right to open with, and the changes after it apply to it as they are.
+The daemon's answer to that `open` crosses them and comes again, transformed, as after any typing.
+
+## Deaths
+| what dies | what happens |
+|---|---|
+| daemon | the client keeps taking changes; once every patch sent is applied or crossed, and the daemon is back: `applied(session)` = `n`, fold `log` up to change `n+1` into `base`, `open` `base` under a new session, send the rest |
+| client | the plugin resumes. The journal gives the editor's text as of the last change that was recorded; `seen` tells which recorded patches it applied after that; the difference to the plugin's text is exactly what was typed and lost; it is 1 change. Then as after a daemon's death |
+| both | the same; the new client waits for the daemon |
+| editor | the client sends what it has, waits 2 s for the answers, closes. Without a daemon it keeps the journal and ends, unless `discard` |
+| editor and client | what the client had not read is lost with the editor; what it recorded waits for a later client of the folder, which sees that `pid` is gone |
+
+- no journal although `turn` or `seen` is not 0, or counts that the journal cannot explain: `stopped`, never a guess
+- what an ended editor left is sent only if the file and the document still have the text it was typed into; else it goes to `.teamtypev/trash` as a text file (`copied`): the user may have put it in by hand, or checked out another file
+- `applied` = `null`: nothing of the session arrived, or the daemon forgot it (30 days, or 10 000 sessions): from `base`; a left journal that old goes to the trash too
+
+## Saving without a daemon
+The client takes the store's lock, runs the daemon's document actor in its own process, without peers and reachable only by itself, sends what has no answer by the same names, saves, and lets go. So the merge, the dedup and the write are the daemon's.
+- a daemon that starts meanwhile waits for the lock (marker `.teamtypev/saving`, at most 30 s)
+- neither a daemon nor the saved data can be used (damaged, newer version, full disk), or a daemon hangs for 15 s: the save fails, and Emacs writes the file itself. It asks first if the file holds neither the buffer's text nor the last that the daemon showed to have. That text may be there twice later
+- no save holds the lock longer than 25 s: the program ends, whatever blocks it
+- `teamtypev save FILE` does the same for an editor without a session: `{base, text, session?, sent?}` on stdin, with its length
+
+## Other cases
+- refused edit: ask `applied`, fold, `open` again, send the difference from `base` to the editor's text as 1 change; refused again: `stopped`
+- refused `open`: Git runs: again in 1 s; else `stopped`
+- file changed on disk, or peers edited, while disconnected: it is in the daemon's document; the `open` brings it as a patch
+- file deleted while disconnected: `stopped`, not created again
+- undo: the plugin's; its result is a change like any other
+- 2 editors on 1 file: 2 clients, 2 tabs; the daemon transforms between them, as before
+- `close` without a daemon: the client keeps the tab until its changes are answered; a new tab of the same file waits for it
+- a journal that cannot be written (full disk): `stopped`, with the system's reason
+
+## Attacks on the design
+| counterexample | answer |
+|---|---|
+| client dies with changes the daemon has not seen, after patches that the editor may or may not have applied | patches are recorded before they are sent, and `seen` says how many of them came before the lost changes |
+| the plugin reports while a patch is on its way | `turn` differs, both sides drop it, the daemon sends it again |
+| the plugin changes nothing but drops a patch | an empty edit, so the daemon sends it again |
+| the daemon dies while a patch is on its way to the editor | the client opens only once it knows whether it was applied |
+| the client dies between `applied` and the new `open` | the fold and the new name are recorded before `open`; the daemon answers `null` for it: from `base` |
+| the client dies, the old one's patch is still unread in the editor | the plugin ignores the old connection; the patch counts as not applied |
+| another editor's client takes a journal that is about to be resumed | only journals of a `pid` that is gone, and each is locked |
+| the daemon's `open` patch arrives while typed changes are unsent | they are sent with the `open`, so the patch is crossed |
+
+found by the simulation, not by reading
+| found | answer |
+|---|---|
+| a file the daemon refused could not be saved, and its text was in a journal | shared and journaled only from `opened` |
+| a left journal waits behind the client's own tab of the same file, for ever | its own connection |
+| after a reconnect, deleted words return: the daemon's `open` compared lines | `kept_diff` |
+| several places in 1 report, sent as 1 change, delete and retype what lies between | 1 edit per place |
+
+## What the simulation shows
+2 editors, 1 peer and a program, 500 random steps with kills of each part, 20 000 seeds
+- never: lost text (a copy in the trash counts as kept), unequal texts, a buffer given up, a word there twice, one person's words at 1 place out of order
+- it cannot express an `open` that overtakes the daemon's reading of a changed file: its editors never write the file themselves, and its client opens with its own `base`, not the file's text. That fault is tested at the daemon only; the order check has seen nothing but what undo moves
+- 83 seeds (0.4%): a word torn that stays whole if the same actions, each on what its author saw then, are replayed in Automerge alone, with either side arriving first. A torn word that is torn there too is not counted
+  - cause: the editor protocol places by position, with no anchor. `ab⏎`: others add `z ` after the line break and then delete the break, while the editor types `c` at the start of line 2; result `abz c`, Automerge `abcz `
+  - closing it needs anchors in the editor protocol, or the client working on the Automerge document
+- what an ended editor deleted may stay, as its text is then only a copy
+- the test runs 300 seeds and 3 more; any failure fails it
+- it fails on each broken rule tried: unnumbered edits, no version in `open` or in `applied`, `seen` ignored, any patch passed on, no empty edit, journal after sending, `open` with the editor's text, 1 change per report, no `kept_diff`, a patch over an unreported change; a unit test fails without the wait for patches
+
+## Limits
+- typing without a pause delays others' changes, as before
+- the client still handles the whole text per change: its time per key grows with the file (20 keys in 1 MB reach the disk in 0.2 s, release build)
+- a daemon that forgot a session while it had an unanswered edit: that edit may be there twice
+- an editor that stops reading grows the client's memory
+- without a daemon the files are written only at a save

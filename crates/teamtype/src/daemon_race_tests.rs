@@ -523,8 +523,7 @@ impl World {
                         content: content.clone(),
                         saves_file: false,
                         daemon_writes: true,
-                        session: None,
-                    },
+                        session: None, version: None, },
                 },
             ));
         let connection = self.peers[p].actor.editor_connections.get(&(e + 1));
@@ -1024,8 +1023,7 @@ impl World {
                 content,
                 saves_file: self.rng.random_bool(0.3),
                 daemon_writes: self.rng.random_bool(0.7),
-                session: None,
-            },
+                session: None, version: None, },
             2 | 3 => EditorProtocolMessageFromEditor::Edit {
                 uri,
                 revision,

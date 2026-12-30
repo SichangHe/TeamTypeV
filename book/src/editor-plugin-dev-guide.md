@@ -27,6 +27,9 @@ So if your editor plugin system allows connecting to an LSP, you'll hopefully ca
 The editor plugin will need to spawn the command `teamtypev client` (which is our helper tool to connect to a running TeamTypeV daemon), and speak JSON-RPC (with Content-Length headers) with the standard input/output of that process.
 Think of `teamtypev client` as the LSP Server when looking at it from the editor's perspective.
 
+`teamtypev client` passes on the daemon's protocol, described below.
+`teamtypev client --session` instead keeps unanswered edits and reconnects itself; the plugin then speaks the much smaller protocol of [`docs/editor-session.md`](https://github.com/SichangHe/TeamTypeV/blob/main/docs/editor-session.md), as the Emacs plugin does. A plugin that keeps its own session and lost its connection saves with `teamtypev save` and the file's path (see its `--help`) instead of writing the file itself.
+
 ## File ownership
 
 A file is *owned* by the editors that sent an "open" message for it, until each of them sends "close".
@@ -88,7 +91,7 @@ These should be sent as JSON-RPC requests, so that the daemon can send back erro
   If the answer is an error, the daemon is too old: do not share any file with it.
 - With `namedEdits: true`, a daemon that can name edits answers `{"namedEdits": 1}`. Only then use `session`, `n` and `"applied"` below: an older daemon ends the connection at `"applied"`.
 
-#### `"open" {uri: DocumentUri, content: String, daemonWrites: true, session?: String}`
+#### `"open" {uri: DocumentUri, content: String, daemonWrites: true, session?: String, version?: {heads: [String], ahead?: [Delta]}}`
 
 - Sent when the editor opens a document.
   The daemon will respond either with a success, or with an error describing why the file could not be opened (for example, because it is an ignored file, or if it's not part of the daemons shared project).
@@ -100,11 +103,13 @@ These should be sent as JSON-RPC requests, so that the daemon can send back erro
   Without it, or with `savesFile: true` from older versions of the protocol, the daemon refuses to open the file.
 
 - `session` is a new random name for each `open`. It lets you ask which of its edits arrived, see `"applied"`.
+- `version`, optional, says what `content` was made from: the `version` of an `"applied"` answer, without the first of its `ahead` edits that `content` already has. The daemon then sends what was typed since that version, instead of guessing it from 2 texts. If it does not have that version, or had another text then, it compares the texts as without it.
 
-#### `"applied" {uri: DocumentUri, session: String}`
+#### `"applied" {uri: DocumentUri, session: String, version?: true}`
 
-- Ask this after a connection ended while an `edit` had no answer, before you open the file again. The answer `{"n": number | null}` comes once those edits are saved.
+- Ask this after a connection ended while an `edit` had no answer, before you open the file again. The answer `{"n": number | null, "version"?: {heads: [String], ahead: [Delta]}}` comes once those edits are saved.
 - `n` is the last edit of that session that the daemon has. Open the file with your text just before edit `n + 1` as `content`: it includes the daemon's edits that you had received by then, which would otherwise go back as typed by the user. Without an edit `n + 1`, it is your present text, less what was typed and not sent yet. Then send only what was typed since. Sending an edit again that the daemon has would insert it twice.
+- With `version: true` the answer has `version` too. It is saved together with `n`, and missing if the daemon cannot tell it. Your text after edit `n`, followed by the edits `ahead` in order, is the daemon's document at `heads`: all that the daemon has sent you since that edit.
 - With `null` the daemon does not know the session, for example because it started anew: open the file from the last confirmed text.
 - What `n` confirmed stays confirmed, also if this connection ends before the answer to the next `"open"`: the daemon may have forgotten the session by then, and answers `null`.
 - After this question the daemon takes nothing more of that session, even if the old connection still had something on its way.
@@ -150,6 +155,8 @@ These should be sent as notifications, there is no need to reply to them.
 - If this is not the editor revision stored in the editor, the editor must ignore the edit.
   The daemon will send an updated version later: one edit for all that the editor does not have yet.
 - After applying the received edit, the editor must increase its daemon revision.
+- When inserted text ends with a newline and lands exactly at a cursor in column 0, move the cursor after it, so that it stays with its own line: otherwise what the user types next joins the inserted line. This holds for each cursor of the document, also in other windows, and for selection ends such as a mark; other inserts move cursors as usual.
+  Do not count on the other side to avoid such inserts.
 
 #### `"cursor" {userid: string, name?: string, uri: DocumentUri, ranges: Range[]}`
 

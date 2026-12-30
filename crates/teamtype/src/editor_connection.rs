@@ -362,6 +362,7 @@ mod tests {
                             saves_file,
                             daemon_writes,
                             session: None,
+                            version: None,
                         }
                     )
                     .is_err()
@@ -380,6 +381,7 @@ mod tests {
                         saves_file: false,
                         daemon_writes: true,
                         session: None,
+                        version: None,
                     }
                 )
                 .is_err()
@@ -421,6 +423,7 @@ mod tests {
                     saves_file: false,
                     daemon_writes: true,
                     session: None,
+                    version: None,
                 },
             )
             .expect("open");
@@ -443,6 +446,7 @@ mod tests {
                         saves_file: false,
                         daemon_writes: true,
                         session: None,
+                        version: None,
                     },
                 )
                 .expect("reopen");
@@ -470,6 +474,7 @@ mod tests {
             saves_file: false,
             daemon_writes: true,
             session: None,
+            version: None,
         };
         connection.message_from_editor(true, &open).expect("open");
         // An edit with two operations is rejected (not supported), yet the editor applied it.
@@ -515,6 +520,7 @@ mod tests {
                 saves_file: false,
                 daemon_writes: true,
                 session: None,
+                version: None,
             },
         );
 
@@ -543,6 +549,7 @@ mod tests {
                 saves_file: false,
                 daemon_writes: true,
                 session: None,
+                version: None,
             },
         );
         assert_eq!(

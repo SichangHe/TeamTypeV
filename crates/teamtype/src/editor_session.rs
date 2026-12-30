@@ -1,0 +1,1366 @@
+// SPDX-FileCopyrightText: 2026 TeamTypeV contributors
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! One editor session, kept by `teamtypev client --session` for a plugin, as a pure state machine:
+//! [`Client::step`] takes an [`Event`] and returns [`Action`]s. It touches no socket, file or clock;
+//! `editor_session_shell` performs the actions, and `editor_session_sim_tests` drives it through
+//! deaths and delays. Design: `docs/editor-session.md`.
+//!
+//! One editor session, kept by `teamtypev client`, so that no editor doubles, loses or tears
+//! text when the daemon or the client dies.
+
+use std::collections::{HashMap, VecDeque};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::editor_protocol::{EditorProtocolMessageFromEditor as ToDaemon, Version};
+use dissimilar::Chunk;
+
+use crate::types::{EditorTextDelta, EditorTextOp, Position, Range, kept_diff};
+
+/// A journal is rewritten as 1 record once this much and 4 times the text was appended.
+const REWRITE_AFTER_BYTES: usize = 64 * 1024;
+
+/// More changes than this in 1 report go as 1.
+const MAX_SPLICES: usize = 32;
+/// The plugin knows this one by its words.
+const TEXTS_DIFFER: &str = "the texts differ";
+const TOO_OLD: &str = "update the TeamTypeV daemon: it cannot name edits";
+
+/// In characters of the text before it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Splice {
+    from: usize,
+    n_deleted: usize,
+    insert: String,
+}
+
+/// The daemon's changes of one `edit`: all in characters of the text before it, ascending.
+pub type Patch = Vec<Splice>;
+
+fn byte_at(text: &str, n_chars: usize) -> Option<usize> {
+    let ends = text.char_indices().map(|(at, _)| at).chain([text.len()]);
+    ends.into_iter().nth(n_chars)
+}
+
+impl Splice {
+    fn apply(&self, text: &mut String) -> Result<(), Misfit> {
+        let from = byte_at(text, self.from).ok_or(Misfit)?;
+        let len = byte_at(&text[from..], self.n_deleted).ok_or(Misfit)?;
+        text.replace_range(from..from + len, &self.insert);
+        Ok(())
+    }
+
+    /// The one change from `old` to `new`. Where equal characters leave a choice, it is of whole
+    /// words, each with what ends it, if one is: else another's word would end up with this one's
+    /// space, and lose it with this one. Then it ends nearest the character `point` of `new`.
+    pub(crate) fn between(old: &str, new: &str, point: Option<usize>) -> Self {
+        let n_old = old.chars().count();
+        let n_new = new.chars().count();
+        let shorter = n_old.min(n_new);
+        let mut prefix = old
+            .chars()
+            .zip(new.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut suffix = old
+            .chars()
+            .rev()
+            .zip(new.chars().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if prefix + suffix > shorter {
+            let wanted = point.map_or(0, |point| n_new.saturating_sub(point));
+            let (least, most) = (shorter - prefix, suffix);
+            let wanted = wanted.clamp(least, most);
+            let (long, n_long) = if n_new > n_old {
+                (new, n_new)
+            } else {
+                (old, n_old)
+            };
+            let long: Vec<char> = long.chars().collect();
+            let n_changed = n_long - shorter;
+            let is_of_words = |suffix: &usize| {
+                let from = shorter - suffix;
+                let ends_word = |at: usize| long[at].is_whitespace();
+                n_changed > 0
+                    && (from == 0 || ends_word(from - 1))
+                    && ends_word(from + n_changed - 1)
+            };
+            let of_words = (least..=most).filter(is_of_words);
+            suffix = (of_words.min_by_key(|suffix| suffix.abs_diff(wanted))).unwrap_or(wanted);
+            prefix = shorter - suffix;
+        }
+        Self {
+            from: prefix,
+            n_deleted: n_old - prefix - suffix,
+            insert: new
+                .chars()
+                .skip(prefix)
+                .take(n_new - prefix - suffix)
+                .collect(),
+        }
+    }
+
+    /// The changes from `old` to `new`, each made for the text that the ones before it left. Never
+    /// none: a report without a change is an empty one.
+    fn all_between(old: &str, new: &str, point: Option<usize>) -> Vec<Self> {
+        let mut splices: Vec<Self> = vec![];
+        let (mut at, mut is_apart) = (0, true);
+        for chunk in kept_diff(old, new) {
+            let (text, is_insert) = match chunk {
+                Chunk::Equal(text) => {
+                    at += text.chars().count();
+                    is_apart = true;
+                    continue;
+                }
+                Chunk::Delete(text) => (text, false),
+                Chunk::Insert(text) => (text, true),
+            };
+            if is_apart {
+                splices.push(Self {
+                    from: at,
+                    n_deleted: 0,
+                    insert: String::new(),
+                });
+                is_apart = false;
+            }
+            let splice = splices.last_mut().expect("just pushed");
+            if is_insert {
+                splice.insert.push_str(text);
+            } else {
+                splice.n_deleted += text.chars().count();
+                at += text.chars().count();
+            }
+        }
+        if splices.len() < 2 || splices.len() > MAX_SPLICES {
+            return vec![Self::between(old, new, point)];
+        }
+        // From the end, the places of the others stay.
+        splices.reverse();
+        splices
+    }
+
+    fn is_empty(&self) -> bool {
+        self.n_deleted == 0 && self.insert.is_empty()
+    }
+
+    /// As the daemon takes it, for the text `before` it.
+    pub(crate) fn to_editor_delta(&self, before: &str) -> Result<EditorTextDelta, Misfit> {
+        if self.is_empty() {
+            return Ok(EditorTextDelta(vec![]));
+        }
+        let position = |at| Position::try_from_offset(at, before).map_err(|_| Misfit);
+        Ok(EditorTextDelta(vec![EditorTextOp {
+            range: Range {
+                start: position(self.from)?,
+                end: position(self.from + self.n_deleted)?,
+            },
+            replacement: self.insert.clone(),
+        }]))
+    }
+}
+
+fn apply_patch(patch: &Patch, text: &mut String) -> Result<(), Misfit> {
+    patch.iter().rev().try_for_each(|splice| splice.apply(text))
+}
+
+fn to_patch(delta: &EditorTextDelta, text: &str) -> Result<Patch, Misfit> {
+    let splice = |op: &EditorTextOp| {
+        let (from, n_deleted) = op.range.as_relative(text).map_err(|_| Misfit)?;
+        let insert = op.replacement.clone();
+        Ok(Splice {
+            from,
+            n_deleted,
+            insert,
+        })
+    };
+    delta.0.iter().map(splice).collect()
+}
+
+/// The version that the daemon's answer to `applied` tells, for `base`: it was saved for the text
+/// after edit `n` and all patches sent since, of which the editor applied the first `since`.
+fn version_of_base(answer: &Value, saved: &Saved) -> Option<Version> {
+    let mut version: Version = serde_json::from_value(answer.get("version")?.clone()).ok()?;
+    let since = usize::try_from(saved.since).ok()?;
+    let is_of_base = answer["n"].as_u64() == Some(saved.folded) && since <= version.ahead.len();
+    is_of_base.then(|| {
+        version.ahead.drain(..since);
+        version
+    })
+}
+
+/// Something that does not fit what the client knows. It never guesses then.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Misfit;
+
+/// What happened in the editor's text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum Entry {
+    Typed(Splice),
+    Patch(Patch),
+}
+
+/// What the journal keeps of a tab: what it takes to go on after the client ended.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {
+    uri: String,
+    /// The editor's process.
+    pid: u32,
+    /// The editor's text as of the last edit that the daemon answered.
+    base: String,
+    /// What happened after `base`. Never starts with a patch.
+    log: VecDeque<Entry>,
+    /// Patches sent to the plugin, neither applied nor crossed yet.
+    pending: VecDeque<Patch>,
+    /// Changes the plugin reported, and patches it applied.
+    turn: u64,
+    seen: u64,
+    /// The last session that an `open` of this tab started.
+    session: Option<String>,
+    /// How many edits of `session` are in `base`.
+    folded: u64,
+    /// How many patches are in `base` after edit `folded`, or after the `open`.
+    since: u64,
+    /// Of which version of the document `base` is, if the daemon told.
+    version: Option<Version>,
+    /// The daemon answered an `open` of this tab.
+    opened: bool,
+    closing: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Record {
+    All(Saved),
+    Typed {
+        splice: Splice,
+        turn: u64,
+    },
+    Forwarded(Patch),
+    Applied(u64),
+    /// Of which version of the document `base` is.
+    Based(Version),
+    /// The document has the edits of the session up to this one.
+    Folded(u64),
+    Session(String),
+    Opened,
+    Closing,
+    /// All since `base` as 1 change, for a daemon that refused one of them.
+    Collapse,
+}
+
+/// A tab as its journal tells it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Journal {
+    saved: Saved,
+    /// The editor's text: `base` and `log`.
+    text: String,
+}
+
+impl Journal {
+    /// # Errors
+    ///
+    /// When the records do not fit each other: the journal is not one of this program.
+    pub fn read(records: impl IntoIterator<Item = Record>) -> Result<Self, Misfit> {
+        let mut records = records.into_iter();
+        let Some(Record::All(saved)) = records.next() else {
+            return Err(Misfit);
+        };
+        let mut journal = Self::from_saved(saved)?;
+        for record in records {
+            journal.apply(&record)?;
+        }
+        Ok(journal)
+    }
+
+    fn from_saved(saved: Saved) -> Result<Self, Misfit> {
+        let mut text = saved.base.clone();
+        for entry in &saved.log {
+            match entry {
+                Entry::Typed(splice) => splice.apply(&mut text)?,
+                Entry::Patch(patch) => apply_patch(patch, &mut text)?,
+            }
+        }
+        Ok(Self { saved, text })
+    }
+
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.saved.pid
+    }
+
+    #[must_use]
+    pub fn uri(&self) -> &str {
+        &self.saved.uri
+    }
+
+    fn n_typed(&self) -> u64 {
+        let typed = self.saved.log.iter();
+        typed.filter(|e| matches!(e, Entry::Typed(_))).count() as u64
+    }
+
+    /// The number of the last edit in this session.
+    fn last_n(&self) -> u64 {
+        self.saved.folded + self.n_typed()
+    }
+
+    fn apply(&mut self, record: &Record) -> Result<(), Misfit> {
+        match record {
+            Record::All(saved) => *self = Self::from_saved(saved.clone())?,
+            Record::Typed { splice, turn } => {
+                splice.apply(&mut self.text)?;
+                self.saved.log.push_back(Entry::Typed(splice.clone()));
+                self.saved.pending.clear();
+                self.saved.turn = *turn;
+            }
+            Record::Forwarded(patch) => self.saved.pending.push_back(patch.clone()),
+            Record::Applied(seen) => {
+                while self.saved.seen < *seen {
+                    let patch = self.saved.pending.pop_front().ok_or(Misfit)?;
+                    apply_patch(&patch, &mut self.text)?;
+                    self.saved.log.push_back(Entry::Patch(patch));
+                    self.saved.seen += 1;
+                }
+            }
+            Record::Folded(n) => {
+                while self.saved.folded < *n {
+                    let entry = self.saved.log.pop_front().ok_or(Misfit)?;
+                    self.fold(entry)?;
+                }
+            }
+            Record::Session(name) => {
+                self.saved.session = Some(name.clone());
+                (self.saved.folded, self.saved.since) = (0, 0);
+            }
+            Record::Based(version) => self.saved.version = Some(version.clone()),
+            Record::Opened => self.saved.opened = true,
+            Record::Closing => self.saved.closing = true,
+            Record::Collapse => {
+                let splice = Splice::between(&self.saved.base, &self.text, None);
+                self.saved.log.clear();
+                if !splice.is_empty() {
+                    self.saved.log.push_back(Entry::Typed(splice));
+                }
+            }
+        }
+        // A patch before the first edit that the document may lack is in the document.
+        while matches!(self.saved.log.front(), Some(Entry::Patch(_))) {
+            let entry = self.saved.log.pop_front().ok_or(Misfit)?;
+            self.fold(entry)?;
+        }
+        Ok(())
+    }
+
+    fn fold(&mut self, entry: Entry) -> Result<(), Misfit> {
+        self.saved.version = None;
+        match entry {
+            Entry::Typed(splice) => {
+                self.saved.folded += 1;
+                self.saved.since = 0;
+                splice.apply(&mut self.saved.base)
+            }
+            Entry::Patch(patch) => {
+                self.saved.since += 1;
+                apply_patch(&patch, &mut self.saved.base)
+            }
+        }
+    }
+}
+
+/// `n` characters from `from` on are now `text`, and the whole text has `length` characters: a
+/// check that both sides have the same one.
+#[derive(Debug, Deserialize)]
+pub struct Region {
+    pub from: usize,
+    pub n: usize,
+    pub text: String,
+    pub length: usize,
+}
+
+/// From the plugin, as `method` and `params`.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "method", content = "params", rename_all = "camelCase")]
+pub enum FromPlugin {
+    Hello {
+        pid: u32,
+    },
+    Open {
+        tab: String,
+        uri: String,
+        text: String,
+        #[serde(default)]
+        resume: Option<Resume>,
+    },
+    /// The text after a change: all of it, or what `region` replaced. `point` is where the
+    /// cursor is.
+    Change {
+        tab: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        region: Option<Region>,
+        #[serde(default)]
+        point: Option<Position>,
+    },
+    Applied {
+        tab: String,
+        seen: u64,
+    },
+    /// `text`: what the plugin has, which must be what the client has.
+    Save {
+        tab: String,
+        #[serde(default)]
+        text: Option<String>,
+    },
+    Cursor {
+        tab: String,
+        ranges: Vec<Range>,
+    },
+    Close {
+        tab: String,
+        /// The editor quits without saving: what the daemon does not have is not wanted.
+        #[serde(default)]
+        discard: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Resume {
+    pub turn: u64,
+    pub seen: u64,
+}
+
+pub enum Event {
+    /// `id` of a request; `journal` of the tab of a resuming `open`.
+    Plugin {
+        id: Option<Value>,
+        message: FromPlugin,
+        journal: Option<Box<Journal>>,
+    },
+    /// The plugin's end: stdin closed.
+    EditorGone,
+    Connected,
+    Disconnected,
+    Answer {
+        id: u64,
+        result: Result<Value, String>,
+    },
+    /// The daemon's `edit`, made after it had `revision` edits of the session.
+    Patch {
+        uri: String,
+        revision: u64,
+        delta: EditorTextDelta,
+    },
+    /// The daemon's `cursor`, passed on.
+    Cursor(Value),
+    /// After [`Action::RetryLater`].
+    Retry,
+    /// A file that a disconnected tab had open is gone.
+    Gone {
+        uri: String,
+    },
+    /// The tab's journal cannot be written.
+    NoJournal {
+        tab: String,
+        why: String,
+    },
+    /// After [`Action::Offline`]: no daemon can run here now.
+    NoOffline(String),
+}
+
+#[derive(Debug)]
+pub enum Action {
+    /// Append to the tab's journal. Comes before whatever depends on it.
+    Journal {
+        tab: String,
+        record: Record,
+    },
+    /// Replace the tab's journal with this record.
+    Rewrite {
+        tab: String,
+        record: Record,
+    },
+    Forget {
+        tab: String,
+    },
+    /// `id`: of a request.
+    Daemon {
+        id: Option<u64>,
+        message: ToDaemon,
+    },
+    Plugin(Value),
+    RetryLater,
+    /// Run a daemon in this process until [`Action::OfflineDone`], as no other runs: it saves.
+    Offline,
+    OfflineDone,
+    /// Keep a text that cannot be shared any more, as no editor has it.
+    Trash {
+        uri: String,
+        text: String,
+    },
+    Exit,
+}
+
+enum Request {
+    Hello,
+    Applied {
+        tab: String,
+    },
+    Open {
+        tab: String,
+        session: String,
+    },
+    Edit {
+        tab: String,
+        session: String,
+        n: u64,
+    },
+    Save {
+        plugin_id: Value,
+    },
+    /// For a left tab: the answer comes after all that the daemon had to tell it.
+    Check {
+        tab: String,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Link {
+    Off,
+    /// Waits for the answer to `applied`.
+    Asking,
+    /// `open` was sent; `seen` as it was then.
+    Live {
+        seen_at_open: u64,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Editor,
+    /// The editor's process is gone.
+    Gone,
+    /// And so long ago that the daemon may have forgotten the tab's session.
+    GoneLongAgo,
+}
+
+struct Tab {
+    id: String,
+    journal: Journal,
+    link: Link,
+    /// Until [`Event::Retry`].
+    is_waiting: bool,
+    owner: Owner,
+    /// Saves asked while no daemon ran, by the plugin's ids.
+    saves: Vec<Value>,
+    /// Sent by a client of its own, after the editor that typed it ended.
+    is_left: bool,
+    /// The document's text as the daemon told it to this left tab, if it told anything.
+    outside: Option<String>,
+    /// The daemon refused an edit; all goes as 1 change. Until an edit is answered.
+    is_recovering: bool,
+    n_journal_bytes: usize,
+}
+
+impl Tab {
+    fn new(id: String, journal: Journal) -> Self {
+        Self {
+            id,
+            journal,
+            link: Link::Off,
+            is_waiting: false,
+            owner: Owner::Editor,
+            is_recovering: false,
+            n_journal_bytes: 0,
+            saves: vec![],
+            is_left: false,
+            outside: None,
+        }
+    }
+}
+
+pub struct Client {
+    /// Random; no other client makes the same session names.
+    name: String,
+    n_sessions: u64,
+    n_requests: u64,
+    requests: HashMap<u64, Request>,
+    /// In the order of their opening: of 2 tabs of a file only the first is connected.
+    tabs: Vec<Tab>,
+    editor_pid: u32,
+    /// The daemon said that it names edits.
+    is_up: bool,
+    /// [`Action::Offline`] was asked for and not yet [`Action::OfflineDone`].
+    is_offline: bool,
+    is_editor_gone: bool,
+    actions: Vec<Action>,
+}
+
+fn notification(method: &str, params: &Value) -> Action {
+    Action::Plugin(json!({"jsonrpc": "2.0", "method": method, "params": params}))
+}
+
+fn response(id: &Value, result: Result<Value, String>) -> Action {
+    Action::Plugin(match result {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err(message) => {
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -1, "message": message}})
+        }
+    })
+}
+
+impl Client {
+    #[must_use]
+    pub fn new(name: String) -> Self {
+        Self {
+            name,
+            n_sessions: 0,
+            n_requests: 0,
+            requests: HashMap::new(),
+            tabs: vec![],
+            editor_pid: 0,
+            is_up: false,
+            is_offline: false,
+            is_editor_gone: false,
+            actions: vec![],
+        }
+    }
+
+    /// A client without a plugin, on a connection of its own, that sends what an editor left
+    /// whose process is gone. `is_stale`: so long ago that the daemon may have forgotten the
+    /// session.
+    #[must_use]
+    pub fn for_left(
+        name: String,
+        id: String,
+        mut journal: Journal,
+        is_stale: bool,
+    ) -> (Self, Vec<Action>) {
+        journal.saved.pending.clear();
+        journal.saved.closing = true;
+        let mut client = Self::new(name);
+        client.is_editor_gone = true;
+        let mut tab = Tab::new(id, journal);
+        tab.is_left = true;
+        tab.owner = if is_stale {
+            Owner::GoneLongAgo
+        } else {
+            Owner::Gone
+        };
+        client.add(tab);
+        let actions = std::mem::take(&mut client.actions);
+        (client, actions)
+    }
+
+    /// The files whose tabs wait for the daemon and had been shared.
+    pub fn disconnected_files(&self) -> impl Iterator<Item = &str> {
+        let shared = self.tabs.iter().filter(|t| t.journal.saved.opened);
+        shared.map(|t| t.journal.uri())
+    }
+
+    pub fn step(&mut self, event: Event) -> Vec<Action> {
+        match event {
+            Event::Plugin {
+                id,
+                message,
+                journal,
+            } => self.plugin(id, message, journal.map(|journal| *journal)),
+            Event::EditorGone => self.editor_gone(),
+            Event::Connected => {
+                let message = ToDaemon::DaemonWriter { named_edits: true };
+                self.request(Request::Hello, message);
+            }
+            Event::Disconnected => self.disconnected(),
+            Event::Answer { id, result } => {
+                if let Some(request) = self.requests.remove(&id) {
+                    self.answer(request, result);
+                }
+            }
+            Event::Patch {
+                uri,
+                revision,
+                delta,
+            } => self.patch(&uri, revision, &delta),
+            Event::Cursor(params) => {
+                if !self.is_editor_gone {
+                    self.actions.push(notification("cursor", &params));
+                }
+            }
+            Event::Retry => {
+                for tab in &mut self.tabs {
+                    tab.is_waiting = false;
+                }
+            }
+            Event::NoJournal { tab, why } => {
+                if let Some(i) = self.index(&tab) {
+                    self.stop(i, &format!("its journal cannot be written: {why}"));
+                }
+            }
+            Event::NoOffline(why) => {
+                self.is_offline = false;
+                for tab in &mut self.tabs {
+                    for id in std::mem::take(&mut tab.saves) {
+                        self.actions.push(response(&id, Err(why.clone())));
+                    }
+                }
+            }
+            Event::Gone { uri } => {
+                if let Some(i) = self.tab_of(&uri)
+                    && self.tabs[i].link == Link::Off
+                {
+                    self.stop(i, "the file was deleted");
+                }
+            }
+        }
+        self.drive();
+        // `leave` and `drive` may both say so.
+        let mut actions = std::mem::take(&mut self.actions);
+        let n_exits = actions.iter().filter(|a| matches!(a, Action::Exit)).count();
+        if n_exits > 1 {
+            actions.retain(|a| !matches!(a, Action::Exit));
+            actions.push(Action::Exit);
+        }
+        actions
+    }
+
+    fn request(&mut self, request: Request, message: ToDaemon) {
+        self.n_requests += 1;
+        self.requests.insert(self.n_requests, request);
+        self.actions.push(Action::Daemon {
+            id: Some(self.n_requests),
+            message,
+        });
+    }
+
+    fn index(&self, id: &str) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    /// The tab of the file that is connected to the daemon.
+    fn tab_of(&self, uri: &str) -> Option<usize> {
+        self.tabs.iter().position(|t| t.journal.uri() == uri)
+    }
+
+    /// Journals `record` and takes it over; `false` when it does not fit, and the tab is stopped.
+    fn record(&mut self, i: usize, record: Record) -> bool {
+        let n_bytes = match &record {
+            Record::Typed { splice, .. } => splice.insert.len() + 64,
+            Record::Forwarded(patch) => patch.iter().map(|s| s.insert.len() + 64).sum(),
+            _ => 32,
+        };
+        let tab = &mut self.tabs[i];
+        let was_opened = tab.journal.saved.opened;
+        if tab.journal.apply(&record).is_err() {
+            self.stop(i, "what the editor and the client know do not fit");
+            return false;
+        }
+        // Until the daemon accepts the file, nothing of it is kept: it may be one it ignores.
+        if !tab.journal.saved.opened {
+            return true;
+        }
+        if !was_opened {
+            let record = Record::All(tab.journal.saved.clone());
+            self.actions.push(Action::Rewrite {
+                tab: tab.id.clone(),
+                record,
+            });
+            return true;
+        }
+        tab.n_journal_bytes += n_bytes;
+        if tab.n_journal_bytes > REWRITE_AFTER_BYTES + 4 * tab.journal.text.len() {
+            tab.n_journal_bytes = 0;
+            let record = Record::All(tab.journal.saved.clone());
+            self.actions.push(Action::Rewrite {
+                tab: tab.id.clone(),
+                record,
+            });
+        } else {
+            self.actions.push(Action::Journal {
+                tab: tab.id.clone(),
+                record,
+            });
+        }
+        true
+    }
+
+    fn add(&mut self, tab: Tab) {
+        if tab.journal.saved.opened {
+            self.actions.push(Action::Rewrite {
+                tab: tab.id.clone(),
+                record: Record::All(tab.journal.saved.clone()),
+            });
+        }
+        self.tabs.push(tab);
+    }
+
+    fn plugin(&mut self, id: Option<Value>, message: FromPlugin, journal: Option<Journal>) {
+        match message {
+            FromPlugin::Hello { pid } => {
+                self.editor_pid = pid;
+                if let Some(id) = id {
+                    self.actions.push(response(&id, Ok(json!({}))));
+                }
+                self.actions
+                    .push(notification("connected", &json!({"up": self.is_up})));
+            }
+            FromPlugin::Open {
+                tab,
+                uri,
+                text,
+                resume,
+            } => self.open(&tab, uri, text, resume, journal),
+            FromPlugin::Change {
+                tab,
+                text,
+                region,
+                point,
+            } => {
+                if let Some(i) = self.index(&tab) {
+                    let turn = self.tabs[i].journal.saved.turn + 1;
+                    match (text, region) {
+                        (Some(text), _) => self.change(i, &text, point, turn),
+                        (None, Some(region)) if self.change_region(i, &region, turn) => {}
+                        _ => (self.actions).push(notification("resend", &json!({"tab": tab}))),
+                    }
+                }
+            }
+            FromPlugin::Applied { tab, seen } => {
+                if let Some(i) = self.index(&tab) {
+                    self.record(i, Record::Applied(seen));
+                }
+            }
+            FromPlugin::Save { tab, text } => {
+                self.save(id.unwrap_or(Value::Null), &tab, text.as_deref());
+            }
+            FromPlugin::Cursor { tab, ranges } => {
+                if let Some(i) = self.index(&tab)
+                    && matches!(self.tabs[i].link, Link::Live { .. })
+                {
+                    let uri = self.tabs[i].journal.saved.uri.clone();
+                    self.actions.push(Action::Daemon {
+                        id: None,
+                        message: ToDaemon::Cursor { uri, ranges },
+                    });
+                }
+            }
+            FromPlugin::Close { tab, discard } => {
+                if let Some(i) = self.index(&tab) {
+                    // A tab that was never accepted has nothing to send later.
+                    if discard && !self.is_up || !self.tabs[i].journal.saved.opened {
+                        self.remove(i);
+                    } else {
+                        self.record(i, Record::Closing);
+                    }
+                }
+            }
+        }
+    }
+
+    fn open(
+        &mut self,
+        id: &str,
+        uri: String,
+        text: String,
+        resume: Option<Resume>,
+        journal: Option<Journal>,
+    ) {
+        let pid = self.editor_pid;
+        match (resume, journal) {
+            (Some(resume), Some(mut journal)) if journal.saved.uri == uri => {
+                let saved = &mut journal.saved;
+                let n_pending = saved.pending.len() as u64;
+                let fits = saved.turn <= resume.turn
+                    && saved.seen <= resume.seen
+                    && resume.seen - saved.seen <= n_pending
+                    && !saved.closing;
+                saved.pid = pid;
+                if !fits || journal.apply(&Record::Applied(resume.seen)).is_err() {
+                    return self.refuse(id, "the client's record is older than the buffer");
+                }
+                // The rest of them the plugin dropped, or never got.
+                journal.saved.pending.clear();
+                let is_shared = journal.saved.opened;
+                let turn = journal.saved.turn;
+                self.add(Tab::new(id.to_string(), journal));
+                let i = self.tabs.len() - 1;
+                if turn < resume.turn || self.tabs[i].journal.text != text {
+                    self.change(i, &text, None, resume.turn);
+                }
+                if is_shared {
+                    self.actions
+                        .push(notification("opened", &json!({"tab": id})));
+                }
+            }
+            // Nothing was reported or applied, so the buffer holds nothing to lose.
+            (None, _) | (Some(Resume { turn: 0, seen: 0 }), None) => {
+                let saved = Saved {
+                    uri,
+                    pid,
+                    base: text.clone(),
+                    ..Saved::default()
+                };
+                self.add(Tab::new(id.to_string(), Journal { saved, text }));
+            }
+            (Some(_), _) => self.refuse(id, "what the client kept of this buffer is gone"),
+        }
+    }
+
+    fn refuse(&mut self, tab: &str, why: &str) {
+        self.actions
+            .push(notification("stopped", &json!({"tab": tab, "why": why})));
+    }
+
+    fn change(&mut self, i: usize, text: &str, point: Option<Position>, turn: u64) {
+        let point = point.and_then(|point| point.try_to_offset(text).ok());
+        let splices = Splice::all_between(&self.tabs[i].journal.text, text, point);
+        self.typed(i, splices, turn);
+    }
+
+    /// As [`Self::change`], for a report of what changed only: the work does not grow with the
+    /// file, as far as that can be. `false`: the two sides do not have the same text.
+    fn change_region(&mut self, i: usize, region: &Region, turn: u64) -> bool {
+        let text = &self.tabs[i].journal.text;
+        let span = byte_at(text, region.from).and_then(|from| {
+            let len = byte_at(&text[from..], region.n)?;
+            Some(&text[from..from + len])
+        });
+        let Some(old) = span else {
+            return false;
+        };
+        let length = text.chars().count() - region.n + region.text.chars().count();
+        if length != region.length {
+            return false;
+        }
+        let mut splices = Splice::all_between(old, &region.text, None);
+        for splice in &mut splices {
+            splice.from += region.from;
+        }
+        self.typed(i, splices, turn);
+        true
+    }
+
+    fn typed(&mut self, i: usize, splices: Vec<Splice>, turn: u64) {
+        for splice in splices {
+            let Ok(delta) = splice.to_editor_delta(&self.tabs[i].journal.text) else {
+                return self.stop(i, "a change does not fit the text");
+            };
+            if !self.record(i, Record::Typed { splice, turn }) {
+                return;
+            }
+            let tab = &self.tabs[i];
+            if let Link::Live { seen_at_open } = tab.link {
+                let revision = tab.journal.saved.seen - seen_at_open;
+                self.send_edit(i, revision, delta, tab.journal.last_n());
+            }
+        }
+    }
+
+    fn send_edit(&mut self, i: usize, revision: u64, delta: EditorTextDelta, n: u64) {
+        let tab = &self.tabs[i];
+        let Some(session) = tab.journal.saved.session.clone() else {
+            return;
+        };
+        let message = ToDaemon::Edit {
+            uri: tab.journal.saved.uri.clone(),
+            revision: usize::try_from(revision).expect("fewer patches than addresses"),
+            delta,
+            session: Some(session.clone()),
+            n: Some(n),
+        };
+        let tab = tab.id.clone();
+        self.request(Request::Edit { tab, session, n }, message);
+    }
+
+    fn save(&mut self, plugin_id: Value, tab: &str, text: Option<&str>) {
+        let found = self
+            .index(tab)
+            .filter(|i| self.tabs[*i].journal.saved.opened);
+        match found {
+            // Whatever the cause: a report of the whole text puts it right.
+            Some(i) if text.is_some_and(|text| text != self.tabs[i].journal.text) => {
+                self.actions
+                    .push(response(&plugin_id, Err(TEXTS_DIFFER.into())));
+            }
+            Some(i) if matches!(self.tabs[i].link, Link::Live { .. }) => {
+                self.ask_save(i, plugin_id);
+            }
+            Some(i) => {
+                self.tabs[i].saves.push(plugin_id);
+                if !self.is_up && !self.is_offline {
+                    self.is_offline = true;
+                    self.actions.push(Action::Offline);
+                }
+            }
+            None => self.actions.push(response(
+                &plugin_id,
+                Err("the TeamTypeV daemon does not share this file".into()),
+            )),
+        }
+    }
+
+    fn ask_save(&mut self, i: usize, plugin_id: Value) {
+        let tab = &self.tabs[i];
+        let uri = tab.journal.saved.uri.clone();
+        self.request(Request::Save { plugin_id }, ToDaemon::Save { uri });
+    }
+
+    fn patch(&mut self, uri: &str, revision: u64, delta: &EditorTextDelta) {
+        let Some(i) = self.tab_of(uri) else {
+            return;
+        };
+        let tab = &self.tabs[i];
+        if tab.is_left {
+            let tab = &mut self.tabs[i];
+            let text = tab
+                .outside
+                .get_or_insert_with(|| tab.journal.saved.base.clone());
+            if let Ok(patch) = to_patch(delta, text) {
+                let _ = apply_patch(&patch, text);
+            }
+            return;
+        }
+        // Else the plugin has, or had, a change that the daemon had not seen: it sends it again.
+        if tab.owner != Owner::Editor
+            || tab.journal.saved.closing
+            || !matches!(tab.link, Link::Live { .. })
+            || revision != tab.journal.last_n()
+        {
+            return;
+        }
+        let mut text = tab.journal.text.clone();
+        let fits = (tab.journal.saved.pending.iter())
+            .try_for_each(|patch| apply_patch(patch, &mut text))
+            .and_then(|()| to_patch(delta, &text));
+        let Ok(patch) = fits else {
+            return self.reopen(i);
+        };
+        let turn = tab.journal.saved.turn;
+        let id = tab.id.clone();
+        if self.record(i, Record::Forwarded(patch)) {
+            let params = json!({"tab": id, "turn": turn, "delta": delta});
+            self.actions.push(notification("patch", &params));
+        }
+    }
+
+    /// The daemon's view of the tab is not to be trusted: it starts anew, with all that the document
+    /// lacks as 1 change.
+    fn reopen(&mut self, i: usize) {
+        if self.tabs[i].is_recovering {
+            return self.stop(i, "the daemon keeps refusing changes");
+        }
+        self.tabs[i].is_recovering = true;
+        self.tabs[i].link = Link::Off;
+    }
+
+    fn answer(&mut self, request: Request, result: Result<Value, String>) {
+        match request {
+            Request::Hello => {
+                let names = result.is_ok_and(|answer| answer["namedEdits"] == 1);
+                if names {
+                    self.is_up = true;
+                    self.actions
+                        .push(notification("connected", &json!({"up": true})));
+                } else {
+                    // The tabs stay for the daemon that replaces it.
+                    let params = json!({"up": false, "why": TOO_OLD});
+                    self.actions.push(notification("connected", &params));
+                }
+            }
+            Request::Applied { tab } => {
+                let Some(i) = self
+                    .index(&tab)
+                    .filter(|i| self.tabs[*i].link == Link::Asking)
+                else {
+                    return;
+                };
+                self.tabs[i].link = Link::Off;
+                let Ok(answer) = result else {
+                    return self.stop(i, "the daemon cannot tell what it got");
+                };
+                let tab = &self.tabs[i];
+                let folded = tab.journal.saved.folded;
+                let n = answer["n"].as_u64();
+                if n.is_none() && tab.owner == Owner::GoneLongAgo && tab.journal.n_typed() > 0 {
+                    return self.stop(i, "too old to tell what the daemon got");
+                }
+                let n = n.unwrap_or(folded).max(folded);
+                if !self.record(i, Record::Folded(n)) {
+                    return;
+                }
+                if let Some(version) = version_of_base(&answer, &self.tabs[i].journal.saved)
+                    && !self.record(i, Record::Based(version))
+                {
+                    return;
+                }
+                if self.tabs[i].is_recovering && !self.record(i, Record::Collapse) {
+                    return;
+                }
+                self.send_open(i);
+            }
+            Request::Open { tab, session } => {
+                let Some(i) = self.current(&tab, &session) else {
+                    return;
+                };
+                match result {
+                    Ok(_) => {
+                        if !self.tabs[i].journal.saved.opened
+                            && self.record(i, Record::Opened)
+                            && self.tabs[i].owner == Owner::Editor
+                        {
+                            let params = json!({"tab": tab});
+                            self.actions.push(notification("opened", &params));
+                        }
+                    }
+                    Err(why) if why.contains("Git is running") => {
+                        self.tabs[i].link = Link::Off;
+                        self.tabs[i].is_waiting = true;
+                        self.actions.push(Action::RetryLater);
+                    }
+                    Err(why) => self.stop(i, &why),
+                }
+            }
+            Request::Edit { tab, session, n } => {
+                let Some(i) = self.current(&tab, &session) else {
+                    return;
+                };
+                if result.is_err() {
+                    return self.reopen(i);
+                }
+                self.tabs[i].is_recovering = false;
+                if n > self.tabs[i].journal.saved.folded {
+                    self.record(i, Record::Folded(n));
+                }
+            }
+            Request::Save { plugin_id, .. } => {
+                self.actions.push(response(&plugin_id, result));
+                let is_saving = |r: &Request| matches!(r, Request::Save { .. });
+                let is_waiting = self.tabs.iter().any(|t| !t.saves.is_empty());
+                if self.is_offline && !is_waiting && !self.requests.values().any(is_saving) {
+                    self.is_offline = false;
+                    self.actions.push(Action::OfflineDone);
+                    // It is stopping: what is sent to it now may or may not arrive.
+                    self.disconnected();
+                }
+            }
+            Request::Check { tab } => self.send_left(&tab),
+        }
+    }
+
+    /// The tab, if what was sent in `session` still counts.
+    fn current(&self, tab: &str, session: &str) -> Option<usize> {
+        let i = self.index(tab)?;
+        let tab = &self.tabs[i];
+        let is_live = matches!(tab.link, Link::Live { .. });
+        (is_live && tab.journal.saved.session.as_deref() == Some(session)).then_some(i)
+    }
+
+    /// `open` under a new session, and after it at once what the document lacks: a patch made
+    /// before it got these is then crossed, as any patch that a change crosses.
+    fn send_open(&mut self, i: usize) {
+        self.n_sessions += 1;
+        let saved = &self.tabs[i].journal.saved;
+        let version = saved.version.clone();
+        let session = format!("{}-{}", self.name, self.n_sessions);
+        if !self.record(i, Record::Session(session.clone())) {
+            return;
+        }
+        let tab = &mut self.tabs[i];
+        tab.link = Link::Live {
+            seen_at_open: tab.journal.saved.seen,
+        };
+        let saved = &tab.journal.saved;
+        let message = ToDaemon::Open {
+            uri: saved.uri.clone(),
+            content: saved.base.clone(),
+            saves_file: false,
+            daemon_writes: true,
+            session: Some(session.clone()),
+            version,
+        };
+        let mut text = saved.base.clone();
+        let mut edits = vec![];
+        for entry in &saved.log {
+            // No patch can be here: the daemon sends only what it saved, so one that the editor
+            // applied after a change means that the document has that change.
+            let Entry::Typed(splice) = entry else {
+                return self.stop(i, "the daemon lost a change that it had sent on");
+            };
+            let delta = splice.to_editor_delta(&text);
+            let Ok(delta) = delta.and_then(|delta| splice.apply(&mut text).map(|()| delta)) else {
+                return self.stop(i, "a change does not fit the text");
+            };
+            edits.push(delta);
+        }
+        let is_left = tab.is_left;
+        let uri = saved.uri.clone();
+        let tab = tab.id.clone();
+        self.request(
+            Request::Open {
+                tab: tab.clone(),
+                session,
+            },
+            message,
+        );
+        if is_left {
+            // First what others changed: the answer comes after it.
+            self.request(Request::Check { tab }, ToDaemon::Save { uri });
+            return;
+        }
+        for (n, delta) in (1..).zip(edits) {
+            self.send_edit(i, 0, delta, n);
+        }
+        for plugin_id in std::mem::take(&mut self.tabs[i].saves) {
+            self.ask_save(i, plugin_id);
+        }
+    }
+
+    /// Sends what an editor left only if the file and the document are still what it was typed
+    /// into: else it keeps the text as a copy.
+    fn send_left(&mut self, id: &str) {
+        let Some(i) = self.index(id) else {
+            return;
+        };
+        let tab = &self.tabs[i];
+        let journal = &tab.journal;
+        if (tab.outside.as_ref()).is_some_and(|text| *text != journal.saved.base) {
+            if tab.outside.as_ref() != Some(&journal.text) {
+                let uri = journal.saved.uri.clone();
+                let text = journal.text.clone();
+                self.actions.push(Action::Trash { uri, text });
+            }
+            return self.remove(i);
+        }
+        let mut text = journal.saved.base.clone();
+        let mut edits = vec![];
+        for entry in &journal.saved.log {
+            let Entry::Typed(splice) = entry else {
+                return self.stop(i, "the daemon lost a change that it had sent on");
+            };
+            let delta = splice.to_editor_delta(&text);
+            let Ok(delta) = delta.and_then(|delta| splice.apply(&mut text).map(|()| delta)) else {
+                return self.stop(i, "a change does not fit the text");
+            };
+            edits.push(delta);
+        }
+        for (n, delta) in (1..).zip(edits) {
+            self.send_edit(i, 0, delta, n);
+        }
+    }
+
+    fn disconnected(&mut self) {
+        self.is_up = false;
+        for tab in &mut self.tabs {
+            tab.link = Link::Off;
+            tab.is_waiting = false;
+        }
+        for request in std::mem::take(&mut self.requests).into_values() {
+            if let Request::Save { plugin_id, .. } = request {
+                let why = "Not saved: the connection to the TeamTypeV daemon ended";
+                self.actions.push(response(&plugin_id, Err(why.into())));
+            }
+        }
+        if self.is_editor_gone {
+            self.leave();
+        } else {
+            self.actions
+                .push(notification("connected", &json!({"up": false})));
+        }
+    }
+
+    /// Without an editor or a daemon there is nothing to do: the journals stay for a later client.
+    fn leave(&mut self) {
+        self.tabs.clear();
+        self.actions.push(Action::Exit);
+    }
+
+    fn editor_gone(&mut self) {
+        self.is_editor_gone = true;
+        for tab in &mut self.tabs {
+            tab.owner = Owner::Gone;
+            // Not journaled: a plugin that only restarted this client may still resume.
+            tab.journal.saved.closing = true;
+            tab.journal.saved.pending.clear();
+        }
+        if !self.is_up {
+            // What needs no daemon goes first.
+            self.drive();
+            self.leave();
+        }
+    }
+
+    /// Ends the tab and keeps its text where the user finds it: in the buffer, else in the trash.
+    fn stop(&mut self, i: usize, why: &str) {
+        let tab = &self.tabs[i];
+        if tab.owner == Owner::Editor {
+            let params = json!({"tab": tab.id, "why": why});
+            self.actions.push(notification("stopped", &params));
+        } else {
+            self.actions.push(Action::Trash {
+                uri: tab.journal.saved.uri.clone(),
+                text: tab.journal.text.clone(),
+            });
+        }
+        self.remove(i);
+    }
+
+    /// Closes the file at the daemon, forgets the journal and the tab.
+    fn remove(&mut self, i: usize) {
+        let tab = self.tabs.remove(i);
+        if matches!(tab.link, Link::Live { .. }) {
+            self.actions.push(Action::Daemon {
+                id: None,
+                message: ToDaemon::Close {
+                    uri: tab.journal.saved.uri,
+                },
+            });
+        }
+        self.actions.push(Action::Forget { tab: tab.id });
+    }
+
+    /// Does what has become possible.
+    fn drive(&mut self) {
+        let mut i = 0;
+        while i < self.tabs.len() {
+            let tab = &self.tabs[i];
+            let saved = &tab.journal.saved;
+            // An `open` under way may still be refused.
+            let is_opening = matches!(tab.link, Link::Live { .. }) && !saved.opened;
+            if saved.closing && tab.journal.n_typed() == 0 && !is_opening {
+                self.remove(i);
+                continue;
+            }
+            if self.is_up
+                && tab.link == Link::Off
+                && !tab.is_waiting
+                && self.tab_of(tab.journal.uri()) == Some(i)
+                && saved.pending.is_empty()
+            {
+                if let Some(session) = saved.session.clone() {
+                    let id = tab.id.clone();
+                    let uri = saved.uri.clone();
+                    self.tabs[i].link = Link::Asking;
+                    self.request(
+                        Request::Applied { tab: id },
+                        ToDaemon::Applied {
+                            uri,
+                            session,
+                            version: true,
+                        },
+                    );
+                } else {
+                    let n_tabs = self.tabs.len();
+                    self.send_open(i);
+                    if self.tabs.len() < n_tabs {
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if self.is_editor_gone && self.tabs.is_empty() {
+            self.actions.push(Action::Exit);
+        }
+    }
+}

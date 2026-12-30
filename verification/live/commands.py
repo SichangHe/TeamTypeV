@@ -248,6 +248,9 @@ def for_plugin_developers() -> None:
         _ = sharer.printed("Listening on UNIX socket: ")
         check("Content-Length" in sh("python tools/dummy-jsonrpc.py playground/file", WORK, env=path), "no message")
         _ = sh("python tools/dummy-jsonrpc.py playground/file | teamtypev --directory playground client", WORK, env=path)
+        _ = (playground / "saving").write_text('{"base": "text\\n", "text": "text\\n"}')
+        _ = sh("{ printf 'Content-Length: %d\\r\\n\\r\\n' \"$(wc -c < playground/saving)\"; cat playground/saving; } "
+               "| teamtypev --directory playground save playground/file", WORK)
         second = WORK / "directory2"
         second.mkdir()
         with Running(f"teamtypev join {sharer.printed(r'teamtypev join (\d\S+)')}", second, "y\n") as joiner:

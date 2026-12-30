@@ -12,7 +12,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 A file that was open before `teamtypev share` or `join` started is not connected: close and reopen it (in Neovim, `:e`). Only Neovim, in a folder that was shared before, connects it by itself, within 15 seconds.
 
-If TeamTypeV stops while files are connected, start it again. VS Code and Neovim then reconnect by themselves and keep what you typed meanwhile, so leave those files open. In Emacs, the shared files turn read-only: close and reopen them.
+If TeamTypeV stops while files are connected, start it again. VS Code and Neovim then reconnect by themselves and keep what you typed meanwhile, so leave those files open. So does Emacs.
 
 ## Network folders (NFS) are refused
 

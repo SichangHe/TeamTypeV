@@ -72,6 +72,13 @@ impl<File: PartialEq> NamedEdits<File> {
         })
     }
 
+    /// The newest session of the file that the connection may add to.
+    pub fn session_of(&self, file: &File, editor: usize) -> Option<String> {
+        let own =
+            (self.sessions.iter()).filter(|(_, s)| s.owner == Some(editor) && s.file == *file);
+        own.max_by_key(|(_, s)| s.age).map(|(name, _)| name.clone())
+    }
+
     /// Somebody asks how far the session is applied: from now on it takes no more edits.
     pub fn asked(&mut self, session: &str, file: File, editor: usize) -> Forgotten {
         if let Some(s) = self.sessions.get_mut(session) {

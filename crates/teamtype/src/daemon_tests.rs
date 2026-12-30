@@ -8,6 +8,7 @@ use tempfile::{TempDir, tempdir};
 
 use super::*;
 use crate::document::Document;
+use crate::editor_protocol::Version;
 use crate::path::AbsolutePath;
 
 mod races {
@@ -62,7 +63,8 @@ impl DocumentActor {
             let is_busy = self.files.is_waiting()
                 || self.files.is_save_failing()
                 || self.files.failures().next().is_some()
-                || !self.waiting.is_empty();
+                || !self.waiting.is_empty()
+                || !self.held.is_empty();
             let Some(at) = self.wake_at().filter(|_| is_busy) else {
                 return;
             };
@@ -189,6 +191,7 @@ fn open_with(uri: &str, content: &str) -> EditorProtocolMessageFromEditor {
         saves_file: false,
         daemon_writes: true,
         session: None,
+        version: None,
     }
 }
 
@@ -798,6 +801,7 @@ async fn an_editor_learns_after_a_restart_which_edits_arrived() {
         saves_file: false,
         daemon_writes: true,
         session: Some(session.into()),
+        version: None,
     };
     let edit = |n| EditorProtocolMessageFromEditor::Edit {
         uri: uri.clone(),
@@ -809,6 +813,7 @@ async fn an_editor_learns_after_a_restart_which_edits_arrived() {
     let applied = |session: &str| EditorProtocolMessageFromEditor::Applied {
         uri: uri.clone(),
         session: session.into(),
+        version: false,
     };
     {
         let mut actor = started(&dir);
@@ -908,6 +913,7 @@ fn open_test_editor(actor: &mut DocumentActor, path: &RelativePath) -> (String, 
                 saves_file: false,
                 daemon_writes: true,
                 session: None,
+                version: None,
             },
         )
         .expect("open");
@@ -1122,6 +1128,7 @@ async fn an_editor_that_does_not_read_is_disconnected_with_all_its_answers() {
         saves_file: false,
         daemon_writes: true,
         session: None,
+        version: None,
     };
     request(&mut actor, 2, 0, open);
     actor.app_config.max_waiting_bytes = Some(1000);
@@ -1302,6 +1309,7 @@ async fn an_editor_learns_which_edits_arrived_before_its_client_died() {
         saves_file: false,
         daemon_writes: true,
         session: Some(session.into()),
+        version: None,
     };
     let edit = |edit_n: u64, text: &str| EditorProtocolMessageFromEditor::Edit {
         uri: uri.clone(),
@@ -1313,6 +1321,7 @@ async fn an_editor_learns_which_edits_arrived_before_its_client_died() {
     let applied = |session: &str| EditorProtocolMessageFromEditor::Applied {
         uri: uri.clone(),
         session: session.into(),
+        version: true,
     };
     let results = |messages: &[OutgoingMessage]| -> Vec<serde_json::Value> {
         messages
@@ -1353,9 +1362,13 @@ async fn an_editor_learns_which_edits_arrived_before_its_client_died() {
     actor.files.fail_saves = false;
     actor.settle();
     actor.handle(DocMessage::RescanFiles);
+    // With the version of the text after that edit, which nothing came to since.
+    let heads = actor.files.doc_mut().get_heads();
+    let heads: Vec<String> = heads.iter().map(ToString::to_string).collect();
+    let version = serde_json::json!({"ahead": [], "heads": heads});
     assert_eq!(
         results(&received(&mut actor, &mut alive)),
-        [serde_json::json!({"n": 2})]
+        [serde_json::json!({"n": 2, "version": version})]
     );
 
     request(&mut actor, 1, 4, edit(3, "c"));
@@ -1388,6 +1401,7 @@ async fn a_named_edit_out_of_turn_changes_nothing() {
                 saves_file: false,
                 daemon_writes: true,
                 session: Some("s".into()),
+                version: None,
             },
         );
         for (id, edit_n) in [(1, 1), (2, bad_n)] {
@@ -1414,4 +1428,190 @@ async fn a_named_edit_out_of_turn_changes_nothing() {
             Some(&document::Content::String("xcontent1".into()))
         );
     }
+}
+
+/// A word that stayed in a line rewritten meanwhile is not typed anew: a peer may have deleted it.
+#[tokio::test]
+async fn a_word_deleted_by_a_peer_stays_deleted_when_the_file_changed_while_the_daemon_was_down() {
+    let dir = setup_filesystem_for_testing();
+    let path = RelativePath::new("file1");
+    let mut peer = Document::default();
+    {
+        let mut actor = started(&dir);
+        sync_with(&mut actor, &mut peer);
+        actor.put("file1", "beta alpha gamma\n");
+        sync_with(&mut actor, &mut peer);
+    }
+    let rewritten = "QQQQQQQQQQQQQQQQQQQQ alpha RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR\n";
+    std::fs::write(dir.path().join("file1"), rewritten).unwrap();
+    let _ = peer.update_text("beta gamma\n", &path);
+    let mut actor = started(&dir);
+    sync_with(&mut actor, &mut peer);
+    let text = actor.text("file1").unwrap();
+    assert!(!text.contains("alpha"), "{text:?}");
+}
+
+/// From the version that an `open` names, what was typed since goes where it was typed, which 2
+/// texts alone do not tell. A version that the daemon does not have is compared as before.
+#[tokio::test]
+async fn a_named_open_is_brought_up_to_date_from_the_version_it_started_from() {
+    let unknown = "0".repeat(64);
+    for (names, content, place) in [("version", "a", 0), ("unknown", "aa", 2)] {
+        let dir = setup_filesystem_for_testing();
+        let mut actor = started(&dir);
+        actor.put("file1", "aa");
+        actor.settle();
+        let path = RelativePath::new("file1");
+        let uri = uri_of(&actor, "file1");
+        let mut heads: Vec<String> = (actor.files.doc_mut().get_heads().iter())
+            .map(ToString::to_string)
+            .collect();
+        let _first = connect_test_editor(&mut actor, 1);
+        request(&mut actor, 1, 0, open_with(&uri, "aa"));
+        // The file is not written while an editor has it open.
+        let mut peer = Document::default();
+        sync_with(&mut actor, &mut peer);
+        let _ = peer.apply_delta_to_doc(&crate::types::factories::insert(0, "a"), &path);
+        sync_with(&mut actor, &mut peer);
+        if names == "unknown" {
+            heads = vec![unknown.clone()];
+        }
+        let mut second = connect_test_editor(&mut actor, 2);
+        // The daemon's edit since that version that the editor has not applied.
+        let typed = crate::types::factories::ed_delta_single((0, 1), (0, 1), "a");
+        let ahead = if names == "version" {
+            vec![typed]
+        } else {
+            vec![]
+        };
+        request(
+            &mut actor,
+            2,
+            0,
+            EditorProtocolMessageFromEditor::Open {
+                uri,
+                content: content.into(),
+                saves_file: false,
+                daemon_writes: true,
+                session: Some("s".into()),
+                version: Some(Version { heads, ahead }),
+            },
+        );
+        actor.settle();
+        let messages = format!("{:?}", received(&mut actor, &mut second));
+        let typed_there = format!("character: {place} }} }}, replacement: \"a\"");
+        assert!(messages.contains(&typed_there), "{names}: {messages}");
+    }
+}
+
+/// A version that an editor kept from a folder that was made anew, or from another share, is one
+/// that this daemon does not have: the `open` is not refused, and compares the texts.
+#[tokio::test]
+async fn an_open_that_names_a_version_of_another_history_compares_the_texts() {
+    let heads_of = |actor: &mut DocumentActor| -> Vec<String> {
+        let heads = actor.files.doc_mut().get_heads();
+        heads.iter().map(ToString::to_string).collect()
+    };
+    // Another share with the same file, and the same folder before its history was removed.
+    let other = setup_filesystem_for_testing();
+    let of_another_share = heads_of(&mut started(&other));
+    let dir = setup_filesystem_for_testing();
+    let before_it_was_made_anew = heads_of(&mut started(&dir));
+    std::fs::remove_dir_all(dir.path().join(".teamtypev")).unwrap();
+    std::fs::create_dir(dir.path().join(".teamtypev")).unwrap();
+    for (id, heads) in [of_another_share, before_it_was_made_anew]
+        .into_iter()
+        .enumerate()
+    {
+        let mut actor = started(&dir);
+        let uri = uri_of(&actor, "file1");
+        assert!(!heads.is_empty() && heads != heads_of(&mut actor));
+        let mut reader = connect_test_editor(&mut actor, 1);
+        let ahead = vec![crate::types::factories::ed_delta_single(
+            (0, 0),
+            (0, 0),
+            "y",
+        )];
+        request(
+            &mut actor,
+            1,
+            0,
+            EditorProtocolMessageFromEditor::Open {
+                uri,
+                content: "typed content1".into(),
+                saves_file: false,
+                daemon_writes: true,
+                session: Some(format!("s{id}")),
+                version: Some(Version { heads, ahead }),
+            },
+        );
+        actor.settle();
+        let messages = received(&mut actor, &mut reader);
+        let answers: Vec<_> = messages.iter().filter_map(answered).collect();
+        assert_eq!(answers, [(0, true)], "{messages:?}");
+        // The editor is told to take out what only it has: nothing of the shared text is lost.
+        assert_eq!(actor.text("file1"), Some("content1"));
+        let text = actor.editor_connections[&1].server_text(&RelativePath::new("file1"));
+        assert_eq!(text, Some("content1"));
+    }
+}
+
+/// Before the daemon answers an `open`, it has looked at that file since its start and merged
+/// what it found.
+#[tokio::test]
+async fn an_open_waits_for_the_text_that_its_file_holds_already() {
+    let dir = setup_filesystem_for_testing();
+    drop(started(&dir));
+    // Typed while no daemon ran, and saved by the editor itself.
+    std::fs::write(dir.path().join("file1"), "content1 typed").unwrap();
+    let mut actor = try_actor(dir.path(), true, false).expect("starts");
+    let uri = uri_of(&actor, "file1");
+    let mut reader = connect_test_editor(&mut actor, 1);
+    let open = EditorProtocolMessageFromEditor::Open {
+        uri: uri.clone(),
+        content: "content1 typed".into(),
+        saves_file: false,
+        daemon_writes: true,
+        session: Some("s".into()),
+        version: None,
+    };
+    request(&mut actor, 1, 0, open);
+    // Typed on, at the end of the earlier text, before the answer.
+    let more = EditorProtocolMessageFromEditor::Edit {
+        uri,
+        revision: 0,
+        delta: crate::types::factories::ed_delta_single((0, 14), (0, 14), " on"),
+        session: Some("s".into()),
+        n: Some(1),
+    };
+    request(&mut actor, 1, 1, more);
+    // Another editor and file do not wait with it.
+    let mut other = connect_test_editor(&mut actor, 2);
+    let open = EditorProtocolMessageFromEditor::Open {
+        uri: uri_of(&actor, "file2"),
+        content: "content2".into(),
+        saves_file: false,
+        daemon_writes: true,
+        session: None,
+        version: None,
+    };
+    request(&mut actor, 2, 2, open);
+    let messages = received(&mut actor, &mut other);
+    assert_eq!(
+        messages.iter().filter_map(answered).count(),
+        1,
+        "{messages:?}"
+    );
+    actor.settle();
+    let messages = received(&mut actor, &mut reader);
+    let answers: Vec<_> = messages.iter().filter_map(answered).collect();
+    assert_eq!(answers, [(0, true), (1, true)], "{messages:?}");
+    let edits = messages.iter().filter(|message| {
+        matches!(
+            message,
+            OutgoingMessage::Notification(EditorProtocolMessageToEditor::Edit { .. })
+        )
+    });
+    assert_eq!(edits.count(), 0, "{messages:?}");
+    assert_eq!(actor.text("file1"), Some("content1 typed on"));
 }

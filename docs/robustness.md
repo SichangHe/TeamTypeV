@@ -60,10 +60,12 @@ steps, each a working product
     - else 2 guesses stay (Obsidian saves the note itself): which unanswered edits an ended daemon had written, and whether a starting one merged the same text
   - stays in plugins: undo, write guards, buffer lifecycle
   - order: Emacs, Neovim, `agent-edit`, VS Code; each move deletes the plugin's own copy
+  - built, on branch `editor-session`: [the session](editor-session.md) and Emacs
 - 5 a cursor names the text version it stands in; needs a new peer protocol, so with the next forced one
 - 6 delete the old editor protocol, and models and proofs of deleted code
 
 unexplained: once in 56 runs of the whole-product part `chaos` a line deleted in Neovim returned; replaying a kill between saving and answering did not show it
+  - 1 way to it, found by the simulation of step 4: the daemon compared a file that changed while it was down by characters, deleting and typing again a line that stayed, which brought back what a peer deleted in it; not shown to be what `chaos` met
 
 not rewritten: Automerge, Iroh, `peer/links.rs`, `ot.rs`, `ot_core.rs`, `sandbox.rs`, `types.rs`, Git forwarding, undo in the plugins
 
@@ -77,7 +79,8 @@ still possible afterwards
     - shown without timing by `vscode-plugin/verification/real-daemon.cjs`
   - the daemon is killed after saving it and before sending the answer: about 1 ms (measured), or as long as the editor does not read; at an orderly stop only if it does not read for 2 s
     - with Obsidian on a busy computer, and a new word every few ms: in 26 of 104 kills
-  - not if the editor names its edits (`named_edits.rs`, so far Obsidian): the store has their numbers
+  - not if the editor names its edits (`named_edits.rs`): the store has their numbers. Obsidian does, and Emacs through [`client --session`](editor-session.md)
+  - an editor that writes the file itself while no daemon runs does so without those numbers: `teamtypev save` takes them; Obsidian does not use it yet
   - the editor is reloaded, or loses its connection, while saving fails
 - an editor that never reports a change
 - a program that writes a whole file from an old copy

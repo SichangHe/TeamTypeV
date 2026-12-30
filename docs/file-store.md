@@ -116,6 +116,7 @@ was it exchanged? (`Intent` after a kill or an error; else the system said so)
 | store, its log or its lock removed or replaced | saves fail, so nothing leaves |
 | store or its folder missing or empty at the start, though `.teamtypev/key` says that it was shared | starts anew with the files on the disk, and says so |
 | second daemon | refused after 1.5 s (a program that a killed daemon was starting has its lock and socket for a moment more), before it reads, lists or deletes; an older one has no lock and is known by its socket, so one that starts in the same moment is not noticed |
+| a save without a daemon (`teamtypev client --session`, `teamtypev save`) | it holds the same lock with the marker `saving`; a daemon that starts meanwhile waits for it, at most 30 s |
 | new store | staged files go to `.teamtypev/lost-*` |
 
 killed

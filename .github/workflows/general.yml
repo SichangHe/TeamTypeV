@@ -104,4 +104,5 @@ jobs:
         with:
           cache-on-failure: true
       - run: cargo clippy --all-targets --all-features
+      - run: cargo clippy -p e2e-tests --test fuzzer # `--all-targets` leaves it out
       - run: cargo doc --no-deps --all-features

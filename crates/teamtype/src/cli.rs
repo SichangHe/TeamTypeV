@@ -38,6 +38,7 @@ Help:
 
 For editor plugins and other programs:
   client      Connect an editor plugin to the TeamTypeV running here
+  save        Save an editor's text into a shared file, merged with what others did
   tunnel      Reach a port that the sharer forwards
   agent-read  Print a file and remember it for `agent-diff`
   agent-edit  Replace one exact piece of text in a file
@@ -191,11 +192,29 @@ A file or image missing here? The sharer's ignore rules decide what is shared. R
     /// slow. The records hold durations and counts only, never file names, text, or secret
     /// addresses, and use at most 512 KiB. See `teamtypev guide slow`.
     Perf,
+    /// Save an editor's text into a shared file, merged with what others did.
+    ///
+    /// For editor plugins that lost their connection. Standard input holds one message with a
+    /// `Content-Length` header, as `client` takes them: `{"base": .., "text": ..}`, `base` being
+    /// the text last in common with TeamTypeV, `text` the editor's now. If edits named with a
+    /// session were not answered, add `"session"` and `"sent": {"<n>": <text after edit n>}`.
+    /// Input that is cut off changes nothing. Ends by itself. Without a running `share` or `join`
+    /// it loads the saved history itself, which takes as long and as much memory as their start.
+    Save {
+        /// The shared file that gets the text.
+        file: PathBuf,
+    },
     /// Connect an editor plugin to the TeamTypeV running here.
     ///
     /// Opens a JSON-RPC connection to the daemon (the running `teamtypev share` or `join`) on
     /// stdin/stdout. Editor plugins start this themselves.
-    Client,
+    Client {
+        /// Keep the editor's session here: the plugin only tells changes and applies patches.
+        ///
+        /// Appends every change to a file in `.teamtypev/tabs/`; else takes very little.
+        #[arg(long)]
+        session: bool,
+    },
     /// Reach a port that the sharer forwards (`share --forward-port`) on localhost.
     ///
     /// Needs no shared directory.

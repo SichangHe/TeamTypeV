@@ -31,7 +31,7 @@ use crate::editor::{self, EditorId};
 use crate::editor_connection::EditorConnection;
 use crate::editor_protocol::{
     EditorProtocolMessageError, EditorProtocolMessageFromEditor, EditorProtocolMessageToEditor,
-    IncomingMessage, JSONRPCId, JSONRPCResponse, OutgoingMessage,
+    IncomingMessage, JSONRPCId, JSONRPCResponse, OutgoingMessage, Version,
 };
 use crate::files::{Change, Files, Outside};
 use crate::git_forward;
@@ -222,6 +222,9 @@ pub struct DocumentActor {
     files_at: Option<Instant>,
     /// Requests that wait until every file counts, in the order in which they came.
     waiting: Vec<(Request, Instant)>,
+    /// What editors sent from an `open` of a file on, while the document does not yet have what
+    /// that file holds: handled once it does, or at the time.
+    held: HashMap<EditorId, (RelativePath, Instant, Vec<IncomingMessage>)>,
     /// What the peers were told that they can ask for.
     told_heads: Vec<ChangeHash>,
     /// A peer asked while saving failed.
@@ -338,6 +341,7 @@ impl DocumentActor {
             rescan_at: Some(now),
             files_at: None,
             waiting: vec![],
+            held: HashMap::new(),
             told_heads: vec![],
             owes_peers: false,
             #[cfg(test)]
@@ -413,6 +417,7 @@ impl DocumentActor {
             self.reconcile();
         }
         self.answer_requests();
+        self.handle_held();
         self.hand_over();
         self.tell_peers();
         self.peers.retain(|_, outbox| outbox.is_connected());
@@ -430,7 +435,9 @@ impl DocumentActor {
         }
         let rescan_at = self.rescan_at.filter(|_| !self.files.is_paused());
         let limits = self.waiting.iter().map(|(_, until)| *until);
-        limits.chain(rescan_at).chain(self.files.wake_at()).min()
+        let held = self.held.values().map(|(_, until, _)| *until);
+        let limits = limits.chain(held).chain(rescan_at);
+        limits.chain(self.files.wake_at()).min()
     }
 
     /// Merges what other programs wrote, and writes what the document has. What failed was told to
@@ -493,9 +500,7 @@ impl DocumentActor {
                 };
                 self.broadcast_to_editors(None, &message);
             }
-            DocMessage::FromEditor(editor_id, message) => {
-                self.handle_message_from_editor(editor_id, message);
-            }
+            DocMessage::FromEditor(editor_id, message) => self.take_from_editor(editor_id, message),
             DocMessage::ToEditor(editor_id, message) => {
                 self.put_for_editor(editor_id, message);
             }
@@ -648,8 +653,57 @@ impl DocumentActor {
         files.iter().any(|path| !git_forward::excluded(path))
     }
 
+    fn take_from_editor(&mut self, editor_id: EditorId, message: IncomingMessage) {
+        if let Some((.., held)) = self.held.get_mut(&editor_id) {
+            held.push(message);
+        } else if let Some(path) = self.lagging_file_of(&message) {
+            let until = self.now() + MAX_WAIT;
+            self.held.insert(editor_id, (path, until, vec![message]));
+        } else {
+            self.handle_message_from_editor(editor_id, message);
+        }
+    }
+
+    /// The file that `message` opens, if the document does not yet have what it holds: an answer
+    /// from such a document would delete what was typed into the file, and insert it again only
+    /// after what is typed next.
+    fn lagging_file_of(&mut self, message: &IncomingMessage) -> Option<RelativePath> {
+        let (IncomingMessage::Request { payload, .. } | IncomingMessage::Notification { payload }) =
+            message;
+        let EditorProtocolMessageFromEditor::Open { uri, .. } = payload else {
+            return None;
+        };
+        let path = self.path_of_uri(uri)?;
+        if self.files.is_paused() || !self.files.doc().file_exists(&path) {
+            return None;
+        }
+        // The watcher may not have told yet.
+        self.seen.push(path.clone());
+        self.reconcile();
+        matches!(self.files.is_settled(&path), Ok(false)).then_some(path)
+    }
+
+    /// Handles what was held for files that count now, cannot be read, or took too long.
+    fn handle_held(&mut self) {
+        let now = self.now();
+        let ready: Vec<EditorId> = (self.held.iter())
+            .filter(|(_, (path, until, _))| {
+                *until <= now || !matches!(self.files.is_settled(path), Ok(false))
+            })
+            .map(|(editor_id, _)| *editor_id)
+            .collect();
+        for editor_id in ready {
+            let (.., messages) = self.held.remove(&editor_id).expect("it was found");
+            for message in messages {
+                self.handle_message_from_editor(editor_id, message);
+            }
+        }
+        self.forward_changes();
+    }
+
     fn close_editor(&mut self, editor_id: EditorId) {
         self.editor_connections.remove(&editor_id);
+        self.held.remove(&editor_id);
 
         let cursor_id = self.cursor_id(editor_id);
         debug!("Deleting cursor {cursor_id}.");
@@ -926,7 +980,19 @@ impl DocumentActor {
                     self.forget_sessions(forgotten);
                     self.files.begin_session(session);
                 }
-                messages_to_editor.extend(self.open_in_editor(editor_id, file_path, content));
+                let is_named = matches!(
+                    message,
+                    EditorProtocolMessageFromEditor::Open {
+                        session: Some(_),
+                        ..
+                    }
+                );
+                let version = match message {
+                    EditorProtocolMessageFromEditor::Open { version, .. } => version.as_ref(),
+                    _ => None,
+                };
+                let opened = self.open_in_editor(editor_id, file_path, content, is_named, version);
+                messages_to_editor.extend(opened);
             }
             ComponentMessage::Close { file_path } => {
                 let forgotten = self.named_edits.closed(file_path, editor_id);
@@ -964,6 +1030,11 @@ impl DocumentActor {
                 cursor_state,
             } => self.move_cursor(Some(editor_id), cursor_id, cursor_state),
         }
+        if let ComponentMessage::Open { file_path, .. } | ComponentMessage::Edit { file_path, .. } =
+            &inside_message
+        {
+            self.note_sent(editor_id, file_path, &messages_to_editor);
+        }
         Ok(messages_to_editor)
     }
 
@@ -973,16 +1044,36 @@ impl DocumentActor {
         editor_id: EditorId,
         path: &RelativePath,
         content: &str,
+        // Whether edits made from `content` before the difference arrives may follow.
+        is_named: bool,
+        version: Option<&Version>,
     ) -> Vec<EditorProtocolMessageToEditor> {
-        let Some(shared) = self.shared_text(path) else {
+        if self.shared_text(path).is_none() {
             self.files.open_text(path, content);
             self.fill_editors(path, content, Some(editor_id));
             return vec![];
-        };
-        let chunks = crate::types::checked_diff(content, shared);
-        if let [] | [dissimilar::Chunk::Equal(_)] = chunks.as_slice() {
+        }
+        // What the editor's text came from is known: nothing has to be guessed.
+        let known = version.and_then(|version| self.files.since_version(path, content, version));
+        if let Some(deltas) = known {
+            let mut messages = vec![];
+            for delta in deltas {
+                let file_path = path.clone();
+                let update = ComponentMessage::Edit { file_path, delta };
+                messages.extend(self.process_in_editor(editor_id, &update));
+            }
+            return messages;
+        }
+        let shared = self.shared_text(path).expect("it was there");
+        if content == shared {
             return vec![];
         }
+        let diff = if is_named {
+            crate::types::kept_diff
+        } else {
+            crate::types::checked_diff
+        };
+        let chunks = diff(content, shared);
         let update = ComponentMessage::Edit {
             file_path: path.clone(),
             delta: chunks.into(),
@@ -1039,14 +1130,25 @@ impl DocumentActor {
     }
 
     /// The answer waits for the save that holds the edits it tells of, as all in the outbox do.
-    fn answer_applied(&mut self, editor_id: EditorId, id: JSONRPCId, uri: &str, session: &str) {
+    fn answer_applied(
+        &mut self,
+        editor_id: EditorId,
+        id: JSONRPCId,
+        uri: &str,
+        session: &str,
+        with_version: bool,
+    ) {
         let response = match self.path_of_uri(uri) {
             Some(path) => {
                 let forgotten = self.named_edits.asked(session, path, editor_id);
                 self.forget_sessions(forgotten);
                 JSONRPCResponse::RequestSuccess {
                     id,
-                    result: serde_json::json!({ "n": self.files.applied(session) }),
+                    result: if with_version {
+                        self.files.answer(session)
+                    } else {
+                        serde_json::json!({ "n": self.files.applied(session) })
+                    },
                 }
             }
             None => JSONRPCResponse::RequestError {
@@ -1110,8 +1212,12 @@ impl DocumentActor {
             }
         };
         match &payload {
-            EditorProtocolMessageFromEditor::Applied { uri, session } => {
-                return self.answer_applied(editor_id, id, uri, session);
+            EditorProtocolMessageFromEditor::Applied {
+                uri,
+                session,
+                version,
+            } => {
+                return self.answer_applied(editor_id, id, uri, session, *version);
             }
             EditorProtocolMessageFromEditor::Save { uri } => {
                 return self.save_for_editor(editor_id, id, uri);
@@ -1287,9 +1393,35 @@ impl DocumentActor {
     }
 
     fn send_to_editor(&mut self, editor_id: EditorId, message: &ComponentMessage) {
-        for message_to_editor in self.process_in_editor(editor_id, message) {
+        let messages = self.process_in_editor(editor_id, message);
+        if let ComponentMessage::Edit { file_path, .. } = message {
+            self.note_sent(editor_id, file_path, &messages);
+        }
+        for message_to_editor in messages {
             self.put_for_editor(editor_id, OutgoingMessage::Notification(message_to_editor));
         }
+    }
+
+    /// Saves with the editor's session which version of the document its text of the file is
+    /// once it got `messages`: for its next `open`, should this daemon or its client end.
+    fn note_sent(
+        &mut self,
+        editor_id: EditorId,
+        path: &RelativePath,
+        messages: &[EditorProtocolMessageToEditor],
+    ) {
+        let Some(session) = self.named_edits.session_of(path, editor_id) else {
+            return;
+        };
+        let connection = self.editor_connections.get(&editor_id);
+        let text = connection.and_then(|connection| connection.server_text(path));
+        // Not yet, while a change from a peer comes in several parts.
+        let is_current = text.is_some() && text == self.shared_text(path);
+        let deltas = messages.iter().filter_map(|message| match message {
+            EditorProtocolMessageToEditor::Edit { delta, .. } => Some(delta.clone()),
+            EditorProtocolMessageToEditor::Cursor { .. } => None,
+        });
+        self.files.sent(&session, is_current, deltas);
     }
 
     fn put_for_peers(&mut self, cursor: &EphemeralMessage) {

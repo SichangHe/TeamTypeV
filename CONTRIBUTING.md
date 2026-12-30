@@ -25,7 +25,7 @@ Before you change something, read the past problems with [the program](docs/past
 
 ## Testing
 
-Before a commit, run `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features`, and the tests of what you changed, for example `cargo test -p teamtypev`. [Feature tests](verification/feature-tests.md) lists the rest, including what the editor plugins need. GitHub runs most of them on each push to `main`.
+Before a commit, run `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features`, `cargo clippy -p e2e-tests --test fuzzer`, and the tests of what you changed, for example `cargo test -p teamtypev`. [Feature tests](verification/feature-tests.md) lists the rest, including what the editor plugins need. GitHub runs most of them on each push to `main`.
 
 ## Compiling the daemon from source
 

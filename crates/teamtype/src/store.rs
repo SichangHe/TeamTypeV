@@ -14,27 +14,32 @@ use std::fs::{File, TryLockError};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use automerge::ChangeHash;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, params};
 
 use crate::document::{self, Document};
+use crate::editor_protocol::Version;
 use crate::file_core::{Content, Staged, State};
 use crate::path::RelativePath;
 use crate::sandbox;
+use crate::types::EditorTextDelta;
 use crate::types::{TextDelta, TextOp};
 
 pub const STORE_FILE: &str = "store";
 const WAL_FILE: &str = "store-wal";
 pub const LOCK_FILE: &str = "lock";
+/// Is there while `teamtypev client` holds the lock to save: whoever wants the lock then waits.
+pub const SAVING_FILE: &str = "saving";
+const MAX_OFFLINE_SAVE: Duration = Duration::from_secs(30);
 const README: &str = "The shared history of TeamTypeV. A TeamTypeV that cannot read it is older than \
 the one that made it: update it.\n";
 /// `TTyV`, in the file's header: another program's SQLite file is not taken for a store.
 const APPLICATION_ID: i32 = 0x5454_7956;
 /// Counts up when an older program could no longer read the store correctly.
-const VERSION: i32 = 3;
+const VERSION: i32 = 4;
 /// Less than this is not worth to be written again, or removed.
 const MIN_ADDED_BYTES: usize = 256 * 1024;
 // The bytes of a content are there only if the saved document cannot give them (`Origin::is_text`).
@@ -57,7 +62,8 @@ const SCHEMA: &str = "
     CREATE TABLE applied (
         session TEXT PRIMARY KEY,
         n INTEGER NOT NULL,      -- last applied edit; 0: opened
-        at INTEGER NOT NULL      -- when, in seconds since 1970
+        at INTEGER NOT NULL,     -- when, in seconds since 1970
+        version TEXT             -- see `Applied::version`; NULL: not known
     ) STRICT, WITHOUT ROWID;
 ";
 
@@ -159,12 +165,54 @@ pub struct Displaced {
 }
 
 /// How far the edits of one editor session are in the document.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
     /// The number of the last edit; 0: the session was opened.
     pub n: u64,
     /// When that was, in seconds since 1970.
     pub at: i64,
+    /// Which version of the document the editor's text is after edit `n` and the edits of
+    /// `ahead`, which the daemon sent it since then.
+    pub version: Option<Version>,
+}
+
+/// More is not saved: the texts are then compared.
+pub const MAX_AHEAD_BYTES: usize = 64 * 1024;
+
+impl Applied {
+    /// The editor got `deltas`, and then its text, once it applied them all, is at `heads`; `None`:
+    /// more of the same change is to come.
+    pub fn sent(
+        &mut self,
+        heads: Option<Vec<String>>,
+        deltas: impl Iterator<Item = EditorTextDelta>,
+    ) {
+        let Some(version) = &mut self.version else {
+            return;
+        };
+        if let Some(heads) = heads {
+            version.heads = heads;
+        }
+        version.ahead.extend(deltas);
+        let ops = version.ahead.iter().flat_map(|delta| &delta.0);
+        if ops.map(|op| op.replacement.len() + 64).sum::<usize>() > MAX_AHEAD_BYTES {
+            self.version = None;
+        }
+    }
+
+    /// The answer to `applied` about a session.
+    pub fn answer(applied: Option<&Self>) -> serde_json::Value {
+        match applied {
+            Some(Self {
+                n,
+                version: Some(version),
+                ..
+            }) if !version.heads.is_empty() => {
+                serde_json::json!({"n": n, "version": version})
+            }
+            _ => serde_json::json!({"n": applied.map(|applied| applied.n)}),
+        }
+    }
 }
 
 /// Everything a store has.
@@ -345,11 +393,18 @@ pub(crate) fn until_released(is_released: impl Fn() -> Result<bool>) -> Result<b
 /// Only one program at a time uses the store in `dir`: the one that has this lock.
 pub fn lock(base_dir: &Path, dir: &Path) -> Result<Arc<Lock>> {
     let lock = File::create(dir.join(LOCK_FILE))?;
-    let is_ours = until_released(|| match lock.try_lock() {
+    let take = || match lock.try_lock() {
         Ok(()) => Ok(true),
         Err(TryLockError::WouldBlock) => Ok(false),
-        Err(TryLockError::Error(error)) => Err(error.into()),
-    })?;
+        Err(TryLockError::Error(error)) => Err(anyhow::Error::from(error)),
+    };
+    let mut is_ours = until_released(take)?;
+    // An editor's client saves a file: it lets go soon.
+    let give_up = Instant::now() + MAX_OFFLINE_SAVE;
+    while !is_ours && dir.join(SAVING_FILE).exists() && Instant::now() < give_up {
+        std::thread::sleep(Duration::from_millis(50));
+        is_ours = take()?;
+    }
     ensure!(
         is_ours,
         "Another TeamTypeV already shares '{}'. Only one at a time can",
@@ -457,7 +512,7 @@ impl Store {
                 "'{}' is no TeamTypeV store",
                 file.display()
             );
-            // Versions 1 and 2 were never published.
+            // Versions 1 to 3 were never published.
             ensure!(
                 version >= VERSION,
                 "'{}' was made by a test version of TeamTypeV, which this one cannot read. Move '{}' away: the files are then shared as they are on the disk",
@@ -598,12 +653,15 @@ impl Store {
         saved.unread = unread;
         let mut applied = self
             .connection
-            .prepare("SELECT session, n, at FROM applied")?;
+            .prepare("SELECT session, n, at, version FROM applied")?;
         let mut rows = applied.query([])?;
         while let Some(row) = rows.next()? {
             let applied = Applied {
                 n: row.get::<_, i64>(1)?.cast_unsigned(),
                 at: row.get(2)?,
+                // One that cannot be read is as one that is not known.
+                version: (row.get::<_, Option<String>>(3)?)
+                    .and_then(|json| serde_json::from_str(&json).ok()),
             };
             saved.applied.insert(row.get(0)?, applied);
         }
@@ -690,10 +748,11 @@ impl Store {
             }
         }
         for (session, applied) in &changed.applied {
-            if let Some(Applied { n, at }) = applied {
+            if let Some(Applied { n, at, version }) = applied {
+                let version = version.as_ref().map(serde_json::to_string).transpose()?;
                 transaction.execute(
-                    "INSERT OR REPLACE INTO applied VALUES (?, ?, ?)",
-                    params![session, n.cast_signed(), at],
+                    "INSERT OR REPLACE INTO applied VALUES (?, ?, ?, ?)",
+                    params![session, n.cast_signed(), at, version],
                 )?;
             } else {
                 transaction.execute("DELETE FROM applied WHERE session = ?", [session])?;
@@ -899,7 +958,11 @@ mod tests {
 
     #[expect(clippy::unnecessary_wraps)]
     fn at(n: u64) -> Option<Applied> {
-        Some(Applied { n, at: 7 })
+        Some(Applied {
+            n,
+            at: 7,
+            version: None,
+        })
     }
 
     fn changes(changes: Changes) -> Changed {
@@ -955,9 +1018,14 @@ mod tests {
         assert_eq!(saved.displaced, HashMap::from([(u64::MAX, displaced)]));
         assert_eq!(
             saved.applied,
-            HashMap::from(
-                [("s".into(), 2), ("t".into(), u64::MAX)].map(|(s, n)| (s, Applied { n, at: 7 }))
-            )
+            HashMap::from([("s".into(), 2), ("t".into(), u64::MAX)].map(|(s, n)| (
+                s,
+                Applied {
+                    n,
+                    at: 7,
+                    version: None
+                }
+            )))
         );
         let files = entries.keys().map(|path| (path, &Entry::NEW)).collect();
         store
@@ -1020,7 +1088,14 @@ mod tests {
         assert!(saved.files.is_empty());
         assert_eq!(
             saved.applied,
-            HashMap::from([("s".into(), Applied { n: 1, at: 7 })])
+            HashMap::from([(
+                "s".into(),
+                Applied {
+                    n: 1,
+                    at: 7,
+                    version: None
+                }
+            )])
         );
     }
 

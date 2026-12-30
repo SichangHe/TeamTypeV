@@ -116,6 +116,16 @@ pub struct EditorProtocolMessageError {
     pub data: Option<String>,
 }
 
+/// A version of the shared document, from which an editor's text of a file comes. The answer to
+/// `applied` tells it, and `open` may name it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Version {
+    pub heads: Vec<String>,
+    /// The daemon's edits that the editor's text lacks to be the document's at `heads`, as sent.
+    #[serde(default)]
+    pub ahead: Vec<EditorTextDelta>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
 pub enum EditorProtocolMessageFromEditor {
@@ -127,6 +137,9 @@ pub enum EditorProtocolMessageFromEditor {
     Applied {
         uri: DocumentUri,
         session: String,
+        /// Tell the version of the document too: an editor that did not ask gets `n` only.
+        #[serde(default, skip_serializing_if = "is_false")]
+        version: bool,
     },
     Save {
         uri: DocumentUri,
@@ -141,6 +154,10 @@ pub enum EditorProtocolMessageFromEditor {
         daemon_writes: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<String>,
+        /// Where `content` comes from, if that is known: the difference to the shared text then needs
+        /// no guess.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<Version>,
     },
     Close {
         uri: DocumentUri,
@@ -187,6 +204,7 @@ mod test_serde {
                     saves_file: false,
                     daemon_writes: false,
                     session: None,
+                    version: None,
                 }
             }
         );
@@ -207,6 +225,7 @@ mod test_serde {
                     saves_file: false,
                     daemon_writes: false,
                     session: None,
+                    version: None,
                 }
             }
         );
