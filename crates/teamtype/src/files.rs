@@ -263,7 +263,7 @@ struct Asking {
 #[derive(Debug)]
 struct Syncing {
     files: Vec<(RelativePath, Instant)>,
-    answer: Receiver<Vec<bool>>,
+    answer: Receiver<Vec<Option<i64>>>,
 }
 
 /// The document and the files of one shared directory. Only `edit`, `put`, `receive` and
@@ -441,7 +441,7 @@ impl Files {
         files.look_at_all();
         let suspects: Vec<_> = files.suspects.keys().cloned().collect();
         let entries = files.entries.iter();
-        let unsynced = entries.filter(|(_, entry)| !entry.is_synced);
+        let unsynced = entries.filter(|(_, entry)| entry.synced_ns == 0);
         let unsynced: Vec<_> = unsynced.map(|(path, _)| path.clone()).collect();
         for path in suspects {
             files.mark(path);
@@ -836,6 +836,19 @@ impl Files {
         self.next_sync = Some(self.next_sync.map_or(at, |next| next.min(at)));
     }
 
+    /// Another program may write a file anew as it was: a power cut can take that back too.
+    fn check_synced(&mut self, path: &RelativePath, look: &Look, at: sandbox::Place) {
+        if let Some(entry) = self.entries.get_mut(path)
+            && matches!(look, Look::File { .. })
+            && entry.synced_ns != 0
+            && entry.synced_ns != synced_ns(at.changed_ns)
+        {
+            entry.synced_ns = 0;
+            self.changed_entries.insert(path.clone());
+            self.mark_unsynced(path.clone());
+        }
+    }
+
     /// Sends the files that rest to the disk itself, on another thread, and notes which are there.
     fn sync_rested(&mut self) {
         let now = self.now;
@@ -852,9 +865,9 @@ impl Files {
                 Ok(answer) => answer,
             };
             let files = self.syncing.take().map(|it| it.files).unwrap_or_default();
-            let are_synced = are_synced.into_iter().chain(std::iter::repeat(false));
-            for ((path, at), is_synced) in files.into_iter().zip(are_synced) {
-                self.note_synced(&path, at, is_synced);
+            let are_synced = are_synced.into_iter().chain(std::iter::repeat(None));
+            for ((path, at), synced_ns) in files.into_iter().zip(are_synced) {
+                self.note_synced(&path, at, synced_ns);
             }
         }
         let due = self.unsynced.iter().filter(|(_, at)| **at <= now);
@@ -878,21 +891,23 @@ impl Files {
         self.next_sync = Some(now + SWEEP);
     }
 
-    fn note_synced(&mut self, path: &RelativePath, at: Instant, is_synced: bool) {
+    fn note_synced(&mut self, path: &RelativePath, at: Instant, synced_ns: Option<i64>) {
         if self.unsynced.get(path) != Some(&at) {
             // It changed again.
             return;
         }
-        if !is_synced {
+        let Some(synced_ns) = synced_ns else {
             self.unsynced.insert(path.clone(), self.now + SYNC_AGAIN);
             return;
-        }
+        };
         self.unsynced.remove(path);
         if !self.suspects.contains_key(path)
             && let Some(entry) = self.entries.get_mut(path)
         {
-            entry.is_synced = true;
+            entry.synced_ns = synced_ns;
             self.changed_entries.insert(path.clone());
+            // Another program may have written it again since.
+            self.mark(path.clone());
         }
     }
 
@@ -905,8 +920,8 @@ impl Files {
         let files: Vec<_> = self.unsynced.clone().into_iter().collect();
         let paths: Vec<_> = files.iter().map(|(path, _)| path.clone()).collect();
         let are_synced = sync_files(&self.base_dir, &paths);
-        for ((path, at), is_synced) in files.into_iter().zip(are_synced) {
-            self.note_synced(&path, at, is_synced);
+        for ((path, at), synced_ns) in files.into_iter().zip(are_synced) {
+            self.note_synced(&path, at, synced_ns);
         }
         self.save()
     }
@@ -1423,6 +1438,7 @@ impl Files {
         let place = self.base_dir.join(path);
         for _ in 0..MAX_STEPS {
             let (look, at) = self.look(path)?;
+            self.check_synced(path, &look, at);
             let entry = self.entries.get(path).unwrap_or(&Entry::NEW);
             let is_missing = look == Look::Nothing;
             let id = match look {
@@ -1506,7 +1522,7 @@ impl Files {
             elsewhere,
             base_from,
             new_from,
-            is_synced,
+            synced_ns,
         } = self.entries.remove(path).unwrap_or(Entry::NEW);
         let is_look = matches!(event, Event::Place { .. });
         let is_both = matches!(event, Event::Both { .. });
@@ -1528,9 +1544,9 @@ impl Files {
             self.changed_entries.insert(path.clone());
         }
         // An exchange that did not happen leaves the file as it was.
-        let is_synced = is_synced
-            && matches!(&step.state, State::Clean { base } | State::Intent { base, .. } if same(base, &old));
-        if is_changed && !is_synced && matches!(step.state, State::Clean { .. }) {
+        let is_same = matches!(&step.state, State::Clean { base } | State::Intent { base, .. } if same(base, &old));
+        let synced_ns = if is_same { synced_ns } else { 0 };
+        if is_changed && synced_ns == 0 && matches!(step.state, State::Clean { .. }) {
             self.mark_unsynced(path.clone());
         }
         if step.state != (State::Clean { base: None }) {
@@ -1545,7 +1561,7 @@ impl Files {
                 new_from: new_from.clone(),
                 state: step.state,
                 elsewhere,
-                is_synced,
+                synced_ns,
             };
             self.entries.insert(path.clone(), entry);
         }
@@ -1684,35 +1700,42 @@ impl Files {
 }
 
 /// Waits until each of these files, or that it is gone, is on the disk itself. Tells which are.
-fn sync_files(base_dir: &Path, paths: &[RelativePath]) -> Vec<bool> {
-    let is_done = |result: Result<()>| match result {
+/// For each file as `Entry::synced_ns`; `None`: it did not work.
+fn sync_files(base_dir: &Path, paths: &[RelativePath]) -> Vec<Option<i64>> {
+    let done = |result: Result<i64>| match result {
         Err(error) if !sandbox::is_not_found(&error) => {
             debug!("Could not send a file to the disk: {error:#}");
-            false
+            None
         }
-        _ => true,
+        result => Some(result.unwrap_or(0)),
     };
-    let mut are_synced: Vec<bool> = (paths.iter())
-        .map(|path| is_done(sandbox::sync_file(base_dir, &base_dir.join(path))))
-        .collect();
+    let sync = |path| sandbox::sync_file(base_dir, &base_dir.join(path)).map(synced_ns);
+    let mut are_synced: Vec<_> = paths.iter().map(|path| done(sync(path))).collect();
     #[cfg(test)]
     for path in paths {
         sandbox::fault::note_synced(path, std::fs::read(base_dir.join(path)).ok());
     }
     let mut directories: HashMap<PathBuf, bool> = HashMap::new();
-    for (path, is_synced) in paths.iter().zip(&mut are_synced) {
+    for (path, synced) in paths.iter().zip(&mut are_synced) {
         let Some(directory) = base_dir.join(path).parent().map(Path::to_path_buf) else {
             continue;
         };
-        *is_synced &= *(directories.entry(directory))
-            .or_insert_with_key(|directory| is_done(sandbox::sync_directory(base_dir, directory)));
+        let is_synced = *(directories.entry(directory)).or_insert_with_key(|directory| {
+            done(sandbox::sync_directory(base_dir, directory).map(|()| 0)).is_some()
+        });
+        *synced = synced.filter(|_| is_synced);
     }
     are_synced
 }
 
+/// `Entry::synced_ns` for a file that last changed at `changed_ns`. Never 0.
+fn synced_ns(changed_ns: i128) -> i64 {
+    i64::try_from(changed_ns).map_or(1, |ns| ns.max(1))
+}
+
 /// Whether a power cut may have changed what is in the place of the file.
 const fn is_unsure(entry: &Entry) -> bool {
-    !entry.is_synced || matches!(entry.state, State::Intent { .. })
+    entry.synced_ns == 0 || matches!(entry.state, State::Intent { .. })
 }
 
 const fn base_of(entry: &Entry) -> Option<&Vec<u8>> {
@@ -3267,6 +3290,33 @@ mod tests {
         folder.assert_has("one\ntwo\nthree\n", "nobody deleted it");
     }
 
+    /// Also while no daemon ran. The document has the text and sees no change, but this file is not the
+    /// one that went to the disk itself.
+    #[test]
+    fn a_power_cut_after_another_program_wrote_the_same_again() {
+        for (is_running, left) in [(true, ""), (false, ""), (true, "one\n")] {
+            let mut folder = Folder::with("one\ntwo\n");
+            folder.now += SYNC_AFTER;
+            folder.settle();
+            if !is_running {
+                folder.files = None;
+            }
+            fs::write(folder.file(), "one\ntwo\n").expect("written");
+            if !is_running {
+                folder.restart();
+            }
+            folder.reconcile(false).expect("works");
+            folder.now += SWEEP;
+            folder.reconcile(false).expect("works");
+            folder.files = None;
+            fs::write(folder.file(), left).expect("written");
+            store::boot_again();
+            folder.restart();
+            folder.settle();
+            folder.assert_has("one\ntwo\n", &format!("{is_running} {left:?}"));
+        }
+    }
+
     /// What the user changed while no daemon ran: merged, if the file was on the disk itself before, or
     /// the computer runs on; else nobody can tell it from what a power cut left, and it is kept.
     #[test]
@@ -3321,7 +3371,7 @@ mod tests {
         }
         folder.assert_has("one\ntwo\n", "at rest");
         let path = folder.path.clone();
-        assert!(folder.files().entries[&path].is_synced);
+        assert!(folder.files().entries[&path].synced_ns != 0);
     }
 
     /// Typing for long in a big file: neither the store nor what is written to it grows with the file.

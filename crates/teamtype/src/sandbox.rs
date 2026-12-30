@@ -649,16 +649,22 @@ pub fn rename_to_free_name(_: &Path, _: &Path, _: &Path) -> Result<bool> {
     bail!("Renaming without replacing is unsupported on this platform")
 }
 
-/// Waits until the bytes of this file are on the disk itself.
-pub fn sync_file(base_dir: &Path, path: &Path) -> Result<()> {
+/// Waits until the bytes of this file are on the disk itself. When (ns) it last changed before that: any
+/// later change has another time.
+pub fn sync_file(base_dir: &Path, path: &Path) -> Result<i128> {
+    const TICK: std::time::Duration = std::time::Duration::from_millis(10);
     let path = check_inside_base_dir_and_canonicalize(base_dir, path)?;
     let file = open_beneath(base_dir, &path, OFlags::RDONLY | OFlags::NONBLOCK)?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "'{}' is no file",
-        path.display()
-    );
-    Ok(file.sync_all()?)
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "'{}' is no file", path.display());
+    let changed_ns = ns(metadata.ctime(), metadata.ctime_nsec());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    if now.as_nanos().cast_signed() - changed_ns < TICK.as_nanos().cast_signed() {
+        // Only at the end of the daemon: a change right now could have the same time.
+        std::thread::sleep(TICK);
+    }
+    file.sync_all()?;
+    Ok(changed_ns)
 }
 
 /// Waits until the names in this directory are on the disk itself: file systems like Btrfs could

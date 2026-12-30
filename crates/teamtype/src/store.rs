@@ -123,9 +123,9 @@ pub struct Entry {
     /// The file was on another disk than the shared directory. If that is not so for a missing
     /// file, its disk came or went, and the file is not deleted.
     pub elsewhere: bool,
-    /// The file is on the disk itself as the base says; else a power cut may bring back an older one,
-    /// or a part of it, or none.
-    pub is_synced: bool,
+    /// When (ns) the file last changed before it went to the disk itself, as the base says. 0, or it
+    /// changed later: a power cut may bring back an older one, or a part of it, or none.
+    pub synced_ns: i64,
 }
 
 impl Entry {
@@ -135,7 +135,7 @@ impl Entry {
         base_from: None,
         new_from: None,
         elsewhere: false,
-        is_synced: false,
+        synced_ns: 0,
     };
 }
 
@@ -570,7 +570,7 @@ impl Store {
                 base_from,
                 new_from,
                 elsewhere: row.get(2)?,
-                is_synced: row.get(8)?,
+                synced_ns: row.get(8)?,
             };
             saved.files.insert(path, entry);
         }
@@ -659,7 +659,7 @@ impl Store {
                     json(&entry.new_from),
                     staged.map(|staged| staged.name.cast_signed()),
                     staged.map(|staged| staged.id.cast_signed()),
-                    entry.is_synced,
+                    entry.synced_ns,
                 ],
             )?;
         }

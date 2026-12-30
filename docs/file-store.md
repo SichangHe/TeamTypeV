@@ -127,7 +127,7 @@ killed
 power cut, system crash (a kill loses none of this: what a program wrote is there for all others)
 - store: WAL, `synchronous=FULL` (macOS also `fullfsync`): a finished save stays
 - shared files: not waited for, so afterwards one may be empty, cut off, old or new, and a move or removal done or not
-  - the store notes each file whose last content, the daemon's or another program's, is not surely on the disk (`file.synced`), and which start of the computer it is (`boot`)
+  - the store notes each file whose last content, the daemon's or another program's, is not surely on the disk (`file.synced`: when the file last changed before it went there; one that changed later, even to the same content, may not be there), and which start of the computer it is (`boot`)
   - a file goes there (`fsync`, with its directory) once it stayed the same for 10 s, and at an orderly stop; that clears the note
 - first start of the daemon after the computer started: each noted file is judged before the rules above, once
   - a content that the store knows (base, intended, displaced, the document's): it is the base, goes on as always
@@ -161,7 +161,7 @@ limits
   - Neovim without the plugin does (1 line every 3 to 10 saves, while a peer types 30 per second); Vim refuses, Emacs and VS Code should too (not tried)
 - a save that leaves the file missing or empty for over 2 s: it is so for others too, for a moment; a peer's change to a file missing for so long makes it there twice
 - power cut
-  - what another program saved in the last 10 s, and the daemon has not merged yet: may be lost or torn, as without TeamTypeV; torn after the daemon noted it synced, it is taken for a deletion
+  - what another program saved in the last 10 s, and the daemon has not merged yet: may be lost or torn, as without TeamTypeV; torn before the daemon looked at it, over a file noted as on the disk, it is taken for a deletion
   - a file deleted just before may be back
   - the disk was pulled or its image restored, while the computer went on: not noticed
 - a late write by a program of another user, or through memory-mapped files, or on macOS, after 2 minutes: lost; at once if 2 programs opened the file in the same microsecond, which Linux may tell once

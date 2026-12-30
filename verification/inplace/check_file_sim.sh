@@ -69,7 +69,8 @@ mut another_text_taken_for_the_base store.rs 's/ensure!(is_it(&content),/ensure!
 mut opened_files_go_at_once written.rs 's/^                        file\.content = None;$//'
 mut open_files_taken_for_closed written.rs 's/^                            file\.n_open += 1;$//'
 # a power cut
-mut not_noted_as_unsynced files.rs 's/^    !entry\.is_synced || /    false || /'
+mut not_noted_as_unsynced files.rs 's/^    entry\.synced_ns == 0 || /    false || /'
+mut written_again_unnoticed files.rs 's/^            \&\& entry\.synced_ns != synced_ns(at\.changed_ns)$/            \&\& false/'
 mut undone_moves_merged files.rs 's/^        if !self\.suspects\.contains_key(path) {$/        if true {/'
 mut never_brought_to_the_disk files.rs 's/^            \.chain(self\.next_sync)$//'
 # the order: nothing happens before it is saved

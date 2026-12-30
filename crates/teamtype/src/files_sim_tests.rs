@@ -727,10 +727,27 @@ impl World {
                 || !world.others.borrow().jobs.is_empty()
                 || !world.others.borrow().events.is_empty()
         };
+        // Such as after an event got lost, or while it tries again what failed.
+        let has_unseen = |world: &Self| {
+            let doc = world.daemon.as_ref().map(|daemon| daemon.files.doc());
+            PATHS.map(RelativePath::new).iter().any(|path| {
+                let shared = doc.and_then(|doc| doc.current_file_content(path));
+                let shared = shared.map(|content| match content {
+                    Content::String(text) => text.as_bytes(),
+                    Content::Bytes(bytes) => bytes,
+                });
+                shared != fs::read(world.dir().join(path)).ok().as_deref()
+            })
+        };
         // What the daemon has not seen of others' changes is theirs to save.
         fault::disarm();
         self.pass(Duration::from_secs(3));
         if is_restless(self) {
+            return;
+        }
+        // Now also what the last of them wrote is seen.
+        self.pass(Duration::from_secs(3));
+        if is_restless(self) || has_unseen(self) {
             return;
         }
         for _ in 0..self.rng.random_range(1..4) {
