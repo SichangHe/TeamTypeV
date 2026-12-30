@@ -1652,6 +1652,7 @@ mod toctou_tests {
     /// A concurrent local actor swaps a checked directory for a symlink to outside the base
     /// directory between the sandbox check and the syscall.
     #[test]
+    #[ignore = "stresses the disk; GitHub runs it"]
     fn read_does_not_escape_when_dir_is_swapped_for_symlink() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("project");
@@ -1805,6 +1806,7 @@ mod toctou_tests {
     /// `exists` does not tell whether a file outside the base directory exists, when a checked
     /// directory is swapped for a symbolic link between the check and the look.
     #[test]
+    #[ignore = "stresses the disk; GitHub runs it"]
     fn exists_does_not_look_outside_when_a_dir_is_swapped_for_symlink() {
         let dir = tempfile::tempdir().unwrap();
         let (base, d, outside, stop, adversary) = swapping_dirs(dir.path());
@@ -1824,6 +1826,7 @@ mod toctou_tests {
     /// `create_dir` creates nothing outside the base directory, and changes the permissions of
     /// nothing there, when a checked directory is swapped for a symbolic link.
     #[test]
+    #[ignore = "stresses the disk; GitHub runs it"]
     fn create_dir_does_not_escape_when_a_dir_is_swapped_for_symlink() {
         let dir = tempfile::tempdir().unwrap();
         let (base, d, outside, stop, adversary) = swapping_dirs(dir.path());

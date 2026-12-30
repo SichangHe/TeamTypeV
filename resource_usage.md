@@ -34,4 +34,4 @@ When the connection is bad (read in the code)
 - `sync_liveness_tests`: 604 simulations of 2 to 4 peers in memory; `SYNC_SEEDS` raises the number
 - `verification/correspondence/run_all.sh`: about 0.4 GB of memory per proof, one at a time
 
-**Disk stress:** three sandbox tests on Linux, whose names end in `swapped_for_symlink`, exchange a directory and a link without pause during up to 20,000 reads. Leave them out on a shared computer or a disk you care about: `cargo test -p teamtypev -- --skip swapped_for_symlink`.
+**Disk stress:** three sandbox tests on Linux, whose names end in `swapped_for_symlink`, exchange a directory and a link without pause during up to 20,000 reads. They run only with `--ignored`, as on GitHub. Never do that on a shared computer or a disk you care about.
