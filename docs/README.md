@@ -11,6 +11,7 @@ Start with the [system overview](../book/src/system-overview.md). Then read what
 
 How a part works
 - [Saving files](decisions/daemon-writes.md): the daemon is the only writer
+- [Shared files and the store](file-store.md): rules, crashes, conversion
 - [Peer connections](peer-links.md)
 - [Git forwarding](git-forwarding.md)
 - [What the user sees](user-facing-look.md): help pages, messages, first run, VS Code

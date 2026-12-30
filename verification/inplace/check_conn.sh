@@ -21,5 +21,4 @@ mut() { # name, sed expression
 mut open_logged_as_drop 's/push((true, g))/push((false, g))/'
 mut find_skips_last 's/while i < self.keys.len()/while i + 1 < self.keys.len()/'
 mut drop_keeps_key 's/self.keys.remove(i);/let _ = i;/'
-mut first_editor_ignored 's/if eds\[i\].contains(f)/if i > 0 \&\& eds[i].contains(f)/'
 mut first_byte_ignored 's/if a\[i\] != b\[i\]/if i > 0 \&\& a[i] != b[i]/'

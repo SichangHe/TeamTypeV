@@ -36,8 +36,7 @@ User setup, direnv activation, and terminal behavior are documented in
     - failures also release this boundary; reconciliation errors reach the Git caller
   - ordinary checkout may refuse saved modifications; explicit restoration is an outside deletion and remains deleted
   - coordination covers forwarded Git and plugins that delegate saves to the daemon
-    - arbitrary programs holding a file open across daemon replacement can still write into the displaced inode
-    - those later bytes are not merged; direct Git commands outside forwarding have the same limitation
+    - a program that still writes into a file that the daemon replaced: merged for 2 minutes, and as long as the file is open; see [the store](file-store.md)
 - Git uses the sharer's identity, repository configuration, credentials, and hooks
   - inherited `GIT_*` environment variables are cleared
   - global options are allowlisted; configuration, execution, and directory overrides are rejected

@@ -21,6 +21,8 @@ A restore is a new edit, not a rewind: everyone receives it, nothing in the hist
 
 Before an edit throws away most of a file (at least 40 characters and four fifths of the text, by an editor, an agent or a rewrite on disk), the old text is also saved in `.teamtypev/trash/`, one file per loss, named by time. It keeps the newest 20 files and at most 16 MiB, then deletes the oldest. It only covers losses made on your own machine; the history covers everyone's.
 
+When someone deletes a file while you change it, and neither knows of the other yet, it is gone for everyone. Your whole text of it is then in the trash of your machine too, whatever its length, and the log says where.
+
 ## Git commits by several people
 
 Git runs on the sharer, so by default every `teamtypev git commit` is recorded under the sharer's name. The sharer can let guests commit under their own:

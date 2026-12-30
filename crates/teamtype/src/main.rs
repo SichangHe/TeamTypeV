@@ -98,6 +98,9 @@ async fn main() -> Result<()> {
 
     let temporary_directory = get_temporary_directory(&cli)?;
     let directory = get_directory(temporary_directory.as_ref(), &cli)?;
+    if matches!(cli.command, Commands::Share { .. } | Commands::Join { .. }) {
+        teamtypev::editor::ensure_alone(&directory)?;
+    }
     match &cli.command {
         Commands::Share { .. } => {
             setup_teamtypev_directory(&directory, temporary_directory.as_ref(), Some("Share"))?;
@@ -182,12 +185,9 @@ async fn main() -> Result<()> {
             let timer = teamtypev::perf::timer("join.resolve_peer");
             let join_config = parse_join_config(cli.command, directory.clone()).await?;
             timer.done(&[]);
-            let marker = join_marker(&join_config.base_dir);
             let timer = teamtypev::perf::timer("join.daemon_start");
             let daemon = run_daemon(join_config, false).await?;
             timer.done(&[]);
-            // Only a join that connected counts, so that a failed one asks again.
-            sandbox::write_file(&directory, &marker, b"")?;
             Ok(daemon)
         }
         Commands::Share { init, .. } => {
@@ -212,10 +212,6 @@ async fn main() -> Result<()> {
 }
 
 async fn run_daemon(app_config: AppConfig, init_doc: bool) -> Result<Daemon> {
-    // Every peer keeps its history across restarts, so that the sharer's history continues and
-    // joiners can tell whether theirs belongs to it; see `peer::sync`.
-    let persist = true;
-
     config::ensure_teamtypev_is_ignored(&app_config.base_dir)?;
 
     debug!("Starting TeamTypeV on {}.", app_config.base_dir.display());
@@ -223,7 +219,7 @@ async fn run_daemon(app_config: AppConfig, init_doc: bool) -> Result<Daemon> {
     // Setup a new daemon from the derived config. Immediately join the handle because that's what
     // actually starts the local socket and any configured network connections. Return the result
     // so the calling context can determine when to terminate.
-    Daemon::new(app_config, init_doc, persist)
+    Daemon::new(app_config, init_doc)
         .await
         .context("Could not start TeamTypeV here")
 }
@@ -525,7 +521,7 @@ fn confirm_overwrite(directory: &Path) -> Result<bool> {
 }
 
 fn join_marker(directory: &Path) -> PathBuf {
-    directory.join(config::CONFIG_DIR).join("joined")
+    directory.join(config::JOINED_MARKER)
 }
 
 fn get_current_directory() -> Result<PathBuf> {

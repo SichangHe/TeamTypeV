@@ -37,6 +37,9 @@ use crate::types::{EditorTextDelta, RevisionedEditorTextDelta, RevisionedTextDel
 ///       and sends d3'' and d4' to the editor. It applies d4 and e3'' to the document.
 ///    8. The editor receives d3'' and d4', and applies them. Both sides now have the same document.
 ///
+///    In fact, the daemon joins what it sends again into one operation (d2' and d3' in step 5, d3'' and
+///    d4' in step 7), which then counts as one daemon revision.
+///
 ///
 ///     ---- the right axis is the editor revision --->
 ///    |
@@ -116,6 +119,18 @@ impl OtOp for OperationSeq {
     }
 }
 
+/// One operation that does what `first` and then `second` do.
+fn then(mut first: OperationSeq, second: &OperationSeq) -> Option<OperationSeq> {
+    let mut second = second.clone();
+    // As in `transform`: one that is too short leaves the end of the text as it is.
+    if first.target_len() < second.base_len() {
+        first.retain((second.base_len() - first.target_len()) as u64);
+    } else {
+        second.retain((first.target_len() - second.base_len()) as u64);
+    }
+    first.compose(&second).ok()
+}
+
 /// The error for a refusal by `OtCore`; the decision itself is verified there.
 fn reject_error(reject: Reject) -> anyhow::Error {
     match reject {
@@ -137,11 +152,6 @@ impl Default for OTServer {
 }
 
 impl OTServer {
-    #[cfg(test)]
-    pub fn current_text(&self) -> &str {
-        &self.core.current_content
-    }
-
     pub fn new(initial_content: String) -> Self {
         Self {
             core: OtCore::new(initial_content),
@@ -208,10 +218,30 @@ impl OTServer {
             .editor_op(daemon_revision, &op_seq)
             .map_err(reject_error)?;
         self.operations.push(op_seq.clone());
+        self.join_queue();
 
         let deltas_for_editor = self.deltas_for_editor();
 
         Ok((op_seq.into(), deltas_for_editor))
+    }
+
+    /// The editor ignores every daemon edit that crossed one of its own, and gets it again. Many of
+    /// its edits that cross many of the daemon's would otherwise cost the product of both.
+    fn join_queue(&mut self) {
+        let [first, rest @ ..] = self.core.editor_queue.as_slice() else {
+            return;
+        };
+        if rest.is_empty() {
+            return;
+        }
+        // Verified: where the joined operation gives another text, the queue stays as it is.
+        let is_joined = rest
+            .iter()
+            .try_fold(first.clone(), then)
+            .is_some_and(|joined| self.core.join_queue(joined));
+        if !is_joined {
+            warn!("Could not join the edits for the editor; sending each of them again.");
+        }
     }
 
     fn deltas_for_editor(&self) -> Vec<RevisionedEditorTextDelta> {
@@ -380,7 +410,7 @@ mod tests {
                 .apply_editor_operation(rev_ed_delta_single(2, (0, 5), (0, 5), "\nblubb"))
                 .unwrap();
 
-            assert_eq!(ot_server.core.editor_queue.len(), 2);
+            assert_eq!(ot_server.core.editor_queue.len(), 1, "both joined");
             assert_eq!(ot_server.core.last_confirmed_editor_content, "hzlo!\nblubb");
             assert_eq!(ot_server.current_content(), "ho\nzlo!\nblubb");
         }
@@ -550,8 +580,9 @@ mod tests {
             ot_server
                 .apply_editor_operation(rev_ed_delta_single(1, (0, 2), (0, 2), "foo"))
                 .unwrap();
-            // we have already seen one op, so now the queue has only 2 left.
-            assert_eq!(ot_server.core.editor_queue.len(), 2);
+            // we have already seen one op, so now the queue has only 2 left, joined into one.
+            assert_eq!(ot_server.core.editor_queue.len(), 1);
+            assert_eq!(ot_server.core.daemon_revision, 2);
         }
 
         #[test]
@@ -643,7 +674,8 @@ mod tests {
         }
 
         /// The `axiom_tp1` of `ot_core.rs` (which `OtCore`'s proof assumes) for ops that fit
-        /// the text, including shorter-than-text ops: TP1 and "the transformed ops fit".
+        /// the text, including shorter-than-text ops: TP1 and "the transformed ops fit". Also, any
+        /// queue of them can be joined.
         #[test]
         fn tp1_axiom_holds_for_fitting_ops() {
             let mut state = 0x2545_f491_4f6c_dd1du64;
@@ -690,6 +722,16 @@ mod tests {
                     <OperationSeq as OtOp>::apply(&after_t, &m2),
                     "{doc:?} {m:?} {t:?}"
                 );
+                let mut server = OTServer::new(doc);
+                for op in [m, t2] {
+                    server.core.crdt_change(op).expect("fits");
+                }
+                let len = server.current_content().chars().count();
+                let last = random_op(&mut next, len);
+                server.core.crdt_change(last).expect("fits");
+                let before = format!("{:?}", server.core);
+                server.join_queue();
+                assert_eq!(server.core.editor_queue.len(), 1, "{before}");
             }
         }
 

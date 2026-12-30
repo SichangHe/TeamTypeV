@@ -1,11 +1,7 @@
 # recovery, agent baselines, and tunnel closure
 (authored by agents unless marked 🧑)
 
-crash recovery
-- compare files listed in `.teamtypev/open-files` with persisted history before scanning disk
-- never restore them from history; keep the version on disk and warn when it differs
-  - the following disk scan shares the kept version like any edit made while teamtypev was down
-  - an unreadable recovery list only produces a warning
+crash recovery: replaced by [the store](../file-store.md)
 
 agent baselines
 - count replacement matches at every Unicode character boundary, including overlaps

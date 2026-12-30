@@ -40,11 +40,12 @@ steps, each a working product
   - `exec.rs`: the only place that starts a program; Clippy refuses others
   - the built program, real shells and editors, every documented command, under a process limit
   - faults: kill, full disk, stopped editor, delayed and reordered delivery
-  - built: `exec.rs` and [the whole product](../verification/live/whole_product.md), without a full disk and delayed delivery
+  - built: `exec.rs` and [the whole product](../verification/live/whole_product.md), without delayed delivery
 - 3 store
+  - done: [rules, store, conversion, simulation](file-store.md)
   - SQLite in `.teamtypev/`, for the document's changes, bases, open writes, applied edits
     - chosen over an own journal: torn and half-finished writes are its solved problem; ours had them (`f4f6100a`)
-    - cost: a C library in the build, about 1 MB
+    - cost: a C library in the build, 1.8 MB (21.5 to 23.3 MB)
   - a file is `Clean(base)` or `Intent(base, new, staged file)`; a pure core decides, as in `peer/links.rs`
   - after a kill the staged file tells whether the exchange happened
   - replaces `doc`, `pending-writes`, `displaced-*`, `.base`, `removed-*`, `open-files`, the base entries in the shared document, `was_written`
@@ -66,13 +67,15 @@ not rewritten: Automerge, Iroh, `peer/links.rs`, `ot.rs`, `ot_core.rs`, `sandbox
 
 proofs
 - keep those of the shipped code in `verification/inplace`
-- new: recovery from any saved state gives `Clean` with the right base
+- built: recovery from any saved state gives `Clean` with the right base
 
 still possible afterwards
 - until edits have names (step 4): an edit that the document has and whose answer never reached the editor is there twice, once the editor reconnects
+  - also: a line break deleted so and typed again is lost; a line the daemon tells as deleted and new can bring back what was deleted in it
+    - shown without timing by `vscode-plugin/verification/real-daemon.cjs`
   - the daemon is killed after saving it and before sending the answer: about 1 ms (measured), or as long as the editor does not read; at an orderly stop only if it does not read for 2 s
     - with Obsidian on a busy computer, and a new word every few ms: in 26 of 104 kills
-  - not if only the connection ends and the editor names its edits (`named_edits.rs`, so far Obsidian): the daemon remembers their numbers, in memory
+  - not if the editor names its edits (`named_edits.rs`, so far Obsidian): the store has their numbers
   - the editor is reloaded, or loses its connection, while saving fails
 - an editor that never reports a change
 - a program that writes a whole file from an old copy

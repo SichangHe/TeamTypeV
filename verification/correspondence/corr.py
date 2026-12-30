@@ -176,9 +176,10 @@ ESCAPE = re.compile(r'exec_allows_no_decreases_clause|verus_keep_ghost|verus_onl
 # In a file that cargo compiles too: any condition but `test` can hide code from Verus or from the
 # release build, as can a macro or another file, and an assumption stands where a proof should.
 HIDES = re.compile(r'\bcfg(?!\s*\(\s*test\s*\))\w*|\b(debug_assert\w*|include\w*|macro_rules|assume\w*|admit|verus_builtin)\b')
-# What Verus believes without a proof: `axiom_tp1`, and that `copy_string` copies.
+# What Verus believes without a proof: `axiom_tp1`, and that `copy_string` copies and `is_same_text`
+# compares.
 EXTERNAL = re.compile(r'\bexternal\w*')
-EXTERNAL_ALLOWED = {'crates/teamtype/src/ot_core.rs': 2}
+EXTERNAL_ALLOWED = {'crates/teamtype/src/ot_core.rs': 3}
 ESCAPES_ALLOWED = {}
 
 

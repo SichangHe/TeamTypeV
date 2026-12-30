@@ -9,8 +9,13 @@
 // daemon refuses (with the recovery), and the daemon killed (SIGKILL) and started again (with the
 // reconnect). Every time things are quiet, the text of the tab, the file on disk, and what a second
 // client is told by the daemon (the daemon's own text) must be the same; and every typed character
-// is there once (twice only where the daemon applied an edit and was killed before it answered:
-// the gap the plugin documents), the original ones deleted by somebody not at all.
+// is there once, the original ones deleted by somebody not at all.
+//
+// One gap is known (docs/robustness.md): VS Code does not number its edits, so where the daemon saved
+// an edit and was killed before its answer arrived, the plugin reconnects from a text without it and
+// sends it again. The judge sees this gap in the reconnect itself (the daemon's text differs from the
+// base of `open`), and excuses only what that difference can explain: see `noteGap`. Fixed
+// scenarios first show the gap without any timing.
 //
 // Skips (exit code 0) without TEAMTYPEV_BIN. REAL_SEEDS (default 10), REAL_STEPS (default 20), REAL_FIRST, REAL_VERBOSE.
 const assert = require("node:assert/strict")
@@ -149,8 +154,90 @@ async function daemonText(dir, uri) {
     }
 }
 
+// -------------------------------------------------------------------------- the messages heard
+/** How many line breaks a shortest script from `a` to `b` inserts or deletes. */
+function changedBreaks(a, b) {
+    const x = cps(a)
+    const y = cps(b)
+    const breaks = (t) => t.filter((c) => c === "\n").length
+    let kept = 0
+    for (let i = x.length, j = y.length, table = lcsTable(x, y); i > 0 && j > 0; ) {
+        if (x[i - 1] === y[j - 1]) {
+            if (x[i - 1] === "\n") kept++
+            i--
+            j--
+        } else if (table[i - 1][j] >= table[i][j - 1]) i--
+        else j--
+    }
+    return breaks(x) + breaks(y) - 2 * kept
+}
+function lcsTable(x, y) {
+    const table = [new Array(y.length + 1).fill(0)]
+    for (const c of x) {
+        const row = table.at(-1)
+        const next = [0]
+        for (let j = 0; j < y.length; j++) next.push(c === y[j] ? row[j] + 1 : Math.max(next[j], row[j + 1]))
+        table.push(next)
+    }
+    return table
+}
+
+/**
+ * The plugin's client processes, with their messages heard. For the first `open` of each new process,
+ * `onReconnect(base, daemonText)` is told the base sent and the text the daemon had: its answer is
+ * the difference, an edit of revision 0. While `ears.deaf`, nothing of the daemon reaches the plugin.
+ */
+function heardSpawn(ears, onReconnect) {
+    let processes = 0
+    return (cmd, args, options) => {
+        const child = spawn(cmd, args, options)
+        const reconnect = ++processes > 1
+        let base
+        let openId // of the request that sent `base`, until it is answered
+        let next = false // the message after that answer is the difference, if there is any
+        const messages = (rest, data, take) => {
+            rest = Buffer.concat([rest, Buffer.from(data)])
+            for (;;) {
+                const head = /Content-Length: (\d+)\r\n\r\n/.exec(rest.toString("latin1"))
+                if (!head || rest.length < head.index + head[0].length + Number(head[1])) return rest
+                const start = head.index + head[0].length
+                take(JSON.parse(rest.subarray(start, start + Number(head[1])).toString()))
+                rest = rest.subarray(start + Number(head[1]))
+            }
+        }
+        let sent = Buffer.alloc(0)
+        const write = child.stdin.write.bind(child.stdin)
+        child.stdin.write = (data, ...more) => {
+            sent = messages(sent, data, (m) => {
+                if (m.method === "open" && reconnect && base === undefined) [base, openId] = [m.params.content, m.id]
+            })
+            return write(data, ...more)
+        }
+        let got = Buffer.alloc(0)
+        const on = child.stdout.on.bind(child.stdout)
+        child.stdout.on = (event, listener) =>
+            on(
+                event,
+                event !== "data"
+                    ? listener
+                    : (data) => {
+                          if (ears.deaf) return
+                          got = messages(got, data, (m) => {
+                              if (next && m.method === "edit" && m.params.revision === 0)
+                                  onReconnect(base, applyDeltas(base, m.params.delta))
+                              next = openId !== undefined && m.id === openId
+                              if (next) openId = undefined
+                          })
+                          listener(data)
+                      },
+            )
+        return child
+    }
+}
+
 // ----------------------------------------------------------------------------------- a scenario
-async function scenario(seed) {
+/** Random steps of `seed`, or `fixed(tools)` in a file that starts as `fixedBase`. */
+async function scenario(seed, fixed, fixedBase) {
     let s = seed
     const rnd = (n) => {
         s = (s + 0x6d2b79f5) | 0
@@ -164,7 +251,7 @@ async function scenario(seed) {
     fs.mkdirSync(path.join(dir, ".teamtypev"))
     const diskFile = path.join(dir, "note.txt")
     const uri = "file://" + dir + "/note.txt"
-    const base = baseOf(eol)
+    const base = fixedBase ?? baseOf(eol)
     fs.writeFileSync(diskFile, base)
 
     const world = {
@@ -172,10 +259,14 @@ async function scenario(seed) {
         typed: new Set(),
         peers: new Set(),
         deleted: new Set(),
-        doubled: false, // an edit was in flight when the daemon was killed
+        // What the known gap can explain, see `noteGap`.
+        twice: new Map(), // typed character: how often the daemon had it unknown to the plugin
+        back: new Set(), // deleted original characters the daemon may still have had
+        rewritten: new Set(), // original characters of lines the daemon had changed
+        breakSlack: 0, // line breaks the text may have too many or too few
+        nGaps: 0,
         nTokens: 0,
         breaks: base.split(eol).length - 1, // line breaks the text has to have
-        inFlightBreaks: 0, // typed in an edit that was in flight at a kill
         nKills: 0,
         nRefusals: 0,
         nOutside: 0,
@@ -205,6 +296,27 @@ async function scenario(seed) {
         },
         save: async () => true,
     }
+    /**
+     * The daemon had `theirs` when the plugin reconnected from `base`: saved edits whose answers never
+     * came. The plugin sends their text again (twice), its deletions since `base` meet the daemon's
+     * rewritten lines (a deleted original is back), and a line break is as good as any other (a deleted
+     * and retyped one cancels in the plugin's difference: lost). The daemon may tell a line it changed
+     * as deleted and inserted again; if the plugin moved or deleted something of it, that is twice or
+     * back.
+     */
+    const noteGap = (from, theirs) => {
+        if (from === theirs) return
+        world.nGaps++
+        const lines = new Set(theirs.split("\n"))
+        const rewritten = from.split("\n").filter((line) => !lines.has(line)).join("")
+        for (const c of [...world.typed, ...world.peers])
+            if ((theirs.includes(c) && !from.includes(c)) || rewritten.includes(c))
+                world.twice.set(c, (world.twice.get(c) ?? 0) + 1)
+        for (const c of rewritten) if (isOriginal(c)) world.rewritten.add(c)
+        for (const c of from) if (isOriginal(c) && theirs.includes(c)) world.back.add(c)
+        world.breakSlack += changedBreaks(from, theirs)
+    }
+    const ears = {deaf: false}
     const globals = {
         mutex: new Mutex(),
         deactivating: false,
@@ -213,7 +325,7 @@ async function scenario(seed) {
         rpc,
         fileKey: (u) => u,
         keptBases: {get() {}, update() {}},
-        cp: require("node:child_process"),
+        cp: {spawn: heardSpawn(ears, noteGap)},
         resolveLocalCommand: (cmd) => [bin, ...cmd.slice(1)],
         die(text) {
             throw new Error(text)
@@ -467,22 +579,22 @@ async function scenario(seed) {
         assert.equal(fs.readFileSync(diskFile, "utf8"), text, where + ": the file is the tab's")
         const count = (c) => cps(text).filter((x) => x === c).length
         for (const c of [...world.typed, ...world.peers]) {
-            const expected = world.doubled ? [1, 2] : [1]
             assert.ok(
-                expected.includes(count(c)),
+                count(c) >= 1 && count(c) <= 1 + (world.twice.get(c) ?? 0),
                 `${where}: ${c.codePointAt(0).toString(16)} is there ${count(c)} times in ${JSON.stringify(text)}`,
             )
         }
         for (const c of base)
             if (isOriginal(c))
-                assert.equal(
-                    count(c),
-                    world.deleted.has(c) ? 0 : 1,
-                    `${where}: original ${c} in ${JSON.stringify(text)}`,
+                assert.ok(
+                    world.deleted.has(c)
+                        ? count(c) === 0 || (world.back.has(c) && count(c) === 1)
+                        : count(c) === 1 || (world.rewritten.has(c) && count(c) === 2),
+                    `${where}: original ${c} ${count(c)} times in ${JSON.stringify(text)}`,
                 )
         const breaks = breaksIn(text)
         assert.ok(
-            breaks >= world.breaks && breaks <= world.breaks + (world.doubled ? world.inFlightBreaks : 0),
+            Math.abs(breaks - world.breaks) <= world.breakSlack,
             `${where}: ${breaks} line breaks, expected ${world.breaks}: ${JSON.stringify(text)}`,
         )
         if (eol === "\r\n")
@@ -555,10 +667,6 @@ async function scenario(seed) {
             // The daemon dies; the tab goes on being typed on; the daemon starts again.
             const inFlight = rnd(2) === 0
             if (!inFlight) await quiet("before killing the daemon")
-            else world.doubled = true
-            if (inFlight) {
-                world.inFlightBreaks = world.typed.size + world.peers.size // an upper bound of what a gap repeats
-            }
             await killDaemon(daemon)
             world.nKills++
             for (let k = rnd(3); k > 0; k--) steps[rnd(2) ? "edit" : "event"]()
@@ -573,8 +681,34 @@ async function scenario(seed) {
     context.clients = [client]
     await fns.startSharedSession(client, uri, base, base, async () => {})
     await check("after opening")
+    if (fixed) {
+        await fixed({
+            document,
+            world,
+            tabChanges,
+            /** The daemon saves what `typed` does, is killed before the plugin hears of it, and `after` is typed. */
+            async unanswered(typed, after) {
+                ears.deaf = true
+                typed()
+                const deadline = Date.now() + 10000
+                while (fs.readFileSync(diskFile, "utf8") !== document.text) {
+                    assert.ok(Date.now() < deadline, `${ctx}: the daemon did not save`)
+                    await sleep(20)
+                }
+                await killDaemon(daemon)
+                ears.deaf = false
+                after()
+                daemon = await startDaemon(dir)
+                await fns.retryNow(dir)
+                await quiet("after the gap")
+                assert.equal(await daemonText(dir, uri), document.text, `${ctx}: the daemon's text is the tab's`)
+                assert.equal(world.nGaps, 1, `${ctx}: the judge sees the gap`)
+                return document.text
+            },
+        })
+    }
     const stepCount = Number(process.env.REAL_STEPS ?? 20)
-    for (let step = 0; step < stepCount; step++) {
+    for (let step = 0; !fixed && step < stepCount; step++) {
         const roll = rnd(20)
         if (roll < 6) steps.edit()
         else if (roll < 11) steps.event()
@@ -586,7 +720,7 @@ async function scenario(seed) {
         else await sleep(30)
         assert.deepEqual(world.errors, [], `${ctx} step ${step} (${roll}): no message was shown`)
     }
-    await check("at the end")
+    if (!fixed) await check("at the end")
     fns.deactivate()
     await killDaemon(daemon)
     fs.rmSync(dir, {recursive: true, force: true})
@@ -601,23 +735,75 @@ process.on("unhandledRejection", (error) => {
     else throw error
 })
 
+/**
+ * The known gap, without timing: what the daemon saved and never answered. Each asserts the wrong text
+ * of today. Once VS Code numbers its edits, they fail: then assert the right text.
+ */
+async function knownGap() {
+    const insert = (tools, a, text) => tools.tabChanges([{a, b: a, text}])
+    const remove = (tools, a, b) => tools.tabChanges([{a, b, text: ""}])
+    // Typed once, there twice.
+    await scenario(
+        0,
+        async (tools) => {
+            const text = await tools.unanswered(
+                () => insert(tools, 2, "X"),
+                () => {},
+            )
+            assert.equal(text, "abXXcde\n", "known gap: typed text")
+        },
+        "abcde\n",
+    )
+    // A line break deleted, saved, and typed again: the plugin's difference has no change, so it is lost.
+    await scenario(
+        0,
+        async (tools) => {
+            const text = await tools.unanswered(
+                () => remove(tools, 3, 4),
+                () => insert(tools, 3, "\n"),
+            )
+            assert.equal(text, "ab\ncd\n", "known gap: a retyped line break")
+        },
+        "ab\n\ncd\n",
+    )
+    // A line cut in two, saved; then a character of it deleted. The daemon tells the cut line as one
+    // line deleted and two new ones, so the plugin's deletion meets the old line only.
+    await scenario(
+        0,
+        async (tools) => {
+            const text = await tools.unanswered(
+                () =>
+                    tools.tabChanges([
+                        {a: 3, b: 4, text: "\nQRSTUV"},
+                        {a: 8, b: 8, text: "WXYZ"},
+                    ]),
+                () => remove(tools, 0, 1),
+            )
+            assert.equal(text, "ijk\nQRSTUVmnopWXYZ\n\nQRSTUVWXYZ", "known gap: a deleted character")
+        },
+        "ijklmnop\n",
+    )
+}
+
 async function main() {
     const n = Number(process.env.REAL_SEEDS ?? 10)
-    const totals = {kills: 0, refusals: 0, outside: 0}
+    const totals = {kills: 0, refusals: 0, outside: 0, gaps: 0}
     try {
+        await knownGap()
         for (let seed = Number(process.env.REAL_FIRST ?? 1); seed <= n; seed++) {
             if (process.env.REAL_VERBOSE) console.log(`seed ${seed}`)
             const world = await scenario(seed)
             totals.kills += world.nKills
             totals.refusals += world.nRefusals
             totals.outside += world.nOutside
+            totals.gaps += world.nGaps
         }
     } finally {
         for (const child of daemons) child.kill("SIGKILL")
         fs.rmSync(home, {recursive: true, force: true})
     }
     console.log(
-        `real-daemon: ok (${n} scenarios against ${path.basename(bin)}: ${totals.kills} kills, ${totals.refusals} refused edits, ${totals.outside} outside writes, ${lateWriteErrors} writes to a dead pipe)`,
+        `real-daemon: ok (${n} scenarios against ${path.basename(bin)}: ${totals.kills} kills, ${totals.refusals} refused edits, ${totals.outside} outside writes, ${totals.gaps} reconnects with the known gap, ${lateWriteErrors} writes to a dead pipe)`,
     )
     process.exit(0)
 }

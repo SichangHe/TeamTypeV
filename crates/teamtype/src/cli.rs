@@ -55,8 +55,8 @@ Options:
 Resources:
   share, join   One process each, running until you stop it. For a few text files: under 1% of a
                 CPU core on average, 30 to 80 MB of memory. Memory and starting time grow with
-                the shared text and its whole edit history. Each saved edit is appended to
-                `.teamtypev/doc`, which is written anew at every start.
+                the shared text and its whole edit history. Each edit is saved in
+                `.teamtypev/doc` before anyone else gets it.
   git           Runs Git on the sharer's computer, at the cost of that Git command.
   history       Short, but loads the text and its whole edit history into memory.
   the others    Very little CPU, memory and disk I/O."

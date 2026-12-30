@@ -1239,7 +1239,7 @@ mod tests {
             peer: Some(crate::config::Peer::SecretAddress(String::new())),
             ..Default::default()
         };
-        let handle = DocumentActorHandle::new(&config, true, false, false);
+        let handle = DocumentActorHandle::new(&config, true, false).expect("starts");
         let (local, mut remote) = UnixStream::pair()?;
         let actor = tokio::spawn(
             SyncActor::new(handle.clone(), Box::new(SlowConnection::new(local)), true).run(),
@@ -1323,7 +1323,7 @@ mod tests {
             base_dir: root.path().to_path_buf(),
             ..Default::default()
         };
-        let host = DocumentActorHandle::new(&config, true, true, false);
+        let host = DocumentActorHandle::new(&config, true, true).expect("starts");
         start(host.clone())?;
         let heads = host.git_heads().await;
         let (input, _input_writer) = Input::new()?;
@@ -1372,7 +1372,7 @@ mod tests {
             base_dir: root.path().to_path_buf(),
             ..Default::default()
         };
-        let host = DocumentActorHandle::new(&config, true, true, false);
+        let host = DocumentActorHandle::new(&config, true, true).expect("starts");
         start(host.clone())?;
         let heads = host.git_heads().await;
         let (input, _input_writer) = Input::new()?;
@@ -1429,7 +1429,7 @@ mod tests {
             git_identities: policy,
             ..Default::default()
         };
-        let host = DocumentActorHandle::new(&config, true, true, false);
+        let host = DocumentActorHandle::new(&config, true, true).expect("starts");
         start(host.clone())?;
         let heads = host.git_heads().await;
         let (input, _input_writer) = Input::new()?;
@@ -1532,7 +1532,7 @@ mod tests {
             base_dir: root.path().to_path_buf(),
             ..Default::default()
         };
-        let host = DocumentActorHandle::new(&config, true, true, false);
+        let host = DocumentActorHandle::new(&config, true, true).expect("starts");
         start(host.clone())?;
         let heads = host.git_heads().await;
         let (input, _input_writer) = Input::new()?;
@@ -1639,7 +1639,7 @@ mod tests {
             base_dir: root.path().to_path_buf(),
             ..Default::default()
         };
-        let host = DocumentActorHandle::new(&config, true, true, false);
+        let host = DocumentActorHandle::new(&config, true, true).expect("starts");
         start(host.clone())?;
         let heads = host.git_heads().await;
         let mut jobs = vec![];
@@ -1763,8 +1763,8 @@ mod tests {
             peer: Some(crate::config::Peer::SecretAddress(String::new())),
             ..Default::default()
         };
-        let host = DocumentActorHandle::new(&host_config, true, true, false);
-        let join = DocumentActorHandle::new(&join_config, true, false, false);
+        let host = DocumentActorHandle::new(&host_config, true, true).expect("starts");
+        let join = DocumentActorHandle::new(&join_config, true, false).expect("starts");
         let (mut editor, uri) = test_editor(&host, "file", "initial").await?;
         start(host.clone())?;
         let (a, b) = UnixStream::pair()?;
@@ -1896,7 +1896,7 @@ mod tests {
             peer: Some(crate::config::Peer::SecretAddress(String::new())),
             ..Default::default()
         };
-        let handle = DocumentActorHandle::new(&config, true, false, false);
+        let handle = DocumentActorHandle::new(&config, true, false).expect("starts");
         let mut requests = handle.git.outgoing.subscribe();
         let (mut client, server) = UnixStream::pair()?;
         let serving = tokio::spawn(serve(server, handle));
@@ -2076,7 +2076,7 @@ mod tests {
             base_dir: root.path().to_path_buf(),
             ..Default::default()
         };
-        let host = DocumentActorHandle::new(&config, true, true, false);
+        let host = DocumentActorHandle::new(&config, true, true).expect("starts");
         start(host.clone())?;
         let heads = host.git_heads().await;
         let (input, _input_writer) = Input::new()?;

@@ -1096,7 +1096,7 @@ mod recovery_tests {
         });
         let passphrase = SecretKey::generate();
         let (tx, rx) = mpsc::channel(1);
-        let doc = DocumentActorHandle::new(&config, true, true, false);
+        let doc = DocumentActorHandle::new(&config, true, true).expect("starts");
         let mut actor =
             EndpointActor::new(endpoint.clone(), rx, tx, doc, passphrase.clone(), config);
         actor.forward_port = Some(port);
@@ -1167,7 +1167,7 @@ mod tests {
             base_dir: directory.path().into(),
             ..AppConfig::default()
         };
-        let document_handle = DocumentActorHandle::new(&config, false, false, true);
+        let document_handle = DocumentActorHandle::new(&config, false, false).expect("starts");
         let (message_tx, message_rx) = mpsc::channel(1);
         let passphrase = SecretKey::from_bytes(&[42; 32]);
         let mut actor = EndpointActor::new(
@@ -1333,7 +1333,7 @@ mod tests {
                 base_dir: directory.path().into(),
                 ..AppConfig::default()
             };
-            let document_handle = DocumentActorHandle::new(&config, false, false, true);
+            let document_handle = DocumentActorHandle::new(&config, false, false).expect("starts");
             let (message_tx, message_rx) = mpsc::channel(1);
             let passphrase = SecretKey::from_bytes(&[42; 32]);
             let mut actor = EndpointActor::new(
@@ -1475,7 +1475,7 @@ mod tests {
             base_dir: dir.path().into(),
             ..AppConfig::default()
         };
-        let document_handle = DocumentActorHandle::new(&config, false, false, false);
+        let document_handle = DocumentActorHandle::new(&config, false, false).expect("starts");
         let (message_tx, message_rx) = mpsc::channel(8);
         let passphrase = SecretKey::from_bytes(&[42; 32]);
         let mut actor = EndpointActor::new(
@@ -1624,7 +1624,7 @@ mod tests {
             base_dir: dir.path().to_path_buf(),
             ..Default::default()
         };
-        let handle = DocumentActorHandle::new(&app_config, false, false, false);
+        let handle = DocumentActorHandle::new(&app_config, false, false).expect("starts");
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(key.clone())
             .alpns(vec![ALPN.to_vec()]);
@@ -1826,7 +1826,7 @@ mod tests {
             base_dir: dir.path().to_path_buf(),
             ..Default::default()
         };
-        let handle = DocumentActorHandle::new(&app_config, false, false, false);
+        let handle = DocumentActorHandle::new(&app_config, false, false).expect("starts");
         let mut actor = EndpointActor::new(
             endpoint,
             message_rx,

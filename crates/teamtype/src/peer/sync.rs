@@ -10,8 +10,9 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use automerge::sync::{Message as AutomergeSyncMessage, State as AutomergeSyncState};
 use tokio::sync::{broadcast::error::RecvError, oneshot};
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
+use crate::config::JOINED_MARKER;
 use crate::daemon::{DocMessage, DocumentActorHandle, PeerId};
 use crate::git_forward::Response;
 use crate::outbox::PeerOutbox;
@@ -233,11 +234,16 @@ impl SyncActor {
     /// Only the peer we connected to can be the sharer. One that connected to us, such as a web
     /// guest, must not make us drop our history: its connection is refused.
     async fn check_history(&self, theirs: &str) -> Result<()> {
-        if self.document_handle.is_host() || theirs.is_empty() {
+        if self.document_handle.is_host() {
+            return Ok(());
+        }
+        if theirs.is_empty() {
+            self.note_joined();
             return Ok(());
         }
         let (mine, has_files) = self.document_handle.history_id().await;
         if mine.as_deref() == Some(theirs) || (mine.is_none() && !has_files) {
+            self.note_joined();
             return Ok(());
         }
         if !self.dialed {
@@ -246,11 +252,26 @@ impl SyncActor {
         error!(
             "The sharer started a new history, so your changes here cannot be merged with theirs. Nothing was overwritten. Save any changes you made since you were last connected elsewhere, then run `teamtypev join` again; it asks before replacing this directory's files with the sharer's."
         );
-        let teamtypev_dir = self.document_handle.base_dir().join(".teamtypev");
-        let _ = std::fs::remove_file(teamtypev_dir.join("doc"));
-        // So that the next join asks before overwriting.
-        let _ = std::fs::remove_file(teamtypev_dir.join("joined"));
+        let base_dir = self.document_handle.base_dir();
+        // So that the next join asks before overwriting. First, so that a kill in between cannot
+        // leave a directory without a history that does not ask.
+        let _ = std::fs::remove_file(base_dir.join(JOINED_MARKER));
+        let _ = crate::store::discard(base_dir);
         std::process::exit(1);
+    }
+
+    /// Notes that the files here and the sharer's are one history, so that the next join does not
+    /// ask. Only this task writes or removes the note: a second one that wrote it because the
+    /// connection stood could do so after the history was refused.
+    fn note_joined(&self) {
+        if !self.dialed {
+            return;
+        }
+        let base_dir = self.document_handle.base_dir();
+        if let Err(error) = crate::sandbox::write_file(base_dir, &base_dir.join(JOINED_MARKER), b"")
+        {
+            warn!("Could not note that this directory joined; the next join asks again: {error:#}");
+        }
     }
 
     /// Sends the text that the peer lacks, then the cursors that wait for it.
@@ -503,7 +524,7 @@ mod tests {
             ..AppConfig::default()
         };
         SyncActor::new(
-            DocumentActorHandle::new(&config, false, is_host, true),
+            DocumentActorHandle::new(&config, false, is_host).expect("starts"),
             Box::new(UnusedConnection),
             true,
         )
@@ -571,6 +592,8 @@ mod tests {
         });
         let document = syncer.document_handle.clone();
         let sync = tokio::spawn(syncer.run());
+        // Waits until the file is shared.
+        document.git_heads().await;
         for n in 1..=N_MOVES {
             document.send_message(DocMessage::RandomEdit).await;
             let heads = document.git_heads().await;
@@ -638,6 +661,38 @@ mod tests {
         Ok(())
     }
 
+    /// Whether the next join asks before it replaces the files here depends on this note alone. It
+    /// was once written when the connection stood, by another task than this one, and so at times
+    /// after the history was refused.
+    #[tokio::test]
+    async fn only_a_compared_history_notes_that_the_directory_joined() -> Result<()> {
+        for (is_host, dialed, history, remote, notes) in [
+            (false, true, Some("same"), "same", true),
+            (false, true, None, "new", true),
+            (false, true, Some("old"), "", true),
+            (false, false, Some("same"), "same", false),
+            (false, false, Some("old"), "new", false),
+            (true, true, Some("old"), "new", false),
+        ] {
+            let directory = tempfile::tempdir()?;
+            fixture(directory.path(), history, history.is_some())?;
+            let marker = directory.path().join(JOINED_MARKER);
+            std::fs::remove_file(&marker)?;
+            let mut syncer = actor(directory.path(), is_host);
+            syncer.dialed = dialed;
+            assert!(!marker.exists(), "a connection alone is no reason");
+            let _ = syncer
+                .receive_peer_message(PeerMessage::Hello(remote.into()))
+                .await;
+            assert_eq!(
+                marker.exists(),
+                notes,
+                "{is_host} {dialed} {history:?} {remote}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn incompatible_history_refuses_without_overwriting_local_files() -> Result<()> {
         for history in [Some("old"), None] {
@@ -657,7 +712,7 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(!directory.path().join(".teamtypev/doc").exists());
+            assert!(!directory.path().join(".teamtypev/doc/store").exists());
             assert!(!directory.path().join(".teamtypev/joined").exists());
             assert_eq!(
                 std::fs::read_to_string(directory.path().join("local.txt"))?,

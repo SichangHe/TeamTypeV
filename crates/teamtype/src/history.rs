@@ -10,10 +10,9 @@ use anyhow::{Context, Result, bail};
 use std::path::Path;
 
 use crate::{
-    config,
     document::{Document, FileVersion},
     path::RelativePath,
-    sandbox,
+    store,
 };
 
 /// How many version lines `history list` shows unless told otherwise.
@@ -21,8 +20,7 @@ pub const DEFAULT_LIMIT: usize = 50;
 
 /// Loads the document the daemon saved in `directory`.
 pub fn load(directory: &Path) -> Result<Document> {
-    let path = directory.join(config::CONFIG_DIR).join(config::DOC_FILE);
-    let bytes = sandbox::read_file(directory, &path).context(
+    let bytes = store::read_document(directory).context(
         "No saved document: history exists only for directories where `teamtypev share` or `teamtypev join` has run",
     )?;
     Document::try_load(&bytes).context("The saved document is unreadable")

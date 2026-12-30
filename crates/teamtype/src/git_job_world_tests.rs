@@ -101,7 +101,7 @@ impl JobWorld {
             base_dir: root.path().to_path_buf(),
             ..Default::default()
         };
-        let handle = DocumentActorHandle::new(&app_config, true, true, false);
+        let handle = DocumentActorHandle::new(&app_config, true, true).expect("starts");
         let (editor, uri) = test_editor(&handle, "text", "base\n").await?;
         start(handle.clone())?;
         Ok(Self {
