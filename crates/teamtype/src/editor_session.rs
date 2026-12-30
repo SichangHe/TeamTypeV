@@ -257,6 +257,10 @@ pub struct Journal {
     saved: Saved,
     /// The editor's text: `base` and `log`.
     text: String,
+    /// The editor's text once it has applied all of `pending`, to which the daemon's next patch
+    /// belongs. Kept, as applying all of them for each patch costs the square of their number
+    /// while the editor is stopped.
+    ahead: String,
 }
 
 impl Journal {
@@ -283,7 +287,11 @@ impl Journal {
                 Entry::Patch(patch) => apply_patch(patch, &mut text)?,
             }
         }
-        Ok(Self { saved, text })
+        let mut ahead = text.clone();
+        for patch in &saved.pending {
+            apply_patch(patch, &mut ahead)?;
+        }
+        Ok(Self { saved, text, ahead })
     }
 
     #[must_use]
@@ -312,10 +320,13 @@ impl Journal {
             Record::Typed { splice, turn } => {
                 splice.apply(&mut self.text)?;
                 self.saved.log.push_back(Entry::Typed(splice.clone()));
-                self.saved.pending.clear();
+                self.drop_pending();
                 self.saved.turn = *turn;
             }
-            Record::Forwarded(patch) => self.saved.pending.push_back(patch.clone()),
+            Record::Forwarded(patch) => {
+                apply_patch(patch, &mut self.ahead)?;
+                self.saved.pending.push_back(patch.clone());
+            }
             Record::Applied(seen) => {
                 while self.saved.seen < *seen {
                     let patch = self.saved.pending.pop_front().ok_or(Misfit)?;
@@ -351,6 +362,12 @@ impl Journal {
             self.fold(entry)?;
         }
         Ok(())
+    }
+
+    /// The editor will not apply the patches that were on their way.
+    fn drop_pending(&mut self) {
+        self.saved.pending.clear();
+        self.ahead.clone_from(&self.text);
     }
 
     fn fold(&mut self, entry: Entry) -> Result<(), Misfit> {
@@ -638,7 +655,7 @@ impl Client {
         mut journal: Journal,
         is_stale: bool,
     ) -> (Self, Vec<Action>) {
-        journal.saved.pending.clear();
+        journal.drop_pending();
         journal.saved.closing = true;
         let mut client = Self::new(name);
         client.is_editor_gone = true;
@@ -658,6 +675,19 @@ impl Client {
     pub fn disconnected_files(&self) -> impl Iterator<Item = &str> {
         let shared = self.tabs.iter().filter(|t| t.journal.saved.opened);
         shared.map(|t| t.journal.uri())
+    }
+
+    /// Panics where a kept text is not the one that all of its patches lead to.
+    #[cfg(test)]
+    pub(crate) fn assert_kept_texts(&self) {
+        for tab in &self.tabs {
+            let Journal { saved, text, ahead } = &tab.journal;
+            let mut computed = text.clone();
+            for patch in &saved.pending {
+                apply_patch(patch, &mut computed).expect("patches that fit");
+            }
+            assert_eq!(*ahead, computed, "a stale text ahead of {saved:?}");
+        }
     }
 
     pub fn step(&mut self, event: Event) -> Vec<Action> {
@@ -880,7 +910,7 @@ impl Client {
                     return self.refuse(id, "the client's record is older than the buffer");
                 }
                 // The rest of them the plugin dropped, or never got.
-                journal.saved.pending.clear();
+                journal.drop_pending();
                 let is_shared = journal.saved.opened;
                 let turn = journal.saved.turn;
                 self.add(Tab::new(id.to_string(), journal));
@@ -901,7 +931,8 @@ impl Client {
                     base: text.clone(),
                     ..Saved::default()
                 };
-                self.add(Tab::new(id.to_string(), Journal { saved, text }));
+                let ahead = text.clone();
+                self.add(Tab::new(id.to_string(), Journal { saved, text, ahead }));
             }
             (Some(_), _) => self.refuse(id, "what the client kept of this buffer is gone"),
         }
@@ -1029,10 +1060,7 @@ impl Client {
         {
             return;
         }
-        let mut text = tab.journal.text.clone();
-        let fits = (tab.journal.saved.pending.iter())
-            .try_for_each(|patch| apply_patch(patch, &mut text))
-            .and_then(|()| to_patch(delta, &text));
+        let fits = to_patch(delta, &tab.journal.ahead);
         let Ok(patch) = fits else {
             return self.reopen(i);
         };
@@ -1281,7 +1309,7 @@ impl Client {
             tab.owner = Owner::Gone;
             // Not journaled: a plugin that only restarted this client may still resume.
             tab.journal.saved.closing = true;
-            tab.journal.saved.pending.clear();
+            tab.journal.drop_pending();
         }
         if !self.is_up {
             // What needs no daemon goes first.

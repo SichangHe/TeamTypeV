@@ -860,6 +860,7 @@ impl World {
             return;
         };
         let actions = process.client.step(event);
+        process.client.assert_kept_texts();
         trace!("  client {i} (dies after {dies_after:?}): {actions:?}");
         let n = dies_after.map_or(actions.len(), |n| n.min(actions.len()));
         let is_typed = |a: &Action| {
