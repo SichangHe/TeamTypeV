@@ -53,12 +53,6 @@ impl EditorConnection {
             .map(OTServer::current_content)
     }
 
-    /// The editor's text once it got everything, and how many of its edits are in it.
-    pub fn state(&self, file_path: &RelativePath) -> Option<(&str, usize)> {
-        let server = self.ot_servers.get(file_path.as_bytes())?;
-        Some((server.current_content(), server.editor_revision()))
-    }
-
     #[must_use]
     pub fn owns(&self, file_path: &RelativePath) -> bool {
         self.ot_servers.contains(file_path.as_bytes())

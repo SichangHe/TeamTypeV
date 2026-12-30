@@ -1275,10 +1275,7 @@ async fn an_editor_that_sends_no_more_still_gets_its_answers() {
                 &mut actor,
                 id,
                 n,
-                EditorProtocolMessageFromEditor::DaemonWriter {
-                    named_edits: false,
-                    versions: false,
-                },
+                EditorProtocolMessageFromEditor::DaemonWriter { named_edits: false },
             );
         }
         actor.handle(DocMessage::CloseEditorConnection(id));
@@ -1344,10 +1341,7 @@ async fn an_editor_learns_which_edits_arrived_before_its_client_died() {
         &mut actor,
         2,
         1,
-        EditorProtocolMessageFromEditor::DaemonWriter {
-            named_edits: true,
-            versions: false,
-        },
+        EditorProtocolMessageFromEditor::DaemonWriter { named_edits: true },
     );
     assert_eq!(
         results(&received(&mut actor, &mut alive)),
@@ -1365,9 +1359,13 @@ async fn an_editor_learns_which_edits_arrived_before_its_client_died() {
     actor.files.fail_saves = false;
     actor.settle();
     actor.handle(DocMessage::RescanFiles);
+    // With the version of the text after that edit, which nothing came to since.
+    let heads = actor.files.doc_mut().get_heads();
+    let heads: Vec<String> = heads.iter().map(ToString::to_string).collect();
+    let version = serde_json::json!({"ahead": [], "heads": heads});
     assert_eq!(
         results(&received(&mut actor, &mut alive)),
-        [serde_json::json!({"n": 2})]
+        [serde_json::json!({"n": 2, "version": version})]
     );
 
     request(&mut actor, 1, 4, edit(3, "c"));
@@ -1462,7 +1460,9 @@ async fn a_named_open_is_brought_up_to_date_from_the_version_it_started_from() {
         actor.settle();
         let path = RelativePath::new("file1");
         let uri = uri_of(&actor, "file1");
-        let mut heads = actor.files.heads();
+        let mut heads: Vec<String> = (actor.files.doc_mut().get_heads().iter())
+            .map(ToString::to_string)
+            .collect();
         let _first = connect_test_editor(&mut actor, 1);
         request(&mut actor, 1, 0, open_with(&uri, "aa"));
         // The file is not written while an editor has it open.
@@ -1498,5 +1498,57 @@ async fn a_named_open_is_brought_up_to_date_from_the_version_it_started_from() {
         let messages = format!("{:?}", received(&mut actor, &mut second));
         let typed_there = format!("character: {place} }} }}, replacement: \"a\"");
         assert!(messages.contains(&typed_there), "{names}: {messages}");
+    }
+}
+
+/// A version that an editor kept from a folder that was made anew, or from another share, is one
+/// that this daemon does not have: the `open` is not refused, and compares the texts.
+#[tokio::test]
+async fn an_open_that_names_a_version_of_another_history_compares_the_texts() {
+    let heads_of = |actor: &mut DocumentActor| -> Vec<String> {
+        let heads = actor.files.doc_mut().get_heads();
+        heads.iter().map(ToString::to_string).collect()
+    };
+    // Another share with the same file, and the same folder before its history was removed.
+    let other = setup_filesystem_for_testing();
+    let of_another_share = heads_of(&mut started(&other));
+    let dir = setup_filesystem_for_testing();
+    let before_it_was_made_anew = heads_of(&mut started(&dir));
+    std::fs::remove_dir_all(dir.path().join(".teamtypev")).unwrap();
+    std::fs::create_dir(dir.path().join(".teamtypev")).unwrap();
+    for (id, heads) in [of_another_share, before_it_was_made_anew]
+        .into_iter()
+        .enumerate()
+    {
+        let mut actor = started(&dir);
+        let uri = uri_of(&actor, "file1");
+        assert!(!heads.is_empty() && heads != heads_of(&mut actor));
+        let mut reader = connect_test_editor(&mut actor, 1);
+        let ahead = vec![crate::types::factories::ed_delta_single(
+            (0, 0),
+            (0, 0),
+            "y",
+        )];
+        request(
+            &mut actor,
+            1,
+            0,
+            EditorProtocolMessageFromEditor::Open {
+                uri,
+                content: "typed content1".into(),
+                saves_file: false,
+                daemon_writes: true,
+                session: Some(format!("s{id}")),
+                version: Some(Version { heads, ahead }),
+            },
+        );
+        actor.settle();
+        let messages = received(&mut actor, &mut reader);
+        let answers: Vec<_> = messages.iter().filter_map(answered).collect();
+        assert_eq!(answers, [(0, true)], "{messages:?}");
+        // The editor is told to take out what only it has: nothing of the shared text is lost.
+        assert_eq!(actor.text("file1"), Some("content1"));
+        let text = actor.editor_connections[&1].server_text(&RelativePath::new("file1"));
+        assert_eq!(text, Some("content1"));
     }
 }

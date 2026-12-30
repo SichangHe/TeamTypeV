@@ -85,12 +85,11 @@ The protocol uses a couple of basic data types (we're using the same syntax to s
 
 These should be sent as JSON-RPC requests, so that the daemon can send back errors.
 
-#### `"daemonWriter" {namedEdits?: true, versions?: true}`
+#### `"daemonWriter" {namedEdits?: true}`
 
 - Send this once after connecting. A daemon that writes shared files itself, as this protocol requires, answers with success.
   If the answer is an error, the daemon is too old: do not share any file with it.
 - With `namedEdits: true`, a daemon that can name edits answers `{"namedEdits": 1}`. Only then use `session`, `n` and `"applied"` below: an older daemon ends the connection at `"applied"`.
-- With `versions: true`, such a daemon answers `{"namedEdits": 1, "versions": 1}`, and then sends `"version"` (see below).
 
 #### `"open" {uri: DocumentUri, content: String, daemonWrites: true, session?: String, version?: {heads: [String], ahead?: [Delta]}}`
 
@@ -104,16 +103,13 @@ These should be sent as JSON-RPC requests, so that the daemon can send back erro
   Without it, or with `savesFile: true` from older versions of the protocol, the daemon refuses to open the file.
 
 - `session` is a new random name for each `open`. It lets you ask which of its edits arrived, see `"applied"`.
-- `version`, only after `"versions": 1`, says what `content` was made from: the `heads` of the last `"version"` that you got for this file, and in `ahead` the edits from the daemon up to that version that are not in `content` yet (you received but did not apply them), in order. The daemon then sends what was typed since that version, instead of guessing it from 2 texts. If it does not have that version, or had another text then, it compares the texts as without it.
-
-#### `"version" {uri: DocumentUri, revision: number, heads: [String]}` (from the daemon)
-
-- Sent after `"versions": 1`, after the edits of one message of the daemon and before its answer: with your editor revision at `revision`, your text once you applied those edits is the daemon's document at `heads`.
+- `version`, optional, says what `content` was made from: the `version` of an `"applied"` answer, without the first of its `ahead` edits that `content` already has. The daemon then sends what was typed since that version, instead of guessing it from 2 texts. If it does not have that version, or had another text then, it compares the texts as without it.
 
 #### `"applied" {uri: DocumentUri, session: String}`
 
-- Ask this after a connection ended while an `edit` had no answer, before you open the file again. The answer `{"n": number | null}` comes once those edits are saved.
+- Ask this after a connection ended while an `edit` had no answer, before you open the file again. The answer `{"n": number | null, "version"?: {heads: [String], ahead: [Delta]}}` comes once those edits are saved.
 - `n` is the last edit of that session that the daemon has. Open the file with your text just before edit `n + 1` as `content`: it includes the daemon's edits that you had received by then, which would otherwise go back as typed by the user. Without an edit `n + 1`, it is your present text, less what was typed and not sent yet. Then send only what was typed since. Sending an edit again that the daemon has would insert it twice.
+- `version`, saved together with `n`, is missing if the daemon cannot tell it. Your text after edit `n`, followed by the edits `ahead` in order, is the daemon's document at `heads`: all that the daemon has sent you since that edit.
 - With `null` the daemon does not know the session, for example because it started anew: open the file from the last confirmed text.
 - What `n` confirmed stays confirmed, also if this connection ends before the answer to the next `"open"`: the daemon may have forgotten the session by then, and answers `null`.
 - After this question the daemon takes nothing more of that session, even if the old connection still had something on its way.

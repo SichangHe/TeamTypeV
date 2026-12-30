@@ -114,17 +114,6 @@ fn size_bytes(message: &OutgoingMessage) -> usize {
             ranges,
             ..
         }) => uri.len() + size_of_val(ranges.as_slice()),
-        OutgoingMessage::Notification(EditorProtocolMessageToEditor::Version {
-            uri,
-            heads,
-            ..
-        }) => {
-            uri.len()
-                + heads
-                    .iter()
-                    .map(|head| size_of_val(head) + head.len())
-                    .sum::<usize>()
-        }
         OutgoingMessage::Response(_) => 0,
     };
     size_of_val(message) + text_bytes

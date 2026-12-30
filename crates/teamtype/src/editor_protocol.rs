@@ -87,13 +87,6 @@ pub enum EditorProtocolMessageToEditor {
         revision: usize,
         delta: EditorTextDelta,
     },
-    /// Only to a connection that asked for versions: with all the daemon's edits sent so far, and
-    /// its own up to `revision`, the editor's text of the file is the document's at `heads`.
-    Version {
-        uri: DocumentUri,
-        revision: usize,
-        heads: Vec<String>,
-    },
     Cursor {
         userid: CursorId,
         name: Option<String>,
@@ -123,7 +116,8 @@ pub struct EditorProtocolMessageError {
     pub data: Option<String>,
 }
 
-/// A version of the shared document, from which an editor's text of a file comes.
+/// A version of the shared document, from which an editor's text of a file comes. The answer to
+/// `applied` tells it, and `open` may name it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Version {
     pub heads: Vec<String>,
@@ -138,9 +132,6 @@ pub enum EditorProtocolMessageFromEditor {
     DaemonWriter {
         #[serde(default, rename = "namedEdits", skip_serializing_if = "is_false")]
         named_edits: bool,
-        /// Ask for `version` notifications.
-        #[serde(default, skip_serializing_if = "is_false")]
-        versions: bool,
     },
     /// Which edits of `session` the document has, asked after a connection ended. See `named_edits`.
     Applied {
@@ -160,8 +151,8 @@ pub enum EditorProtocolMessageFromEditor {
         daemon_writes: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<String>,
-        /// Where `content` comes from, if the daemon told it: the difference to the shared text is
-        /// then known, not guessed.
+        /// Where `content` comes from, if that is known: the difference to the shared text then needs
+        /// no guess.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<Version>,
     },

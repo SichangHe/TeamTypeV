@@ -28,6 +28,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use automerge::sync::State as SyncState;
+use automerge::transaction::Transactable;
+use automerge::{ActorId, AutoCommit, Change, ObjType, ReadDoc};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use serde_json::{Value, json};
 
@@ -40,6 +42,7 @@ use crate::editor_protocol::{
 use crate::editor_session::{Action, Client, Event, FromPlugin, Journal, Record, Resume};
 use crate::named_edits::NamedEdits;
 use crate::path::RelativePath;
+use crate::store::Applied;
 use crate::types::{ComponentMessage, PatchEffect, Position, TextDelta};
 
 const FILE: &str = "f";
@@ -49,10 +52,10 @@ const N_EDITORS: usize = 2;
 /// Processes that send what ended editors left, after the editors' own.
 const N_LEFT: usize = 2;
 const N_STEPS: usize = 500;
-/// Of the 300 default seeds, how many may end with a word doubled, returned or torn: merging 2
-/// texts cannot tell which of equal characters was meant, so these are not all 0
-/// (`docs/editor-session.md`).
-const MAX_MERGE_FAULTS: usize = 8;
+/// Of the 300 default seeds, those that are known to end with a word torn that Automerge alone
+/// keeps whole: the editor protocol places by position, with nothing to anchor to
+/// (`docs/editor-session.md`). Any other seed that breaks a rule fails the test.
+const KNOWN_TORN: [u64; 3] = [163, 164, 268];
 /// Seeds beyond the 300 that found a broken rule of the core or the plugin: `resume.seen` ignored,
 /// no empty edit for a dropped patch, a patch applied over an unreported change.
 const ALSO: [u64; 3] = [2955, 1749, 5280];
@@ -62,16 +65,16 @@ enum Down {
     Connected,
     Answer(u64, Result<Value, String>),
     Edit(String, usize, crate::types::EditorTextDelta),
-    Version(String, usize, Vec<String>),
     Disconnected,
 }
 
 struct Daemon {
     /// Saved: it survives the daemon.
     doc: Document,
-    applied: HashMap<String, u64>,
-    /// What the daemon last wrote.
+    applied: HashMap<String, Applied>,
+    /// What the daemon last wrote, and the version of the document then.
     file: String,
+    file_heads: Vec<automerge::ChangeHash>,
     is_up: bool,
     connections: BTreeMap<usize, EditorConnection>,
     named: NamedEdits<RelativePath>,
@@ -139,6 +142,28 @@ impl Fate {
     }
 }
 
+/// What a person or program did, in their own view of the text. In it, what ends a word is named
+/// by the word (`end_of`), so that each character can be told apart.
+struct Act {
+    /// The actions whose effects its author had seen.
+    seen: BTreeSet<usize>,
+    /// The character that `insert` went after; none at the start.
+    after: Option<char>,
+    insert: String,
+    delete: Vec<char>,
+}
+
+/// What one author has seen: 1 for each editor, then the peer.
+#[derive(Default)]
+struct View {
+    seen: BTreeSet<usize>,
+    chars: BTreeSet<char>,
+}
+
+fn is_end(c: char) -> bool {
+    matches!(c, ' ' | '\n')
+}
+
 struct World {
     rng: StdRng,
     dir: PathBuf,
@@ -155,6 +180,8 @@ struct World {
     locks: BTreeMap<String, usize>,
     chars: BTreeMap<char, Fate>,
     words: Vec<Vec<char>>,
+    acts: Vec<Act>,
+    views: Vec<View>,
     finished: BTreeSet<usize>,
     next_char: u32,
     n_connections: usize,
@@ -202,6 +229,7 @@ impl World {
                 doc,
                 applied: HashMap::new(),
                 file: String::new(),
+                file_heads: vec![],
                 is_up: true,
                 connections: BTreeMap::new(),
                 named: NamedEdits::new(),
@@ -221,6 +249,10 @@ impl World {
             locks: BTreeMap::new(),
             chars: BTreeMap::new(),
             words: vec![],
+            acts: vec![],
+            views: std::iter::repeat_with(View::default)
+                .take(N_EDITORS + 1)
+                .collect(),
             finished: BTreeSet::new(),
             next_char: u32::from('一'),
             n_connections: 0,
@@ -254,6 +286,7 @@ impl World {
     fn write_file(&mut self) {
         self.daemon.file = self.doc_text();
         fs::write(self.file_path(), &self.daemon.file).expect("write");
+        self.daemon.file_heads = self.daemon.doc.get_heads();
     }
 
     fn sync_peer_fully(&mut self) {
@@ -312,6 +345,155 @@ impl World {
         Some((start, start + end + 1))
     }
 
+    // What people did, for the replay in Automerge alone.
+
+    /// Stands for what ends the word of the last character in `text`, as `text[at]` does.
+    fn end_of(&self, text: &[char], at: usize) -> char {
+        let last = text[..at].iter().rev().find(|c| !is_end(**c));
+        let word = last.and_then(|c| self.words.iter().position(|w| w.contains(c)));
+        let word = word.map_or(0, |word| word + 1);
+        char::from_u32(0xE000 + u32::try_from(word).expect("few")).expect("a character")
+    }
+
+    fn named(&self, text: &[char]) -> Vec<char> {
+        let name = |(at, c): (usize, &char)| {
+            if is_end(*c) {
+                self.end_of(text, at)
+            } else {
+                *c
+            }
+        };
+        text.iter().enumerate().map(name).collect()
+    }
+
+    /// What `view` shows now, and what went from it.
+    fn observe(&self, view: &mut View, text: &str) {
+        let text: Vec<char> = text.chars().collect();
+        let chars: BTreeSet<char> = self.named(&text).into_iter().collect();
+        for (n, act) in self.acts.iter().enumerate() {
+            let shows = act.insert.chars().any(|c| chars.contains(&c));
+            let took = (act.delete.iter()).any(|c| view.chars.contains(c) && !chars.contains(c));
+            if shows || took {
+                view.seen.insert(n);
+            }
+        }
+        view.chars = chars;
+    }
+
+    fn observe_all(&mut self) {
+        let mut views = std::mem::take(&mut self.views);
+        for (i, view) in views.iter_mut().enumerate() {
+            match self.editors.get(i) {
+                Some(editor) if editor.is_alive => self.observe(view, &editor.buffer),
+                Some(_) => *view = View::default(),
+                None => {
+                    if let Some(Content::String(text)) = self.peer.current_file_content(&path()) {
+                        self.observe(view, &text.clone());
+                    }
+                }
+            }
+        }
+        self.views = views;
+    }
+
+    /// Records that the author of `view` made `old` into `old` with `n_deleted` characters at
+    /// `at` replaced by `insert`.
+    fn act(&mut self, view: &mut View, old: &[char], at: usize, n_deleted: usize, insert: &[char]) {
+        let mut new = old.to_vec();
+        new.splice(at..at + n_deleted, insert.iter().copied());
+        let (old, new) = (self.named(old), self.named(&new));
+        let act = Act {
+            seen: view.seen.clone(),
+            after: at.checked_sub(1).map(|at| old[at]),
+            insert: new[at..at + insert.len()].iter().collect(),
+            delete: old[at..at + n_deleted].to_vec(),
+        };
+        view.seen.insert(self.acts.len());
+        view.chars = new.into_iter().collect();
+        self.acts.push(act);
+    }
+
+    fn act_in_editor(&mut self, i: usize, at: usize, n_deleted: usize, insert: &[char]) {
+        let old: Vec<char> = self.editors[i].buffer.chars().collect();
+        let mut view = std::mem::take(&mut self.views[i]);
+        self.act(&mut view, &old, at, n_deleted, insert);
+        self.views[i] = view;
+    }
+
+    /// The text that Automerge alone makes of the same actions, each made with what its author
+    /// had seen. The actions in `late` count as made after much else: of 2 insertions at 1 place
+    /// that did not see each other, Automerge puts first the one with the longer history.
+    fn replay(&self, late: &BTreeSet<usize>) -> Vec<char> {
+        let mut all = AutoCommit::new();
+        let text = all
+            .put_object(automerge::ROOT, "t", ObjType::Text)
+            .expect("a text");
+        all.commit();
+        let start = all.get_last_local_change().expect("made");
+        // Each action's change, and all the actions that came before it.
+        let mut made: Vec<(Change, BTreeSet<usize>)> = vec![];
+        for (n, act) in self.acts.iter().enumerate() {
+            let mut before = act.seen.clone();
+            for seen in &act.seen {
+                before.extend(&made[*seen].1);
+            }
+            let mut doc = AutoCommit::new();
+            let changes = before.iter().map(|seen| made[*seen].0.clone());
+            doc.apply_changes(std::iter::once(start.clone()).chain(changes))
+                .expect("made before");
+            let actor = u32::try_from(n).expect("few").to_be_bytes();
+            doc.set_actor(ActorId::from(actor));
+            if late.contains(&n) {
+                for i in 0..2000 {
+                    doc.put(automerge::ROOT, "pad", i).expect("put");
+                }
+            }
+            let chars = |doc: &AutoCommit| -> Vec<char> {
+                doc.text(&text).expect("a text").chars().collect()
+            };
+            for c in &act.delete {
+                if let Some(at) = chars(&doc).iter().position(|d| d == c) {
+                    doc.splice_text(&text, at, 1, "").expect("splice");
+                }
+            }
+            let at = act.after.map_or(0, |after| {
+                let at = chars(&doc).iter().position(|d| *d == after);
+                at.map_or(0, |at| at + 1)
+            });
+            doc.splice_text(&text, at, 0, &act.insert).expect("splice");
+            // An action that changed nothing leaves the change before it.
+            doc.put(automerge::ROOT, "n", i64::try_from(n).expect("few"))
+                .expect("put");
+            let change = doc.get_last_local_change().expect("made");
+            all.apply_changes([change.clone()]).expect("applies");
+            made.push((change, before));
+        }
+        all.text(&text).expect("a text").chars().collect()
+    }
+
+    /// Whether Automerge alone tears the word too, were the actions that typed it, or those that
+    /// typed what now stands within it, the later ones.
+    fn is_torn_without_session(&self, word: &[char], text: &[char]) -> bool {
+        let inside: Vec<usize> = word
+            .iter()
+            .filter_map(|c| text.iter().position(|d| d == c))
+            .collect();
+        let (first, last) = (inside.iter().min(), inside.iter().max());
+        let between = &text[*first.expect("there")..=*last.expect("there")];
+        let typed = |is_word: bool| -> BTreeSet<usize> {
+            let typed_by = |act: &&Act| {
+                (act.insert.chars()).any(|c| between.contains(&c) && word.contains(&c) == is_word)
+            };
+            let acts = self.acts.iter().enumerate();
+            acts.filter(|(_, act)| typed_by(act))
+                .map(|(n, _)| n)
+                .collect()
+        };
+        [BTreeSet::new(), typed(true), typed(false)]
+            .iter()
+            .any(|late| is_torn(word, &self.replay(late)))
+    }
+
     // What people do.
 
     fn type_in_editor(&mut self, i: usize) {
@@ -324,6 +506,7 @@ impl World {
             Some((word, at)) if self.rng.random_bool(0.7) => {
                 let c = self.new_char();
                 self.words[word].push(c);
+                self.act_in_editor(i, at, 0, &[c]);
                 text.insert(at, c);
                 self.editors[i].typing = Some((word, c));
                 self.editors[i].point = at + 1;
@@ -337,6 +520,7 @@ impl World {
                 let at = places[self.rng.random_range(0..places.len())];
                 let (word, c) = self.new_word();
                 let end = if self.rng.random_bool(0.3) { '\n' } else { ' ' };
+                self.act_in_editor(i, at, 0, &[c, end]);
                 text.splice(at..at, [c, end]);
                 self.editors[i].typing = Some((word, c));
                 self.editors[i].point = at + 1;
@@ -352,6 +536,7 @@ impl World {
         let Some((from, to)) = self.pick_word(&text) else {
             return;
         };
+        self.act_in_editor(i, from, to - from, &[]);
         let gone: String = text.drain(from..to).collect();
         let letters: Vec<char> = gone
             .chars()
@@ -407,6 +592,8 @@ impl World {
             fate.was_undone = true;
             fate.restored_by.insert(pid);
         }
+        let back: Vec<char> = gone.chars().collect();
+        self.act_in_editor(i, at, 0, &back);
         text.splice(at..at, gone.chars());
         self.editors[i].point = at + gone.chars().count();
         self.changed(i, &text, letters);
@@ -439,6 +626,8 @@ impl World {
         let mut text: Vec<char> = text.chars().collect();
         // As a peer's editor tells it: exactly what was typed or deleted.
         let mut delta = TextDelta::default();
+        let old = text.clone();
+        let mut view = std::mem::take(&mut self.views[N_EDITORS]);
         if self.rng.random_bool(0.75) {
             let places = boundaries(&text);
             let at = places[self.rng.random_range(0..places.len())];
@@ -448,15 +637,18 @@ impl World {
             self.finished.insert(word);
             delta.retain(at);
             delta.insert(&String::from_iter([c, d, ' ']));
+            self.act(&mut view, &old, at, 0, &[c, d, ' ']);
         } else if let Some((from, to)) = self.pick_word(&text) {
             delta.retain(from);
             delta.delete(to - from);
+            self.act(&mut view, &old, from, to - from, &[]);
             for c in text.drain(from..to) {
                 if let Some(fate) = self.chars.get_mut(&c) {
                     fate.delete(PEER);
                 }
             }
         }
+        self.views[N_EDITORS] = view;
         self.peer
             .apply_delta_to_doc(&delta, &path())
             .expect("a change of the peer's text");
@@ -718,11 +910,6 @@ impl World {
                 revision: revision as u64,
                 delta,
             },
-            Down::Version(uri, revision, heads) => Event::Version {
-                uri,
-                revision: revision as u64,
-                heads,
-            },
             Down::Disconnected => {
                 process.connection = Connection::default();
                 Event::Disconnected
@@ -886,15 +1073,10 @@ impl World {
             Ok((value, messages)) => (Ok(value), messages),
             Err(why) => (Err(why), vec![]),
         };
-        let is_taken = answer.is_ok();
-        self.notify(id, messages);
-        if is_taken && matches!(message, ToDaemon::Open { .. } | ToDaemon::Edit { .. }) {
-            self.tell_version(id);
-        }
-        // The version is there once the answer is.
         if let Some(request) = request {
             self.put(id, Down::Answer(request, answer));
         }
+        self.notify(id, messages);
         self.write_file();
     }
 
@@ -906,12 +1088,13 @@ impl World {
         let success = json!("success");
         match message {
             ToDaemon::DaemonWriter { .. } => {
-                return Ok((json!({"namedEdits": 1, "versions": 1}), vec![]));
+                return Ok((json!({"namedEdits": 1}), vec![]));
             }
             ToDaemon::Applied { session, .. } => {
                 let forgotten = self.daemon.named.asked(session, path(), id);
                 self.forget(forgotten);
-                return Ok((json!({"n": self.daemon.applied.get(session)}), vec![]));
+                let answer = Applied::answer(self.daemon.applied.get(session));
+                return Ok((answer, vec![]));
             }
             ToDaemon::Open {
                 session: Some(session),
@@ -924,7 +1107,7 @@ impl World {
             }
             ToDaemon::Edit { session, n, .. } => {
                 if let (Some(session), Some(n)) = (session, n) {
-                    let last = self.daemon.applied.get(session).copied();
+                    let last = self.daemon.applied.get(session).map(|applied| applied.n);
                     if !(self.daemon.named).may_edit(session, *n, last, &path(), id) {
                         let connection = self.daemon.connections.get_mut(&id);
                         connection.expect("open").invalidate_file(&path());
@@ -947,7 +1130,7 @@ impl World {
                 {
                     let forgotten = self.daemon.named.opened(session, path(), id);
                     self.forget(forgotten);
-                    self.daemon.applied.insert(session.clone(), 0);
+                    self.daemon.applied.insert(session.clone(), applied(0));
                 }
                 let shared = self.doc_text();
                 let is_named = matches!(
@@ -1001,11 +1184,17 @@ impl World {
                     ..
                 } = message
                 {
-                    self.daemon.applied.insert(session.clone(), *n);
+                    self.daemon.applied.insert(session.clone(), applied(*n));
                 }
                 self.broadcast(Some(id), &inside);
             }
             ComponentMessage::Cursor { .. } => {}
+        }
+        if matches!(
+            inside,
+            ComponentMessage::Open { .. } | ComponentMessage::Edit { .. }
+        ) {
+            self.note_sent(id, &messages);
         }
         Ok((success, messages))
     }
@@ -1016,17 +1205,26 @@ impl World {
         }
     }
 
-    fn tell_version(&mut self, id: usize) {
-        let connection = self.daemon.connections.get(&id);
-        let Some((text, revision)) = connection.and_then(|c| c.state(&path())) else {
+    /// As the daemon's `note_sent`.
+    fn note_sent(&mut self, id: usize, messages: &[ToEditor]) {
+        let Some(session) = self.daemon.named.session_of(&path(), id) else {
             return;
         };
-        if text != self.doc_text() {
+        let text = self.daemon.connections.get(&id);
+        let text = text.and_then(|connection| connection.server_text(&path()));
+        let is_current = text == Some(self.doc_text().as_str());
+        let heads = is_current.then(|| {
+            let heads = self.daemon.doc.get_heads();
+            heads.iter().map(ToString::to_string).collect()
+        });
+        let deltas = messages.iter().filter_map(|message| match message {
+            ToEditor::Edit { delta, .. } => Some(delta.clone()),
+            ToEditor::Cursor { .. } => None,
+        });
+        let Some(applied) = self.daemon.applied.get_mut(&session) else {
             return;
-        }
-        let heads = self.daemon.doc.get_heads();
-        let heads = heads.iter().map(ToString::to_string).collect();
-        self.put(id, Down::Version(self.uri(), revision, heads));
+        };
+        applied.sent(heads, deltas);
     }
 
     fn broadcast(&mut self, except: Option<usize>, message: &ComponentMessage) {
@@ -1035,8 +1233,8 @@ impl World {
             if Some(id) != except {
                 let connection = self.daemon.connections.get_mut(&id).expect("open");
                 let messages = connection.message_from_inside(message);
+                self.note_sent(id, &messages);
                 self.notify(id, messages);
-                self.tell_version(id);
             }
         }
     }
@@ -1087,7 +1285,9 @@ impl World {
         // Another program may have written the file meanwhile.
         let on_disk = fs::read_to_string(self.file_path()).expect("file");
         if on_disk != self.daemon.file {
-            self.daemon.doc.update_text(&on_disk, &path());
+            let heads = self.daemon.file_heads.clone();
+            let file = &self.daemon.file;
+            crate::files::merge_file_into(&mut self.daemon.doc, &path(), file, heads, &on_disk);
         }
         self.daemon.is_up = true;
         self.write_file();
@@ -1104,6 +1304,9 @@ impl World {
         let at = places[self.rng.random_range(0..places.len())];
         let (word, c) = self.new_word();
         self.finished.insert(word);
+        let mut view = View::default();
+        self.observe(&mut view, &String::from_iter(&text));
+        self.act(&mut view, &text, at, 0, &[c, '\n']);
         text.splice(at..at, [c, '\n']);
         let text: String = text.into_iter().collect();
         fs::write(self.file_path(), text).expect("write");
@@ -1140,6 +1343,7 @@ impl World {
     }
 
     fn step(&mut self) {
+        self.observe_all();
         let mut i = self.rng.random_range(0..N_EDITORS);
         let dies = self
             .rng
@@ -1312,17 +1516,20 @@ impl World {
         }
         let is_twice = |c: &char| self.chars[c].restored_by.len() > 1;
         for word in self.words.iter().filter(|w| !w.iter().any(is_twice)) {
-            let at: Vec<usize> = word
-                .iter()
-                .filter_map(|c| chars.iter().position(|d| d == c))
-                .collect();
-            if at.windows(2).any(|pair| pair[1] != pair[0] + 1) {
+            if is_torn(word, &chars) && !self.is_torn_without_session(word, &chars) {
                 let word: String = word.iter().collect();
                 return Err(format!("{word} torn in {text:?}"));
             }
         }
         Ok(())
     }
+}
+
+/// Whether something stands between the characters of the word that are there.
+fn is_torn(word: &[char], text: &[char]) -> bool {
+    let at = word.iter().filter_map(|c| text.iter().position(|d| d == c));
+    let at: Vec<usize> = at.collect();
+    at.windows(2).any(|pair| pair[1] != pair[0] + 1)
 }
 
 fn run(seed: u64, n_steps: usize) -> Result<(), String> {
@@ -1367,21 +1574,15 @@ fn every_typed_character_survives_deaths_and_delays_exactly_once() {
             kinds.entry(kind).or_default().push((seed, why));
         }
     }
-    let n_merge_faults: usize = ["doubled", "returned", "torn"]
-        .iter()
-        .filter_map(|kind| kinds.get(kind))
-        .map(Vec::len)
-        .sum();
     for (kind, seeds) in &kinds {
         let seeds: Vec<u64> = seeds.iter().map(|(seed, _)| *seed).collect();
         eprintln!("{kind}: {seeds:?}");
     }
-    // Lost text, unequal texts, a buffer given up, no rest.
-    assert_eq!(kinds.get("other"), None);
-    assert!(
-        n_merge_faults <= MAX_MERGE_FAULTS,
-        "{n_merge_faults} seeds: {kinds:?}"
-    );
+    if let Some(torn) = kinds.get_mut("torn") {
+        torn.retain(|(seed, _)| !KNOWN_TORN.contains(seed));
+    }
+    kinds.retain(|_, seeds| !seeds.is_empty());
+    assert!(kinds.is_empty(), "{kinds:?}");
 }
 
 /// The simulation rarely has a connection end while a patch is on its way to the editor.
@@ -1439,42 +1640,9 @@ fn a_new_daemon_is_asked_only_once_no_patch_is_on_its_way() {
     assert_eq!(step(plugin(applied)), 1);
 }
 
-/// Each version repeats the patches that the editor has not applied: they count for the size.
-#[test]
-fn versions_with_large_patches_get_the_journal_rewritten() {
-    let mut client = Client::new("c".into());
-    let plugin = |message| Event::Plugin {
-        id: None,
-        message,
-        journal: None,
-    };
-    let answer = |id| Event::Answer {
-        id,
-        result: Ok(json!({"namedEdits": 1, "versions": 1})),
-    };
-    let _ = client.step(plugin(FromPlugin::Open {
-        tab: "t".into(),
-        uri: "file:///f".into(),
-        text: String::new(),
-        resume: None,
-    }));
-    for event in [Event::Connected, answer(1), answer(2)] {
-        let _ = client.step(event);
-    }
-    let delta = serde_json::from_value(json!([{"range": {"start": {"line": 0, "character": 0},
-        "end": {"line": 0, "character": 0}}, "replacement": "x".repeat(30_000)}]));
-    let _ = client.step(Event::Patch {
-        uri: "file:///f".into(),
-        revision: 0,
-        delta: delta.expect("a delta"),
-    });
-    let is_rewritten = (0..8).any(|_| {
-        let actions = client.step(Event::Version {
-            uri: "file:///f".into(),
-            revision: 0,
-            heads: vec![],
-        });
-        (actions.iter()).any(|action| matches!(action, Action::Rewrite { .. }))
-    });
-    assert!(is_rewritten);
+/// A session of which edit `n` is applied, at a version that `note_sent` still tells.
+fn applied(n: u64) -> Applied {
+    let version = Some(crate::editor_protocol::Version::default());
+    let at = 0;
+    Applied { n, at, version }
 }

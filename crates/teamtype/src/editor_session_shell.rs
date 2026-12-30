@@ -213,15 +213,6 @@ fn daemon_event(line: &str) -> Option<Event> {
             revision: revision as u64,
             delta,
         }),
-        OutgoingMessage::Notification(ToEditor::Version {
-            uri,
-            revision,
-            heads,
-        }) => Some(Event::Version {
-            uri,
-            revision: revision as u64,
-            heads,
-        }),
         OutgoingMessage::Notification(cursor @ ToEditor::Cursor { .. }) => {
             let mut value = serde_json::to_value(cursor).ok()?;
             Some(Event::Cursor(value["params"].take()))

@@ -12,8 +12,8 @@ Step 4 of the [robustness plan](robustness.md): `teamtypev client --session` kee
 - `editor_session.rs`: every decision, pure (event in, actions out), as `peer/links.rs`
 - `editor_session_shell.rs`: stdin, socket, journal files, timers
 - `editor_session_sim_tests.rs`: seeded deaths and delays around the real core and the daemon's OT and named edits
-- the peer protocol and the daemon's messages do not change: to the daemon, the client is an editor that names its edits
-- the daemon changes in 1 way: for the `open` of a named session, and for a file changed while it was down, it compares texts word by word (`kept_diff`), so that a line that stays is not deleted and typed again, which would bring back what a peer deleted meanwhile
+- the peer protocol does not change: to the daemon, the client is an editor that names its edits
+- the daemon also saves a version for `applied` (below), and for the `open` of a named session and a file changed while it was down it compares texts word by word (`kept_diff`), so that a line that stays is not deleted and typed again, which would bring back what a peer deleted meanwhile
 
 ## The plugin's part
 4 values per shared buffer
@@ -56,7 +56,13 @@ versions
 - new plugin, old client: it refuses `--session`; the plugin says to update TeamTypeV
 - new client, old daemon: `hello` answers that the daemon needs an update
 
-Versions of the document: a daemon that has them announces `versions: 1`, and then says after each answer which `heads` the text of the editor is. The client journals them with the patches up to then that are not applied yet, and names both in `open`; the daemon merges from there. Old plugins and old daemons never see them.
+## Which version the text is
+A text alone does not tell which of equal characters is meant, so `open` names the version of the document that its text came from.
+- the daemon saves per session, in the transaction that saves `n`: the `heads` that the editor's text had after edit `n`, and the edits it has sent the editor since (`ahead`, at most 64 KiB; else no version). Removed with the session
+- `applied` answers `{n, version: {heads, ahead}}`; the client drops the edits of `ahead` that `base` already has, journals the rest, and names it in the next `open`
+- the daemon sends what was typed since that version; without it, or if the text there differs (another share, a folder made anew), it compares the texts
+- store layout 4; the unreleased layouts before are refused
+- old plugins see only an extra field in the answer to `applied` (Obsidian 0.2.3 reads `n` only)
 
 ## Who numbers edits
 The client: a new session name for each `open` it sends the daemon, edits 1, 2, …
@@ -124,16 +130,16 @@ found by the simulation, not by reading
 | several places in 1 report, sent as 1 change, delete and retype what lies between | 1 edit per place |
 
 ## What the simulation shows
-2 editors and 1 peer, 500 random steps with kills of each part, 20 000 seeds
-- never: lost text, unequal texts, a buffer given up
-- 344 seeds (1.7%) end with a word torn (278), back though deleted (48), or there twice (18)
-- without any death: only torn words, 29 of 3 000; without the peer too, 1 of 3 000. A peer's edit of a word that has half arrived does that in Automerge alone
-- doubled and returned come only with deaths (of the daemon or of a client). The 1 case traced: the daemon died after it took edit `n` and before the client learned that version, so 2 texts were compared, which do not tell which of equal characters was meant; the others are not traced
-  - to close it, `applied` would answer the version of edit `n` too: the daemon would have to save it, with the store's format; not made
-- versions alone changed little (367 seeds before)
-- not done: the check does not tell the unavoidable cases from the history; it allows 8 failures of any of these kinds in its 300 seeds and 3 more
-- the test fails on each broken rule tried: unnumbered edits, `seen` ignored, any patch passed on, no wait for patches, no empty edit, journal after sending, `open` with the editor's text, 1 change per report, no `kept_diff`, a patch over an unreported change
-- the model's daemon compares a file changed while it was down with `Document::update_text` only; the real one first compares it with its base
+2 editors, 1 peer and a program, 500 random steps with kills of each part, 20 000 seeds
+- never: lost text, unequal texts, a buffer given up, a word there twice
+- 1 seed: a deleted word is back. The editor opened what it read from a file that was behind (here the daemon was down), so there is no version, and the texts do not tell what happened: file `与丒专⏎丣⏎`; another deletes `与` and the line break after `专`, the editor deletes line 1; `丣⏎` is meant, `丒专丣⏎` is the result, as the comparison cannot tell that from line 1 removed and `丒专` typed before `丣`
+- 165 seeds (0.8%): a word torn that stays whole if the same actions, each on what its author saw then, are replayed in Automerge alone, with either side arriving first. A torn word that is torn there too is not counted
+  - cause: the editor protocol places by position, with no anchor. `ab⏎`: others add `z ` after the line break and then delete the break, while the editor types `c` at the start of line 2; result `abz c`, Automerge `abcz `
+  - closing it needs anchors in the editor protocol, or the client working on the Automerge document
+- without any death and without a peer: nothing, 3 000 seeds; without a daemon death: 31 torn, 1 back, of the same kind (no version)
+- the test (300 seeds and 3 more) names the 3 known torn seeds; any other failure fails it
+- it fails on each broken rule tried: unnumbered edits, no version in `open` or in `applied`, `seen` ignored, any patch passed on, no empty edit, journal after sending, `open` with the editor's text, 1 change per report, no `kept_diff`, a patch over an unreported change; a unit test fails without the wait for patches
+
 ## Limits
 - typing without a pause delays others' changes, as before
 - each report is the whole text: time and memory per key grow with the file; Emacs takes 13 ms to make and send 1 of 1 MB
