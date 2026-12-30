@@ -980,6 +980,11 @@ impl World {
         let changes = std::mem::take(&mut self.changes);
         let doc = self.daemon.as_ref().expect("runs").files.doc();
         let all: String = texts(doc).into_iter().map(|(_, text)| text).collect();
+        // Without the conflict copies.
+        let in_files: String = (texts(doc).into_iter())
+            .filter(|(path, _)| PATHS.contains(&&*path.display().to_string()))
+            .map(|(_, text)| text)
+            .collect();
         let lost: Vec<String> = (fs::read_dir(self.dir().join(".teamtypev")).expect("readable"))
             .map(|entry| entry.expect("readable"))
             .filter(|entry| lossy(entry.file_name().as_encoded_bytes()).starts_with("lost-"))
@@ -999,8 +1004,8 @@ impl World {
         for (c, new) in changes.gone {
             // It can be an older content, which the power cut may have brought back.
             assert!(
-                !all.contains(c) || lost.contains(&new),
-                "the user's change is undone: {c} is in {all:?}"
+                !in_files.contains(c) || lost.contains(&new),
+                "the user's change is undone: {c} is in {in_files:?}"
             );
         }
         for c in changes.torn {
