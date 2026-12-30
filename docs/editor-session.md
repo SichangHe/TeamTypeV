@@ -133,7 +133,7 @@ found by the simulation, not by reading
 2 editors, 1 peer and a program, 500 random steps with kills of each part, 20 000 seeds
 - never: lost text (a copy in the trash counts as kept), unequal texts, a buffer given up, a word there twice, one person's words at 1 place out of order
 - its daemon merges a changed file as it starts; an `open` that overtakes that merge is tested at the daemon only
-- 84 seeds (0.4%): a word torn that stays whole if the same actions, each on what its author saw then, are replayed in Automerge alone, with either side arriving first. A torn word that is torn there too is not counted
+- 85 seeds (0.4%): a word torn that stays whole if the same actions, each on what its author saw then, are replayed in Automerge alone, with either side arriving first. A torn word that is torn there too is not counted
   - cause: the editor protocol places by position, with no anchor. `ab⏎`: others add `z ` after the line break and then delete the break, while the editor types `c` at the start of line 2; result `abz c`, Automerge `abcz `
   - closing it needs anchors in the editor protocol, or the client working on the Automerge document
 - what an ended editor deleted may stay, as its text is then only a copy
