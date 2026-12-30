@@ -56,6 +56,8 @@ versions
 - new plugin, old client: it refuses `--session`; the plugin says to update TeamTypeV
 - new client, old daemon: `hello` answers that the daemon needs an update
 
+Versions of the document: a daemon that has them announces `versions: 1`, and then says after each answer which `heads` the text of the editor is. The client journals them with the patches up to then that are not applied yet, and names both in `open`; the daemon merges from there. Old plugins and old daemons never see them.
+
 ## Who numbers edits
 The client: a new session name for each `open` it sends the daemon, edits 1, 2, …
 1 change of the plugin is 1 edit for each separate place that it changed (at most 32), and at least 1: an empty one makes the daemon send again what that change crossed.
@@ -124,12 +126,14 @@ found by the simulation, not by reading
 ## What the simulation shows
 2 editors and 1 peer, 500 random steps with kills of each part, 20 000 seeds
 - never: lost text, unequal texts, a buffer given up
-- 367 seeds (1.8%) end with a word torn (296), back though deleted (49), or there twice (22)
-- without any death 34 of 3 000 still end with a torn word: the daemon orders 2 insertions at 1 place, and a peer deletes the part of a word that it has
-- the rest comes with reconnecting: the daemon merges the text of `open` with its own, and 2 texts do not tell which of equal characters was meant
-  - to close it, `open` would name the version of the document that the text was made from; a change of the daemon's editor protocol, not made
-- the test runs 300 seeds and 3 more, allows 8 of these merge faults, and fails on each broken rule tried: unnumbered edits, `seen` ignored, any patch passed on, no wait for patches, no empty edit, journal after sending, `open` with the editor's text, 1 change per report, no `kept_diff`, a patch over an unreported change
-
+- 344 seeds (1.7%) end with a word torn (278), back though deleted (48), or there twice (18)
+- without any death: only torn words, 29 of 3 000; without the peer too, 1 of 3 000. A peer's edit of a word that has half arrived does that in Automerge alone
+- doubled and returned come only with deaths (of the daemon or of a client). The 1 case traced: the daemon died after it took edit `n` and before the client learned that version, so 2 texts were compared, which do not tell which of equal characters was meant; the others are not traced
+  - to close it, `applied` would answer the version of edit `n` too: the daemon would have to save it, with the store's format; not made
+- versions alone changed little (367 seeds before)
+- not done: the check does not tell the unavoidable cases from the history; it allows 8 failures of any of these kinds in its 300 seeds and 3 more
+- the test fails on each broken rule tried: unnumbered edits, `seen` ignored, any patch passed on, no wait for patches, no empty edit, journal after sending, `open` with the editor's text, 1 change per report, no `kept_diff`, a patch over an unreported change
+- the model's daemon compares a file changed while it was down with `Document::update_text` only; the real one first compares it with its base
 ## Limits
 - typing without a pause delays others' changes, as before
 - each report is the whole text: time and memory per key grow with the file; Emacs takes 13 ms to make and send 1 of 1 MB

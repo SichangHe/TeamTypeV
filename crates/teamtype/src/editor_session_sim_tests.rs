@@ -62,6 +62,7 @@ enum Down {
     Connected,
     Answer(u64, Result<Value, String>),
     Edit(String, usize, crate::types::EditorTextDelta),
+    Version(String, usize, Vec<String>),
     Disconnected,
 }
 
@@ -717,6 +718,11 @@ impl World {
                 revision: revision as u64,
                 delta,
             },
+            Down::Version(uri, revision, heads) => Event::Version {
+                uri,
+                revision: revision as u64,
+                heads,
+            },
             Down::Disconnected => {
                 process.connection = Connection::default();
                 Event::Disconnected
@@ -880,10 +886,15 @@ impl World {
             Ok((value, messages)) => (Ok(value), messages),
             Err(why) => (Err(why), vec![]),
         };
+        let is_taken = answer.is_ok();
+        self.notify(id, messages);
+        if is_taken && matches!(message, ToDaemon::Open { .. } | ToDaemon::Edit { .. }) {
+            self.tell_version(id);
+        }
+        // The version is there once the answer is.
         if let Some(request) = request {
             self.put(id, Down::Answer(request, answer));
         }
-        self.notify(id, messages);
         self.write_file();
     }
 
@@ -894,7 +905,9 @@ impl World {
     ) -> Result<(Value, Vec<ToEditor>), String> {
         let success = json!("success");
         match message {
-            ToDaemon::DaemonWriter { .. } => return Ok((json!({"namedEdits": 1}), vec![])),
+            ToDaemon::DaemonWriter { .. } => {
+                return Ok((json!({"namedEdits": 1, "versions": 1}), vec![]));
+            }
             ToDaemon::Applied { session, .. } => {
                 let forgotten = self.daemon.named.asked(session, path(), id);
                 self.forget(forgotten);
@@ -944,16 +957,30 @@ impl World {
                         ..
                     }
                 );
-                let diff = if is_named {
-                    crate::types::kept_diff
-                } else {
-                    crate::types::checked_diff
+                let known = match message {
+                    ToDaemon::Open {
+                        version: Some(version),
+                        ..
+                    } => self.daemon.doc.since_version(&path(), content, version),
+                    _ => None,
                 };
-                let chunks = diff(content, &shared);
-                if !matches!(chunks.as_slice(), [] | [dissimilar::Chunk::Equal(_)]) {
+                let deltas = known.unwrap_or_else(|| {
+                    let diff = if is_named {
+                        crate::types::kept_diff
+                    } else {
+                        crate::types::checked_diff
+                    };
+                    let chunks = diff(content, &shared);
+                    if matches!(chunks.as_slice(), [] | [dissimilar::Chunk::Equal(_)]) {
+                        vec![]
+                    } else {
+                        vec![chunks.into()]
+                    }
+                });
+                for delta in deltas {
                     let update = ComponentMessage::Edit {
                         file_path: path(),
-                        delta: chunks.into(),
+                        delta,
                     };
                     let connection = self.daemon.connections.get_mut(&id).expect("open");
                     messages.extend(connection.message_from_inside(&update));
@@ -989,6 +1016,19 @@ impl World {
         }
     }
 
+    fn tell_version(&mut self, id: usize) {
+        let connection = self.daemon.connections.get(&id);
+        let Some((text, revision)) = connection.and_then(|c| c.state(&path())) else {
+            return;
+        };
+        if text != self.doc_text() {
+            return;
+        }
+        let heads = self.daemon.doc.get_heads();
+        let heads = heads.iter().map(ToString::to_string).collect();
+        self.put(id, Down::Version(self.uri(), revision, heads));
+    }
+
     fn broadcast(&mut self, except: Option<usize>, message: &ComponentMessage) {
         let ids: Vec<usize> = self.daemon.connections.keys().copied().collect();
         for id in ids {
@@ -996,6 +1036,7 @@ impl World {
                 let connection = self.daemon.connections.get_mut(&id).expect("open");
                 let messages = connection.message_from_inside(message);
                 self.notify(id, messages);
+                self.tell_version(id);
             }
         }
     }
@@ -1298,7 +1339,9 @@ fn run(seed: u64, n_steps: usize) -> Result<(), String> {
             world.step();
         }
         world.rest();
-        world.judge()
+        let judged = world.judge();
+        trace!("JUDGED {judged:?}");
+        judged
     });
     played.unwrap_or_else(|panic| {
         let text = panic.downcast_ref::<String>().cloned();
@@ -1394,4 +1437,44 @@ fn a_new_daemon_is_asked_only_once_no_patch_is_on_its_way() {
         seen: 1,
     };
     assert_eq!(step(plugin(applied)), 1);
+}
+
+/// Each version repeats the patches that the editor has not applied: they count for the size.
+#[test]
+fn versions_with_large_patches_get_the_journal_rewritten() {
+    let mut client = Client::new("c".into());
+    let plugin = |message| Event::Plugin {
+        id: None,
+        message,
+        journal: None,
+    };
+    let answer = |id| Event::Answer {
+        id,
+        result: Ok(json!({"namedEdits": 1, "versions": 1})),
+    };
+    let _ = client.step(plugin(FromPlugin::Open {
+        tab: "t".into(),
+        uri: "file:///f".into(),
+        text: String::new(),
+        resume: None,
+    }));
+    for event in [Event::Connected, answer(1), answer(2)] {
+        let _ = client.step(event);
+    }
+    let delta = serde_json::from_value(json!([{"range": {"start": {"line": 0, "character": 0},
+        "end": {"line": 0, "character": 0}}, "replacement": "x".repeat(30_000)}]));
+    let _ = client.step(Event::Patch {
+        uri: "file:///f".into(),
+        revision: 0,
+        delta: delta.expect("a delta"),
+    });
+    let is_rewritten = (0..8).any(|_| {
+        let actions = client.step(Event::Version {
+            uri: "file:///f".into(),
+            revision: 0,
+            heads: vec![],
+        });
+        (actions.iter()).any(|action| matches!(action, Action::Rewrite { .. }))
+    });
+    assert!(is_rewritten);
 }

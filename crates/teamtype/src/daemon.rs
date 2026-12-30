@@ -4,7 +4,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::iter::repeat_with;
 use std::path::{Path, PathBuf};
@@ -31,13 +31,13 @@ use crate::editor::{self, EditorId};
 use crate::editor_connection::EditorConnection;
 use crate::editor_protocol::{
     EditorProtocolMessageError, EditorProtocolMessageFromEditor, EditorProtocolMessageToEditor,
-    IncomingMessage, JSONRPCId, JSONRPCResponse, OutgoingMessage,
+    IncomingMessage, JSONRPCId, JSONRPCResponse, OutgoingMessage, Version,
 };
 use crate::files::{Change, Files, Outside};
 use crate::git_forward;
 use crate::named_edits::{Forgotten, NamedEdits};
 use crate::outbox::{EditorOutbox, MAX_WAITING_BYTES, PeerOutbox};
-use crate::path::{FileUri, RelativePath};
+use crate::path::{AbsolutePath, FileUri, RelativePath};
 use crate::peer;
 use crate::perf;
 use crate::sandbox;
@@ -200,6 +200,8 @@ pub struct DocumentActor {
     doc_changed_ping_tx: DocChangedSender,
     files: Files,
     editor_connections: HashMap<EditorId, EditorConnection>,
+    /// The editors that asked for the versions of their texts.
+    version_editors: HashSet<EditorId>,
     named_edits: NamedEdits<RelativePath>,
     /// Also of editors that were disconnected but have not taken everything yet: one that lacked
     /// the answer to an edit would send it again, or give the text up, when it reconnects.
@@ -325,6 +327,7 @@ impl DocumentActor {
             doc_changed_ping_tx,
             files,
             editor_connections: HashMap::default(),
+            version_editors: HashSet::default(),
             named_edits: NamedEdits::new(),
             editor_outboxes: HashMap::default(),
             stopping: None,
@@ -650,6 +653,7 @@ impl DocumentActor {
 
     fn close_editor(&mut self, editor_id: EditorId) {
         self.editor_connections.remove(&editor_id);
+        self.version_editors.remove(&editor_id);
 
         let cursor_id = self.cursor_id(editor_id);
         debug!("Deleting cursor {cursor_id}.");
@@ -898,10 +902,10 @@ impl DocumentActor {
         editor_id: EditorId,
         message: &EditorProtocolMessageFromEditor,
     ) -> Result<Vec<EditorProtocolMessageToEditor>, EditorProtocolMessageError> {
-        if matches!(
-            message,
-            EditorProtocolMessageFromEditor::DaemonWriter { .. }
-        ) {
+        if let EditorProtocolMessageFromEditor::DaemonWriter { versions, .. } = message {
+            if *versions {
+                self.version_editors.insert(editor_id);
+            }
             return Ok(vec![]);
         }
         self.check_edit_name(editor_id, message)?;
@@ -933,7 +937,11 @@ impl DocumentActor {
                         ..
                     }
                 );
-                let opened = self.open_in_editor(editor_id, file_path, content, is_named);
+                let version = match message {
+                    EditorProtocolMessageFromEditor::Open { version, .. } => version.as_ref(),
+                    _ => None,
+                };
+                let opened = self.open_in_editor(editor_id, file_path, content, is_named, version);
                 messages_to_editor.extend(opened);
             }
             ComponentMessage::Close { file_path } => {
@@ -983,12 +991,25 @@ impl DocumentActor {
         content: &str,
         // Whether edits made from `content` before the difference arrives may follow.
         is_named: bool,
+        version: Option<&Version>,
     ) -> Vec<EditorProtocolMessageToEditor> {
-        let Some(shared) = self.shared_text(path) else {
+        if self.shared_text(path).is_none() {
             self.files.open_text(path, content);
             self.fill_editors(path, content, Some(editor_id));
             return vec![];
-        };
+        }
+        // What the editor's text came from is known: nothing has to be guessed.
+        let known = version.and_then(|version| self.files.since_version(path, content, version));
+        if let Some(deltas) = known {
+            let mut messages = vec![];
+            for delta in deltas {
+                let file_path = path.clone();
+                let update = ComponentMessage::Edit { file_path, delta };
+                messages.extend(self.process_in_editor(editor_id, &update));
+            }
+            return messages;
+        }
+        let shared = self.shared_text(path).expect("it was there");
         let diff = if is_named {
             crate::types::kept_diff
         } else {
@@ -1150,28 +1171,47 @@ impl DocumentActor {
                 }
             }
             Ok(messages) => {
-                let names_edits = matches!(
-                    payload,
-                    EditorProtocolMessageFromEditor::DaemonWriter { named_edits: true }
-                );
-                let result = if names_edits {
-                    serde_json::json!({ "namedEdits": 1 })
-                } else {
-                    "success".into()
+                let result = match payload {
+                    EditorProtocolMessageFromEditor::DaemonWriter {
+                        named_edits: true,
+                        versions: true,
+                    } => serde_json::json!({ "namedEdits": 1, "versions": 1 }),
+                    EditorProtocolMessageFromEditor::DaemonWriter {
+                        named_edits: true, ..
+                    } => serde_json::json!({ "namedEdits": 1 }),
+                    _ => "success".into(),
                 };
                 let response =
                     OutgoingMessage::Response(JSONRPCResponse::RequestSuccess { id, result });
+                // An editor that asks for versions gets the answer last: the version is there
+                // once the answer is.
+                let is_last = self.version_editors.contains(&editor_id)
+                    && matches!(
+                        payload,
+                        EditorProtocolMessageFromEditor::Open { .. }
+                            | EditorProtocolMessageFromEditor::Edit { .. }
+                    );
+                let mut response = Some(response);
                 let outbox = self.editor_outbox(editor_id);
                 if matches!(
                     payload,
                     EditorProtocolMessageFromEditor::DaemonWriter { .. }
                 ) {
-                    outbox.put_at_once(response);
-                } else {
-                    outbox.put(response);
+                    outbox.put_at_once(response.take().expect("unsent"));
+                } else if !is_last {
+                    outbox.put(response.take().expect("unsent"));
                 }
                 for message in messages {
                     outbox.put(OutgoingMessage::Notification(message));
+                }
+                if let EditorProtocolMessageFromEditor::Open { uri, .. }
+                | EditorProtocolMessageFromEditor::Edit { uri, .. } = &payload
+                    && let Some(path) = self.path_of_uri(uri)
+                {
+                    self.tell_version(editor_id, &path);
+                }
+                if let Some(response) = response {
+                    self.editor_outbox(editor_id).put(response);
                 }
             }
         }
@@ -1305,6 +1345,32 @@ impl DocumentActor {
         for message_to_editor in self.process_in_editor(editor_id, message) {
             self.put_for_editor(editor_id, OutgoingMessage::Notification(message_to_editor));
         }
+        if let ComponentMessage::Edit { file_path, .. } = message {
+            self.tell_version(editor_id, file_path);
+        }
+    }
+
+    /// Which version of the document the editor's text of the file is, once it got everything.
+    fn tell_version(&mut self, editor_id: EditorId, path: &RelativePath) {
+        if !self.version_editors.contains(&editor_id) {
+            return;
+        }
+        let connection = self.editor_connections.get(&editor_id);
+        let Some((text, revision)) = connection.and_then(|c| c.state(path)) else {
+            return;
+        };
+        if self.shared_text(path) != Some(text) {
+            return;
+        }
+        let Ok(uri) = AbsolutePath::from_parts(&self.app_config.base_dir, path) else {
+            return;
+        };
+        let message = EditorProtocolMessageToEditor::Version {
+            uri: uri.to_file_uri().to_string(),
+            revision,
+            heads: self.files.heads(),
+        };
+        self.put_for_editor(editor_id, OutgoingMessage::Notification(message));
     }
 
     fn put_for_peers(&mut self, cursor: &EphemeralMessage) {

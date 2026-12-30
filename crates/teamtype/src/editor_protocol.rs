@@ -87,6 +87,13 @@ pub enum EditorProtocolMessageToEditor {
         revision: usize,
         delta: EditorTextDelta,
     },
+    /// Only to a connection that asked for versions: with all the daemon's edits sent so far, and
+    /// its own up to `revision`, the editor's text of the file is the document's at `heads`.
+    Version {
+        uri: DocumentUri,
+        revision: usize,
+        heads: Vec<String>,
+    },
     Cursor {
         userid: CursorId,
         name: Option<String>,
@@ -116,12 +123,24 @@ pub struct EditorProtocolMessageError {
     pub data: Option<String>,
 }
 
+/// A version of the shared document, from which an editor's text of a file comes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Version {
+    pub heads: Vec<String>,
+    /// The daemon's edits that the editor's text lacks to be the document's at `heads`, as sent.
+    #[serde(default)]
+    pub ahead: Vec<EditorTextDelta>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
 pub enum EditorProtocolMessageFromEditor {
     DaemonWriter {
         #[serde(default, rename = "namedEdits", skip_serializing_if = "is_false")]
         named_edits: bool,
+        /// Ask for `version` notifications.
+        #[serde(default, skip_serializing_if = "is_false")]
+        versions: bool,
     },
     /// Which edits of `session` the document has, asked after a connection ended. See `named_edits`.
     Applied {
@@ -141,6 +160,10 @@ pub enum EditorProtocolMessageFromEditor {
         daemon_writes: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<String>,
+        /// Where `content` comes from, if the daemon told it: the difference to the shared text is
+        /// then known, not guessed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<Version>,
     },
     Close {
         uri: DocumentUri,
@@ -187,6 +210,7 @@ mod test_serde {
                     saves_file: false,
                     daemon_writes: false,
                     session: None,
+                    version: None,
                 }
             }
         );
@@ -207,6 +231,7 @@ mod test_serde {
                     saves_file: false,
                     daemon_writes: false,
                     session: None,
+                    version: None,
                 }
             }
         );

@@ -258,6 +258,11 @@ impl OTServer {
     }
 
     #[must_use]
+    pub const fn editor_revision(&self) -> usize {
+        self.core.editor_revision
+    }
+
+    #[must_use]
     pub fn current_content(&self) -> &str {
         &self.core.current_content
     }

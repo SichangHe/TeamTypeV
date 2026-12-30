@@ -15,7 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::editor_protocol::EditorProtocolMessageFromEditor as ToDaemon;
+use crate::editor_protocol::{EditorProtocolMessageFromEditor as ToDaemon, Version};
 use dissimilar::Chunk;
 
 use crate::types::{EditorTextDelta, EditorTextOp, Position, Range, kept_diff};
@@ -190,6 +190,8 @@ pub struct Saved {
     session: Option<String>,
     /// How many edits of `session` are in `base`.
     folded: u64,
+    /// The newest version of the document that the daemon told in `session`, and after which edit.
+    at: Option<(u64, Version)>,
     /// The daemon answered an `open` of this tab.
     opened: bool,
     closing: bool,
@@ -204,6 +206,12 @@ pub enum Record {
     },
     Forwarded(Patch),
     Applied(u64),
+    /// The editor's text as of edit `n` of the session, and the patches that it lacks, is the
+    /// document's at the version.
+    At {
+        n: u64,
+        version: Version,
+    },
     /// The document has the edits of the session up to this one.
     Folded(u64),
     Session(String),
@@ -284,6 +292,13 @@ impl Journal {
                     apply_patch(&patch, &mut self.text)?;
                     self.saved.log.push_back(Entry::Patch(patch));
                     self.saved.seen += 1;
+                    let last_n = self.last_n();
+                    if let Some((n, version)) = &mut self.saved.at
+                        && *n == last_n
+                        && !version.ahead.is_empty()
+                    {
+                        version.ahead.remove(0);
+                    }
                 }
             }
             Record::Folded(n) => {
@@ -294,8 +309,16 @@ impl Journal {
             }
             Record::Session(name) => {
                 self.saved.session = Some(name.clone());
+                // A version of `base` itself holds for the new session too.
+                let of_base = self
+                    .saved
+                    .at
+                    .take()
+                    .filter(|(n, _)| *n == self.saved.folded);
+                self.saved.at = of_base.map(|(_, version)| (0, version));
                 self.saved.folded = 0;
             }
+            Record::At { n, version } => self.saved.at = Some((*n, version.clone())),
             Record::Opened => self.saved.opened = true,
             Record::Closing => self.saved.closing = true,
             Record::Collapse => {
@@ -389,6 +412,12 @@ pub enum Event {
         revision: u64,
         delta: EditorTextDelta,
     },
+    /// The daemon's `version`.
+    Version {
+        uri: String,
+        revision: u64,
+        heads: Vec<String>,
+    },
     /// The daemon's `cursor`, passed on.
     Cursor(Value),
     /// After [`Action::RetryLater`].
@@ -478,6 +507,8 @@ struct Tab {
     /// The daemon refused an edit; all goes as 1 change. Until an edit is answered.
     is_recovering: bool,
     n_journal_bytes: usize,
+    /// The daemon's edits after `.0` edits of the session, as sent, that the editor did not apply.
+    ahead: (u64, VecDeque<EditorTextDelta>),
 }
 
 impl Tab {
@@ -490,6 +521,7 @@ impl Tab {
             owner: Owner::Editor,
             is_recovering: false,
             n_journal_bytes: 0,
+            ahead: (0, VecDeque::new()),
         }
     }
 }
@@ -581,7 +613,10 @@ impl Client {
             } => self.plugin(id, message, journal.map(|journal| *journal)),
             Event::EditorGone => self.editor_gone(),
             Event::Connected => {
-                let message = ToDaemon::DaemonWriter { named_edits: true };
+                let message = ToDaemon::DaemonWriter {
+                    named_edits: true,
+                    versions: true,
+                };
                 self.request(Request::Hello, message);
             }
             Event::Disconnected => self.disconnected(),
@@ -595,6 +630,11 @@ impl Client {
                 revision,
                 delta,
             } => self.patch(&uri, revision, &delta),
+            Event::Version {
+                uri,
+                revision,
+                heads,
+            } => self.version(&uri, revision, heads),
             Event::Cursor(params) => {
                 if !self.is_editor_gone {
                     self.actions.push(notification("cursor", &params));
@@ -647,6 +687,10 @@ impl Client {
         let n_bytes = match &record {
             Record::Typed { splice, .. } => splice.insert.len() + 64,
             Record::Forwarded(patch) => patch.iter().map(|s| s.insert.len() + 64).sum(),
+            Record::At { version, .. } => {
+                let ops = version.ahead.iter().flat_map(|edit| &edit.0);
+                ops.map(|op| op.replacement.len() + 64).sum::<usize>() + 128
+            }
             _ => 32,
         };
         let tab = &mut self.tabs[i];
@@ -703,6 +747,12 @@ impl Client {
             }
             FromPlugin::Applied { tab, seen } => {
                 if let Some(i) = self.index(&tab) {
+                    let journal = &self.tabs[i].journal;
+                    if self.tabs[i].ahead.0 == journal.last_n() {
+                        for _ in journal.saved.seen..seen {
+                            self.tabs[i].ahead.1.pop_front();
+                        }
+                    }
                     self.record(i, Record::Applied(seen));
                 }
             }
@@ -835,6 +885,13 @@ impl Client {
         let Some(i) = self.tab_of(uri) else {
             return;
         };
+        let tab = &mut self.tabs[i];
+        if matches!(tab.link, Link::Live { .. }) {
+            if tab.ahead.0 != revision {
+                tab.ahead = (revision, VecDeque::new());
+            }
+            tab.ahead.1.push_back(delta.clone());
+        }
         let tab = &self.tabs[i];
         // Else the plugin has, or had, a change that the daemon had not seen: it sends it again.
         if tab.owner != Owner::Editor
@@ -857,6 +914,29 @@ impl Client {
             let params = json!({"tab": id, "turn": turn, "delta": delta});
             self.actions.push(notification("patch", &params));
         }
+    }
+
+    fn version(&mut self, uri: &str, revision: u64, heads: Vec<String>) {
+        let Some(i) = self.tab_of(uri) else {
+            return;
+        };
+        let tab = &self.tabs[i];
+        if !matches!(tab.link, Link::Live { .. }) {
+            return;
+        }
+        let ahead = if tab.ahead.0 == revision {
+            tab.ahead.1.iter().cloned().collect()
+        } else {
+            vec![]
+        };
+        let version = Version { heads, ahead };
+        self.record(
+            i,
+            Record::At {
+                n: revision,
+                version,
+            },
+        );
     }
 
     /// The daemon's view of the tab is not to be trusted: it starts anew, with all that the document
@@ -960,6 +1040,10 @@ impl Client {
     /// before it got these is then crossed, as any patch that a change crosses.
     fn send_open(&mut self, i: usize) {
         self.n_sessions += 1;
+        let saved = &self.tabs[i].journal.saved;
+        let known = saved.at.as_ref().filter(|(n, _)| *n == saved.folded);
+        let version = known.map(|(_, version)| version.clone());
+        self.tabs[i].ahead = (0, VecDeque::new());
         let session = format!("{}-{}", self.name, self.n_sessions);
         if !self.record(i, Record::Session(session.clone())) {
             return;
@@ -975,6 +1059,7 @@ impl Client {
             saves_file: false,
             daemon_writes: true,
             session: Some(session.clone()),
+            version,
         };
         let mut text = saved.base.clone();
         let mut edits = vec![];

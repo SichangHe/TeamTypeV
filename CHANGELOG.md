@@ -6,6 +6,12 @@ SPDX-FileCopyrightText: 2026 Caleb Maclennan <caleb@alerque.com>
 SPDX-License-Identifier: CC-BY-SA-4.0
 -->
 
+# Unreleased
+
+- `teamtypev client --session` keeps the editor's session: an edit is not doubled, lost or torn when the daemon or the client is killed, apart from rare cases of 2 people typing at 1 place. The Emacs plugin uses it; update TeamTypeV together with the plugin.
+- A named `open` may say which version of the document its text came from, so that the daemon merges what was typed instead of comparing 2 texts. Older plugins and daemons work as before.
+- A file changed while the daemon was down is merged word by word, so that text which others delete meanwhile does not tear the new words apart.
+
 # 0.9.2 (2026-07-08)
 
 *Teamtype enables real-time peer-to-peer collaborative editing of local files using your own text editor or other tools.

@@ -85,13 +85,14 @@ The protocol uses a couple of basic data types (we're using the same syntax to s
 
 These should be sent as JSON-RPC requests, so that the daemon can send back errors.
 
-#### `"daemonWriter" {namedEdits?: true}`
+#### `"daemonWriter" {namedEdits?: true, versions?: true}`
 
 - Send this once after connecting. A daemon that writes shared files itself, as this protocol requires, answers with success.
   If the answer is an error, the daemon is too old: do not share any file with it.
 - With `namedEdits: true`, a daemon that can name edits answers `{"namedEdits": 1}`. Only then use `session`, `n` and `"applied"` below: an older daemon ends the connection at `"applied"`.
+- With `versions: true`, such a daemon answers `{"namedEdits": 1, "versions": 1}`, and then sends `"version"` (see below).
 
-#### `"open" {uri: DocumentUri, content: String, daemonWrites: true, session?: String}`
+#### `"open" {uri: DocumentUri, content: String, daemonWrites: true, session?: String, version?: {heads: [String], ahead?: [Delta]}}`
 
 - Sent when the editor opens a document.
   The daemon will respond either with a success, or with an error describing why the file could not be opened (for example, because it is an ignored file, or if it's not part of the daemons shared project).
@@ -103,6 +104,11 @@ These should be sent as JSON-RPC requests, so that the daemon can send back erro
   Without it, or with `savesFile: true` from older versions of the protocol, the daemon refuses to open the file.
 
 - `session` is a new random name for each `open`. It lets you ask which of its edits arrived, see `"applied"`.
+- `version`, only after `"versions": 1`, says what `content` was made from: the `heads` of the last `"version"` that you got for this file, and in `ahead` the edits from the daemon up to that version that are not in `content` yet (you received but did not apply them), in order. The daemon then sends what was typed since that version, instead of guessing it from 2 texts. If it does not have that version, or had another text then, it compares the texts as without it.
+
+#### `"version" {uri: DocumentUri, revision: number, heads: [String]}` (from the daemon)
+
+- Sent after `"versions": 1`, after the edits of one message of the daemon and before its answer: with your editor revision at `revision`, your text once you applied those edits is the daemon's document at `heads`.
 
 #### `"applied" {uri: DocumentUri, session: String}`
 

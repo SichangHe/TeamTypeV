@@ -27,6 +27,7 @@ use rand::RngExt;
 use tracing::{debug, error, warn};
 
 use crate::document::{self, Document};
+use crate::editor_protocol::Version;
 use crate::file_core::{
     Act, Content, Event, Look, Merge, Staged, State, Watched, same, step, watch,
 };
@@ -460,6 +461,25 @@ impl Files {
     /// The document as it is in memory. What leaves the daemon comes from [`Files::saved`].
     pub const fn doc(&self) -> &Document {
         &self.doc
+    }
+
+    /// As [`Document::since_version`].
+    pub fn since_version(
+        &mut self,
+        path: &RelativePath,
+        content: &str,
+        version: &Version,
+    ) -> Option<Vec<TextDelta>> {
+        self.doc.since_version(path, content, version)
+    }
+
+    /// The document's version now.
+    pub fn heads(&mut self) -> Vec<String> {
+        self.doc
+            .get_heads()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
     }
 
     /// The text of a file up to which the document has everything: the last one written or merged.

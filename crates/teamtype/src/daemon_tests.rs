@@ -8,6 +8,7 @@ use tempfile::{TempDir, tempdir};
 
 use super::*;
 use crate::document::Document;
+use crate::editor_protocol::Version;
 use crate::path::AbsolutePath;
 
 mod races {
@@ -189,6 +190,7 @@ fn open_with(uri: &str, content: &str) -> EditorProtocolMessageFromEditor {
         saves_file: false,
         daemon_writes: true,
         session: None,
+        version: None,
     }
 }
 
@@ -798,6 +800,7 @@ async fn an_editor_learns_after_a_restart_which_edits_arrived() {
         saves_file: false,
         daemon_writes: true,
         session: Some(session.into()),
+        version: None,
     };
     let edit = |n| EditorProtocolMessageFromEditor::Edit {
         uri: uri.clone(),
@@ -908,6 +911,7 @@ fn open_test_editor(actor: &mut DocumentActor, path: &RelativePath) -> (String, 
                 saves_file: false,
                 daemon_writes: true,
                 session: None,
+                version: None,
             },
         )
         .expect("open");
@@ -1122,6 +1126,7 @@ async fn an_editor_that_does_not_read_is_disconnected_with_all_its_answers() {
         saves_file: false,
         daemon_writes: true,
         session: None,
+        version: None,
     };
     request(&mut actor, 2, 0, open);
     actor.app_config.max_waiting_bytes = Some(1000);
@@ -1270,7 +1275,10 @@ async fn an_editor_that_sends_no_more_still_gets_its_answers() {
                 &mut actor,
                 id,
                 n,
-                EditorProtocolMessageFromEditor::DaemonWriter { named_edits: false },
+                EditorProtocolMessageFromEditor::DaemonWriter {
+                    named_edits: false,
+                    versions: false,
+                },
             );
         }
         actor.handle(DocMessage::CloseEditorConnection(id));
@@ -1302,6 +1310,7 @@ async fn an_editor_learns_which_edits_arrived_before_its_client_died() {
         saves_file: false,
         daemon_writes: true,
         session: Some(session.into()),
+        version: None,
     };
     let edit = |edit_n: u64, text: &str| EditorProtocolMessageFromEditor::Edit {
         uri: uri.clone(),
@@ -1335,7 +1344,10 @@ async fn an_editor_learns_which_edits_arrived_before_its_client_died() {
         &mut actor,
         2,
         1,
-        EditorProtocolMessageFromEditor::DaemonWriter { named_edits: true },
+        EditorProtocolMessageFromEditor::DaemonWriter {
+            named_edits: true,
+            versions: false,
+        },
     );
     assert_eq!(
         results(&received(&mut actor, &mut alive)),
@@ -1388,6 +1400,7 @@ async fn a_named_edit_out_of_turn_changes_nothing() {
                 saves_file: false,
                 daemon_writes: true,
                 session: Some("s".into()),
+                version: None,
             },
         );
         for (id, edit_n) in [(1, 1), (2, bad_n)] {
@@ -1413,5 +1426,77 @@ async fn a_named_edit_out_of_turn_changes_nothing() {
             actor.current_file_content(&path),
             Some(&document::Content::String("xcontent1".into()))
         );
+    }
+}
+
+/// A word that stayed in a line rewritten meanwhile is not typed anew: a peer may have deleted it.
+#[tokio::test]
+async fn a_word_deleted_by_a_peer_stays_deleted_when_the_file_changed_while_the_daemon_was_down() {
+    let dir = setup_filesystem_for_testing();
+    let path = RelativePath::new("file1");
+    let mut peer = Document::default();
+    {
+        let mut actor = started(&dir);
+        sync_with(&mut actor, &mut peer);
+        actor.put("file1", "beta alpha gamma\n");
+        sync_with(&mut actor, &mut peer);
+    }
+    let rewritten = "QQQQQQQQQQQQQQQQQQQQ alpha RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR\n";
+    std::fs::write(dir.path().join("file1"), rewritten).unwrap();
+    let _ = peer.update_text("beta gamma\n", &path);
+    let mut actor = started(&dir);
+    sync_with(&mut actor, &mut peer);
+    let text = actor.text("file1").unwrap();
+    assert!(!text.contains("alpha"), "{text:?}");
+}
+
+/// From the version that an `open` names, what was typed since goes where it was typed, which 2
+/// texts alone do not tell. A version that the daemon does not have is compared as before.
+#[tokio::test]
+async fn a_named_open_is_brought_up_to_date_from_the_version_it_started_from() {
+    let unknown = "0".repeat(64);
+    for (names, content, place) in [("version", "a", 0), ("unknown", "aa", 2)] {
+        let dir = setup_filesystem_for_testing();
+        let mut actor = started(&dir);
+        actor.put("file1", "aa");
+        actor.settle();
+        let path = RelativePath::new("file1");
+        let uri = uri_of(&actor, "file1");
+        let mut heads = actor.files.heads();
+        let _first = connect_test_editor(&mut actor, 1);
+        request(&mut actor, 1, 0, open_with(&uri, "aa"));
+        // The file is not written while an editor has it open.
+        let mut peer = Document::default();
+        sync_with(&mut actor, &mut peer);
+        let _ = peer.apply_delta_to_doc(&crate::types::factories::insert(0, "a"), &path);
+        sync_with(&mut actor, &mut peer);
+        if names == "unknown" {
+            heads = vec![unknown.clone()];
+        }
+        let mut second = connect_test_editor(&mut actor, 2);
+        // The daemon's edit since that version that the editor has not applied.
+        let typed = crate::types::factories::ed_delta_single((0, 1), (0, 1), "a");
+        let ahead = if names == "version" {
+            vec![typed]
+        } else {
+            vec![]
+        };
+        request(
+            &mut actor,
+            2,
+            0,
+            EditorProtocolMessageFromEditor::Open {
+                uri,
+                content: content.into(),
+                saves_file: false,
+                daemon_writes: true,
+                session: Some("s".into()),
+                version: Some(Version { heads, ahead }),
+            },
+        );
+        actor.settle();
+        let messages = format!("{:?}", received(&mut actor, &mut second));
+        let typed_there = format!("character: {place} }} }}, replacement: \"a\"");
+        assert!(messages.contains(&typed_there), "{names}: {messages}");
     }
 }

@@ -197,6 +197,7 @@ async fn exchange(
                 saves_file: false,
                 daemon_writes: true,
                 session: None,
+                version: None,
             },
         ),
         (
