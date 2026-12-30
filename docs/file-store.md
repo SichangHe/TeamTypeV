@@ -121,7 +121,7 @@ was it exchanged? (`Intent` after a kill or an error; else the system said so)
 killed
 - before the save of an edit: not answered, so sent again; its number tells whether it was applied
 - while staging: a staged file that the store does not know is deleted
-- between the save of `Intent` and the next save: see above
+- between the save of `Intent` and the next save, up to 2 s after the exchange: see above
 - after a merge, before its save: neither is saved; done again from the same base
 
 power cut, system crash (a kill loses none of this: what a program wrote is there for all others)
@@ -149,8 +149,9 @@ times, measured
   - is in the file after 2.2 ms; 50 KB: 2.8 ms; 1 MB: 24 ms
 - estimate, not measured: 5 ms per `fsync` make that 25 ms, a hard disk 60 ms or more
 - bytes that reach the disk while 1 person types 5 characters per second (MB per minute; ext4, by `/proc/PID/io`); main waits for no `fsync`
-  - 50 KB: 5 (main 1), nearly all of it the store's log, of which each of the 2 saves per write takes 4 KB or more
-  - 1 MB: 4 to 39, mostly 18 to 30 (main 8 to 23); the rest is what Linux writes back before it is replaced
+  - 50 KB: 3 (main 1), nearly all of it the store's log, of which each save takes 4 KB or more
+    - 1 save per write, before it; that the file is in its place is saved with the next one, or after 2 s. Saved right away it was 5
+  - 1 MB: 4 to 39, mostly 8 to 30 (main 8 to 23); the rest is what Linux writes back before it is replaced
 - 3000 new files of 1.4 KB: written in 1.1 to 2.0 s (today 1.0 s); first look at all 0.12 s; later looks at all 0.6 s, then 0.2 s (today 0.4 s)
 - who typed each character, asked only when both sides changed a file: 0.15 s for 1 MB
 - another program's change reaches the document 0.2 s later than today, a deletion 2 s; a peer's new file is on the disk 0.2 s later
