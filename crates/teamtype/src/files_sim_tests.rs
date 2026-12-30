@@ -563,6 +563,7 @@ fn texts(doc: &Document) -> Vec<(RelativePath, String)> {
 struct UsersChanges {
     /// What the document had.
     shared: HashMap<String, String>,
+    is_cut: bool,
     typed: Vec<char>,
     /// Characters that the user saw and took away, with the text that they left.
     gone: Vec<(char, String)>,
@@ -887,6 +888,7 @@ impl World {
 
     /// Since the computer was started, and before the daemon is, the user works with the files.
     fn user_changes(&mut self, cut: Cut) {
+        self.changes.is_cut = cut != Cut::Nothing;
         for path in PATHS {
             let file = self.dir().join(path);
             let Ok(old) = fs::read_to_string(&file) else {
@@ -978,14 +980,22 @@ impl World {
         let changes = std::mem::take(&mut self.changes);
         let doc = self.daemon.as_ref().expect("runs").files.doc();
         let all: String = texts(doc).into_iter().map(|(_, text)| text).collect();
-        for c in changes.typed {
-            assert!(all.contains(c), "the user's {c} is not in {all:?}");
-        }
         let lost: Vec<String> = (fs::read_dir(self.dir().join(".teamtypev")).expect("readable"))
             .map(|entry| entry.expect("readable"))
             .filter(|entry| lossy(entry.file_name().as_encoded_bytes()).starts_with("lost-"))
             .filter_map(|entry| Some(lossy(&fs::read(entry.path()).ok()?).into_owned()))
             .collect();
+        for c in changes.typed {
+            // A copy is enough for what they typed into a torn file.
+            let in_copy = changes.is_cut && lost.iter().any(|lost| lost.contains(c));
+            assert!(
+                all.contains(c) || in_copy,
+                "the user's {c} is not in {all:?}"
+            );
+            if in_copy {
+                self.others.borrow_mut().deleted.insert(c);
+            }
+        }
         for (c, new) in changes.gone {
             // It can be an older content, which the power cut may have brought back.
             assert!(
@@ -1295,7 +1305,8 @@ impl World {
     /// Someone types on in the editor right after a saved edit, the daemon is killed before it
     /// writes the file, and the editor writes it, which has what it typed and maybe what peers did.
     fn editor_saves_without_daemon(&mut self) {
-        if self.git_runs || self.joining || self.trouble.is_some() {
+        // What a peer typed before would come in the middle.
+        if self.git_runs || self.joining || self.trouble.is_some() || !self.sync() {
             return;
         }
         self.pass(Duration::from_secs(300));

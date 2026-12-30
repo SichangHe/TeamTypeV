@@ -80,6 +80,7 @@ mut vanished_files_deleted files.rs 's/(None, ..) => is_name_known,/(None, ..) =
 mut deleted_files_restored files.rs 's/(None, ..) => is_name_known,/(None, ..) => false,/'
 mut changed_from_any_version files.rs 's/=> distance(known, found),$/=> (0, 0),/'
 mut no_copy_of_what_goes files.rs 's/^        ours\.filter(|_| !is_all_there),$/        ours.filter(|_| false),/'
+mut made_files_taken_for_missing files.rs 's/at\.changed_ns, true);$/at.changed_ns, false);/'
 mut never_brought_to_the_disk files.rs 's/^            \.chain(self\.next_sync)$//'
 # the order: nothing happens before it is saved
 mut exchange_without_save files.rs 's/^            self\.save()?;$/            let _ = self.save();/'

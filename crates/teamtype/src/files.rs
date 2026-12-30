@@ -1416,16 +1416,16 @@ impl Files {
     /// Finds out whether an exchange happened, which was saved as intended. `Left::Nothing`: the
     /// state is `Clean`.
     fn settle(&mut self, path: &RelativePath) -> Result<Left> {
-        let Some(State::Intent { base, staged, .. }) =
-            self.entries.get(path).map(|entry| &entry.state)
+        let Some(State::Intent { staged, .. }) = self.entries.get(path).map(|entry| &entry.state)
         else {
             return Ok(Left::Nothing);
         };
-        let (had_file, name) = (base.is_some(), staged.name);
+        let name = staged.name;
         let (place, at) = self.look(path)?;
         let stage = sandbox::look_staged(&self.base_dir, name);
         ensure!(stage != Look::Unknown, "cannot tell what is staged for it");
-        let (quiet, counts_at) = self.is_quiet(path, &place, at.changed_ns, had_file);
+        // Also a file that was to be made: it may have been there since.
+        let (quiet, counts_at) = self.is_quiet(path, &place, at.changed_ns, true);
         let event = Event::Both {
             stage,
             place,
@@ -3647,6 +3647,27 @@ mod tests {
         folder.settle();
         folder.assert_has("user\none\ntwo\n", "both");
         assert_eq!(folder.lost_texts(), ["user\none\n"]);
+    }
+
+    /// The daemon was killed right after it made the file, and another program empties it to save it.
+    #[test]
+    fn a_save_right_after_the_file_was_made() {
+        let mut folder = Folder::with("");
+        fs::remove_file(folder.file()).expect("removed");
+        folder.settle();
+        folder.shares("one\n");
+        folder.reconcile(false).expect("works");
+        folder.now += QUIET;
+        folder.reconcile(false).expect("works");
+        assert_eq!(folder.on_disk().as_deref(), Some("one\n"));
+        folder.files = None;
+        fs::write(folder.file(), "").expect("written");
+        folder.restart();
+        for _ in 0..3 {
+            folder.reconcile(false).expect("works");
+            folder.now += QUIET;
+        }
+        assert_eq!(folder.shared(), Some(&Shared::String("one\n".into())));
     }
 
     /// Another program saved the file, the document has it, and then the power cut took it back.
