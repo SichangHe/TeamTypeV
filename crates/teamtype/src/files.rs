@@ -3636,17 +3636,20 @@ mod tests {
     /// is not deleted.
     #[test]
     fn a_change_to_a_file_that_a_power_cut_made_older() {
-        let mut folder = Folder::with("one\n");
-        folder.shares("one\ntwo\n");
-        folder.reconcile(false).expect("works");
-        folder.files = None;
-        fs::write(folder.staged().remove(0), "one\ntwo\n").expect("written");
-        store::boot_again();
-        fs::write(folder.file(), "user\none\n").expect("written");
-        folder.restart();
-        folder.settle();
-        folder.assert_has("user\none\ntwo\n", "both");
-        assert_eq!(folder.lost_texts(), ["user\none\n"]);
+        // Also when what is staged does not tell which one it is.
+        for staged in ["one\ntwo\n", "one\nt"] {
+            let mut folder = Folder::with("one\n");
+            folder.shares("one\ntwo\n");
+            folder.reconcile(false).expect("works");
+            folder.files = None;
+            fs::write(folder.staged().remove(0), staged).expect("written");
+            store::boot_again();
+            fs::write(folder.file(), "user\none\n").expect("written");
+            folder.restart();
+            folder.settle();
+            folder.assert_has("user\none\ntwo\n", staged);
+            assert_eq!(folder.lost_texts(), ["user\none\n"]);
+        }
     }
 
     /// The daemon was killed right after it made the file, and another program empties it to save it.
@@ -3767,7 +3770,7 @@ mod tests {
         }
         folder.assert_has("one\ntwo\n", "at rest");
         let path = folder.path.clone();
-        assert!(folder.files().entries[&path].synced_ns != 0);
+        assert!(folder.files().entries[&path].synced_ns > UNSYNCED);
     }
 
     /// Typing for long in a big file: neither the store nor what is written to it grows with the file.
