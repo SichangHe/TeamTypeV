@@ -144,6 +144,7 @@ async fn assert_nvim_input_yields_replacements(
     input: &str,
     mut expected_replacements: Vec<EditorTextOp>,
 ) {
+    teamtypev_binary(); // Building it takes longer than the test may.
     timeout(Duration::from_secs(5), async {
                 let (nvim, _file_path, mut socket, _dir) = Neovim::new_teamtypev_enabled(initial_content).await;
                 socket.acknowledge_open().await;

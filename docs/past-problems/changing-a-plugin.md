@@ -5,8 +5,6 @@ read before you change `nvim-plugin/`, `vscode-plugin/` or `emacs-plugin/`, or w
 - protocol: `book/src/editor-plugin-dev-guide.md`
 
 checks that do not run by themselves
-- the tests inside a real VS Code (`npm test`, `verification/vscode-live.cjs`)
-    - run the workflow "VS Code in a real window" by hand, or see [DEVELOPMENT.md](../../vscode-plugin/DEVELOPMENT.md)
 - a new editor release silently stopped showing others' text
     - add each new Neovim release to `nvim-plugin.yml`, `general.yml`, `whole-product.yml`
     - Emacs in CI is the one of GitHub's Ubuntu: try a new Emacs by hand

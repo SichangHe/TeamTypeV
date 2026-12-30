@@ -72,5 +72,5 @@ VS Code
 tests
 - CLI: `crates/teamtype/tests/agent_commands.rs` (questions, refusals), `main.rs` tests (help tree)
 - VS Code pure functions: `vscode-plugin/verification/start.cjs` (in CI)
-- VS Code in a real window: `vscode-plugin/src/test/start.test.ts` (`xvfb-run npx vscode-test`, local)
+- VS Code in a real window: `vscode-plugin/src/test/start.test.ts` (`xvfb-run npx vscode-test`)
 - installer: `verification/test_install.py`
