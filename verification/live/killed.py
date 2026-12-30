@@ -34,7 +34,7 @@ from pathlib import Path
 from chaos import CLOSED_FILES, OPEN_FILES, Chaos
 from editors import press_in_nvim
 
-SETTLE_LIMIT_S = 60
+SETTLE_LIMIT_S = 30  # without a change in any file
 SAME_FILE = "same.txt"
 NAMED_FILES = [*CLOSED_FILES, SAME_FILE]
 FILES = OPEN_FILES + NAMED_FILES
@@ -304,13 +304,18 @@ async def play(world: Chaos, rng: random.Random, n_kills: int) -> str:
     is_over.set()
     _ = await asyncio.gather(*busy)
 
-    began = time.monotonic()
+    began = moved = time.monotonic()
+    texts: list[str] = []
     while True:
+        now = [world.text(person, name) for person in world.people for name in FILES]
+        if now != texts:
+            texts, moved = now, time.monotonic()
         found, n_twice = await problems(world, editors)
         if not found and n_twice <= n_kills:
             break
         world.log(f"not yet: {len(found)} problems, {found[:3]}")
-        if time.monotonic() - began > SETTLE_LIMIT_S:
+        # On a busy computer Neovim can take minutes to catch up. That is late, not lost: only wait for rest.
+        if time.monotonic() - moved > SETTLE_LIMIT_S:
             raise AssertionError(f"of {len(world.present)} lines, {len(found)} problems, {n_twice} twice with Neovim "
                                  f"after {n_kills} kills:\n" + "\n".join(found[:20]))
         await asyncio.sleep(0.5)

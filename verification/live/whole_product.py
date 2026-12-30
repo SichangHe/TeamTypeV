@@ -55,7 +55,7 @@ PARTS = {
     "git": Part(["bash", str(LIVE / "git_forward.sh")], {"LONG_S": "3"}),
     "terminal": Part(["python3", str(LIVE / "git_terminal.py")]),
     "stopped editor": Part(["python3", str(LIVE / "stopped_editor.py")]),
-    "killed": Part(["python3", str(LIVE / "killed.py")], limit_factor=2),
+    "killed": Part(["python3", str(LIVE / "killed.py")], limit_factor=4),
     "moves": Part(["python3", str(LIVE / "moves.py")]),
     "full disk": Part(["python3", str(LIVE / "full_disk.py")]),
 }
