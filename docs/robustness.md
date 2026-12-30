@@ -51,7 +51,8 @@ steps, each a working product
   - replaces `doc`, `pending-writes`, `displaced-*`, `.base`, `removed-*`, `open-files`, the base entries in the shared document, `was_written`
   - an older program must refuse the new store, not start empty beside it
 - 4 one editor session for all editors
-  - `teamtypev client` keeps the tab's text, unanswered edits and reconnecting; now it only passes bytes on
+  - in `main`: [the session, and `teamtypev save` for a missing daemon](editor-session.md); Emacs uses it. Next: Neovim, `agent-edit`, VS Code; then Obsidian uses `teamtypev save`
+  - `teamtypev client` keeps the tab's text, unanswered edits and reconnecting; for the other editors it only passes bytes on
   - a plugin reports changes, applies a patch only when it has reported nothing newer, and sends its full text when unsure
   - without a daemon, a plugin must not guess what the file already holds: it gives its named edits to a command that opens the store under the daemon's lock, applies them, writes the file and ends
     - needs the store of step 3; the edits' numbers tell which are applied already, and a starting daemon waits for the lock
