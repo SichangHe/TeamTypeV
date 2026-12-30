@@ -1,0 +1,29 @@
+{"editor":"obsidian","send":{"jsonrpc":"2.0","id":1,"method":"daemonWriter","params":{"namedEdits":true}}}
+{"editor":"obsidian","expect":{"jsonrpc":"2.0","id":1,"result":{"namedEdits":1}}}
+{"editor":"other","send":{"jsonrpc":"2.0","id":1,"method":"daemonWriter","params":{}}}
+{"editor":"other","expect":{"jsonrpc":"2.0","id":1,"result":"*"}}
+{"editor":"obsidian","send":{"jsonrpc":"2.0","id":2,"method":"open","params":{"uri":"file://$ROOT/note.md","content":"one 😀\ntwo\n","daemonWrites":true,"session":"s1"}}}
+{"editor":"obsidian","expect":{"jsonrpc":"2.0","id":2,"result":"success"}}
+{"editor":"other","send":{"jsonrpc":"2.0","id":2,"method":"open","params":{"uri":"file://$ROOT/note.md","content":"one 😀\ntwo\n","daemonWrites":true}}}
+{"editor":"other","expect":{"jsonrpc":"2.0","id":2,"result":"success"}}
+{"editor":"other","send":{"jsonrpc":"2.0","method":"cursor","params":{"uri":"file://$ROOT/note.md","ranges":[{"start":{"line":0,"character":5},"end":{"line":0,"character":5}}]}}}
+{"editor":"obsidian","expect":{"jsonrpc":"2.0","method":"cursor","params":{"userid":"*","name":"*","uri":"file://$ROOT/note.md","ranges":[{"start":{"line":0,"character":5},"end":{"line":0,"character":5}}]}}}
+{"editor":"other","send":{"jsonrpc":"2.0","id":3,"method":"edit","params":{"uri":"file://$ROOT/note.md","revision":0,"delta":[{"range":{"start":{"line":0,"character":5},"end":{"line":0,"character":5}},"replacement":"!"}]}}}
+{"editor":"other","expect":{"jsonrpc":"2.0","id":3,"result":"success"}}
+{"editor":"obsidian","expect":{"jsonrpc":"2.0","method":"edit","params":{"uri":"file://$ROOT/note.md","revision":0,"delta":[{"range":{"start":{"line":0,"character":5},"end":{"line":0,"character":5}},"replacement":"!"}]}}}
+{"editor":"obsidian","send":{"jsonrpc":"2.0","id":3,"method":"edit","params":{"uri":"file://$ROOT/note.md","revision":1,"delta":[{"range":{"start":{"line":1,"character":3},"end":{"line":1,"character":3}},"replacement":"?"}],"session":"s1","n":1}}}
+{"editor":"obsidian","expect":{"jsonrpc":"2.0","id":3,"result":"success"}}
+{"editor":"other","expect":{"jsonrpc":"2.0","method":"edit","params":{"uri":"file://$ROOT/note.md","revision":1,"delta":[{"range":{"start":{"line":1,"character":3},"end":{"line":1,"character":3}},"replacement":"?"}]}}}
+{"editor":"obsidian","send":{"jsonrpc":"2.0","method":"cursor","params":{"uri":"file://$ROOT/note.md","ranges":[{"start":{"line":1,"character":0},"end":{"line":1,"character":3}}]}}}
+{"editor":"other","expect":{"jsonrpc":"2.0","method":"cursor","params":{"userid":"*","name":"*","uri":"file://$ROOT/note.md","ranges":[{"start":{"line":1,"character":0},"end":{"line":1,"character":3}}]}}}
+{"editor":"obsidian","send":{"jsonrpc":"2.0","id":4,"method":"applied","params":{"uri":"file://$ROOT/note.md","session":"s1"}}}
+{"editor":"obsidian","expect":{"jsonrpc":"2.0","id":4,"result":{"n":1}}}
+{"editor":"obsidian","send":{"jsonrpc":"2.0","id":5,"method":"save","params":{"uri":"file://$ROOT/note.md"}}}
+{"editor":"obsidian","expect":{"jsonrpc":"2.0","id":5,"result":"success"}}
+{"file":"note.md","is":"one 😀!\ntwo?\n"}
+{"editor":"obsidian","send":{"jsonrpc":"2.0","id":6,"method":"close","params":{"uri":"file://$ROOT/note.md"}}}
+{"editor":"obsidian","expect":{"jsonrpc":"2.0","id":6,"result":"success"}}
+{"editor":"obsidian","send":{"jsonrpc":"2.0","id":7,"method":"open","params":{"uri":"file://$ROOT/.teamtypev/own.md","content":"","daemonWrites":true}}}
+{"editor":"obsidian","expect":{"jsonrpc":"2.0","id":7,"error":{"code":-1,"message":"*is ignored","data":"*"}}}
+{"editor":"obsidian","send":{"jsonrpc":"2.0","id":8,"method":"edit","params":{"uri":"file://$ROOT/note.md","revision":0,"delta":[{"range":{"start":{"line":9,"character":0},"end":{"line":9,"character":0}},"replacement":"x"}]}}}
+{"editor":"obsidian","expect":{"jsonrpc":"2.0","id":8,"error":"*"}}
