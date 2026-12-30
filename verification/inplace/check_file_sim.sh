@@ -56,7 +56,7 @@ mut part_of_a_line_dropped files.rs 's/(long\.len() == short\.len() || .*$/(true
 mut blank_lines_are_the_same_text files.rs 's/ \&\& has_word(short))$/)/'
 mut typed_here_twice files.rs 's/&theirs, &is_own())/\&theirs, \&[])/'
 mut text_of_others_taken_for_own files.rs 's/is_own\.then_some(\*c)/Some(*c)/'
-mut typed_since_guessed files.rs 's/^        let since = from\.and_then(|from| {$/        let since = from.filter(|_| false).and_then(|from| {/'
+mut typed_since_guessed files.rs 's/^    let since = from\.and_then(|from| {$/    let since = from.filter(|_| false).and_then(|from| {/'
 mut half_a_character_counts files.rs 's/ \&\& std::str::from_utf8(bytes)\.is_ok()//'
 mut edit_after_a_gap files.rs 's/^            ensure!(n - last == 1.*$//'
 # whatever is left to do has its time

@@ -9,7 +9,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 # Unreleased
 
 - `teamtypev client --session` keeps the editor's session, so that typing is not lost or doubled when the daemon or the client is killed. In rare cases a word is torn, or a deleted word is back. The Emacs plugin uses it; update TeamTypeV together with the plugin.
-- The answer to `applied` also says which version of the document the editor's text came from, and a named `open` may name it, so that the daemon merges what was typed instead of comparing 2 texts. Older plugins work as before.
+- `applied` can also say which version of the document the editor's text came from, and a named `open` may name it, so that the daemon merges what was typed instead of comparing 2 texts. Older plugins work as before.
 - Emacs: a line that others add where your cursor rests at the start of a line now goes before the cursor, so that what you type next does not join it.
 - A file changed while the daemon was down is merged word by word, so that text which others delete meanwhile does not tear the new words apart.
 

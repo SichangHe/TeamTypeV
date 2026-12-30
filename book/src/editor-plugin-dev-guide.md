@@ -105,11 +105,11 @@ These should be sent as JSON-RPC requests, so that the daemon can send back erro
 - `session` is a new random name for each `open`. It lets you ask which of its edits arrived, see `"applied"`.
 - `version`, optional, says what `content` was made from: the `version` of an `"applied"` answer, without the first of its `ahead` edits that `content` already has. The daemon then sends what was typed since that version, instead of guessing it from 2 texts. If it does not have that version, or had another text then, it compares the texts as without it.
 
-#### `"applied" {uri: DocumentUri, session: String}`
+#### `"applied" {uri: DocumentUri, session: String, version?: true}`
 
 - Ask this after a connection ended while an `edit` had no answer, before you open the file again. The answer `{"n": number | null, "version"?: {heads: [String], ahead: [Delta]}}` comes once those edits are saved.
 - `n` is the last edit of that session that the daemon has. Open the file with your text just before edit `n + 1` as `content`: it includes the daemon's edits that you had received by then, which would otherwise go back as typed by the user. Without an edit `n + 1`, it is your present text, less what was typed and not sent yet. Then send only what was typed since. Sending an edit again that the daemon has would insert it twice.
-- `version`, saved together with `n`, is missing if the daemon cannot tell it. Your text after edit `n`, followed by the edits `ahead` in order, is the daemon's document at `heads`: all that the daemon has sent you since that edit.
+- With `version: true` the answer has `version` too. It is saved together with `n`, and missing if the daemon cannot tell it. Your text after edit `n`, followed by the edits `ahead` in order, is the daemon's document at `heads`: all that the daemon has sent you since that edit.
 - With `null` the daemon does not know the session, for example because it started anew: open the file from the last confirmed text.
 - What `n` confirmed stays confirmed, also if this connection ends before the answer to the next `"open"`: the daemon may have forgotten the session by then, and answers `null`.
 - After this question the daemon takes nothing more of that session, even if the old connection still had something on its way.

@@ -812,6 +812,7 @@ async fn an_editor_learns_after_a_restart_which_edits_arrived() {
     let applied = |session: &str| EditorProtocolMessageFromEditor::Applied {
         uri: uri.clone(),
         session: session.into(),
+        version: false,
     };
     {
         let mut actor = started(&dir);
@@ -1319,6 +1320,7 @@ async fn an_editor_learns_which_edits_arrived_before_its_client_died() {
     let applied = |session: &str| EditorProtocolMessageFromEditor::Applied {
         uri: uri.clone(),
         session: session.into(),
+        version: true,
     };
     let results = |messages: &[OutgoingMessage]| -> Vec<serde_json::Value> {
         messages

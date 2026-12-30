@@ -1141,7 +1141,11 @@ impl Client {
                     self.tabs[i].link = Link::Asking;
                     self.request(
                         Request::Applied { tab: id },
-                        ToDaemon::Applied { uri, session },
+                        ToDaemon::Applied {
+                            uri,
+                            session,
+                            version: true,
+                        },
                     );
                 } else {
                     let n_tabs = self.tabs.len();

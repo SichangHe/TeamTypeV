@@ -59,10 +59,10 @@ versions
 ## Which version the text is
 A text alone does not tell which of equal characters is meant, so `open` names the version of the document that its text came from.
 - the daemon saves per session, in the transaction that saves `n`: the `heads` that the editor's text had after edit `n`, and the edits it has sent the editor since (`ahead`, at most 64 KiB; else no version). Removed with the session
-- `applied` answers `{n, version: {heads, ahead}}`; the client drops the edits of `ahead` that `base` already has, journals the rest, and names it in the next `open`
+- `applied` with `version: true` answers `{n, version: {heads, ahead}}`; the client drops the edits of `ahead` that `base` already has, journals the rest, and names it in the next `open`
 - the daemon sends what was typed since that version; without it, or if the text there differs (another share, a folder made anew), it compares the texts
 - store layout 4; the unreleased layouts before are refused
-- old plugins see only an extra field in the answer to `applied` (Obsidian 0.2.3 reads `n` only)
+- old plugins do not ask, and are answered as before
 
 ## Who numbers edits
 The client: a new session name for each `open` it sends the daemon, edits 1, 2, …
@@ -133,7 +133,7 @@ found by the simulation, not by reading
 2 editors, 1 peer and a program, 500 random steps with kills of each part, 20 000 seeds
 - never: lost text, unequal texts, a buffer given up, a word there twice
 - 1 seed: a deleted word is back. The editor opened what it read from a file that was behind (here the daemon was down), so there is no version, and the texts do not tell what happened: file `与丒专⏎丣⏎`; another deletes `与` and the line break after `专`, the editor deletes line 1; `丣⏎` is meant, `丒专丣⏎` is the result, as the comparison cannot tell that from line 1 removed and `丒专` typed before `丣`
-- 165 seeds (0.8%): a word torn that stays whole if the same actions, each on what its author saw then, are replayed in Automerge alone, with either side arriving first. A torn word that is torn there too is not counted
+- 166 seeds (0.8%): a word torn that stays whole if the same actions, each on what its author saw then, are replayed in Automerge alone, with either side arriving first. A torn word that is torn there too is not counted
   - cause: the editor protocol places by position, with no anchor. `ab⏎`: others add `z ` after the line break and then delete the break, while the editor types `c` at the start of line 2; result `abz c`, Automerge `abcz `
   - closing it needs anchors in the editor protocol, or the client working on the Automerge document
 - without any death and without a peer: nothing, 3 000 seeds; without a daemon death: 31 torn, 1 back, of the same kind (no version)

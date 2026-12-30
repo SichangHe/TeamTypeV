@@ -137,6 +137,9 @@ pub enum EditorProtocolMessageFromEditor {
     Applied {
         uri: DocumentUri,
         session: String,
+        /// Tell the version of the document too: an editor that did not ask gets `n` only.
+        #[serde(default, skip_serializing_if = "is_false")]
+        version: bool,
     },
     Save {
         uri: DocumentUri,

@@ -1090,7 +1090,10 @@ impl World {
             ToDaemon::DaemonWriter { .. } => {
                 return Ok((json!({"namedEdits": 1}), vec![]));
             }
-            ToDaemon::Applied { session, .. } => {
+            ToDaemon::Applied {
+                session, version, ..
+            } => {
+                assert!(*version, "the client asks for the version");
                 let forgotten = self.daemon.named.asked(session, path(), id);
                 self.forget(forgotten);
                 let answer = Applied::answer(self.daemon.applied.get(session));
@@ -1154,7 +1157,7 @@ impl World {
                         crate::types::checked_diff
                     };
                     let chunks = diff(content, &shared);
-                    if matches!(chunks.as_slice(), [] | [dissimilar::Chunk::Equal(_)]) {
+                    if content.as_str() == shared {
                         vec![]
                     } else {
                         vec![chunks.into()]

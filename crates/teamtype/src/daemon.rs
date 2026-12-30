@@ -1011,15 +1011,15 @@ impl DocumentActor {
             return messages;
         }
         let shared = self.shared_text(path).expect("it was there");
+        if content == shared {
+            return vec![];
+        }
         let diff = if is_named {
             crate::types::kept_diff
         } else {
             crate::types::checked_diff
         };
         let chunks = diff(content, shared);
-        if let [] | [dissimilar::Chunk::Equal(_)] = chunks.as_slice() {
-            return vec![];
-        }
         let update = ComponentMessage::Edit {
             file_path: path.clone(),
             delta: chunks.into(),
@@ -1076,14 +1076,25 @@ impl DocumentActor {
     }
 
     /// The answer waits for the save that holds the edits it tells of, as all in the outbox do.
-    fn answer_applied(&mut self, editor_id: EditorId, id: JSONRPCId, uri: &str, session: &str) {
+    fn answer_applied(
+        &mut self,
+        editor_id: EditorId,
+        id: JSONRPCId,
+        uri: &str,
+        session: &str,
+        with_version: bool,
+    ) {
         let response = match self.path_of_uri(uri) {
             Some(path) => {
                 let forgotten = self.named_edits.asked(session, path, editor_id);
                 self.forget_sessions(forgotten);
                 JSONRPCResponse::RequestSuccess {
                     id,
-                    result: self.files.answer(session),
+                    result: if with_version {
+                        self.files.answer(session)
+                    } else {
+                        serde_json::json!({ "n": self.files.applied(session) })
+                    },
                 }
             }
             None => JSONRPCResponse::RequestError {
@@ -1147,8 +1158,12 @@ impl DocumentActor {
             }
         };
         match &payload {
-            EditorProtocolMessageFromEditor::Applied { uri, session } => {
-                return self.answer_applied(editor_id, id, uri, session);
+            EditorProtocolMessageFromEditor::Applied {
+                uri,
+                session,
+                version,
+            } => {
+                return self.answer_applied(editor_id, id, uri, session, *version);
             }
             EditorProtocolMessageFromEditor::Save { uri } => {
                 return self.save_for_editor(editor_id, id, uri);
