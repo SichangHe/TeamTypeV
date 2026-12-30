@@ -38,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        nvim-version: [v0.9.5, v0.10.4, v0.11.7, v0.12.2]
+        nvim-version: [v0.9.5, v0.10.4, v0.11.7, v0.12.2, v0.13.0]
     steps:
       - uses: actions/checkout@v6
       - uses: rhysd/action-setup-vim@v1
