@@ -64,6 +64,8 @@ const MAX_DISPLACED: usize = 1000;
 const MIN_KEEP: Duration = Duration::from_secs(5);
 /// How often the files that were taken out of their place are looked at.
 const SWEEP: Duration = Duration::from_millis(200);
+/// That a file is in its place is saved with the next change of the document, or after this time.
+const SAVE_FILES: Duration = Duration::from_secs(2);
 /// Asking which files are open costs more than looking. For one that is open:
 const ASK_AGAIN: Duration = Duration::from_secs(10);
 /// Asking never takes more than 1 of so many parts of the time.
@@ -839,6 +841,13 @@ impl Files {
         self.next_sync = Some(self.next_sync.map_or(at, |next| next.min(at)));
     }
 
+    /// Another program changed a file: until that is saved, what a power cut leaves of it is taken for its
+    /// change. Of an exchange the store has that it was to happen, so that can wait.
+    fn save_soon(&mut self) {
+        let at = self.now + SWEEP;
+        self.save_files_at = Some(self.save_files_at.map_or(at, |due| due.min(at)));
+    }
+
     /// Another program may write a file anew as it was: a power cut can take that back too.
     fn check_synced(&mut self, path: &RelativePath, look: &Look, at: sandbox::Place) {
         if let Some(entry) = self.entries.get_mut(path)
@@ -852,6 +861,7 @@ impl Files {
                 NAME_IF_DISPLACED
             };
             self.changed_entries.insert(path.clone());
+            self.save_soon();
             self.mark_unsynced(path.clone());
         }
     }
@@ -1139,7 +1149,7 @@ impl Files {
             }
         }
         let is_due = self.save_files_at.is_some_and(|at| at <= now);
-        if is_due || !staged.is_empty() || !self.drops.is_empty() {
+        if is_due || !staged.is_empty() {
             self.save()?;
         } else {
             self.saved()?;
@@ -1148,8 +1158,11 @@ impl Files {
             let left = self.exchange(&path);
             self.note(&path, left, &mut result);
         }
-        if !self.changed_entries.is_empty() || !self.changed_displaced.is_empty() {
-            self.save_files_at.get_or_insert(now + SWEEP);
+        if !self.changed_entries.is_empty()
+            || !self.changed_displaced.is_empty()
+            || !self.drops.is_empty()
+        {
+            self.save_files_at.get_or_insert(now + SAVE_FILES);
         }
         result
     }
@@ -1588,6 +1601,9 @@ impl Files {
         let is_changed = !is_look && step.act != Act::Wait || step.merge.is_some();
         if is_changed {
             self.changed_entries.insert(path.clone());
+            if is_look {
+                self.save_soon();
+            }
         }
         // An exchange that did not happen leaves the file as it was.
         let is_same = matches!(&step.state, State::Clean { base } | State::Intent { base, .. } if same(base, &old));
@@ -3280,8 +3296,10 @@ mod tests {
             folder.shares(&format!("{n}\n1\n0\n"));
             folder.reconcile(false).expect("works");
             folder.on_disk().expect("somebody reads it");
-            folder.now += SWEEP;
-            folder.reconcile(false).expect("works");
+            for wait in [SWEEP, SAVE_FILES] {
+                folder.now += wait;
+                folder.reconcile(false).expect("works");
+            }
             assert_eq!(folder.staged().len(), 1, "write {n}");
         }
         let mut handle = File::options()
