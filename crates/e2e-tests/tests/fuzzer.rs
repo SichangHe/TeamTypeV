@@ -41,7 +41,7 @@ fn initialize_directory() -> (TempDir, PathBuf, PathBuf) {
     let file = dir_path.join(TEST_FILE_PATH);
     sandbox::write_file(&dir_path, &file, b"").expect("Failed to create file in temp directory");
 
-    (dir, dir_path.to_path_buf(), file)
+    (dir, dir_path, file)
 }
 
 #[tokio::main]
@@ -133,18 +133,18 @@ async fn main() -> Result<()> {
     // Get all contents.
     for (name, actor) in &mut actors {
         let content = actor.content().await;
-        contents.insert(name.clone(), content.clone());
+        contents.insert(name.clone(), content);
     }
 
     // Print all contents.
     for (name, content) in &contents {
         println!(
-            r#"
+            r"
 {name} content:
 ---------------------------------
 {content}
 ---------------------------------
-"#
+"
         );
     }
 
