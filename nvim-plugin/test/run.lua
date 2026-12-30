@@ -191,6 +191,52 @@ do
     check(os.time() - start < 20, "many changes are applied quickly")
 end
 
+-- A patch that comes between a change and its report, as when another plugin's scheduled callback edits and the
+-- patch is queued behind it, is not applied to a text that it was not made for. The change is reported first.
+do
+    local transport = require("teamtypev.connection")
+    local original = transport.connect
+    local handlers
+    local sent = {}
+    transport.connect = function(_, _, dispatchers)
+        handlers = dispatchers
+        local function record(_, method, params)
+            table.insert(sent, { method = method, params = params })
+        end
+        return { send_notification = record, send_request = record }
+    end
+    local plugin = require("teamtypev")
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir, "p")
+    vim.fn.writefile({ "one" }, dir .. "/file")
+    plugin.config("late", {
+        cmd = {},
+        root_dir = function(_, start)
+            start(dir)
+        end,
+    })
+    plugin.enable("late")
+    vim.cmd("silent edit " .. vim.fn.fnameescape(dir .. "/file"))
+    local buf = vim.api.nvim_get_current_buf()
+    local tab
+    for _, message in ipairs(sent) do
+        tab = message.method == "open" and message.params.tab or tab
+    end
+    handlers.notification("opened", { tab = tab })
+    sent = {}
+    vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { "typed " })
+    handlers.notification("patch", { tab = tab, turn = 0, delta = { edit(0, 3, 0, 3, "!") } })
+    local methods = vim.tbl_map(function(message)
+        return message.method
+    end, sent)
+    check(logical(buf) == "typed one\n", "patch applied over an unreported change: " .. logical(buf))
+    check(vim.deep_equal(methods, { "change" }), "the change is reported: " .. vim.inspect(methods))
+    plugin.enable("late", false)
+    vim.cmd("bwipeout!")
+    vim.fn.delete(dir, "rf")
+    transport.connect = original
+end
+
 if failures > 0 then
     print(failures .. " check(s) failed")
     vim.cmd("cquit 1")
