@@ -617,12 +617,14 @@ The edits refer to the text before any of them, so they are applied from the end
   (unwind-protect
       ;; A buffer the user made read-only still shows the shared file.
       (let* ((inhibit-read-only t)
+             (origin (point-marker))
              (text (teamtypev--buffer-content))
              (changes (catch 'teamtypev-invalid (teamtypev--resolve-delta text delta))))
         (when (and (listp changes) text)
           (let ((new (teamtypev--apply-changes text changes))
                 (applied nil)
-                (reshown nil))
+                (reshown nil)
+                (passed nil))
             (condition-case nil
                 (progn
                   (save-excursion
@@ -638,13 +640,18 @@ The edits refer to the text before any of them, so they are applied from the end
                                          (not (and changes (zerop (car (car changes)))))))
                           (teamtypev--show-shared-text)
                           (setq reshown t))
-                        (dolist (change (reverse (teamtypev--buffer-changes text changes)))
-                          (delete-region (car change) (cadr change))
-                          (goto-char (car change))
-                          (insert (propertize (caddr change) 'modification-hooks
-                                              (list #'teamtypev--keep-others-text)))
-                          (push (list (car change) (cadr change) (length (caddr change)))
-                                applied))))
+                        (let ((cursors (save-excursion
+                                         ;; Where point was before this function moved it.
+                                         (goto-char origin)
+                                         (teamtypev--cursors))))
+                          (dolist (change (reverse (teamtypev--buffer-changes text changes)))
+                            (delete-region (car change) (cadr change))
+                            (goto-char (car change))
+                            (let ((moved (teamtypev--insert-of-others
+                                          (caddr change) (and (= (car change) (cadr change)) cursors))))
+                              (setq passed (append moved passed)))
+                            (push (list (car change) (cadr change) (length (caddr change)))
+                                  applied)))))
                       (when (consp buffer-undo-list)
                         (if reshown
                             (progn (teamtypev--forget-history buffer-undo-list)
@@ -652,9 +659,42 @@ The edits refer to the text before any of them, so they are applied from the end
                           ;; Pushed from the last change to the first, so sorted.
                           (teamtypev--rebase-history applied))
                         (teamtypev--end-stale-undo))))
+                  (mapc #'teamtypev--move-cursor passed)
                   new)
               (error nil)))))
     (setq-local teamtypev--ignore-changes nil)))
+
+;;; Cursors
+
+(defun teamtypev--cursors ()
+  "(MARKER . OWNER) for point, the mark and the points of the other windows of the buffer."
+  (let ((selected (and (eq (window-buffer) (current-buffer)) (selected-window))))
+    (append
+     (list (cons (point-marker) 'point))
+     (and (mark-marker) (marker-position (mark-marker))
+          (list (cons (copy-marker (mark-marker)) 'mark)))
+     (mapcar (lambda (window) (cons (copy-marker (window-point window)) window))
+             (delq selected (get-buffer-window-list nil nil t))))))
+
+(defun teamtypev--move-cursor (cursor)
+  "Put the owner of CURSOR where its marker now is."
+  (pcase cursor
+    (`(,marker . point) (goto-char marker))
+    (`(,marker . mark) (set-marker (mark-marker) marker))
+    (`(,marker . ,window) (set-window-point window marker))))
+
+(defun teamtypev--insert-of-others (text cursors)
+  "Insert TEXT that others typed.  Return those of CURSORS that must move after it.
+Whole lines put where a cursor rests at the start of a line go before it, so that it stays with
+its own line and what is typed next does not join theirs."
+  (let ((passed (and (bolp) (string-suffix-p "\n" text)
+                     (seq-filter (lambda (cursor) (= (car cursor) (point))) cursors))))
+    (dolist (cursor passed)
+      (set-marker-insertion-type (car cursor) t))
+    (insert (propertize text 'modification-hooks (list #'teamtypev--keep-others-text)))
+    (dolist (cursor passed)
+      (set-marker-insertion-type (car cursor) nil))
+    passed))
 
 ;;; User Interface Modifications
 

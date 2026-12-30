@@ -155,6 +155,8 @@ These should be sent as notifications, there is no need to reply to them.
 - If this is not the editor revision stored in the editor, the editor must ignore the edit.
   The daemon will send an updated version later: one edit for all that the editor does not have yet.
 - After applying the received edit, the editor must increase its daemon revision.
+- When inserted text ends with a newline and lands exactly at a cursor in column 0, move the cursor after it, so that it stays with its own line: otherwise what the user types next joins the inserted line. This holds for each cursor of the document, also in other windows, and for selection ends such as a mark; other inserts move cursors as usual.
+  Do not count on the other side to avoid such inserts.
 
 #### `"cursor" {userid: string, name?: string, uri: DocumentUri, ranges: Range[]}`
 

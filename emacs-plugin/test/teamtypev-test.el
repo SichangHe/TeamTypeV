@@ -93,6 +93,32 @@
     (teamtypev--report-all)
     (should (= (length teamtypev-test--sent) 1))))
 
+;; 🧑 "when others' inserted text ends with a newline and lands exactly at a cursor in column 0,
+;; the cursor goes after it: it stays with its own line."
+(ert-deftest teamtypev-a-line-of-others-at-a-resting-cursor-goes-before-it ()
+  (save-window-excursion
+    (teamtypev-test--with-buffer "a\n\n"
+      (switch-to-buffer (current-buffer))
+      (let ((other (split-window)))
+        (goto-char 3)
+        (set-window-point other 3)
+        (set-marker (mark-marker) 3)
+        (teamtypev-test--patch-one 0 1 0 1 0 "X\n")
+        (should (= (point) 5))
+        (should (= (window-point other) 5))
+        (should (= (mark t) 5))
+        (insert "typed")
+        (should (equal (buffer-string) "a\nX\ntyped\n"))))))
+
+(ert-deftest teamtypev-other-inserts-leave-the-cursor-where-it-is ()
+  (teamtypev-test--with-buffer "ab\n"
+    (goto-char 2)                        ; not at the start of a line
+    (teamtypev-test--patch-one 0 0 1 0 1 "X\n")
+    (should (= (point) 2))
+    (goto-char 1)                        ; no whole line
+    (teamtypev-test--patch-one 0 0 0 0 0 "Y")
+    (should (= (point) 1))))
+
 (ert-deftest teamtypev-a-patch-that-crossed-a-change-is-dropped ()
   (teamtypev-test--with-buffer "ab"
     (insert "x")                        ; not reported yet
