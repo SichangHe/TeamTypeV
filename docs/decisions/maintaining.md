@@ -5,6 +5,7 @@
 - Publishing
     - pushing `main` publishes no program, but `install.sh` and plugins installed from a clone come from it; the Nightly workflow and a push to `live-multi-editor` publish builds, so test the exact files first (`stage_only` keeps them in a draft)
     - `nightly` was last built from `61c38860` (Dec 29, 2026)
+        - `main` has the new store since `e54bcf67`: a folder it converted is refused by older builds, so everybody who shares must be told before a Nightly has it; an urgent fix until then starts from `61c38860`
     - the Nightly workflow publishes only after `verification/live/whole_product.py` passed with the built Linux program; for the macOS program, nothing does that
     - push over SSH: the usual HTTPS token lacks the `workflow` scope
 - Known gaps, left on purpose

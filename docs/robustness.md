@@ -42,7 +42,7 @@ steps, each a working product
   - faults: kill, full disk, stopped editor, delayed and reordered delivery
   - built: `exec.rs` and [the whole product](../verification/live/whole_product.md), without delayed delivery
 - 3 store
-  - done: [rules, store, conversion, simulation](file-store.md)
+  - built and in `main`: [rules, store, conversion, simulation](file-store.md)
   - SQLite in `.teamtypev/`, for the document's changes, bases, open writes, applied edits
     - chosen over an own journal: torn and half-finished writes are its solved problem; ours had them (`f4f6100a`)
     - cost: a C library in the build, 1.8 MB (21.5 to 23.3 MB)
@@ -62,6 +62,8 @@ steps, each a working product
   - order: Emacs, Neovim, `agent-edit`, VS Code; each move deletes the plugin's own copy
 - 5 a cursor names the text version it stands in; needs a new peer protocol, so with the next forced one
 - 6 delete the old editor protocol, and models and proofs of deleted code
+
+unexplained: once in 56 runs of the whole-product part `chaos` a line deleted in Neovim returned; replaying a kill between saving and answering did not show it
 
 not rewritten: Automerge, Iroh, `peer/links.rs`, `ot.rs`, `ot_core.rs`, `sandbox.rs`, `types.rs`, Git forwarding, undo in the plugins
 
