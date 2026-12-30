@@ -51,7 +51,7 @@ jobs:
           neovim: true
           version: ${{ matrix.nvim-version }}
       - name: Build TeamTypeV
-        run: cargo build --profile test
+        run: cargo build --locked --profile test -p teamtypev # as the end-to-end tests do, so that they need not
       - run: nvim --version
       - name: Compile default tests
         run: cargo test --locked --no-default-features --no-run

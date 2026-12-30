@@ -31,6 +31,11 @@ pub fn teamtypev_binary() -> &'static str {
         #[expect(clippy::disallowed_methods, reason = "a test starts programs itself")]
         let status = std::process::Command::new(env!("CARGO"))
             .args(["build", "--locked", "--profile", "test", "-p", "teamtypev"])
+            // Where `TEAMTYPEV_DEBUG_BINARY` is, whatever folder is set for other builds.
+            .args([
+                "--target-dir",
+                concat!(env!("CARGO_WORKSPACE_DIR"), "/target"),
+            ])
             .current_dir(env!("CARGO_WORKSPACE_DIR"))
             .status()
             .expect("cargo runs");
