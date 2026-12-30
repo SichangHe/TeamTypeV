@@ -36,7 +36,7 @@ jobs:
             tar -xzO teamtypev >target/debug/teamtypev
           chmod +x target/debug/teamtypev
       - name: Set up Rust toolchain
-        run: rustup toolchain install stable --profile minimal
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         if: ${{ !inputs.release }}
       - name: Build TeamTypeV

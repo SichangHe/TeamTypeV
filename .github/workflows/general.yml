@@ -39,7 +39,7 @@ jobs:
       - name: Test release reruns
         run: python3 verification/test_nightly.py
       - name: Set up Rust toolchain
-        run: rustup toolchain install stable --profile minimal
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
@@ -72,7 +72,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Set up Rust toolchain
-        run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+        run: rustup toolchain install && rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked -p teamtypev --lib --no-default-features --target wasm32-unknown-unknown
 
@@ -81,6 +81,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - run: rustup toolchain install
       - run: cargo fmt --check
 
   clippy:
@@ -94,7 +95,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Set up Rust toolchain
-        run: rustup toolchain install stable --profile minimal --component=clippy
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
