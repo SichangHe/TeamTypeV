@@ -8,6 +8,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 # Unreleased
 
+- Emacs asks before a save overwrites what it does not know, and keeps unsaved typing when a signal ends it.
 - Emacs can always save. Without a daemon the client saves by the daemon's rules; ignored and refused files are ordinary files. A failure to share says why and heals by itself.
 - `teamtypev save FILE` lets another editor plugin save while it has no connection, without doubling text.
 - A daemon no longer answers the opening of a file before it has read what changed in it while it was down.

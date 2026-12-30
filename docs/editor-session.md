@@ -12,8 +12,7 @@ Step 4 of the [robustness plan](robustness.md): `teamtypev client --session` kee
 - `editor_session.rs`: every decision, pure (event in, actions out), as `peer/links.rs`
 - `editor_session_shell.rs`: stdin, socket, journal files, timers
 - `editor_session_sim_tests.rs`: seeded deaths and delays around the real core and the daemon's OT and named edits
-- the peer protocol does not change: to the daemon, the client is an editor that names its edits
-- the daemon also saves a version for `applied` (below), and for the `open` of a named session and a file changed while it was down it compares texts word by word (`kept_diff`), so that a line that stays is not deleted and typed again, which would bring back what a peer deleted meanwhile
+- the peer protocol does not change (to the daemon, the client is an editor that names its edits); the daemon also saves a version for `applied` (below), and for the `open` of a named session and a file changed while it was down it compares texts word by word (`kept_diff`), so that a line that stays is not deleted and typed again, which would bring back what a peer deleted meanwhile
 
 ## The plugin's part
 4 values per shared buffer: `tab` (a random name per open), `turn` (changes reported), `seen` (patches applied), whether the buffer changed since the last report
@@ -26,6 +25,7 @@ Step 4 of the [robustness plan](robustness.md): `teamtypev client --session` kee
 - client gone: start a new one and `open` each buffer with `resume`, its `turn`, `seen` and present text; ignore all that still comes from the old one
 
 it keeps undo and the buffer's life; it never stops the user from saving
+- a change that no hook told of (seen before the next one by the tick): report the whole text
 
 ## Messages
 JSON-RPC with `Content-Length`, as before. Notifications, except `hello` and `save`.
@@ -36,8 +36,9 @@ JSON-RPC with `Content-Length`, as before. Notifications, except `hello` and `sa
 | `open {tab, uri, text, resume?: {turn, seen}}` | |
 | `change {tab, region or text, point?}` | `point` (cursor) tells where among equal characters the change was |
 | `applied {tab, seen}` | after each patch that was applied |
-| `save {tab}`, `cursor {tab, ranges}` | |
-| `close {tab, discard}` | `discard`: the buffer was left unsaved on purpose |
+| `save {tab, text}` | an error if the client has another `text`: then report the whole text and save again |
+| `cursor {tab, ranges}` | |
+| `close {tab, discard}` | `discard`: the user chose to leave the buffer unsaved; a signal that ends the editor is no such choice |
 
 | client to plugin | |
 |---|---|
@@ -96,7 +97,8 @@ The daemon's answer to that `open` crosses them and comes again, transformed, as
 ## Saving without a daemon
 The client takes the store's lock, runs the daemon's document actor in its own process, without peers and reachable only by itself, sends what has no answer by the same names, saves, and lets go. So the merge, the dedup and the write are the daemon's.
 - a daemon that starts meanwhile waits for the lock (marker `.teamtypev/saving`, at most 30 s)
-- neither a daemon nor the saved data can be used (damaged, newer version, full disk), or a daemon hangs for 15 s: the save fails, and Emacs writes the file itself, with a message. That text may be there twice later
+- neither a daemon nor the saved data can be used (damaged, newer version, full disk), or a daemon hangs for 15 s: the save fails, and Emacs writes the file itself. It asks first if the file holds neither the buffer's text nor the last that the daemon showed to have. That text may be there twice later
+- no save holds the lock longer than 25 s: the program ends, whatever blocks it
 - `teamtypev save FILE` does the same for an editor without a session: `{base, text, session?, sent?}` on stdin, with its length
 
 ## Other cases
@@ -132,8 +134,8 @@ found by the simulation, not by reading
 ## What the simulation shows
 2 editors, 1 peer and a program, 500 random steps with kills of each part, 20 000 seeds
 - never: lost text (a copy in the trash counts as kept), unequal texts, a buffer given up, a word there twice, one person's words at 1 place out of order
-- its daemon merges a changed file as it starts; an `open` that overtakes that merge is tested at the daemon only
-- 85 seeds (0.4%): a word torn that stays whole if the same actions, each on what its author saw then, are replayed in Automerge alone, with either side arriving first. A torn word that is torn there too is not counted
+- it cannot express an `open` that overtakes the daemon's reading of a changed file: its editors never write the file themselves, and its client opens with its own `base`, not the file's text. That fault is tested at the daemon only; the order check has seen nothing but what undo moves
+- 83 seeds (0.4%): a word torn that stays whole if the same actions, each on what its author saw then, are replayed in Automerge alone, with either side arriving first. A torn word that is torn there too is not counted
   - cause: the editor protocol places by position, with no anchor. `ab⏎`: others add `z ` after the line break and then delete the break, while the editor types `c` at the start of line 2; result `abz c`, Automerge `abcz `
   - closing it needs anchors in the editor protocol, or the client working on the Automerge document
 - what an ended editor deleted may stay, as its text is then only a copy

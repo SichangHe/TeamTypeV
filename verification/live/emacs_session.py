@@ -249,7 +249,8 @@ def left(how: str, other: str) -> None:
         end(emacs.process)
     else:
         try:
-            _ = emacs("(kill-emacs)", limit_s=10)
+            _ = emacs("(cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)) "
+                      "((symbol-function 'save-some-buffers) #'ignore)) (save-buffers-kill-emacs))", limit_s=10)
         except (AssertionError, subprocess.TimeoutExpired):
             pass
     time.sleep(3)
@@ -273,6 +274,9 @@ def left(how: str, other: str) -> None:
         check(text == "another branch\n", f"old text went into a replaced file: {text!r}")
         check("IMPORTANT" in kept, f"the text is lost: {kept!r}")
         check("was not put into" in next_emacs.messages(), f"not told: {next_emacs.messages()}")
+        # As Emacs prints a string: a line break as backslash and `n`.
+        warned = next_emacs('(with-current-buffer "*Warnings*" (buffer-substring-no-properties 1 (point-max)))')
+        check("\\n  IMPORTANT" in warned.partition("Not in the file: ")[2], f"lines not named: {warned}")
     check("IMPORTANT" not in folder.journals(), "the journal stays")
 
 
@@ -458,6 +462,101 @@ def an_editor_without_a_session_saves() -> None:
     until("both", lambda: folder.read("a.txt") == "first\nalpha\nword\nmore\nlast\n")
 
 
+def save_answering(emacs: Emacs, file: Path, answer: str) -> str:
+    """`save-buffer`, with `answer` to whatever Emacs asks; what it asked."""
+    return emacs.within(file, f"""(let (asked)
+      (cl-letf (((symbol-function 'yes-or-no-p) (lambda (question) (setq asked question) {answer}))
+                ((symbol-function 'y-or-n-p) (lambda (question) (setq asked question) {answer})))
+        (set-buffer-modified-p t)
+        (condition-case nil (save-buffer) (error nil) (user-error nil)))
+      asked)""", 60)
+
+
+def asked_before_overwriting(how: str) -> None:
+    """The save fails after another program changed the file: Emacs asks, as it does without the plugin."""
+    name = f"ask-{how}"
+    folder, emacs, file = shared(name, {"a.txt": "one\ntwo\n"})
+    assert folder.daemon
+    if how == "hung":
+        os.killpg(folder.daemon.pid, signal.SIGSTOP)
+    else:
+        folder.down()
+        (folder.path / ".teamtypev/doc/store").chmod(0o000)
+    emacs.type(file, "mine\\n")
+    folder.outside("a.txt", lambda text: "NEWER\n" + text)
+    asked = save_answering(emacs, file, "nil")
+    check("Save anyway" in asked, f"not asked: {asked}")
+    check(folder.read("a.txt") == "NEWER\none\ntwo\n", f"overwritten: {folder.read('a.txt')!r}")
+    _ = save_answering(emacs, file, "t")
+    check(folder.read("a.txt") == "one\ntwo\nmine\n", f"not saved when wanted: {folder.read('a.txt')!r}")
+
+
+def write_protected() -> None:
+    folder, emacs, file = shared("protected", {"a.txt": "one\n"})
+    folder.down()
+    (folder.path / "a.txt").chmod(0o444)
+    emacs.type(file, "mine\\n")
+    asked = save_answering(emacs, file, "nil")
+    check("write-protected" in asked, f"not asked: {asked}")
+    check(folder.read("a.txt") == "one\n", "written")
+
+
+def changed_without_a_hook() -> None:
+    folder, emacs, file = shared("hookless", {"a.txt": "aaa bbb\nccc ddd\n"})
+    forms = [
+        "(progn (let ((inhibit-modification-hooks t)) (upcase-region 1 4)) (goto-char (point-max)) (insert \"x\\n\"))",
+        "(let ((i (make-indirect-buffer (current-buffer) \"plain\" nil))) (with-current-buffer i (upcase-region 5 8)) "
+        "(goto-char (point-max)) (insert \"y\\n\"))",
+        "(let ((inhibit-modification-hooks t)) (upcase-region 9 12))",
+    ]
+    for form in forms:
+        _ = emacs.within(file, f"(progn {form} t)")
+        time.sleep(0.5)
+        emacs.save(file)
+        check(folder.read("a.txt") == emacs.text(file)[1:-1].replace("\\n", "\n"),
+              f"after {form}: file {folder.read('a.txt')!r}, buffer {emacs.text(file)}")
+    # The end-to-end check alone: the client is made to have another text than the buffer.
+    _ = emacs.within(file, "(progn (let ((inhibit-modification-hooks t)) (upcase-region 13 16)) "
+                           "(setq teamtypev--tick (buffer-chars-modified-tick) "
+                           "teamtypev--hooked-tick (buffer-chars-modified-tick)) t)")
+    emacs.save(file)
+    check("CCC DDD" in folder.read("a.txt"), f"save said success: {folder.read('a.txt')!r}")
+
+
+def ended_by_a_signal(how: int) -> None:
+    """A logout or a closed terminal, with no daemon: nobody chose to discard anything."""
+    name = f"signal-{how}"
+    folder, emacs, file = shared(name, {"a.txt": "alpha\n", "b.txt": "b\n"})
+    folder.down()
+    emacs.type(file, "UNSAVED\\n")
+    time.sleep(0.5)
+    # The signal goes to Emacs alone. A process that nobody waited for counts as running.
+    os.kill(int(emacs("(emacs-pid)")), how)
+    _ = emacs.process.wait(10)
+    time.sleep(3)
+    check("UNSAVED" in folder.journals(), f"the journal is gone: {folder.journals()!r}")
+    folder.up()
+    next_emacs = Emacs(f"{name}-next")
+    next_emacs.open(folder.path / "b.txt")
+    until("the unsaved text", lambda: folder.read("a.txt") == "alpha\nUNSAVED\n")
+
+
+def a_save_that_cannot_be_stored_ends() -> None:
+    """A limit on the size of files stands in for a full disk."""
+    folder = Folder("unstorable", {"a.txt": "one\n"})
+    folder.up()
+    time.sleep(1)
+    folder.down()
+    message = json.dumps({"base": "one\n", "text": "one\n" + "B" * 200_000 + "\n"}).encode()
+    command = ["bash", "-c", 'trap "" XFSZ; ulimit -f 64; exec teamtypev save --directory "$0" "$0/a.txt"',
+               str(folder.path)]
+    done = subprocess.run(command, input=b"Content-Length: %d\r\n\r\n%s" % (len(message), message),
+                          capture_output=True, timeout=45)
+    check(done.returncode != 0, "said it saved")
+    check(b"not saved within" in done.stdout + done.stderr, done.stdout + done.stderr)
+    folder.up()
+
+
 CASES = [
     revert, indirect_buffer, saved_without_a_daemon, saved_while_the_daemon_is_away, saved_while_the_daemon_hangs,
     *[lambda how=how, other=other: left(how, other)
@@ -465,6 +564,10 @@ CASES = [
     daemon_updated, full_disk, two_emacs, crlf_and_no_utf_8, narrowed_two_windows_and_major_mode, renamed,
     auto_revert_save_and_delete, vc_revert_and_recover_file, one_mebibyte_reports_only_what_changed,
     an_editor_without_a_session_saves,
+    *[lambda how=how: asked_before_overwriting(how) for how in ["hung", "unreadable"]], write_protected,
+    changed_without_a_hook,
+    *[lambda how=how: ended_by_a_signal(how) for how in [signal.SIGTERM, signal.SIGHUP]],
+    a_save_that_cannot_be_stored_ends,
 ]
 
 
@@ -472,7 +575,9 @@ def main() -> int:
     wanted = sys.argv[1:]
     failed = 0
     for case in CASES:
-        name = case.__name__ if case.__name__ != "<lambda>" else "left {} {}".format(*case.__defaults__ or ())
+        name = case.__name__
+        if name == "<lambda>":
+            name = " ".join([*case.__code__.co_names, *map(str, case.__defaults__ or ())])
         if wanted and not any(w in name for w in wanted):
             continue
         try:

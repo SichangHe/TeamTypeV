@@ -44,6 +44,9 @@ There are GROWN more characters between them than at that report.")
 (defvar-local teamtypev--whole nil
   "Non-nil when the client's text is not the one that `teamtypev--region' counts from.")
 
+(defvar-local teamtypev--common nil
+  "Hash of the shared text that the daemon last showed to have, so that the file held it then.")
+
 (defvar-local teamtypev--turn 0
   "How many changes were reported.")
 
@@ -70,7 +73,8 @@ Nothing is reported before that, and a new client is given this text first.")
 (dolist (variable '(teamtypev--client teamtypev--tab teamtypev--file teamtypev--unshared-because
                     teamtypev--synced teamtypev--turn teamtypev--seen teamtypev--tick
                     teamtypev--opened-with teamtypev--failures teamtypev--ignore-changes
-                    teamtypev--region teamtypev--hooked-tick teamtypev--whole))
+                    teamtypev--region teamtypev--hooked-tick teamtypev--whole
+                    teamtypev--common))
   (put variable 'permanent-local t))
 
 ;;; Utility Functions
@@ -246,6 +250,13 @@ STARTS, if given, is `teamtypev--line-starts' of TEXT, to look up many positions
         (insert-file-contents file)))
     (buffer-string)))
 
+(defun teamtypev--file-is-known ()
+  "Whether writing the buffer over its file loses nothing of another's."
+  (or (not (file-exists-p buffer-file-name))
+      (let ((disk (teamtypev--disk-text buffer-file-name)))
+        (or (equal (secure-hash 'sha1 disk) teamtypev--common)
+            (equal disk (teamtypev--buffer-content))))))
+
 (defun teamtypev--protect-files ()
   "Keep Emacs from writing backup and auto-save files, or reverting, in a shared buffer."
   (setq-local backup-inhibited t)
@@ -283,6 +294,8 @@ With DISK, the text of the file, open with it and report the buffer's text as a 
   (setq-local teamtypev--region nil)
   (setq-local teamtypev--whole (and disk t))
   (setq-local teamtypev--opened-with (or disk (teamtypev--buffer-content)))
+  (setq-local teamtypev--common (secure-hash 'sha1 teamtypev--opened-with))
+  (setq-local teamtypev--hooked-tick (buffer-chars-modified-tick))
   (setq-local teamtypev--tick (and (not disk) (buffer-chars-modified-tick)))
   (teamtypev--track-changes)
   (teamtypev--send 'open (teamtypev--open-params teamtypev--opened-with)))
@@ -303,11 +316,21 @@ With DISK, the text of the file, open with it and report the buffer's text as a 
   "Close the file; killing a modified buffer means that its changes are not wanted."
   (teamtypev--close-file (buffer-modified-p)))
 
+(defvar teamtypev--user-quits nil
+  "Non-nil once the user chose to quit, having been asked about unsaved buffers.")
+
+(defun teamtypev--note-quit ()
+  "Note that the user quits.  A signal that ends Emacs asks nothing and does not come here."
+  (setq teamtypev--user-quits t)
+  ;; Runs only if Emacs stays after all.
+  (run-at-time 0 nil (lambda () (setq teamtypev--user-quits nil)))
+  t)
+
 (defun teamtypev--quit ()
   "Report what is unreported, and close every shared buffer."
   (dolist (buffer (buffer-list))
     (with-current-buffer buffer
-      (teamtypev--close-file (buffer-modified-p)))))
+      (teamtypev--close-file (and teamtypev--user-quits (buffer-modified-p))))))
 
 (defun teamtypev--before-revert ()
   "A revert takes the file's text in place of the buffer's: end the session."
@@ -325,7 +348,11 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
     (setq-local teamtypev--synced nil)
     (when was-shared
       (kill-local-variable 'backup-inhibited)
-      (kill-local-variable 'create-lockfiles))
+      (kill-local-variable 'create-lockfiles)
+      ;; From now on Emacs asks before it overwrites what it does not know, as for any file.
+      (if (teamtypev--file-is-known)
+          (set-visited-file-modtime)
+        (set-visited-file-modtime '(1 0))))
     (cond
      (was-shared
       (display-warning 'teamtypev (format "%s is no longer shared: %s.  Emacs saves it as an ordinary file; sharing is tried again when you save."
@@ -419,20 +446,45 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
             (run-at-time 0 nil #'teamtypev--report-all))
           (push buffer teamtypev--unreported))))))
 
+(defun teamtypev--before-change (&rest _)
+  "Note whether the text changed without a hook telling: then where it changed is not known."
+  (unless teamtypev--ignore-changes
+    (let ((tick (buffer-chars-modified-tick)))
+      (with-current-buffer (or (buffer-base-buffer) (current-buffer))
+        (unless (eql tick teamtypev--hooked-tick)
+          (setq-local teamtypev--whole t))))))
+
 (defun teamtypev--track-changes ()
   "Start tracking changes for the current buffer."
+  (add-hook 'before-change-functions #'teamtypev--before-change nil t)
   (add-hook 'after-change-functions #'teamtypev--after-change nil t))
 
 ;; 🧑 "their save just tells teamtype to write"
+(defun teamtypev--ask-to-save ()
+  "Report what is unreported, and ask the client to save."
+  (teamtypev--report)
+  (jsonrpc-request (plist-get teamtypev--client :connection) 'save
+                   `(:tab ,teamtypev--tab :text ,(teamtypev--buffer-content)) :timeout 15))
+
 (defun teamtypev--save ()
   "Ask TeamTypeV to save this shared buffer.
-Return nil, for Emacs to write the file itself, if the buffer is not shared or that fails."
-  (when (and teamtypev--client teamtypev--synced (not (buffer-base-buffer)))
-    (teamtypev--report)
+Return nil, for Emacs to write the file itself, if the buffer is not shared or that fails.
+Then, as without TeamTypeV, the user is asked before what another program wrote is overwritten."
+  (when (and teamtypev--client teamtypev--synced (not (buffer-base-buffer))
+             ;; Emacs asks before it writes a write-protected file.
+             (file-writable-p buffer-file-name))
     (condition-case failure
         (progn
-          (jsonrpc-request (plist-get teamtypev--client :connection) 'save
-                           `(:tab ,teamtypev--tab) :timeout 15)
+          (condition-case refusal
+              (teamtypev--ask-to-save)
+            (jsonrpc-error
+             (unless (string-match-p "the texts differ" (error-message-string refusal))
+               (signal (car refusal) (cdr refusal)))
+             ;; The client has another text than the buffer, whatever made it so.
+             (setq-local teamtypev--whole t)
+             (teamtypev--report t)
+             (teamtypev--ask-to-save)))
+          (setq-local teamtypev--common (secure-hash 'sha1 (teamtypev--buffer-content)))
           (set-visited-file-modtime)
           ;; `basic-save-buffer' gives the buffer this coding system, here that of the answer,
           ;; and so would drop its CRLF line ends.
@@ -443,9 +495,24 @@ Return nil, for Emacs to write the file itself, if the buffer is not shared or t
       (error
        (message "TeamTypeV could not save, so Emacs writes %s itself: %s"
                 buffer-file-name (error-message-string failure))
+       (unless (or (teamtypev--file-is-known)
+                   (yes-or-no-p (format "%s has changed since visited or saved.  Save anyway? "
+                                        (file-name-nondirectory buffer-file-name))))
+         (user-error "Save not confirmed"))
        nil))))
 
 ;;; Protocol Message Handlers
+
+(defun teamtypev--missing-lines (copy file)
+  "Name the first lines of COPY that FILE lacks."
+  (let* ((there (split-string (teamtypev--disk-text file) "\n"))
+         (missing (seq-remove (lambda (line) (member line there))
+                              (split-string (teamtypev--disk-text copy) "\n" t))))
+    (if missing
+        (format ".  Not in the file: %s%s"
+                (mapconcat (lambda (line) (format "\n  %s" line)) (seq-take missing 3) "")
+                (if (nthcdr 3 missing) (format "\n  and %d more lines" (- (length missing) 3)) ""))
+      "")))
 
 (defun teamtypev--handle-notification (connection method params)
   "Handle the notification METHOD with PARAMS from the client of CONNECTION."
@@ -474,9 +541,10 @@ Return nil, for Emacs to write the file itself, if the buffer is not shared or t
             (when (and teamtypev--unshared-because (not teamtypev--client))
               (teamtypev--file-opened)))))))
      ((string= method "copied")
-      (display-warning 'teamtypev (format "What an ended Emacs had typed into %s was not put into it, as the file has changed since: it is in %s"
-                                          (teamtypev--uri-to-path (plist-get params :uri))
-                                          (plist-get params :file))))
+      (let ((file (teamtypev--uri-to-path (plist-get params :uri)))
+            (copy (plist-get params :file)))
+        (display-warning 'teamtypev (format "What an ended Emacs had typed into %s was not put into it, as the file has changed since: it is in %s%s"
+                                            file copy (teamtypev--missing-lines copy file)))))
      ;; What a client that ended still had on its way does not count.
      ((and buffer (eq connection (plist-get (buffer-local-value 'teamtypev--client buffer)
                                             :connection)))
@@ -507,6 +575,8 @@ Return nil, for Emacs to write the file itself, if the buffer is not shared or t
           (setq-local teamtypev--failures 0)
           (setq-local teamtypev--seen (1+ teamtypev--seen))
           (setq-local teamtypev--tick (buffer-chars-modified-tick))
+          (setq-local teamtypev--hooked-tick teamtypev--tick)
+          (setq-local teamtypev--common (secure-hash 'sha1 (teamtypev--buffer-content)))
           (teamtypev--send 'applied `(:tab ,teamtypev--tab :seen ,teamtypev--seen))
           ;; If something else changed the buffer while applying (hooks), tell the client.
           (unless (equal new (teamtypev--buffer-content))
@@ -828,6 +898,7 @@ its own line and what is typed next does not join theirs."
   (add-hook 'after-change-major-mode-hook #'teamtypev--after-major-mode)
   (add-hook 'kill-buffer-hook #'teamtypev--buffer-killed)
   (add-hook 'kill-emacs-hook #'teamtypev--quit)
+  (add-hook 'kill-emacs-query-functions #'teamtypev--note-quit 'append)
   (add-hook 'before-revert-hook #'teamtypev--before-revert)
   (add-hook 'after-revert-hook #'teamtypev--file-opened)
   (add-hook 'after-save-hook #'teamtypev--after-save)

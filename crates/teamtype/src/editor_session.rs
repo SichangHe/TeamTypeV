@@ -25,6 +25,8 @@ const REWRITE_AFTER_BYTES: usize = 64 * 1024;
 
 /// More changes than this in 1 report go as 1.
 const MAX_SPLICES: usize = 32;
+/// The plugin knows this one by its words.
+const TEXTS_DIFFER: &str = "the texts differ";
 const TOO_OLD: &str = "update the TeamTypeV daemon: it cannot name edits";
 
 /// In characters of the text before it.
@@ -406,8 +408,11 @@ pub enum FromPlugin {
         tab: String,
         seen: u64,
     },
+    /// `text`: what the plugin has, which must be what the client has.
     Save {
         tab: String,
+        #[serde(default)]
+        text: Option<String>,
     },
     Cursor {
         tab: String,
@@ -826,7 +831,9 @@ impl Client {
                     self.record(i, Record::Applied(seen));
                 }
             }
-            FromPlugin::Save { tab } => self.save(id.unwrap_or(Value::Null), &tab),
+            FromPlugin::Save { tab, text } => {
+                self.save(id.unwrap_or(Value::Null), &tab, text.as_deref());
+            }
             FromPlugin::Cursor { tab, ranges } => {
                 if let Some(i) = self.index(&tab)
                     && matches!(self.tabs[i].link, Link::Live { .. })
@@ -966,11 +973,16 @@ impl Client {
         self.request(Request::Edit { tab, session, n }, message);
     }
 
-    fn save(&mut self, plugin_id: Value, tab: &str) {
+    fn save(&mut self, plugin_id: Value, tab: &str, text: Option<&str>) {
         let found = self
             .index(tab)
             .filter(|i| self.tabs[*i].journal.saved.opened);
         match found {
+            // Whatever the cause: a report of the whole text puts it right.
+            Some(i) if text.is_some_and(|text| text != self.tabs[i].journal.text) => {
+                self.actions
+                    .push(response(&plugin_id, Err(TEXTS_DIFFER.into())));
+            }
             Some(i) if matches!(self.tabs[i].link, Link::Live { .. }) => {
                 self.ask_save(i, plugin_id);
             }

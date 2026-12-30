@@ -1497,7 +1497,12 @@ impl World {
             84 => self.client_step(i, Event::Retry, None),
             85 if is_alive && has_client && !self.daemon.is_up => {
                 let tab = self.editors[i].tab.clone();
-                self.send(i, Some(json!(7)), FromPlugin::Save { tab }, vec![]);
+                self.send(
+                    i,
+                    Some(json!(7)),
+                    FromPlugin::Save { tab, text: None },
+                    vec![],
+                );
             }
             85..93 => self.sync_step(),
             93 => self.type_at_peer(),
@@ -1815,7 +1820,13 @@ fn a_save_after_an_offline_save_runs_a_daemon_again() {
     client.step(answer(1));
     client.step(answer(2));
     client.step(Event::Disconnected);
-    let save = |n| plugin(Some(json!(n)), FromPlugin::Save { tab: tab() });
+    let save = |n| {
+        let save = FromPlugin::Save {
+            tab: tab(),
+            text: None,
+        };
+        plugin(Some(json!(n)), save)
+    };
     let is_offline = |actions: &[Action]| actions.iter().any(|a| matches!(a, Action::Offline));
     assert!(is_offline(&client.step(save(1))));
     let mut asked = vec![client.step(Event::Connected)];

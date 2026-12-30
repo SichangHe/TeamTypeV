@@ -11,6 +11,8 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::process::exit;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result};
@@ -21,7 +23,7 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 use tracing::{debug, warn};
 
@@ -35,7 +37,7 @@ use crate::editor_protocol::{
 use crate::editor_session::{Action, Client, Event, FromPlugin, Journal, Record, Splice};
 use crate::jsonrpc_forwarder::{ContentLengthCodec, JSONRPCForwarder as _, UnixJSONRPCForwarder};
 use crate::path::{AbsolutePath, FileUri};
-use crate::store::{MAX_OFFLINE_SAVE, SAVING_FILE, STORE_FILE};
+use crate::store::{SAVING_FILE, STORE_FILE};
 use crate::{sandbox, trash};
 
 const RECONNECT_EVERY: Duration = Duration::from_millis(200);
@@ -208,6 +210,7 @@ struct Saving {
 ///
 /// When the input is incomplete, or neither a daemon nor the saved data can take the text.
 pub async fn save(base_dir: &Path, file: &Path) -> Result<()> {
+    let _limit = end_unless_saved();
     let mut stdin = FramedRead::new(tokio::io::stdin(), ContentLengthCodec);
     let input = stdin.next().await.context("the input is cut off")??;
     let saving: Saving = serde_json::from_str(&input).context("cannot read the input")?;
@@ -221,11 +224,11 @@ pub async fn save(base_dir: &Path, file: &Path) -> Result<()> {
         let (daemon, offline) = run_a_daemon(base_dir)?;
         (daemon, Some(offline))
     };
-    let saved = timeout(MAX_OFFLINE_SAVE, save_through(daemon, uri, saving)).await;
+    save_through(daemon, uri, saving).await?;
     if let Some(daemon) = offline {
         stop_the_daemon(base_dir.to_path_buf(), daemon).await;
     }
-    saved.context("the daemon does not answer")?
+    Ok(())
 }
 
 async fn save_through((mut lines, mut socket): Daemon, uri: String, saving: Saving) -> Result<()> {
@@ -287,6 +290,23 @@ async fn save_through((mut lines, mut socket): Daemon, uri: String, saving: Savi
     ask(ToDaemon::Save { uri: uri.clone() }).await?;
     ask(ToDaemon::Close { uri }).await?;
     Ok(())
+}
+
+/// Within this, whoever takes the lock to save lets go of it; a daemon that waits gets it then.
+const SAVE_LIMIT: Duration = Duration::from_secs(25);
+
+/// Ends the program unless what this returns is dropped in time. A thread of its own: whatever
+/// blocks, the lock is let go.
+fn end_unless_saved() -> std::sync::mpsc::Sender<()> {
+    let (saved, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if wait.recv_timeout(SAVE_LIMIT) == Err(RecvTimeoutError::Timeout) {
+            let limit_s = SAVE_LIMIT.as_secs();
+            warn!("Error: not saved within {limit_s} s; what stands above says why");
+            exit(1);
+        }
+    });
+    saved
 }
 
 enum FromDaemon {
@@ -381,7 +401,12 @@ struct Shell {
     is_left: bool,
     /// Where the daemon's messages come in, and the daemon that runs here while it saves.
     events: mpsc::UnboundedSender<FromDaemon>,
-    offline: Option<(DocumentActorHandle, tokio::task::JoinHandle<bool>)>,
+    /// With what ends this program if that daemon does not end in time.
+    offline: Option<(
+        DocumentActorHandle,
+        tokio::task::JoinHandle<bool>,
+        std::sync::mpsc::Sender<()>,
+    )>,
     retry_at: Option<Instant>,
     is_done: bool,
 }
@@ -473,16 +498,20 @@ impl Shell {
     fn run_a_daemon(&mut self) -> Result<()> {
         let ((lines, socket), daemon) = run_a_daemon(&self.base_dir)?;
         let connection = tokio::spawn(serve(lines, socket, self.events.clone()));
-        self.offline = Some((daemon, connection));
+        self.offline = Some((daemon, connection, end_unless_saved()));
         Ok(())
     }
 
     fn stop_the_daemon(&mut self) {
-        if let Some((daemon, connection)) = self.offline.take() {
+        if let Some((daemon, connection, limit)) = self.offline.take() {
             // Nothing that it still says counts, least of all that it ended.
             connection.abort();
             self.to_daemon = None;
-            tokio::spawn(stop_the_daemon(self.base_dir.clone(), daemon));
+            let base_dir = self.base_dir.clone();
+            tokio::spawn(async move {
+                stop_the_daemon(base_dir, daemon).await;
+                drop(limit);
+            });
         }
     }
 

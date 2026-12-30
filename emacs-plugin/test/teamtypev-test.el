@@ -44,6 +44,7 @@
 (defun teamtypev-test--shared ()
   "Take the current buffer's text for what its client has."
   (setq-local teamtypev--tick (buffer-chars-modified-tick))
+  (setq-local teamtypev--hooked-tick teamtypev--tick)
   (setq teamtypev-test--texts (list (teamtypev--buffer-content))
         teamtypev--unreported nil))
 

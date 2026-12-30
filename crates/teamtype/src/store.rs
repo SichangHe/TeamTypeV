@@ -33,7 +33,7 @@ const WAL_FILE: &str = "store-wal";
 pub const LOCK_FILE: &str = "lock";
 /// Is there while `teamtypev client` holds the lock to save: whoever wants the lock then waits.
 pub const SAVING_FILE: &str = "saving";
-pub const MAX_OFFLINE_SAVE: Duration = Duration::from_secs(30);
+const MAX_OFFLINE_SAVE: Duration = Duration::from_secs(30);
 const README: &str = "The shared history of TeamTypeV. A TeamTypeV that cannot read it is older than \
 the one that made it: update it.\n";
 /// `TTyV`, in the file's header: another program's SQLite file is not taken for a store.
