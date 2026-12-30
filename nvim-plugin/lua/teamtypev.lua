@@ -200,10 +200,12 @@ local function stopped(tab, why)
     cursor.untrack_cursor(tab.buf)
     unshared[tab.buf] = { why = why, common = tab.common, was_shared = tab.synced or (before and before.was_shared) }
     if tab.synced then
-        warn(("%s is no longer shared: %s. :w writes it as an ordinary file and tries to share it again."):format(
-            tab.path,
-            why
-        ))
+        warn(
+            ("%s is no longer shared: %s. :w writes it as an ordinary file and tries to share it again."):format(
+                tab.path,
+                why
+            )
+        )
     elseif not before or before.why ~= why then
         vim.notify(("TeamTypeV: %s is not shared: %s"):format(tab.path, why), vim.log.levels.INFO)
     end
@@ -534,8 +536,11 @@ local function on_notification(client, method, params)
     elseif method == "copied" then
         local file = vim.uri_to_fname(params.uri)
         warn(
-            ("What an ended Neovim had typed into %s was not put into it, as the file has changed since: it is in %s%s")
-                :format(file, params.file, missing_lines(params.file, file))
+            ("What an ended Neovim had typed into %s was not put into it, as the file has changed since: it is in %s%s"):format(
+                file,
+                params.file,
+                missing_lines(params.file, file)
+            )
         )
     else
         for _, tab in pairs(tabs) do

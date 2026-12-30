@@ -40,21 +40,8 @@ end
 local function chars(s)
     return vim.fn.strchars(s)
 end
-local function offset(text, pos)
-    local off = 0
-    local lines = vim.split(text, "\n", { plain = true })
-    assert(pos.line < #lines and pos.character <= chars(lines[pos.line + 1]), "invalid position")
-    for i = 1, pos.line do
-        off = off + chars(lines[i]) + 1
-    end
-    return off + pos.character
-end
 local function sub_chars(s, from, to) -- 0-based [from, to)
     return vim.fn.strcharpart(s, from, to - from)
-end
-local function apply(text, op)
-    local s, e = offset(text, op.range.start), offset(text, op.range["end"])
-    return sub_chars(text, 0, s) .. op.replacement .. sub_chars(text, e, chars(text))
 end
 
 local function edit(sl, sc, el, ec, text)
