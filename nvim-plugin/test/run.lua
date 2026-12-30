@@ -992,12 +992,12 @@ do
     end
     local root = vim.fn.resolve(vim.fn.tempname())
     vim.fn.mkdir(root .. "/real", "p")
-    assert(vim.uv.fs_symlink(root .. "/real", root .. "/link"))
+    assert((vim.uv or vim.loop).fs_symlink(root .. "/real", root .. "/link"))
     local name = "a (1) [x]@+=,&!' é.txt"
     vim.fn.writefile({ "one" }, root .. "/real/" .. name)
     -- The daemon names the file in the resolved folder, and encodes only these characters.
     local daemon_uri = "file://"
-        .. (root .. "/real/" .. name):gsub('[%z\1- "#<>?`{}%%\127-\255]', function(c)
+        .. (root .. "/real/" .. name):gsub("[%z\1- \"#<>?`{}%%\127-\255]", function(c)
             return ("%%%02X"):format(c:byte())
         end)
     plugin.config("seen", {
