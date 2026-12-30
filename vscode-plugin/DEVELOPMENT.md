@@ -29,7 +29,7 @@ Before a change, read [what every plugin got wrong at least once](../docs/past-p
 - `vscode-live.cjs`: the built plugin in a real VS Code, with the real daemon and a second person
     - needs `TEAMTYPEV_BIN` and `VSCODE_BIN` (VS Code's main executable, not `bin/code`, which exits at once); runs headless without a display
     - needs the network: the two daemons find each other through Iroh's servers
-    - not run on each push, as it needs a VS Code download and that network: the workflow "VS Code in a real window" runs it by hand
+    - the workflow "VS Code in a real window" runs it when the daemon or a plugin changes
 
 ## How to release on the Visual Studio Marketplace and Open VSX
 

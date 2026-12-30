@@ -4,9 +4,22 @@
 
 name: VS Code in a real window
 
-# By hand, until runs show that it passes reliably: it downloads VS Code and the Emacs image, and its
-# two daemons find each other through Iroh's public servers.
-on: workflow_dispatch
+# Needs the network: it downloads VS Code and the Emacs image, and its two daemons find each other
+# through Iroh's public servers.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - crates/**
+      - vscode-plugin/**
+      - nvim-plugin/**
+      - emacs-plugin/**
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/vscode-live.yml
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
 
 permissions:
   contents: read
