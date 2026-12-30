@@ -552,6 +552,7 @@ impl<O: OtOp> OtCore<O> {
     /// Replaces the queue by `joined` if that does the same; else changes nothing. Only right after
     /// `editor_op`, before the queue is sent: the editor ignores all that it was sent before, so it
     /// cannot have counted any op of this queue.
+    #[expect(clippy::len_zero, clippy::vec_init_then_push, reason = "Verus subset")]
     pub fn join_queue(&mut self, joined: O) -> (r: bool)
         requires old(self).wf(),
         ensures

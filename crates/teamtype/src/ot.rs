@@ -228,15 +228,17 @@ impl OTServer {
     /// The editor ignores every daemon edit that crossed one of its own, and gets it again. Many of
     /// its edits that cross many of the daemon's would otherwise cost the product of both.
     fn join_queue(&mut self) {
-        let [first, second, rest @ ..] = self.core.editor_queue.as_slice() else {
+        let [first, rest @ ..] = self.core.editor_queue.as_slice() else {
             return;
         };
-        let rest = [second].into_iter().chain(rest);
+        if rest.is_empty() {
+            return;
+        }
         // Verified: where the joined operation gives another text, the queue stays as it is.
         let is_joined = rest
-            .fold(Some(first.clone()), |joined, next| then(joined?, next))
+            .iter()
+            .try_fold(first.clone(), then)
             .is_some_and(|joined| self.core.join_queue(joined));
-        debug_assert!(is_joined, "{:?}", self.core);
         if !is_joined {
             warn!("Could not join the edits for the editor; sending each of them again.");
         }
@@ -672,7 +674,8 @@ mod tests {
         }
 
         /// The `axiom_tp1` of `ot_core.rs` (which `OtCore`'s proof assumes) for ops that fit
-        /// the text, including shorter-than-text ops: TP1 and "the transformed ops fit".
+        /// the text, including shorter-than-text ops: TP1 and "the transformed ops fit". Also, any
+        /// queue of them can be joined.
         #[test]
         fn tp1_axiom_holds_for_fitting_ops() {
             let mut state = 0x2545_f491_4f6c_dd1du64;
@@ -719,6 +722,16 @@ mod tests {
                     <OperationSeq as OtOp>::apply(&after_t, &m2),
                     "{doc:?} {m:?} {t:?}"
                 );
+                let mut server = OTServer::new(doc);
+                for op in [m, t2] {
+                    server.core.crdt_change(op).expect("fits");
+                }
+                let len = server.current_content().chars().count();
+                let last = random_op(&mut next, len);
+                server.core.crdt_change(last).expect("fits");
+                let before = format!("{:?}", server.core);
+                server.join_queue();
+                assert_eq!(server.core.editor_queue.len(), 1, "{before}");
             }
         }
 
