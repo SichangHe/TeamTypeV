@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: 2026 Steven Hé (Sīchàng) <stevensichanghe@gmail.com>
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Breaks one rule of the saved files at a time in a copy of the last commit, and checks that the
-# simulation (crates/teamtype/src/files_sim_tests.rs) or the tests of `files.rs` notice. Needs a few minutes, and as much
-# memory as a build. CARGO is the command to use; CARGO_TARGET_DIR should name a directory of its own.
+# simulation (crates/teamtype/src/files_sim_tests.rs) or the tests of `files.rs` notice. Needs a few minutes, as much
+# memory as a build and 2 GB of disk, all of it removed at the end. CARGO is the command to use.
 set -eu
 CARGO=${CARGO:-cargo}
 cd -- "$(dirname -- "$0")/../.."
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT; trap 'exit 1' HUP INT TERM
+# All that Cargo makes, also where its settings name another folder: each run is a new project to it.
+export CARGO_TARGET_DIR="$tmp/target" CARGO_BUILD_BUILD_DIR="$tmp/target"
 git archive HEAD | tar -x -C "$tmp"
 src=$tmp/crates/teamtype/src
 run() {
