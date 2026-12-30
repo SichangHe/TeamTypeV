@@ -18,13 +18,15 @@
 //!   once, unless someone deleted it, on the disk and at the peer, without help from outside
 //! - a save that takes less time than the daemon waits is never seen half done
 //! - after every call, the next one is asked for later than now
+//! - what the user changes after a power cut, before the daemon runs again, counts; what the power cut
+//!   had taken from such a file is in a copy
 //! - failing writes leave no more than 1 staged file for each shared one
 //!
 //! `SIM_SEEDS=from..to` runs other seeds, `SIM_ONLY` one kind of outside action (`Kind`),
 //! `SIM_COUNT` counts what fails; a failure names its seed.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -518,6 +520,8 @@ struct World {
     /// What a power cut may bring back at each name in the folder: first what was there when it last
     /// went to the disk itself, if it did, then all since.
     history: BTreeMap<PathBuf, History>,
+    n_looks: u32,
+    changes: UsersChanges,
     begun: Instant,
     now: Instant,
 }
@@ -525,7 +529,19 @@ struct World {
 #[derive(Default)]
 struct History {
     is_first_synced: bool,
-    contents: Vec<Option<Vec<u8>>>,
+    /// Each with the number of the look that found it.
+    contents: Vec<(u32, Option<Vec<u8>>)>,
+}
+
+/// What the power cut leaves of the files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// The computer was turned off in order.
+    Nothing,
+    /// All names are as they were at one moment, but the bytes may be missing: journals.
+    OneMoment(u32),
+    /// Each name for itself.
+    Any,
 }
 
 fn text_of(doc: &Document, path: &RelativePath) -> Option<String> {
@@ -533,6 +549,27 @@ fn text_of(doc: &Document, path: &RelativePath) -> Option<String> {
         Some(Content::String(text)) => Some(text.clone()),
         _ => None,
     }
+}
+
+fn texts(doc: &Document) -> Vec<(RelativePath, String)> {
+    let files = doc.files().into_iter();
+    files
+        .filter_map(|path| Some((path.clone(), text_of(doc, &path)?)))
+        .collect()
+}
+
+/// Since the computer was started, while no daemon ran.
+#[derive(Default)]
+struct UsersChanges {
+    /// What the document had.
+    shared: HashMap<String, String>,
+    typed: Vec<char>,
+    /// Characters that the user saw and took away, with the text that they left.
+    gone: Vec<(char, String)>,
+    /// Characters that the power cut took away, before the user saved the file.
+    torn: Vec<char>,
+    /// Files that were on the disk, and that the user deleted.
+    removed: Vec<RelativePath>,
 }
 
 impl World {
@@ -568,6 +605,8 @@ impl World {
             events: vec![],
             rescan_at: Some(now),
             history: BTreeMap::new(),
+            n_looks: 0,
+            changes: UsersChanges::default(),
             begun: now,
             now,
         };
@@ -690,10 +729,11 @@ impl World {
     }
 
     fn remember_contents(&mut self) {
+        self.n_looks += 1;
         for (path, content) in fault::take_synced() {
             let history = self.history.entry(path).or_default();
             history.is_first_synced = true;
-            history.contents = vec![content];
+            history.contents = vec![(self.n_looks, content)];
         }
         let staged = sandbox::staged_names(&self.dir()).unwrap_or_default();
         let staged = staged.into_iter().map(sandbox::staged_name);
@@ -707,8 +747,8 @@ impl World {
         for name in names {
             let content = fs::read(self.dir().join(&name)).ok();
             let contents = &mut self.history.entry(name).or_default().contents;
-            if contents.last() != Some(&content) {
-                contents.push(content);
+            if contents.last().map(|(_, last)| last) != Some(&content) {
+                contents.push((self.n_looks, content));
             }
         }
     }
@@ -765,15 +805,45 @@ impl World {
         fault::disarm();
         self.remember_contents();
         self.kill();
+        let (_, saved) = store::Store::open(&self.dir()).expect("readable");
+        let doc = Document::try_load(&saved.changes).unwrap_or_default();
+        self.changes.shared = (texts(&doc).into_iter())
+            .map(|(path, text)| (path.display().to_string(), text))
+            .collect();
+        let cut = match self.rng.random_range(0..4) {
+            0 => Cut::Nothing,
+            1 | 2 => {
+                let moments = self.history.values().flat_map(|history| &history.contents);
+                let moments: BTreeSet<u32> = moments.map(|(at, _)| *at).collect();
+                let back = self.rng.random_range(0..moments.len().min(4));
+                Cut::OneMoment(moments.into_iter().rev().nth(back).expect("in range"))
+            }
+            _ => Cut::Any,
+        };
         for (name, history) in std::mem::take(&mut self.history) {
             let n = history.contents.len();
-            let which = match self.rng.random_range(0..3) {
-                0 => n - 1,
-                1 => n.saturating_sub(2),
+            let which = match (cut, self.rng.random_range(0..3)) {
+                (Cut::Nothing, _) | (Cut::Any, 0) => n - 1,
+                (Cut::OneMoment(moment), _) => {
+                    let until = history.contents.partition_point(|(at, _)| *at <= moment);
+                    until.saturating_sub(1)
+                }
+                (Cut::Any, 1) => n.saturating_sub(2),
                 _ => self.rng.random_range(0..n),
             };
-            let mut content = history.contents[which].clone();
-            if (which > 0 || !history.is_first_synced)
+            let (since, mut content) = history.contents[which].clone();
+            if cut == Cut::Any && content.is_none() {
+                // Nothing else can be there of what came later.
+                content.clone_from(&history.contents[n - 1].1);
+            }
+            if let Cut::OneMoment(moment) = cut
+                && since > moment
+                && !history.is_first_synced
+            {
+                content = None;
+            }
+            if cut != Cut::Nothing
+                && (which > 0 || !history.is_first_synced)
                 && let Some(bytes) = &mut content
             {
                 let at = self.rng.random_range(0..=bytes.len());
@@ -804,8 +874,136 @@ impl World {
             history.is_first_synced = true;
         }
         store::boot_again();
+        self.is_busy = false;
+        if cut != Cut::Any {
+            self.user_changes(cut);
+        }
         self.rescan_at = Some(self.now);
         self.reconcile();
+        // Files that are missing or empty wait, too.
+        self.pass(Duration::from_secs(5));
+        self.check_users_changes();
+    }
+
+    /// Since the computer was started, and before the daemon is, the user works with the files.
+    fn user_changes(&mut self, cut: Cut) {
+        for path in PATHS {
+            let file = self.dir().join(path);
+            let Ok(old) = fs::read_to_string(&file) else {
+                continue;
+            };
+            let what = self.rng.random_range(0..12);
+            let mut others = self.others.borrow_mut();
+            let mut chars: Vec<char> = old.chars().collect();
+            let at = self.rng.random_range(0..=chars.len());
+            // They do not see what is missing, and save that. The file can also be older than all that the
+            // daemon still knows.
+            let shared = self.changes.shared.get(path).cloned().unwrap_or_default();
+            let unseen: Vec<char> = shared.chars().filter(|c| !chars.contains(c)).collect();
+            let is_zeroed = chars.contains(&'\0');
+            let mut token = |others: &mut Others| {
+                let token = others.type_one();
+                if is_zeroed {
+                    // Such a file is not merged.
+                    others.deleted.insert(token);
+                    self.changes.torn.push(token);
+                } else {
+                    self.changes.typed.push(token);
+                }
+                token
+            };
+            let gone: Vec<char> = match what {
+                0 | 1 => {
+                    chars.push(token(&mut others));
+                    vec![]
+                }
+                2 | 3 => {
+                    chars.insert(at, token(&mut others));
+                    vec![]
+                }
+                4 => chars.drain(at..).collect(),
+                5 => std::mem::take(&mut chars),
+                6 => chars.drain(at.saturating_sub(1)..at).collect(),
+                7 => {
+                    fs::remove_file(&file).expect("removed");
+                    others.deleted.extend(chars);
+                    others.deleted.extend(&unseen);
+                    self.changes.torn.extend(unseen);
+                    // Whether it was on the disk before is not always known.
+                    if cut == Cut::Nothing {
+                        self.changes.removed.push(RelativePath::new(path));
+                    }
+                    others.note("the user deletes a file", path);
+                    continue;
+                }
+                8 => {
+                    // Not by the user: a power cut may have torn it.
+                    let permissions = fs::Permissions::from_mode(0o600);
+                    fs::set_permissions(&file, permissions).expect("set");
+                    continue;
+                }
+                _ => continue,
+            };
+            let is_changed = !gone.is_empty() || what < 4;
+            if !is_changed {
+                continue;
+            }
+            let new = chars.iter().collect::<String>();
+            others.note(
+                "the user changes a file",
+                &format!("{path}: {old:?} to {new:?}, shared {shared:?}"),
+            );
+            if cut != Cut::Nothing {
+                others.deleted.extend(&unseen);
+                self.changes.torn.extend(unseen);
+            }
+            if !is_zeroed {
+                // Some can be there twice.
+                let gone = gone.iter().filter(|c| !new.contains(**c));
+                (self.changes.gone).extend(gone.map(|c| (*c, new.clone())));
+            }
+            others.deleted.extend(gone);
+            if what % 2 == 0 {
+                fs::write(&file, new).expect("written");
+            } else {
+                let other = self.root.join("other-program");
+                fs::write(&other, new).expect("written");
+                fs::rename(other, &file).expect("renamed");
+            }
+        }
+    }
+
+    /// The document has what the user changed while no daemon ran, or a copy has what is gone.
+    fn check_users_changes(&mut self) {
+        let changes = std::mem::take(&mut self.changes);
+        let doc = self.daemon.as_ref().expect("runs").files.doc();
+        let all: String = texts(doc).into_iter().map(|(_, text)| text).collect();
+        for c in changes.typed {
+            assert!(all.contains(c), "the user's {c} is not in {all:?}");
+        }
+        let lost: Vec<String> = (fs::read_dir(self.dir().join(".teamtypev")).expect("readable"))
+            .map(|entry| entry.expect("readable"))
+            .filter(|entry| lossy(entry.file_name().as_encoded_bytes()).starts_with("lost-"))
+            .filter_map(|entry| Some(lossy(&fs::read(entry.path()).ok()?).into_owned()))
+            .collect();
+        for (c, new) in changes.gone {
+            // It can be an older content, which the power cut may have brought back.
+            assert!(
+                !all.contains(c) || lost.contains(&new),
+                "the user's change is undone: {c} is in {all:?}"
+            );
+        }
+        for c in changes.torn {
+            assert!(
+                all.contains(c) || lost.iter().any(|lost| lost.contains(c)),
+                "{c} is gone, without a copy"
+            );
+        }
+        for path in changes.removed {
+            let is_there = doc.file_exists(&path);
+            let what = if is_there { "undone" } else { "done" };
+            self.note(&format!("the deletion is {what}"), &path.to_string());
+        }
     }
 
     /// Whether the daemon runs afterwards.
@@ -885,12 +1083,6 @@ impl World {
         let inodes_before = inodes(&dir);
         let Some(daemon) = &mut self.daemon else {
             return;
-        };
-        let texts = |doc: &Document| -> Vec<(RelativePath, String)> {
-            let files = doc.files().into_iter();
-            files
-                .filter_map(|path| Some((path.clone(), text_of(doc, &path)?)))
-                .collect()
         };
         let before = texts(daemon.files.doc());
         self.others.borrow().tell_open();
@@ -1525,6 +1717,8 @@ fn everything_typed_is_there_exactly_once() {
     for kind in [
         "kill",
         "power cut",
+        "the user changes a file",
+        "the deletion is done",
         "fault went off",
         "edit sent again",
         "editor saves without daemon",

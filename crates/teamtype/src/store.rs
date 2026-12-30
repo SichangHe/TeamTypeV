@@ -50,7 +50,7 @@ const SCHEMA: &str = "
         new_from TEXT,
         staged INTEGER,          -- name of the staged file; NULL: the state is Clean
         id INTEGER,              -- identity of the file that moves
-        synced INTEGER NOT NULL
+        synced INTEGER NOT NULL  -- see `Entry::synced_ns`
     ) STRICT;
     CREATE TABLE boot (id TEXT NOT NULL) STRICT; -- since when what is not synced may be relied on
     CREATE TABLE displaced (name INTEGER PRIMARY KEY, path TEXT NOT NULL, base BLOB, base_from TEXT) STRICT;
@@ -123,10 +123,20 @@ pub struct Entry {
     /// The file was on another disk than the shared directory. If that is not so for a missing
     /// file, its disk came or went, and the file is not deleted.
     pub elsewhere: bool,
-    /// When (ns) the file last changed before it went to the disk itself, as the base says. 0, or it
-    /// changed later: a power cut may bring back an older one, or a part of it, or none.
+    /// When (ns) the file last changed before it went to the disk itself, as the base says. If it
+    /// changed later, or without a time (`UNSYNCED` and the other ones up to 0): a power cut may bring
+    /// back an older one, or a part of it, or none.
     pub synced_ns: i64,
 }
+
+/// `Entry::synced_ns`: nothing of the file is surely on the disk itself.
+pub const UNSYNCED: i64 = 0;
+/// But a file with this name is: since then only exchanges changed it, which leave it no moment without
+/// one. When it is missing, somebody deleted it.
+pub const NAME_SYNCED: i64 = -1;
+/// A file with this name is, if all are there that were taken out of its place: an exchange came after
+/// it was there, and file systems keep that order.
+pub const NAME_IF_DISPLACED: i64 = -2;
 
 impl Entry {
     /// A file never seen.
@@ -135,7 +145,7 @@ impl Entry {
         base_from: None,
         new_from: None,
         elsewhere: false,
-        synced_ns: 0,
+        synced_ns: UNSYNCED,
     };
 }
 
@@ -741,9 +751,39 @@ fn boot_id() -> Option<String> {
     Some(id.trim().to_string()).filter(|id| !id.is_empty())
 }
 
+/// A file whose content was written after this time (ns), by the clock of the files, was written since
+/// the computer was started. `None`: the system does not tell.
+///
+/// A minute later than the start: a file system can finish at its start what the power cut
+/// interrupted, and the clock may be a little wrong. Without a clock of its own a computer sets it
+/// forward once it has a network: what changed before that seems older than the start.
+#[cfg(not(test))]
+pub fn boot_ns() -> Option<i128> {
+    const MARGIN_SECS: i128 = 60;
+    let secs = if cfg!(target_vendor = "apple") {
+        // { sec = 1767000000, usec = 123456 } Mon Dec 29 ...
+        let mut ask = crate::exec::sysctl();
+        let output = ask.args(["-n", "kern.boottime"]).output().ok()?;
+        let text = String::from_utf8(output.stdout).ok()?;
+        let secs = text.split_once("sec = ")?.1.split_once(',')?.0;
+        secs.trim().parse::<i128>().ok()?
+    } else {
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let secs = stat.lines().find_map(|line| line.strip_prefix("btime "))?;
+        secs.trim().parse().ok()?
+    };
+    Some((secs + MARGIN_SECS) * 1_000_000_000)
+}
+
 #[cfg(test)]
 thread_local! {
     static N_BOOTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static BOOT_NS: std::cell::Cell<Option<i128>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub fn boot_ns() -> Option<i128> {
+    BOOT_NS.get()
 }
 
 #[cfg(test)]
@@ -752,10 +792,16 @@ fn boot_id() -> Option<String> {
     Some(N_BOOTS.get().to_string())
 }
 
-/// As if the computer was started again.
+/// As if the computer was started again. Changes of files before and after it have other times.
 #[cfg(test)]
 pub fn boot_again() {
+    // The clock of the files ticks every 4 ms.
+    const TICK: Duration = Duration::from_millis(10);
     N_BOOTS.set(N_BOOTS.get() + 1);
+    std::thread::sleep(TICK);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    BOOT_NS.set(now.ok().map(|now| now.as_nanos().cast_signed()));
+    std::thread::sleep(TICK);
 }
 
 /// Gives the hash of the content, and saves its bytes if the document cannot give them. `n_bytes`: how

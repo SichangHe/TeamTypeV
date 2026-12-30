@@ -33,7 +33,10 @@ use crate::file_core::{
 use crate::git_forward;
 use crate::path::RelativePath;
 use crate::sandbox::{self, Move, Stamp};
-use crate::store::{Applied, Changed, Changes, Damaged, Displaced, Entry, Origin, Store};
+use crate::store::{
+    self, Applied, Changed, Changes, Damaged, Displaced, Entry, NAME_IF_DISPLACED, NAME_SYNCED,
+    Origin, Store, UNSYNCED,
+};
 use crate::trash;
 use crate::types::{PatchEffect, TextDelta, TextOp, checked_diff};
 use crate::written::Written;
@@ -441,7 +444,7 @@ impl Files {
         files.look_at_all();
         let suspects: Vec<_> = files.suspects.keys().cloned().collect();
         let entries = files.entries.iter();
-        let unsynced = entries.filter(|(_, entry)| entry.synced_ns == 0);
+        let unsynced = entries.filter(|(_, entry)| entry.synced_ns <= UNSYNCED);
         let unsynced: Vec<_> = unsynced.map(|(path, _)| path.clone()).collect();
         for path in suspects {
             files.mark(path);
@@ -840,10 +843,14 @@ impl Files {
     fn check_synced(&mut self, path: &RelativePath, look: &Look, at: sandbox::Place) {
         if let Some(entry) = self.entries.get_mut(path)
             && matches!(look, Look::File { .. })
-            && entry.synced_ns != 0
+            && entry.synced_ns > UNSYNCED
             && entry.synced_ns != synced_ns(at.changed_ns)
         {
-            entry.synced_ns = 0;
+            entry.synced_ns = if is_displaced(&self.displaced, path) {
+                UNSYNCED
+            } else {
+                NAME_IF_DISPLACED
+            };
             self.changed_entries.insert(path.clone());
             self.mark_unsynced(path.clone());
         }
@@ -931,7 +938,8 @@ impl Files {
     /// and a file taken out of its place may be back in it. None of that is a change that somebody
     /// made. The document has all text up to the saved contents, so it is what the file gets.
     ///
-    /// Anything else may be what the user wrote since: it is kept in `.teamtypev/lost-*`.
+    /// What the user wrote since the start is merged as always. When nobody can tell the two apart,
+    /// both are kept: one in `.teamtypev/lost-*`, and the user is told.
     fn check_after_power_cut(&mut self, path: &RelativePath) -> Result<()> {
         if !self.suspects.contains_key(path) {
             return Ok(());
@@ -939,60 +947,98 @@ impl Files {
         let (look, at) = self.look(path)?;
         let displaced = &self.suspects[path];
         let entry = self.entries.get(path);
-        let mut names: Vec<u64> = displaced.iter().map(|(name, _)| *name).collect();
-        let mut known: Vec<(Vec<u8>, Option<Origin>)> = vec![];
-        let mut know = |content: &Content, from: &Option<Origin>| {
-            known.extend(content.clone().map(|bytes| (bytes, from.clone())));
-        };
+        // The staged files, each with what it has if the exchange happened.
+        let mut staged: Vec<(u64, &Content)> = vec![];
+        // The newest first.
+        let mut known: Vec<(Content, Option<Origin>)> = vec![];
         if let Some(entry) = entry {
-            let (State::Clean { base } | State::Intent { base, .. }) = &entry.state;
-            know(base, &entry.base_from);
-            if let State::Intent { new, staged, .. } = &entry.state {
-                know(new, &entry.new_from);
-                names.push(staged.name);
+            if let State::Intent {
+                base,
+                new,
+                staged: file,
+            } = &entry.state
+            {
+                known.push((new.clone(), entry.new_from.clone()));
+                staged.push((file.name, base));
             }
+            let (State::Clean { base } | State::Intent { base, .. }) = &entry.state;
+            known.push((base.clone(), entry.base_from.clone()));
         }
-        for (_, displaced) in displaced {
-            know(&displaced.base, &displaced.from);
+        for (name, displaced) in displaced {
+            if displaced.base.is_some() {
+                known.push((displaced.base.clone(), displaced.from.clone()));
+            }
+            staged.push((*name, &displaced.base));
         }
-        let heads = self.doc.get_heads();
-        know(&shared(&self.doc, path), &Some(Origin::text_at(heads)));
-        // The blocks that did not reach the disk are missing at its end, or zeros.
-        let is_part = |bytes: &[u8]| {
-            let n_zeros = bytes.iter().rev().take_while(|byte| **byte == 0).count();
-            let written = &bytes[..bytes.len() - n_zeros];
-            known.iter().any(|(known, _)| known.starts_with(written))
-        };
+        let of_document = Some(Origin::text_at(self.doc.get_heads()));
+        known.push((shared(&self.doc, path), of_document));
+
+        let names: Vec<u64> = staged.iter().map(|(name, _)| *name).collect();
         let mut lost = vec![];
-        for &name in &names {
+        // What is staged is not in the place: an exchange happens to both or to none.
+        let mut elsewhere: Vec<Content> = vec![];
+        let mut are_all_there = !staged.is_empty();
+        for &(name, base) in &staged {
             match sandbox::look_staged(&self.base_dir, name) {
                 Look::Unknown => bail!("cannot tell what is staged for it"),
-                Look::Nothing => {}
-                Look::File { bytes, .. } if is_part(&bytes) => self.drops.push(name),
-                Look::File { .. } | Look::Strange { .. } => {
-                    lost.push(sandbox::keep_staged(&self.base_dir, name)?);
+                Look::Nothing => {
+                    are_all_there = false;
+                    if base.is_none() {
+                        // It came to its place.
+                        elsewhere.push(None);
+                    }
                 }
+                Look::File { bytes, .. } => {
+                    if is_torn(&bytes, known.iter()) {
+                        self.drops.push(name);
+                    } else {
+                        lost.push(name);
+                    }
+                    elsewhere.push(Some(bytes));
+                }
+                Look::Strange { .. } => lost.push(name),
             }
         }
         let found = match look {
             Look::File { bytes, .. } => Some(bytes),
             _ => None,
         };
-        let from = (known.iter()).find(|(known, _)| Some(known) == found.as_ref());
-        // Without an entry it may be a new file.
-        let is_ours = entry.map_or_else(|| from.is_some(), is_unsure);
-        if is_ours {
-            if let Some(bytes) = &found
-                && !is_part(bytes)
-            {
-                let name = rand::rng().random();
-                let place = self.base_dir.join(path);
-                sandbox::stage(&self.base_dir, name, bytes, &place)?;
-                lost.push(sandbox::keep_staged(&self.base_dir, name)?);
+        // All that were in the place or should come there; the same content can be there more than once.
+        let mut possible: Vec<_> = known.iter().take(known.len() - 1).collect();
+        for gone in &elsewhere {
+            if let Some(i) = (possible.iter()).rposition(|(known, _)| same(known, gone)) {
+                possible.remove(i);
             }
+        }
+        let is_name_known = entry.is_some_and(|entry| {
+            entry.synced_ns > UNSYNCED
+                || entry.synced_ns == NAME_SYNCED
+                || entry.synced_ns == NAME_IF_DISPLACED && are_all_there
+        });
+        let judged = judge(found.as_ref(), at, &known, &possible, is_name_known);
+        // Without an entry it may be a new file.
+        let is_ours = entry.map_or_else(|| judged.is_known && found.is_some(), is_unsure);
+        let mut kept = vec![];
+        for name in lost {
+            kept.push(sandbox::keep_staged(&self.base_dir, name)?);
+        }
+        if is_ours {
+            for bytes in &judged.keep {
+                let name = rand::rng().random();
+                sandbox::stage(&self.base_dir, name, bytes, &self.base_dir.join(path))?;
+                kept.push(sandbox::keep_staged(&self.base_dir, name)?);
+            }
+            if let Some(what) = judged.what {
+                warn!(
+                    "The computer was started again before {path} was surely on the disk. {what}. What else there was is in .teamtypev: {}",
+                    names_of(&kept)
+                );
+                kept.clear();
+            }
+            let (base, base_from) = judged.base;
             let entry = Entry {
-                base_from: from.and_then(|(_, from)| from.clone()),
-                state: State::Clean { base: found },
+                base_from,
+                state: State::Clean { base },
                 elsewhere: at.is_elsewhere,
                 ..Entry::NEW
             };
@@ -1003,10 +1049,10 @@ impl Files {
             }
             self.changed_entries.insert(path.clone());
         }
-        for lost in lost {
+        if !kept.is_empty() {
             warn!(
-                "The computer was started again before {path} was surely on the disk, and it had a text that TeamTypeV does not know. The file gets the shared text; the other one is kept at {}",
-                lost.display()
+                "The computer was started again before {path} was surely on the disk. An older file of this name had a text that TeamTypeV does not know; it is kept in .teamtypev: {}",
+                names_of(&kept)
             );
         }
         self.changed_displaced.extend(names);
@@ -1545,8 +1591,16 @@ impl Files {
         }
         // An exchange that did not happen leaves the file as it was.
         let is_same = matches!(&step.state, State::Clean { base } | State::Intent { base, .. } if same(base, &old));
-        let synced_ns = if is_same { synced_ns } else { 0 };
-        if is_changed && synced_ns == 0 && matches!(step.state, State::Clean { .. }) {
+        let is_there = matches!(&step.state, State::Clean { base: Some(_) });
+        let synced_ns = match synced_ns {
+            _ if is_same => synced_ns,
+            // Another program may have removed the file and made a new one.
+            _ if is_look && is_there && !is_displaced(&self.displaced, path) => NAME_IF_DISPLACED,
+            _ if is_look || !is_there || old.is_none() => UNSYNCED,
+            1.. => NAME_SYNCED,
+            _ => synced_ns,
+        };
+        if is_changed && synced_ns <= UNSYNCED && matches!(step.state, State::Clean { .. }) {
             self.mark_unsynced(path.clone());
         }
         if step.state != (State::Clean { base: None }) {
@@ -1733,9 +1787,14 @@ fn synced_ns(changed_ns: i128) -> i64 {
     i64::try_from(changed_ns).map_or(1, |ns| ns.max(1))
 }
 
+/// Whether a file of this name was taken out of its place, and is still watched.
+fn is_displaced(displaced: &HashMap<u64, Watching>, path: &RelativePath) -> bool {
+    (displaced.values()).any(|watching| watching.displaced.path == *path)
+}
+
 /// Whether a power cut may have changed what is in the place of the file.
 const fn is_unsure(entry: &Entry) -> bool {
-    entry.synced_ns == 0 || matches!(entry.state, State::Intent { .. })
+    entry.synced_ns <= UNSYNCED || matches!(entry.state, State::Intent { .. })
 }
 
 const fn base_of(entry: &Entry) -> Option<&Vec<u8>> {
@@ -1747,6 +1806,201 @@ const fn base_of(entry: &Entry) -> Option<&Vec<u8>> {
 fn unix_secs() -> i64 {
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     now.map_or(0, |now| now.as_secs().cast_signed())
+}
+
+/// Whether a power cut can leave this of one of the known contents: blocks that did not reach the disk are
+/// missing at the end, or zeros.
+fn is_torn<'a>(
+    bytes: &[u8],
+    mut known: impl Iterator<Item = &'a (Content, Option<Origin>)>,
+) -> bool {
+    known.any(|(known, _)| {
+        let of_known = known
+            .iter()
+            .flatten()
+            .map(Some)
+            .chain(std::iter::repeat(None));
+        (bytes.iter().zip(of_known)).all(|(byte, known)| *byte == 0 || Some(byte) == known)
+    })
+}
+
+/// What is in the place of a file after a power cut, or after someone was there since: see
+/// `Files::check_after_power_cut`.
+struct Judged {
+    /// What it was before somebody changed it.
+    base: (Content, Option<Origin>),
+    /// It is one of the known contents.
+    is_known: bool,
+    /// What to keep in a file of its own.
+    keep: Vec<Vec<u8>>,
+    /// What to tell the user.
+    what: Option<&'static str>,
+}
+
+/// `known`: the newest content that was to be in the place, older ones, and at last the document's.
+/// `possible`: the ones of these that can be in the place now.
+fn judge(
+    found: Option<&Vec<u8>>,
+    at: sandbox::Place,
+    known: &[(Content, Option<Origin>)],
+    possible: &[&(Content, Option<Origin>)],
+    is_name_known: bool,
+) -> Judged {
+    let is_found = |content: &Content| content.as_ref() == found;
+    let is_newest = |content: &Content| {
+        let mut newest = known.first().into_iter().chain(known.last());
+        newest.any(|(new, _)| same(new, content))
+    };
+    let mut all = possible.iter().copied().chain(known.last());
+    let from = all.find(|(known, _)| is_found(known));
+    if let Some((content, _)) = from
+        // The older content that an undone exchange leaves was not written since.
+        && (found.is_none() || is_newest(content) || !is_since_boot(at.written_ns))
+    {
+        return Judged {
+            base: from.cloned().unwrap_or_default(),
+            is_known: true,
+            keep: vec![],
+            what: None,
+        };
+    }
+    let base = nearest(possible, known, found);
+    let is_all_there = match (&base.0, found) {
+        (Some(base), Some(found)) => has_all_of(found, base),
+        (base, _) => base.is_none(),
+    };
+    let is_older = !is_newest(&base.0);
+    let ours = known.last().and_then(|(ours, _)| ours.clone());
+    let is_meant = match (found, &base.0, &ours) {
+        (None, ..) => is_name_known,
+        // It has some of the text that is newer than the nearest one: it comes from a version between
+        // them that nobody knows any more, and that text would be there twice.
+        (Some(found), Some(base), Some(ours))
+            if is_older && distance(ours, found).1 < distance(base, found).1 =>
+        {
+            false
+        }
+        (Some(found), ..) => is_by_somebody(found, at, is_all_there, possible),
+    };
+    if from.is_some() || !is_meant {
+        return Judged {
+            base: (found.cloned(), from.and_then(|(_, from)| from.clone())),
+            is_known: from.is_some(),
+            keep: (found.cloned().into_iter())
+                .filter(|found| !found.is_empty())
+                .collect(),
+            what: Some(
+                "It is missing, or has another text, and nobody can tell whether somebody meant that. It gets the shared text",
+            ),
+        };
+    }
+    let keep = [
+        ours.filter(|_| !is_all_there),
+        found.cloned().filter(|_| is_older),
+    ];
+    let what = if !is_all_there {
+        Some(
+            "Somebody changed it since, and a part of the shared text is not in it any more. That is taken over",
+        )
+    } else if is_older {
+        Some(
+            "Somebody changed an older version of it since. That is taken over, with the shared text that is newer",
+        )
+    } else {
+        None
+    };
+    Judged {
+        base,
+        is_known: false,
+        keep: keep.into_iter().flatten().collect(),
+        what,
+    }
+}
+
+/// Whether something that happened to a file at this time (ns) happened since the computer was started.
+fn is_since_boot(ns: i128) -> bool {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let now = now.map_or(0, |now| now.as_nanos().cast_signed());
+    // A time to come is of a wrong clock.
+    store::boot_ns().is_some_and(|boot| boot < ns && ns <= now)
+}
+
+/// Whether what is there, which is no known content, is there because somebody meant it. Only what was
+/// written before the computer was started can be torn. `is_all_there`: it has all that was there before.
+fn is_by_somebody(
+    found: &[u8],
+    at: sandbox::Place,
+    is_all_there: bool,
+    possible: &[&(Content, Option<Origin>)],
+) -> bool {
+    let is_zeroed = |bytes: &[u8]| std::str::from_utf8(bytes).is_ok() && bytes.contains(&0);
+    if is_zeroed(found)
+        && !possible
+            .iter()
+            .any(|(known, _)| known.as_deref().is_some_and(is_zeroed))
+    {
+        // Somebody saved a torn text.
+        return false;
+    }
+    // An older or torn file may have got another name, owner or permissions since; a file that was moved
+    // here keeps the time when it was written.
+    let is_moved_here = || is_all_there && !is_torn(found, possible.iter().copied());
+    is_since_boot(at.changed_ns) && (is_since_boot(at.written_ns) || is_moved_here())
+}
+
+/// The content that somebody changed to `found`: the one with the least difference, of these the
+/// one with the least new text, which else could be there twice, and of these the first. An empty file does not tell: the first.
+fn nearest(
+    possible: &[&(Content, Option<Origin>)],
+    known: &[(Content, Option<Origin>)],
+    found: Option<&Vec<u8>>,
+) -> (Content, Option<Origin>) {
+    let is_file = |it: &&(Content, _)| it.0.is_some();
+    let mut there: Vec<_> = possible.iter().copied().filter(is_file).collect();
+    if there.is_empty() {
+        there = known.iter().filter(is_file).collect();
+    }
+    let nearest = there
+        .into_iter()
+        .min_by_key(|(known, _)| match (known, found) {
+            (Some(known), Some(found)) if !found.is_empty() => distance(known, found),
+            _ => (0, 0),
+        });
+    nearest.cloned().unwrap_or_default()
+}
+
+/// Not bytes: those of two characters can be nearly the same.
+fn chars_of(bytes: &[u8]) -> Vec<char> {
+    String::from_utf8_lossy(bytes).chars().collect()
+}
+
+/// How many characters are in only one of them, then how many only in `b`.
+fn distance(a: &[u8], b: &[u8]) -> (usize, usize) {
+    const LONGEST: Duration = Duration::from_secs(1);
+    let (a, b) = (chars_of(a), chars_of(b));
+    let until = Instant::now() + LONGEST;
+    let ops = similar::capture_diff_slices_deadline(similar::Algorithm::Myers, &a, &b, Some(until));
+    let ops = ops.iter().filter(|op| op.tag() != similar::DiffTag::Equal);
+    ops.fold((0, 0), |(n, n_new), op| {
+        let (gone, new) = (op.old_range().len(), op.new_range().len());
+        (n + gone + new, n_new + new)
+    })
+}
+
+/// Whether `bytes` came from `base` by insertions alone.
+fn has_all_of(bytes: &[u8], base: &[u8]) -> bool {
+    let mut chars = chars_of(bytes).into_iter();
+    chars_of(base).into_iter().all(|c| chars.any(|it| it == c))
+}
+
+fn names_of(files: &[PathBuf]) -> String {
+    let names = files.iter().filter_map(|file| file.file_name());
+    let names: Vec<_> = names.map(|name| name.to_string_lossy()).collect();
+    if names.is_empty() {
+        "none, there was no text".to_string()
+    } else {
+        names.join(", ")
+    }
 }
 
 /// Whether the last change is so long ago that the next one gets another stamp.
@@ -3233,14 +3487,12 @@ mod tests {
         const NEW: &str = "old and new text\n";
         let there = [
             (Some(""), Some("")),
-            (None, None),
             (Some(NEW), None),
             (Some("old and\0\0\0"), Some(OLD)),
             // The exchange did not reach the disk; nor did a part of it.
             (Some(OLD), Some(NEW)),
             (Some(OLD), Some("old an")),
             (Some(NEW), Some(NEW)),
-            (Some(OLD), Some(OLD)),
         ];
         for is_done in [false, true] {
             for (place, staged) in there {
@@ -3269,9 +3521,114 @@ mod tests {
                 let when = format!("{is_done} {place:?} {staged:?}");
                 folder.assert_has(NEW, &when);
                 assert_eq!(folder.staged(), Vec::<PathBuf>::new(), "{when}");
-                assert_eq!(folder.lost_texts(), Vec::<String>::new(), "{when}");
+                // Maybe the user cut it off.
+                let is_known = |text: &&str| ["", OLD, NEW].contains(text);
+                let lost: Vec<_> = place.into_iter().filter(|text| !is_known(text)).collect();
+                assert_eq!(folder.lost_texts(), lost, "{when}");
             }
         }
+    }
+
+    /// A new file can be missing after a power cut, and a file torn by it can change its permissions
+    /// before the daemon runs again: neither takes text away from others.
+    #[test]
+    fn a_power_cut_after_a_new_file() {
+        for torn in [None, Some(""), Some("one\n"), Some("one\n\0\0\0\0")] {
+            let mut folder = Folder::with("");
+            fs::remove_file(folder.file()).expect("removed");
+            folder.settle();
+            folder.shares("one\ntwo\n");
+            for _ in 0..2 {
+                folder.now += QUIET_WITHOUT_TEXT;
+                folder.reconcile(false).expect("works");
+            }
+            assert_eq!(folder.on_disk().as_deref(), Some("one\ntwo\n"));
+            folder.files = None;
+            match torn {
+                Some(torn) => fs::write(folder.file(), torn).expect("written"),
+                None => fs::remove_file(folder.file()).expect("removed"),
+            }
+            store::boot_again();
+            if torn.is_some() {
+                let permissions = fs::Permissions::from_mode(0o600);
+                fs::set_permissions(folder.file(), permissions).expect("set");
+            }
+            folder.restart();
+            folder.settle();
+            folder.assert_has("one\ntwo\n", &format!("{torn:?}"));
+            let lost: Vec<_> = torn.into_iter().filter(|torn| !torn.is_empty()).collect();
+            assert_eq!(folder.lost_texts(), lost);
+        }
+    }
+
+    /// The daemon was killed, the computer started again, and the user changed the file: that counts as
+    /// always. What goes with it may be what a power cut took, so a copy stays.
+    #[test]
+    fn a_change_since_the_computer_was_started() {
+        const OLD: &str = "one\ntwo\nthree\nfour\n";
+        const NEW: &str = "typed\none\ntwo\nthree\nfour\n";
+        let all = [
+            (Some("typed\none\ntwo\nthree\nfour\nuser\n"), false),
+            (Some("typed\none\nuser\ntwo\nthree\nfour\n"), false),
+            (Some("typed\none\ntwo user\nfour\n"), true),
+            (Some("typed\none\ntwo\n"), true),
+            // Just what the daemon wrote last.
+            (Some(OLD), true),
+            (Some(""), true),
+            (None, true),
+        ];
+        for (text, is_less) in all {
+            for is_moved in [false, true] {
+                let mut folder = Folder::with(OLD);
+                folder.shares(NEW);
+                folder.reconcile(false).expect("works");
+                folder.files = None;
+                store::boot_again();
+                let new = folder.root.path().join("new");
+                if let Some(text) = text {
+                    fs::write(&new, text).expect("written");
+                    if is_moved {
+                        let new = File::options().write(true).open(&new).expect("opened");
+                        new.set_modified(SystemTime::UNIX_EPOCH).expect("set");
+                    }
+                    fs::rename(&new, folder.file()).expect("renamed");
+                } else {
+                    fs::remove_file(folder.file()).expect("removed");
+                }
+                folder.restart();
+                folder.settle();
+                let when = format!("{text:?} {is_moved}");
+                if is_less && is_moved && text.is_some() {
+                    // Or it is torn or older, and something touched it.
+                    folder.assert_has(NEW, &when);
+                    assert_eq!(folder.lost().len(), usize::from(text != Some("")), "{when}");
+                    continue;
+                }
+                match text {
+                    Some(text) => folder.assert_has(text, &when),
+                    None => assert_eq!((folder.shared(), folder.on_disk()), (None, None)),
+                }
+                let lost: Vec<_> = is_less.then_some(NEW).into_iter().collect();
+                assert_eq!(folder.lost_texts(), lost, "{when}");
+            }
+        }
+    }
+
+    /// The power cut undid an exchange, and the user typed on in the older file: what was written last
+    /// is not deleted.
+    #[test]
+    fn a_change_to_a_file_that_a_power_cut_made_older() {
+        let mut folder = Folder::with("one\n");
+        folder.shares("one\ntwo\n");
+        folder.reconcile(false).expect("works");
+        folder.files = None;
+        fs::write(folder.staged().remove(0), "one\ntwo\n").expect("written");
+        store::boot_again();
+        fs::write(folder.file(), "user\none\n").expect("written");
+        folder.restart();
+        folder.settle();
+        folder.assert_has("user\none\ntwo\n", "both");
+        assert_eq!(folder.lost_texts(), ["user\none\n"]);
     }
 
     /// Another program saved the file, the document has it, and then the power cut took it back.

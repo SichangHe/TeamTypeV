@@ -130,10 +130,14 @@ power cut, system crash (a kill loses none of this: what a program wrote is ther
   - the store notes each file whose last content, the daemon's or another program's, is not surely on the disk (`file.synced`: when the file last changed before it went there; one that changed later, even to the same content, may not be there), and which start of the computer it is (`boot`)
   - a file goes there (`fsync`, with its directory) once it stayed the same for 10 s, and at an orderly stop; that clears the note
 - first start of the daemon after the computer started: each noted file is judged before the rules above, once
-  - a content that the store knows (base, intended, displaced, the document's): it is the base, goes on as always
-  - missing, or the beginning of a known one, also with zeros after it: never written; the document's text is written
-  - else a torn write or the user's own since, nobody can tell: kept as `.teamtypev/lost-*`, the user is told, the document's text is written
+  - what is staged tells what cannot be in the place: an exchange happens to both names or to none
+  - a content that the store knows (intended, base, displaced, the document's): it is the base, goes on as always
+  - missing, but a file of this name was on the disk: somebody deleted it. An exchange leaves no moment without a file, so only a new file, or one that another program wrote just before, can vanish (`file.synced`, also below 0)
+  - written since the computer started (time of change and time of writing): it counts, merged from the nearest known content. If shared text goes with it, the text from before is kept as `.teamtypev/lost-*`, and the user is told: they may have typed on in a torn file
+  - changed since, but written before (moved here, or other permissions): it counts if all of the nearest known content is in it, and it cannot be a torn one: only bytes of a known one, or zeros
+  - else nobody can tell, such as a change after the kill and before the restart, a text with new zeros, or one with a part of what came after the nearest known content: the document's text is written, what was there is kept as `lost-*`, and the user is told
   - staged and displaced files: never merged, since an undone exchange swaps them; known ones go, others are kept as `lost-*`
+  - "since": after the start of the kernel and 1 minute, in which file systems finish what a power cut interrupted; not in the future. A clock that runs behind until it has a network: nobody can tell, both are kept. One that ran ahead before the restart: a torn file can pass as the user's; the copy has the rest
 - not noted: as after a kill; a change is another program's
 - tested by simulation only: no power was cut
 
@@ -163,6 +167,7 @@ limits
 - power cut
   - what another program saved in the last 10 s, and the daemon has not merged yet: may be lost or torn, as without TeamTypeV; torn before the daemon looked at it, over a file noted as on the disk, it is taken for a deletion
   - a file deleted just before may be back
+  - a new file that somebody deletes after the restart, before the daemon runs, comes back; the user is told
   - the disk was pulled or its image restored, while the computer went on: not noticed
 - a late write by a program of another user, or through memory-mapped files, or on macOS, after 2 minutes: lost; at once if 2 programs opened the file in the same microsecond, which Linux may tell once
 - 2 people type the same at the same place at the same moment: it is there once

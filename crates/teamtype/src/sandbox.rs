@@ -329,6 +329,9 @@ pub struct Place {
     /// When (ns) the file last changed in any way, or for a missing one the names in that directory.
     /// The same at two looks: nothing happened in between.
     pub changed_ns: i128,
+    /// When (ns) the content of the file was last written, as far as nobody set another time. Older
+    /// than `changed_ns`: only its name or its permissions changed since.
+    pub written_ns: i128,
 }
 
 /// What is at `path` now. `Look::Nothing` only if its directory, or the last one on the way to it,
@@ -363,6 +366,7 @@ fn look_once(base_dir: &Path, path: &Path, written: &mut Written) -> (Look, Plac
         Some(Place {
             is_elsewhere: Some(metadata.dev()) != base_device,
             changed_ns: ns(metadata.mtime(), metadata.mtime_nsec()),
+            written_ns: 0,
         })
     };
     let mut components: Vec<_> = relative.components().collect();
@@ -390,9 +394,9 @@ fn look_once(base_dir: &Path, path: &Path, written: &mut Written) -> (Look, Plac
         return unknown;
     };
     let name = name.as_os_str();
-    let (look, changed_ns) = unread(&dir, name, written).unwrap_or_else(|| look_at(&dir, name));
+    let (look, times) = unread(&dir, name, written).unwrap_or_else(|| look_at(&dir, name));
     if look != Look::Nothing {
-        place.changed_ns = changed_ns;
+        (place.changed_ns, place.written_ns) = times;
     }
     (look, place)
 }
@@ -449,14 +453,11 @@ fn identity(dir: impl AsFd, name: &OsStr) -> Result<u64, rustix::io::Errno> {
 }
 
 /// The same as `look_at`, of a file that has what we wrote.
-fn unread(dir: &OwnedFd, name: &OsStr, written: &mut Written) -> Option<(Look, i128)> {
+fn unread(dir: &OwnedFd, name: &OsStr, written: &mut Written) -> Option<(Look, Times)> {
     let id = identity(dir, name).ok()?;
     let stat = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
     let bytes = written.content(id)?.clone();
-    Some((
-        Look::File { id, bytes },
-        ns(stat.st_ctime, stat.st_ctime_nsec),
-    ))
+    Some((Look::File { id, bytes }, times(&stat)))
 }
 
 /// The identity of this staged file, as `Look` has it.
@@ -465,16 +466,26 @@ pub fn identity_of_staged(base_dir: &Path, name: u64) -> Option<u64> {
     identity(&dir, OsStr::new(&staged_name(name))).ok()
 }
 
-/// What has this name, and when (ns) it last changed in any way.
-fn look_at(dir: &OwnedFd, name: &OsStr) -> (Look, i128) {
+/// `Place::changed_ns` and `Place::written_ns`.
+type Times = (i128, i128);
+
+fn times(stat: &rustix::fs::Stat) -> Times {
+    (
+        ns(stat.st_ctime, stat.st_ctime_nsec),
+        ns(stat.st_mtime, stat.st_mtime_nsec),
+    )
+}
+
+/// What has this name, and when it last changed.
+fn look_at(dir: &OwnedFd, name: &OsStr) -> (Look, Times) {
     use rustix::io::Errno;
     // Not blocking: opening a named pipe would wait for a writer.
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let unknown = (Look::Unknown, 0);
+    let unknown = (Look::Unknown, (0, 0));
     let strange = || {
         let id = identity(dir, name).ok()?;
         let stat = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
-        Some((Look::Strange { id }, ns(stat.st_ctime, stat.st_ctime_nsec)))
+        Some((Look::Strange { id }, times(&stat)))
     };
     match rustix::fs::openat(dir, name, flags, Mode::empty()) {
         Ok(fd) => {
@@ -485,15 +496,14 @@ fn look_at(dir: &OwnedFd, name: &OsStr) -> (Look, i128) {
             let mut bytes = Vec::new();
             if file.read_to_end(&mut bytes).is_ok()
                 && let Ok(id) = identity(&file, OsStr::new(""))
-                && let Ok(metadata) = file.metadata()
+                && let Ok(stat) = rustix::fs::fstat(&file)
             {
-                let changed_ns = ns(metadata.ctime(), metadata.ctime_nsec());
-                (Look::File { id, bytes }, changed_ns)
+                (Look::File { id, bytes }, times(&stat))
             } else {
                 unknown
             }
         }
-        Err(Errno::NOENT) => (Look::Nothing, 0),
+        Err(Errno::NOENT) => (Look::Nothing, (0, 0)),
         Err(Errno::LOOP | Errno::ACCESS | Errno::PERM | Errno::NXIO) => {
             strange().unwrap_or(unknown)
         }

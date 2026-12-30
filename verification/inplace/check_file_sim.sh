@@ -74,6 +74,12 @@ mut open_files_taken_for_closed written.rs 's/^                            file\
 mut not_noted_as_unsynced files.rs 's/^    entry\.synced_ns == 0 || /    false || /'
 mut written_again_unnoticed files.rs 's/^            \&\& entry\.synced_ns != synced_ns(at\.changed_ns)$/            \&\& false/'
 mut undone_moves_merged files.rs 's/^        if !self\.suspects\.contains_key(path) {$/        if true {/'
+mut changes_since_the_restart_undone files.rs 's/^    store::boot_ns()\.is_some_and(.*$/    false/'
+mut torn_files_merged files.rs 's/^    store::boot_ns()\.is_some_and(.*$/    true/'
+mut vanished_files_deleted files.rs 's/(None, ..) => is_name_known,/(None, ..) => true,/'
+mut deleted_files_restored files.rs 's/(None, ..) => is_name_known,/(None, ..) => false,/'
+mut changed_from_any_version files.rs 's/=> distance(known, found),$/=> (0, 0),/'
+mut no_copy_of_what_goes files.rs 's/^        ours\.filter(|_| !is_all_there),$/        ours.filter(|_| false),/'
 mut never_brought_to_the_disk files.rs 's/^            \.chain(self\.next_sync)$//'
 # the order: nothing happens before it is saved
 mut exchange_without_save files.rs 's/^            self\.save()?;$/            let _ = self.save();/'
