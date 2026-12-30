@@ -1,0 +1,44 @@
+# SPDX-FileCopyrightText: 2026 Sichang He
+#
+# SPDX-License-Identifier: CC0-1.0
+
+name: VS Code in a real window
+
+# By hand, until runs show that it passes reliably: it downloads VS Code and the Emacs image, and its
+# two daemons find each other through Iroh's public servers.
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  use_it:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --profile test -p teamtypev
+      - uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: v0.12.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: vscode-plugin/package-lock.json
+      - name: Run the tests inside VS Code
+        working-directory: vscode-plugin
+        run: |
+          npm ci
+          xvfb-run -a npm test
+      - name: Use the built plugin in VS Code
+        if: ${{ !cancelled() }}
+        working-directory: vscode-plugin
+        run: |
+          VSCODE_BIN=$(node -e 'require("@vscode/test-electron").downloadAndUnzipVSCode()
+            .then((path) => require("fs").writeFileSync("vscode-path", path))' >&2 && cat vscode-path)
+          TEAMTYPEV_BIN="$GITHUB_WORKSPACE/target/debug/teamtypev" VSCODE_BIN="$VSCODE_BIN" \
+            node verification/vscode-live.cjs
