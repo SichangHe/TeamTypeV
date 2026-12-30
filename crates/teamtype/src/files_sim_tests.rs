@@ -1002,9 +1002,10 @@ impl World {
             }
         }
         for (c, new) in changes.gone {
-            // It can be an older content, which the power cut may have brought back.
+            // It can be an older content, which the power cut may have brought back. Of no text there is no
+            // copy.
             assert!(
-                !in_files.contains(c) || lost.contains(&new),
+                !in_files.contains(c) || lost.contains(&new) || changes.is_cut && new.is_empty(),
                 "the user's change is undone: {c} is in {in_files:?}"
             );
         }
