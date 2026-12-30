@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! 🧑 "A seeded simulation: real core, real OT and named-edit code of the daemon, a model editor
+//! A seeded simulation: real core, real OT and named-edit code of the daemon, a model editor
 //! that types, deletes, undoes and retypes, 2 editors and 1 peer; deaths of each part at every
-//! point, messages delayed, never reordered."
+//! point, messages delayed, never reordered.
 //!
 //! Real: the client's core and journal records, `EditorConnection` with its OT, `NamedEdits`,
 //! the document and its sync with the peer. Modelled: the plugin, the pipes and sockets, and what

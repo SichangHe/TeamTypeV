@@ -1556,8 +1556,8 @@ async fn an_open_that_names_a_version_of_another_history_compares_the_texts() {
     }
 }
 
-/// 🧑 "before the daemon answers an `open`, it has looked at that file since its start and merged
-/// what it found"
+/// Before the daemon answers an `open`, it has looked at that file since its start and merged
+/// what it found.
 #[tokio::test]
 async fn an_open_waits_for_the_text_that_its_file_holds_already() {
     let dir = setup_filesystem_for_testing();

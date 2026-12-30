@@ -104,8 +104,8 @@
     (teamtypev--report-all)
     (should (= (length teamtypev-test--sent) 1))))
 
-;; 🧑 "when others' inserted text ends with a newline and lands exactly at a cursor in column 0,
-;; the cursor goes after it: it stays with its own line."
+;; When others' inserted text ends with a newline and lands exactly at a cursor in column 0,
+;; the cursor goes after it: it stays with its own line.
 (ert-deftest teamtypev-a-line-of-others-at-a-resting-cursor-goes-before-it ()
   (save-window-excursion
     (teamtypev-test--with-buffer "a\n\n"

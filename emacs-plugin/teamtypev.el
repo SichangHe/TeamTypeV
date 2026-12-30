@@ -459,7 +459,6 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
   (add-hook 'before-change-functions #'teamtypev--before-change nil t)
   (add-hook 'after-change-functions #'teamtypev--after-change nil t))
 
-;; 🧑 "their save just tells teamtype to write"
 (defun teamtypev--read-on (connection)
   "Read what CONNECTION got behind the answer to a request."
   ;; The answer leaves `jsonrpc-request' by a throw out of the process filter, so that what came in
@@ -468,6 +467,7 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
     (let ((process (jsonrpc--process connection)))
       (run-at-time 0 nil (process-filter process) process ""))))
 
+;; 🧑 "their save just tells teamtype to write"
 (defun teamtypev--ask-to-save ()
   "Report what is unreported, and ask the client to save."
   (teamtypev--report)

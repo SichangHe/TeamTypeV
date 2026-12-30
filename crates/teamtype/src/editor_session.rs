@@ -7,8 +7,8 @@
 //! `editor_session_shell` performs the actions, and `editor_session_sim_tests` drives it through
 //! deaths and delays. Design: `docs/editor-session.md`.
 //!
-//! 🧑 "one editor session, kept by `teamtypev client`, so that no editor doubles, loses or tears
-//! text when the daemon or the client dies"
+//! One editor session, kept by `teamtypev client`, so that no editor doubles, loses or tears
+//! text when the daemon or the client dies.
 
 use std::collections::{HashMap, VecDeque};
 

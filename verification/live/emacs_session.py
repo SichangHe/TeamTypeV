@@ -7,8 +7,8 @@
 Each case is one thing that lost, doubled or blocked text before, or an ordinary Emacs action.
 `SESSION_PLUGIN` names the folder of another `teamtypev.el`, to see a case fail with it.
 
-🧑 "List ordinary Emacs actions that touch a buffer or file [...] and try each once; that is where the
-faults were, not in the merge."
+Tries each ordinary Emacs action that touches a buffer or file once; that is where the faults were,
+not in the merge.
 """
 
 import json
