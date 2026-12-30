@@ -63,7 +63,8 @@ async fn main() -> Result<()> {
         Err(e) => e.exit(),
     };
 
-    logging::initialize().context("Failed to initialize logging")?;
+    logging::initialize(matches!(cli.command, Commands::Client { .. }))
+        .context("Failed to initialize logging")?;
 
     if let Commands::Guide { topic } = &cli.command {
         return match teamtypev::guide::page(topic.as_deref()) {
@@ -141,6 +142,11 @@ async fn main() -> Result<()> {
     let daemon = match cli.command {
         Commands::Perf => unreachable!("Handled before the daemon starts"),
         Commands::Client { session } => return run_client(directory.clone(), session).await,
+        Commands::Save { file } => {
+            teamtypev::editor_session_shell::save(&directory, &file).await?;
+            // A thread that reads stdin would keep the program alive.
+            exit(0);
+        }
         Commands::Git { .. } => unreachable!("Handled before directory setup"),
         Commands::Guide { .. } | Commands::Tunnel { .. } => {
             unreachable!("Handled before the directory setup")
@@ -428,6 +434,7 @@ fn get_temporary_directory(cli: &Cli) -> Result<Option<TempDir>> {
             }
         }
         Commands::Client { .. }
+        | Commands::Save { .. }
         | Commands::Git { .. }
         | Commands::Tunnel { .. }
         | Commands::AgentEdit { .. }

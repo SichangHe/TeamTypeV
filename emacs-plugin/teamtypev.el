@@ -27,11 +27,22 @@
 (defvar-local teamtypev--file nil
   "The file of the session, which `buffer-file-name' no longer names after a rename.")
 
-(defvar-local teamtypev--shared nil
-  "Whether native writes are forbidden for this buffer.")
-
 (defvar-local teamtypev--synced nil
-  "Non-nil once the daemon shares the file.")
+  "Non-nil once the daemon accepted the file.
+Until then, and for a file that it refuses, the buffer is an ordinary one.")
+
+(defvar-local teamtypev--unshared-because nil
+  "Why the buffer is not shared, to say it once and to try again.")
+
+(defvar-local teamtypev--region nil
+  "(BEG END GROWN): all changes since the last report lie between BEG and END.
+There are GROWN more characters between them than at that report.")
+
+(defvar-local teamtypev--hooked-tick nil
+  "`buffer-chars-modified-tick' after the last change that a hook told of.")
+
+(defvar-local teamtypev--whole nil
+  "Non-nil when the client's text is not the one that `teamtypev--region' counts from.")
 
 (defvar-local teamtypev--turn 0
   "How many changes were reported.")
@@ -56,9 +67,10 @@ Nothing is reported before that, and a new client is given this text first.")
   "Buffers with changes to report.")
 
 ;; A change of major mode kills the other local variables; the buffer stays shared.
-(dolist (variable '(teamtypev--client teamtypev--tab teamtypev--file teamtypev--shared
+(dolist (variable '(teamtypev--client teamtypev--tab teamtypev--file teamtypev--unshared-because
                     teamtypev--synced teamtypev--turn teamtypev--seen teamtypev--tick
-                    teamtypev--opened-with teamtypev--failures teamtypev--ignore-changes))
+                    teamtypev--opened-with teamtypev--failures teamtypev--ignore-changes
+                    teamtypev--region teamtypev--hooked-tick teamtypev--whole))
   (put variable 'permanent-local t))
 
 ;;; Utility Functions
@@ -148,6 +160,9 @@ STARTS, if given, is `teamtypev--line-starts' of TEXT, to look up many positions
                    :name (format "teamtypev-%s" root-dir)
                    :buffer nil ; Do not append output of this process to any buffer.
                    :command '("teamtypev" "client" "--session")
+                   ;; Without this, what it logs would be among its messages.
+                   :stderr (make-pipe-process :name "teamtypev stderr" :noquery t
+                                              :buffer " *teamtypev stderr*" :sentinel #'ignore)
                    :connection-type 'pipe
                    :noquery t))
          (connection (make-instance 'jsonrpc-process-connection
@@ -165,7 +180,9 @@ STARTS, if given, is `teamtypev--line-starts' of TEXT, to look up many positions
 
 (defun teamtypev--buffers (client)
   "The buffers that CLIENT shares."
-  (cl-remove-if-not (lambda (buffer) (eq (buffer-local-value 'teamtypev--client buffer) client))
+  ;; An indirect buffer has a copy of its base buffer's variables, which are not its own.
+  (cl-remove-if-not (lambda (buffer) (and (eq (buffer-local-value 'teamtypev--client buffer) client)
+                                          (not (buffer-base-buffer buffer))))
                     (buffer-list)))
 
 (defun teamtypev--client-lost (connection)
@@ -197,6 +214,7 @@ STARTS, if given, is `teamtypev--line-starts' of TEXT, to look up many positions
                     (teamtypev--send 'open (teamtypev--open-params teamtypev--opened-with))
                   ;; The text holds all that was not reported.
                   (setq-local teamtypev--tick (buffer-chars-modified-tick))
+                  (setq-local teamtypev--region nil)
                   (teamtypev--send
                    'open (append (teamtypev--open-params (teamtypev--buffer-content))
                                  `(:resume (:turn ,teamtypev--turn
@@ -211,25 +229,35 @@ STARTS, if given, is `teamtypev--line-starts' of TEXT, to look up many positions
 ;;; File Operations
 
 (defun teamtypev--file-opened ()
-  "Handle opening a file in a TeamTypeV-enabled directory."
-  (when buffer-file-name
+  "Share the current buffer if its file is in a TeamTypeV directory."
+  ;; `find-file-hook' runs again at a revert.
+  (when (and buffer-file-name (not teamtypev--client) (not (buffer-base-buffer))
+             (not (file-remote-p buffer-file-name)))
     (let ((root-dir (teamtypev--find-root buffer-file-name)))
       (when root-dir
-        (let ((client (teamtypev--find-or-create-client root-dir)))
-          (teamtypev--open-file client buffer-file-name))))))
+        (teamtypev--open-file (teamtypev--find-or-create-client root-dir) buffer-file-name
+                              (and (buffer-modified-p) (teamtypev--disk-text buffer-file-name)))))))
+
+(defun teamtypev--disk-text (file)
+  "The shared text of FILE as it is, which is empty if there is none."
+  (with-temp-buffer
+    (when (file-exists-p file)
+      (let ((coding-system-for-read 'utf-8-unix))
+        (insert-file-contents file)))
+    (buffer-string)))
 
 (defun teamtypev--protect-files ()
-  "Keep Emacs from writing lock, backup and auto-save files, or reverting, in a shared buffer."
-  ;; Lock files (`.#name`) in the shared directory would be synced as files.
-  (setq-local create-lockfiles nil)
+  "Keep Emacs from writing backup and auto-save files, or reverting, in a shared buffer."
   (setq-local backup-inhibited t)
   (auto-save-mode -1)
   (when (bound-and-true-p auto-revert-mode) (auto-revert-mode -1)))
 
 (defun teamtypev--after-major-mode ()
   "Protect the files of a shared buffer and track its changes again, after its major mode changed."
-  (when teamtypev--client
-    (teamtypev--protect-files)
+  (when (and teamtypev--client (not (buffer-base-buffer)))
+    ;; Lock files (`.#name`) in the shared directory would be synced as files.
+    (setq-local create-lockfiles nil)
+    (when teamtypev--synced (teamtypev--protect-files))
     ;; Changing the major mode clears it, and Emacs would then write the file itself.
     (add-hook 'write-contents-functions #'teamtypev--save nil t)
     (teamtypev--track-changes)))
@@ -242,7 +270,7 @@ With DISK, the text of the file, open with it and report the buffer's text as a 
     (message "TeamTypeV: %s is not shared, because only UTF-8 files are and Emacs read it as %s"
              filepath buffer-file-coding-system)
     (cl-return-from teamtypev--open-file nil))
-  (teamtypev--protect-files)
+  (setq-local create-lockfiles nil)
   ;; This hook is buffer-local of itself: a global `add-hook' reaches only one buffer.
   (add-hook 'write-contents-functions #'teamtypev--save nil t)
   (setq-local teamtypev--client client)
@@ -252,6 +280,8 @@ With DISK, the text of the file, open with it and report the buffer's text as a 
   (setq-local teamtypev--seen 0)
   (setq-local teamtypev--failures 0)
   (setq-local teamtypev--synced nil)
+  (setq-local teamtypev--region nil)
+  (setq-local teamtypev--whole (and disk t))
   (setq-local teamtypev--opened-with (or disk (teamtypev--buffer-content)))
   (setq-local teamtypev--tick (and (not disk) (buffer-chars-modified-tick)))
   (teamtypev--track-changes)
@@ -261,48 +291,70 @@ With DISK, the text of the file, open with it and report the buffer's text as a 
   "The `open' of the current buffer with TEXT."
   `(:tab ,teamtypev--tab :uri ,(teamtypev--path-to-uri teamtypev--file) :text ,text))
 
-(defun teamtypev--close-file ()
-  "Close the current file in TeamTypeV."
-  (when teamtypev--client
+(defun teamtypev--close-file (&optional discard)
+  "Close the current file in TeamTypeV.  DISCARD: what the daemon does not have is not wanted."
+  (when (and teamtypev--client (not (buffer-base-buffer)))
     (teamtypev--report)
-    (teamtypev--send 'close `(:tab ,teamtypev--tab))
+    (teamtypev--send 'close `(:tab ,teamtypev--tab :discard ,(if discard t :json-false)))
     (setq-local teamtypev--synced nil)
     (setq-local teamtypev--client nil)))
 
-(defun teamtypev--stopped (why)
-  "Stop sharing the current buffer because of WHY."
-  (if (and (not teamtypev--synced) (not teamtypev--shared) (= teamtypev--turn 0))
-      ;; It never was: it stays an ordinary buffer.
-      (progn
-        (message "TeamTypeV error opening file: %s" why)
-        (setq-local teamtypev--client nil))
-    (teamtypev--give-up why)))
+(defun teamtypev--buffer-killed ()
+  "Close the file; killing a modified buffer means that its changes are not wanted."
+  (teamtypev--close-file (buffer-modified-p)))
 
-(defun teamtypev--give-up (why)
+(defun teamtypev--quit ()
+  "Report what is unreported, and close every shared buffer."
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (teamtypev--close-file (buffer-modified-p)))))
+
+(defun teamtypev--before-revert ()
+  "A revert takes the file's text in place of the buffer's: end the session."
+  (when (and teamtypev--client (not (buffer-base-buffer)))
+    ;; Nothing is reported of what goes away.
+    (setq-local teamtypev--tick (buffer-chars-modified-tick))
+    (teamtypev--close-file t)))
+
+(defun teamtypev--stopped (why)
   "Stop sharing the current buffer because of WHY.
-Its text stays.  It becomes read-only and refuses to save, so that it cannot overwrite what others typed."
-  (teamtypev--close-file)
-  (setq-local teamtypev--shared t)
-  (setq buffer-read-only t)
-  (display-warning 'teamtypev (format "Stopped sharing %s: %s. Copy what you need, then close the buffer and open the file again."
-                                      buffer-file-name why)))
+It stays an ordinary buffer, which Emacs saves: it asks first if the file changed meanwhile."
+  (let ((was-shared teamtypev--synced))
+    (teamtypev--send 'close `(:tab ,teamtypev--tab :discard :json-false))
+    (setq-local teamtypev--client nil)
+    (setq-local teamtypev--synced nil)
+    (when was-shared
+      (kill-local-variable 'backup-inhibited)
+      (kill-local-variable 'create-lockfiles))
+    (cond
+     (was-shared
+      (display-warning 'teamtypev (format "%s is no longer shared: %s.  Emacs saves it as an ordinary file; sharing is tried again when you save."
+                                          buffer-file-name why)))
+     ((not (equal why teamtypev--unshared-because))
+      (message "TeamTypeV: %s is not shared: %s" buffer-file-name why)))
+    (setq-local teamtypev--unshared-because why)))
+
+(defun teamtypev--after-save ()
+  "Try again to share a buffer that is not, now that its file holds its text."
+  (cond
+   ;; Accepted meanwhile, it would be taken for the older text of the file.
+   ((and teamtypev--client (not teamtypev--synced))
+    (teamtypev--close-file)
+    (teamtypev--file-opened))
+   (teamtypev--unshared-because
+    (teamtypev--file-opened))))
 
 (defun teamtypev--visited-file-renamed ()
   "Move the session to the buffer's new file, after `write-file' or a rename."
   (when (and teamtypev--client (not (equal teamtypev--file buffer-file-name)))
     (teamtypev--close-file)
-    (setq-local teamtypev--shared nil)
+    (kill-local-variable 'backup-inhibited)
     (let* ((file buffer-file-name)
-           (root (and file (teamtypev--find-root file))))
+           (root (and file (not (file-remote-p file)) (teamtypev--find-root file))))
       (when root
-        (teamtypev--open-file
-         (teamtypev--find-or-create-client root) file
-         ;; The buffer replaces what the new file holds, which is nothing if it does not exist.
-         (with-temp-buffer
-           (when (file-exists-p file)
-             (let ((coding-system-for-read 'utf-8-unix))
-               (insert-file-contents file)))
-           (buffer-string)))))))
+        ;; The buffer replaces what the new file holds, which is nothing if it does not exist.
+        (teamtypev--open-file (teamtypev--find-or-create-client root) file
+                              (teamtypev--disk-text file))))))
 
 ;;; Change Tracking
 
@@ -316,14 +368,29 @@ Its text stays.  It becomes read-only and refuses to save, so that it cannot ove
         (list :line line
               :character (+ column (if (= line 0) (length (teamtypev--bom)) 0)))))))
 
+(defun teamtypev--changed-part ()
+  "What to report: what changed where that is known, else the whole text."
+  (let ((region teamtypev--region))
+    (if (and region (not teamtypev--whole) (not (teamtypev--crlf-p)) (equal (teamtypev--bom) "")
+             (eql teamtypev--hooked-tick (buffer-chars-modified-tick)))
+        (pcase-let ((`(,beg ,end ,grown) region))
+          (save-restriction
+            (widen)
+            `(:region (:from ,(1- beg) :n ,(- end beg grown)
+                       :text ,(buffer-substring-no-properties beg end)
+                       :length ,(buffer-size)))))
+      `(:text ,(teamtypev--buffer-content) :point ,(teamtypev--point)))))
+
 (defun teamtypev--report (&optional even-unchanged)
-  "Give the client the buffer's text if it changed, or if EVEN-UNCHANGED."
+  "Give the client what changed in the buffer if it did, or if EVEN-UNCHANGED."
   (when (and teamtypev--client (not teamtypev--opened-with)
              (or even-unchanged (not (eql teamtypev--tick (buffer-chars-modified-tick)))))
     (setq-local teamtypev--turn (1+ teamtypev--turn))
-    (setq-local teamtypev--tick (buffer-chars-modified-tick))
-    (teamtypev--send 'change `(:tab ,teamtypev--tab :text ,(teamtypev--buffer-content)
-                               :point ,(teamtypev--point)))))
+    (let ((part (teamtypev--changed-part)))
+      (setq-local teamtypev--tick (buffer-chars-modified-tick))
+      (setq-local teamtypev--region nil)
+      (setq-local teamtypev--whole nil)
+      (teamtypev--send 'change `(:tab ,teamtypev--tab ,@part)))))
 
 (defun teamtypev--report-all ()
   "Report the buffers that changed."
@@ -334,12 +401,23 @@ Its text stays.  It becomes read-only and refuses to save, so that it cannot ove
         (with-current-buffer buffer
           (teamtypev--report))))))
 
-(defun teamtypev--after-change (&rest _)
-  "Report the current buffer once what changes it has ended."
-  (unless (or teamtypev--ignore-changes (memq (current-buffer) teamtypev--unreported))
-    (unless teamtypev--unreported
-      (run-at-time 0 nil #'teamtypev--report-all))
-    (push (current-buffer) teamtypev--unreported)))
+(defun teamtypev--after-change (beg end length)
+  "Note the change of LENGTH characters to those from BEG to END, and report it soon."
+  (unless teamtypev--ignore-changes
+    (let ((buffer (or (buffer-base-buffer) (current-buffer)))
+          (tick (buffer-chars-modified-tick)))
+      (with-current-buffer buffer
+        (setq-local teamtypev--hooked-tick tick)
+        (setq-local teamtypev--region
+                    (if teamtypev--region
+                        (pcase-let ((`(,from ,to ,grown) teamtypev--region))
+                          (list (min from beg) (+ (max to (+ beg length)) (- end beg length))
+                                (+ grown (- end beg length))))
+                      (list beg end (- end beg length))))
+        (unless (memq buffer teamtypev--unreported)
+          (unless teamtypev--unreported
+            (run-at-time 0 nil #'teamtypev--report-all))
+          (push buffer teamtypev--unreported))))))
 
 (defun teamtypev--track-changes ()
   "Start tracking changes for the current buffer."
@@ -347,18 +425,25 @@ Its text stays.  It becomes read-only and refuses to save, so that it cannot ove
 
 ;; 🧑 "their save just tells teamtype to write"
 (defun teamtypev--save ()
-  "Ask the daemon to save this shared buffer without writing it from Emacs."
-  (when (or teamtypev--shared teamtypev--client)
-    (unless teamtypev--client (user-error "TeamTypeV no longer shares this buffer"))
+  "Ask TeamTypeV to save this shared buffer.
+Return nil, for Emacs to write the file itself, if the buffer is not shared or that fails."
+  (when (and teamtypev--client teamtypev--synced (not (buffer-base-buffer)))
     (teamtypev--report)
-    (jsonrpc-request (plist-get teamtypev--client :connection) 'save `(:tab ,teamtypev--tab))
-    (set-visited-file-modtime)
-    ;; `basic-save-buffer' gives the buffer this coding system, here that of the daemon's answer, and
-    ;; so would drop its CRLF line ends.
-    (setq last-coding-system-used buffer-file-coding-system)
-    ;; Emacs leaves this to a hook that did the saving; the buffer would stay modified.
-    (set-buffer-modified-p nil)
-    t))
+    (condition-case failure
+        (progn
+          (jsonrpc-request (plist-get teamtypev--client :connection) 'save
+                           `(:tab ,teamtypev--tab) :timeout 15)
+          (set-visited-file-modtime)
+          ;; `basic-save-buffer' gives the buffer this coding system, here that of the answer,
+          ;; and so would drop its CRLF line ends.
+          (setq last-coding-system-used buffer-file-coding-system)
+          ;; Emacs leaves this to a hook that did the saving; the buffer would stay modified.
+          (set-buffer-modified-p nil)
+          t)
+      (error
+       (message "TeamTypeV could not save, so Emacs writes %s itself: %s"
+                buffer-file-name (error-message-string failure))
+       nil))))
 
 ;;; Protocol Message Handlers
 
@@ -368,27 +453,46 @@ Its text stays.  It becomes read-only and refuses to save, so that it cannot ove
          (tab (plist-get params :tab))
          (buffer (and tab (cl-find-if
                            (lambda (buffer)
-                             (and (equal (buffer-local-value 'teamtypev--tab buffer) tab)
+                             (and (not (buffer-base-buffer buffer))
+                                  (equal (buffer-local-value 'teamtypev--tab buffer) tab)
                                   (buffer-local-value 'teamtypev--client buffer)))
                            (buffer-list)))))
     (cond
      ;; Where the cursors of others are is not shown.
      ((string= method "cursor"))
      ((string= method "connected")
-      (when (eq (plist-get params :up) :json-false)
-        (message "TeamTypeV: no daemon. What you type is kept and shared once one runs; nothing is saved until then.")))
+      (cond
+       ((plist-get params :why)
+        (display-warning 'teamtypev (plist-get params :why)))
+       ((eq (plist-get params :up) :json-false)
+        (when (cl-some (lambda (buffer) (buffer-local-value 'teamtypev--synced buffer))
+                       (buffer-list))
+          (message "TeamTypeV: no daemon. What you type is shared once one runs; saving still works.")))
+       (t
+        (dolist (buffer (buffer-list))
+          (with-current-buffer buffer
+            (when (and teamtypev--unshared-because (not teamtypev--client))
+              (teamtypev--file-opened)))))))
+     ((string= method "copied")
+      (display-warning 'teamtypev (format "What an ended Emacs had typed into %s was not put into it, as the file has changed since: it is in %s"
+                                          (teamtypev--uri-to-path (plist-get params :uri))
+                                          (plist-get params :file))))
      ;; What a client that ended still had on its way does not count.
      ((and buffer (eq connection (plist-get (buffer-local-value 'teamtypev--client buffer)
                                             :connection)))
       (with-current-buffer buffer
         (pcase method
-          ("kept"
-           (setq-local teamtypev--opened-with nil)
-           (teamtypev--report))
           ("opened"
-           (setq-local teamtypev--shared t)
            (setq-local teamtypev--synced t)
-           (message "TeamTypeV: tracking %s" teamtypev--file))
+           (setq-local teamtypev--unshared-because nil)
+           (teamtypev--protect-files)
+           (message "TeamTypeV: tracking %s" teamtypev--file)
+           (when teamtypev--opened-with
+             (setq-local teamtypev--opened-with nil)
+             (teamtypev--report)))
+          ("resend"
+           (setq-local teamtypev--whole t)
+           (teamtypev--report t))
           ("patch" (teamtypev--patch params))
           ("stopped" (teamtypev--stopped (plist-get params :why)))
           (_ (message "Unknown teamtypev notification: %s" method))))))))
@@ -413,7 +517,7 @@ Its text stays.  It becomes read-only and refuses to save, so that it cannot ove
           (progn
             (message "TeamTypeV: could not apply a patch, asking for it again")
             (teamtypev--report t))
-        (teamtypev--give-up "a patch keeps failing"))))))
+        (teamtypev--stopped "a patch keeps failing"))))))
 
 (defun teamtypev--resolve-delta (text delta)
   "The list of (BEG END REPLACEMENT) in offsets of TEXT for DELTA, sorted by position, or nil.
@@ -701,7 +805,7 @@ its own line and what is typed next does not join theirs."
 (defun teamtypev--verify-file-modtime (original &optional buffer)
   "Let the daemon reconcile disk changes for shared BUFFER before a save."
   (with-current-buffer (or buffer (current-buffer))
-    (if (or teamtypev--client teamtypev--shared)
+    (if teamtypev--synced
         t
       (funcall original buffer))))
 
@@ -709,7 +813,7 @@ its own line and what is typed next does not join theirs."
   "Disables the supersession check, which is coming up because the daemon writes to disk."
   (defun teamtypev--suppress-supersession-check (original-fn &rest args)
   "Suppress supersession checks for teamtypev-controlled buffers."
-  (if teamtypev--client
+  (if teamtypev--synced
       nil ; Return nil = don't prompt, proceed with edit.
       (apply original-fn args)))
 
@@ -722,8 +826,11 @@ its own line and what is typed next does not join theirs."
   "Set up TeamTypeV for the current Emacs session."
   (add-hook 'find-file-hook #'teamtypev--file-opened)
   (add-hook 'after-change-major-mode-hook #'teamtypev--after-major-mode)
-  (add-hook 'kill-buffer-hook #'teamtypev--close-file)
-  (add-hook 'kill-emacs-hook #'teamtypev--report-all)
+  (add-hook 'kill-buffer-hook #'teamtypev--buffer-killed)
+  (add-hook 'kill-emacs-hook #'teamtypev--quit)
+  (add-hook 'before-revert-hook #'teamtypev--before-revert)
+  (add-hook 'after-revert-hook #'teamtypev--file-opened)
+  (add-hook 'after-save-hook #'teamtypev--after-save)
   (add-hook 'after-set-visited-file-name-hook #'teamtypev--visited-file-renamed)
   (advice-add 'verify-visited-file-modtime :around #'teamtypev--verify-file-modtime)
   (teamtypev--prevent-prompt-when-file-changes-on-disk))

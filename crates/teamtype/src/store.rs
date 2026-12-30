@@ -14,7 +14,7 @@ use std::fs::{File, TryLockError};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use automerge::ChangeHash;
@@ -31,6 +31,9 @@ use crate::types::{TextDelta, TextOp};
 pub const STORE_FILE: &str = "store";
 const WAL_FILE: &str = "store-wal";
 pub const LOCK_FILE: &str = "lock";
+/// Is there while `teamtypev client` holds the lock to save: whoever wants the lock then waits.
+pub const SAVING_FILE: &str = "saving";
+pub const MAX_OFFLINE_SAVE: Duration = Duration::from_secs(30);
 const README: &str = "The shared history of TeamTypeV. A TeamTypeV that cannot read it is older than \
 the one that made it: update it.\n";
 /// `TTyV`, in the file's header: another program's SQLite file is not taken for a store.
@@ -390,11 +393,18 @@ pub(crate) fn until_released(is_released: impl Fn() -> Result<bool>) -> Result<b
 /// Only one program at a time uses the store in `dir`: the one that has this lock.
 pub fn lock(base_dir: &Path, dir: &Path) -> Result<Arc<Lock>> {
     let lock = File::create(dir.join(LOCK_FILE))?;
-    let is_ours = until_released(|| match lock.try_lock() {
+    let take = || match lock.try_lock() {
         Ok(()) => Ok(true),
         Err(TryLockError::WouldBlock) => Ok(false),
-        Err(TryLockError::Error(error)) => Err(error.into()),
-    })?;
+        Err(TryLockError::Error(error)) => Err(anyhow::Error::from(error)),
+    };
+    let mut is_ours = until_released(take)?;
+    // An editor's client saves a file: it lets go soon.
+    let give_up = Instant::now() + MAX_OFFLINE_SAVE;
+    while !is_ours && dir.join(SAVING_FILE).exists() && Instant::now() < give_up {
+        std::thread::sleep(Duration::from_millis(50));
+        is_ours = take()?;
+    }
     ensure!(
         is_ours,
         "Another TeamTypeV already shares '{}'. Only one at a time can",

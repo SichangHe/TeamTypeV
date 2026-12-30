@@ -222,6 +222,9 @@ pub struct DocumentActor {
     files_at: Option<Instant>,
     /// Requests that wait until every file counts, in the order in which they came.
     waiting: Vec<(Request, Instant)>,
+    /// What editors sent from an `open` of a file on, while the document does not yet have what
+    /// that file holds: handled once it does, or at the time.
+    held: HashMap<EditorId, (RelativePath, Instant, Vec<IncomingMessage>)>,
     /// What the peers were told that they can ask for.
     told_heads: Vec<ChangeHash>,
     /// A peer asked while saving failed.
@@ -338,6 +341,7 @@ impl DocumentActor {
             rescan_at: Some(now),
             files_at: None,
             waiting: vec![],
+            held: HashMap::new(),
             told_heads: vec![],
             owes_peers: false,
             #[cfg(test)]
@@ -413,6 +417,7 @@ impl DocumentActor {
             self.reconcile();
         }
         self.answer_requests();
+        self.handle_held();
         self.hand_over();
         self.tell_peers();
         self.peers.retain(|_, outbox| outbox.is_connected());
@@ -430,7 +435,9 @@ impl DocumentActor {
         }
         let rescan_at = self.rescan_at.filter(|_| !self.files.is_paused());
         let limits = self.waiting.iter().map(|(_, until)| *until);
-        limits.chain(rescan_at).chain(self.files.wake_at()).min()
+        let held = self.held.values().map(|(_, until, _)| *until);
+        let limits = limits.chain(held).chain(rescan_at);
+        limits.chain(self.files.wake_at()).min()
     }
 
     /// Merges what other programs wrote, and writes what the document has. What failed was told to
@@ -493,9 +500,7 @@ impl DocumentActor {
                 };
                 self.broadcast_to_editors(None, &message);
             }
-            DocMessage::FromEditor(editor_id, message) => {
-                self.handle_message_from_editor(editor_id, message);
-            }
+            DocMessage::FromEditor(editor_id, message) => self.take_from_editor(editor_id, message),
             DocMessage::ToEditor(editor_id, message) => {
                 self.put_for_editor(editor_id, message);
             }
@@ -648,8 +653,57 @@ impl DocumentActor {
         files.iter().any(|path| !git_forward::excluded(path))
     }
 
+    fn take_from_editor(&mut self, editor_id: EditorId, message: IncomingMessage) {
+        if let Some((.., held)) = self.held.get_mut(&editor_id) {
+            held.push(message);
+        } else if let Some(path) = self.lagging_file_of(&message) {
+            let until = self.now() + MAX_WAIT;
+            self.held.insert(editor_id, (path, until, vec![message]));
+        } else {
+            self.handle_message_from_editor(editor_id, message);
+        }
+    }
+
+    /// The file that `message` opens, if the document does not yet have what it holds: an answer
+    /// from such a document would delete what was typed into the file, and insert it again only
+    /// after what is typed next.
+    fn lagging_file_of(&mut self, message: &IncomingMessage) -> Option<RelativePath> {
+        let (IncomingMessage::Request { payload, .. } | IncomingMessage::Notification { payload }) =
+            message;
+        let EditorProtocolMessageFromEditor::Open { uri, .. } = payload else {
+            return None;
+        };
+        let path = self.path_of_uri(uri)?;
+        if self.files.is_paused() || !self.files.doc().file_exists(&path) {
+            return None;
+        }
+        // The watcher may not have told yet.
+        self.seen.push(path.clone());
+        self.reconcile();
+        matches!(self.files.is_settled(&path), Ok(false)).then_some(path)
+    }
+
+    /// Handles what was held for files that count now, cannot be read, or took too long.
+    fn handle_held(&mut self) {
+        let now = self.now();
+        let ready: Vec<EditorId> = (self.held.iter())
+            .filter(|(_, (path, until, _))| {
+                *until <= now || !matches!(self.files.is_settled(path), Ok(false))
+            })
+            .map(|(editor_id, _)| *editor_id)
+            .collect();
+        for editor_id in ready {
+            let (.., messages) = self.held.remove(&editor_id).expect("it was found");
+            for message in messages {
+                self.handle_message_from_editor(editor_id, message);
+            }
+        }
+        self.forward_changes();
+    }
+
     fn close_editor(&mut self, editor_id: EditorId) {
         self.editor_connections.remove(&editor_id);
+        self.held.remove(&editor_id);
 
         let cursor_id = self.cursor_id(editor_id);
         debug!("Deleting cursor {cursor_id}.");

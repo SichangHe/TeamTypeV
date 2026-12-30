@@ -39,7 +39,7 @@ use crate::editor_connection::EditorConnection;
 use crate::editor_protocol::{
     EditorProtocolMessageFromEditor as ToDaemon, EditorProtocolMessageToEditor as ToEditor,
 };
-use crate::editor_session::{Action, Client, Event, FromPlugin, Journal, Record, Resume};
+use crate::editor_session::{Action, Client, Event, FromPlugin, Journal, Record, Region, Resume};
 use crate::named_edits::NamedEdits;
 use crate::path::RelativePath;
 use crate::store::Applied;
@@ -55,10 +55,9 @@ const N_STEPS: usize = 500;
 /// Of the 300 default seeds, those that are known to end with a word torn that Automerge alone
 /// keeps whole: the editor protocol places by position, with nothing to anchor to
 /// (`docs/editor-session.md`). Any other seed that breaks a rule fails the test.
-const KNOWN_TORN: [u64; 3] = [163, 164, 268];
 /// Seeds beyond the 300 that found a broken rule of the core or the plugin: `resume.seen` ignored,
 /// no empty edit for a dropped patch, a patch applied over an unreported change.
-const ALSO: [u64; 3] = [2955, 1749, 5280];
+const ALSO: [u64; 3] = [3655, 676, 5280];
 
 /// From the daemon to a client.
 enum Down {
@@ -78,6 +77,8 @@ struct Daemon {
     is_up: bool,
     connections: BTreeMap<usize, EditorConnection>,
     named: NamedEdits<RelativePath>,
+    /// The client in whose process it runs, only to save.
+    offline_for: Option<usize>,
 }
 
 #[derive(Default)]
@@ -106,6 +107,8 @@ struct Editor {
     is_unreported: bool,
     /// The text of an `open` that the client has not kept yet; nothing is reported until then.
     opened_with: Option<String>,
+    /// The text as the client has it, if the plugin knows: it can then report only what changed.
+    told: Option<String>,
     point: usize,
     /// Characters typed of the word being typed, the last one.
     typing: Option<(usize, char)>,
@@ -165,6 +168,12 @@ fn is_end(c: char) -> bool {
 }
 
 struct World {
+    /// Texts that a client kept as copies, as it could not send them.
+    copies: Vec<String>,
+    /// What one person typed on at one place, word after word, by the last of its characters.
+    sentences: Vec<Vec<char>>,
+    /// The editor whose journal each client without one took.
+    left_by: BTreeMap<usize, u32>,
     rng: StdRng,
     dir: PathBuf,
     daemon: Daemon,
@@ -225,6 +234,9 @@ impl World {
         doc.set_file(Content::String(String::new()), &path());
         let mut world = Self {
             rng: StdRng::seed_from_u64(seed),
+            copies: vec![],
+            sentences: vec![],
+            left_by: BTreeMap::new(),
             daemon: Daemon {
                 doc,
                 applied: HashMap::new(),
@@ -233,6 +245,7 @@ impl World {
                 is_up: true,
                 connections: BTreeMap::new(),
                 named: NamedEdits::new(),
+                offline_for: None,
             },
             peer: Document::default(),
             peer_state: SyncState::new(),
@@ -513,13 +526,24 @@ impl World {
                 c
             }
             _ => {
-                if let Some((word, _)) = self.editors[i].typing.take() {
+                // Half the time, the person goes on behind the word typed last.
+                let behind = self.editors[i].typing.take().and_then(|(word, last)| {
                     self.finished.insert(word);
-                }
+                    let at = text.iter().position(|c| *c == last)? + 2;
+                    let is_end = matches!(text.get(at - 1), Some(' ' | '\n'));
+                    (is_end && self.rng.random_bool(0.5)).then_some(at)
+                });
+                let previous = behind.map(|at| text[at - 2]);
                 let places = boundaries(&text);
-                let at = places[self.rng.random_range(0..places.len())];
+                let at = behind.unwrap_or_else(|| places[self.rng.random_range(0..places.len())]);
                 let (word, c) = self.new_word();
                 let end = if self.rng.random_bool(0.3) { '\n' } else { ' ' };
+                let sentence = previous
+                    .and_then(|previous| self.sentences.iter_mut().find(|s| s.contains(&previous)));
+                match sentence {
+                    Some(sentence) => sentence.push(c),
+                    None => self.sentences.push(vec![c]),
+                }
                 self.act_in_editor(i, at, 0, &[c, end]);
                 text.splice(at..at, [c, end]);
                 self.editors[i].typing = Some((word, c));
@@ -527,6 +551,17 @@ impl World {
                 c
             }
         };
+        if let Some((word, last)) = self.editors[i].typing {
+            // The sentence goes by the last character of each word.
+            let previous = self.words[word].iter().rev().nth(1).copied();
+            if let Some(previous) = previous
+                && let Some(end) = (self.sentences.iter_mut())
+                    .filter_map(|s| s.last_mut())
+                    .find(|end| **end == previous)
+            {
+                *end = last;
+            }
+        }
         self.changed(i, &text, vec![c]);
     }
 
@@ -675,9 +710,24 @@ impl World {
         let before: String = text.chars().take(editor.point).collect();
         let line = before.matches('\n').count();
         let character = before.chars().rev().take_while(|c| *c != '\n').count();
+        let told = editor.told.replace(text.clone());
+        let region = told.filter(|_| self.rng.random_bool(0.5)).map(|told| {
+            let old: Vec<char> = told.chars().collect();
+            let new: Vec<char> = text.chars().collect();
+            let from = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+            let ends = old[from..].iter().rev().zip(new[from..].iter().rev());
+            let end = ends.take_while(|(a, b)| a == b).count();
+            Region {
+                from,
+                n: old.len() - end - from,
+                text: new[from..new.len() - end].iter().collect(),
+                length: new.len(),
+            }
+        });
         let message = FromPlugin::Change {
             tab: editor.tab.clone(),
-            text,
+            text: region.is_none().then_some(text),
+            region,
             point: Some(Position { line, character }),
         };
         let letters = std::mem::take(&mut editor.untold);
@@ -739,6 +789,7 @@ impl World {
         }
         // All that the buffer has is in the text of the `open`.
         self.editors[i].is_unreported = false;
+        self.editors[i].told = Some(self.editors[i].buffer.clone());
         let resume = Resume {
             turn: self.editors[i].turn,
             seen: self.editors[i].seen,
@@ -754,8 +805,15 @@ impl World {
         };
         let params = &message["params"];
         match message["method"].as_str() {
-            Some("kept") if params["tab"] == self.editors[i].tab.as_str() => {
-                self.editors[i].opened_with = None;
+            Some("opened") if params["tab"] == self.editors[i].tab.as_str() => {
+                let editor = &mut self.editors[i];
+                if let Some(opened) = editor.opened_with.take() {
+                    editor.told = Some(opened);
+                }
+            }
+            Some("resend") if params["tab"] == self.editors[i].tab.as_str() => {
+                self.editors[i].told = None;
+                self.report(i);
             }
             Some("patch") => {
                 if params["tab"] != self.editors[i].tab.as_str() {
@@ -765,6 +823,8 @@ impl World {
                     self.report(i);
                 } else if params["turn"] == self.editors[i].turn {
                     self.apply(i, &params["delta"]);
+                    let buffer = self.editors[i].buffer.clone();
+                    self.editors[i].told = self.editors[i].told.as_ref().map(|_| buffer);
                     let editor = &mut self.editors[i];
                     editor.seen += 1;
                     let applied = FromPlugin::Applied {
@@ -860,7 +920,36 @@ impl World {
             }
             // `Retry` is always among what may happen.
             Action::RetryLater => {}
-            Action::Trash { uri, text } => panic!("client {i} threw away {uri}: {text}"),
+            Action::Trash { uri, text } => {
+                assert!(i >= N_EDITORS, "client {i} threw away {uri}: {text}");
+                trace!("KEPT AS A COPY {text:?}");
+                // What that editor deleted and the daemon never heard of stays in the document.
+                let document = self.doc_text();
+                let pid = self.left_by[&i];
+                for (c, fate) in &mut self.chars {
+                    fate.is_either |= fate.deleted_by.contains(&pid) && document.contains(*c);
+                }
+                self.copies.push(text);
+            }
+            Action::Offline if self.daemon.is_up => {
+                self.client_step(i, Event::NoOffline("a daemon runs".into()), None);
+            }
+            Action::Offline => {
+                trace!("OFFLINE save by client {i}");
+                self.start_daemon();
+                self.daemon.offline_for = Some(i);
+            }
+            Action::OfflineDone => {
+                if self.daemon.offline_for == Some(i) {
+                    self.kill_daemon();
+                }
+                // The client ends that connection itself, and hears no more of it.
+                if let Some(process) = &mut self.processes[i]
+                    && let Some(id) = std::mem::take(&mut process.connection).id
+                {
+                    self.daemon.connections.remove(&id);
+                }
+            }
             Action::Exit => self.end_process(i),
         }
     }
@@ -919,7 +1008,7 @@ impl World {
     }
 
     fn connect(&mut self, i: usize) {
-        if !self.daemon.is_up {
+        if !self.daemon.is_up || self.daemon.offline_for.is_some_and(|only| only != i) {
             return;
         }
         let Some(process) = &mut self.processes[i] else {
@@ -947,6 +1036,7 @@ impl World {
 
     fn kill_client(&mut self, i: usize) {
         trace!("KILL client {i}");
+        let had_the_daemon = self.daemon.offline_for == Some(i);
         let Some(process) = self.processes[i].take() else {
             return;
         };
@@ -968,6 +1058,34 @@ impl World {
             }
             self.daemon.connections.remove(&id);
         }
+        if had_the_daemon {
+            self.kill_daemon();
+        }
+    }
+
+    /// The editor quits without saving: what the daemon does not have may be gone.
+    fn quit_editor(&mut self, i: usize) {
+        let close = FromPlugin::Close {
+            tab: self.editors[i].tab.clone(),
+            discard: true,
+        };
+        self.send(i, None, close, vec![]);
+        while self.processes[i].is_some() && !self.editors[i].out.is_empty() {
+            self.client_reads_plugin(i, None);
+        }
+        let text = self.doc_text();
+        let pid = self.editors[i].pid;
+        for c in self.editors[i].buffer.chars() {
+            if !text.contains(c)
+                && let Some(fate) = self.chars.get_mut(&c)
+            {
+                fate.is_either = true;
+            }
+        }
+        for (c, fate) in &mut self.chars {
+            fate.is_either |= fate.deleted_by.contains(&pid) && text.contains(*c);
+        }
+        self.kill_editor(i);
     }
 
     fn kill_editor(&mut self, i: usize) {
@@ -991,6 +1109,9 @@ impl World {
 
     /// A later client of the folder sends what an ended editor left.
     fn take_left(&mut self) {
+        if self.daemon.offline_for.is_some() {
+            return;
+        }
         let Some(i) = (N_EDITORS..N_EDITORS + N_LEFT).find(|i| self.processes[*i].is_none()) else {
             return;
         };
@@ -1011,6 +1132,7 @@ impl World {
         if let Some((tab, journal)) = left {
             self.n_clients += 1;
             let name = format!("client{}", self.n_clients);
+            self.left_by.insert(i, journal.pid());
             let (client, actions) = Client::for_left(name, tab, *journal, false);
             self.processes[i] = Some(Process {
                 number: self.n_clients,
@@ -1108,6 +1230,7 @@ impl World {
                     return Err("not the next message of its session".into());
                 }
             }
+            ToDaemon::Save { .. } => return Ok((json!("success"), vec![])),
             ToDaemon::Edit { session, n, .. } => {
                 if let (Some(session), Some(n)) = (session, n) {
                     let last = self.daemon.applied.get(session).map(|applied| applied.n);
@@ -1264,6 +1387,7 @@ impl World {
     }
 
     fn kill_daemon(&mut self) {
+        self.daemon.offline_for = None;
         trace!("KILL daemon");
         self.daemon.is_up = false;
         self.daemon.connections.clear();
@@ -1316,7 +1440,7 @@ impl World {
     }
 
     fn sync_step(&mut self) {
-        if !self.daemon.is_up {
+        if !self.daemon.is_up || self.daemon.offline_for.is_some() {
             return;
         }
         match self.rng.random_range(0..4) {
@@ -1371,9 +1495,13 @@ impl World {
             66..80 => self.daemon_reads(i),
             80..84 => self.connect(i),
             84 => self.client_step(i, Event::Retry, None),
+            85 if is_alive && has_client && !self.daemon.is_up => {
+                let tab = self.editors[i].tab.clone();
+                self.send(i, Some(json!(7)), FromPlugin::Save { tab }, vec![]);
+            }
             85..93 => self.sync_step(),
             93 => self.type_at_peer(),
-            94 if self.rng.random_bool(0.4) => {
+            94 if self.daemon.offline_for.is_none() && self.rng.random_bool(0.4) => {
                 if self.daemon.is_up {
                     self.kill_daemon();
                 } else {
@@ -1385,7 +1513,13 @@ impl World {
             97 if is_alive && self.rng.random_bool(0.4) => self.kill_client(i),
             98 if is_alive && !has_client => self.resume(i),
             98 if !is_alive && !has_client => self.start_editor(i),
-            99 if is_alive && self.rng.random_bool(0.1) => self.kill_editor(i),
+            99 if is_alive && self.rng.random_bool(0.1) => {
+                if self.rng.random_bool(0.5) {
+                    self.quit_editor(i);
+                } else {
+                    self.kill_editor(i);
+                }
+            }
             99 => self.take_left(),
             _ => {}
         }
@@ -1404,6 +1538,9 @@ impl World {
 
     /// No more typing or deaths: all goes on until nothing is left to do.
     fn rest(&mut self) {
+        if self.daemon.offline_for.is_some() {
+            self.kill_daemon();
+        }
         if !self.daemon.is_up {
             self.start_daemon();
         }
@@ -1512,7 +1649,8 @@ impl World {
             if n > fate.restored_by.len().max(1) {
                 return Err(format!("{c} doubled in {text:?}"));
             }
-            if !fate.is_either && (n == 0) != is_deleted {
+            let is_kept = n == 0 && self.copies.iter().any(|copy| copy.contains(*c));
+            if !fate.is_either && !is_kept && (n == 0) != is_deleted {
                 let what = if is_deleted { "returned" } else { "lost" };
                 return Err(format!("{c} {what} in {text:?}"));
             }
@@ -1522,6 +1660,18 @@ impl World {
             if is_torn(word, &chars) && !self.is_torn_without_session(word, &chars) {
                 let word: String = word.iter().collect();
                 return Err(format!("{word} torn in {text:?}"));
+            }
+        }
+        for sentence in &self.sentences {
+            // What undo put back may be anywhere beside what others typed at that place meanwhile.
+            let at = sentence
+                .iter()
+                .filter(|c| self.chars[c].restored_by.is_empty());
+            let at: Vec<usize> = at
+                .filter_map(|c| chars.iter().position(|d| d == c))
+                .collect();
+            if at.windows(2).any(|pair| pair[1] < pair[0]) {
+                return Err(format!("{sentence:?} out of order in {text:?}"));
             }
         }
         Ok(())
@@ -1581,10 +1731,6 @@ fn every_typed_character_survives_deaths_and_delays_exactly_once() {
         let seeds: Vec<u64> = seeds.iter().map(|(seed, _)| *seed).collect();
         eprintln!("{kind}: {seeds:?}");
     }
-    if let Some(torn) = kinds.get_mut("torn") {
-        torn.retain(|(seed, _)| !KNOWN_TORN.contains(seed));
-    }
-    kinds.retain(|_, seeds| !seeds.is_empty());
     assert!(kinds.is_empty(), "{kinds:?}");
 }
 
@@ -1641,6 +1787,50 @@ fn a_new_daemon_is_asked_only_once_no_patch_is_on_its_way() {
         seen: 1,
     };
     assert_eq!(step(plugin(applied)), 1);
+}
+
+/// The daemon that the client ran for a save is stopping: the next save must not go to it.
+#[test]
+fn a_save_after_an_offline_save_runs_a_daemon_again() {
+    let mut client = Client::new("c".into());
+    let plugin = |id, message| Event::Plugin {
+        id,
+        message,
+        journal: None,
+    };
+    let answer = |id| Event::Answer {
+        id,
+        result: Ok(json!({"namedEdits": 1})),
+    };
+    let tab = || "t".to_string();
+    let open = FromPlugin::Open {
+        tab: tab(),
+        uri: "file:///f".into(),
+        text: String::new(),
+        resume: None,
+    };
+    client.step(plugin(None, open));
+    // The hello, then the open of a first daemon, which goes away.
+    client.step(Event::Connected);
+    client.step(answer(1));
+    client.step(answer(2));
+    client.step(Event::Disconnected);
+    let save = |n| plugin(Some(json!(n)), FromPlugin::Save { tab: tab() });
+    let is_offline = |actions: &[Action]| actions.iter().any(|a| matches!(a, Action::Offline));
+    assert!(is_offline(&client.step(save(1))));
+    let mut asked = vec![client.step(Event::Connected)];
+    let mut done = false;
+    while let Some(actions) = asked.pop() {
+        for action in actions {
+            match action {
+                Action::Daemon { id: Some(id), .. } => asked.push(client.step(answer(id))),
+                Action::OfflineDone => done = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(done, "the save did not end");
+    assert!(is_offline(&client.step(save(2))));
 }
 
 /// A session of which edit `n` is applied, at a version that `note_sent` still tells.

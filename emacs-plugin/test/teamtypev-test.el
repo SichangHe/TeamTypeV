@@ -29,7 +29,16 @@
                 (lambda (_conn method params)
                   (push (cons method params) teamtypev-test--sent)
                   (when (plist-get params :text)
-                    (push (plist-get params :text) teamtypev-test--texts)))))
+                    (push (plist-get params :text) teamtypev-test--texts))
+                  (when-let ((region (plist-get params :region)))
+                    ;; As the client does it.
+                    (let* ((old (car teamtypev-test--texts))
+                           (from (plist-get region :from))
+                           (new (concat (substring old 0 from) (plist-get region :text)
+                                        (substring old (+ from (plist-get region :n))))))
+                      (unless (= (length new) (plist-get region :length))
+                        (error "The two texts differ: %S %S" old region))
+                      (push new teamtypev-test--texts))))))
        ,@body)))
 
 (defun teamtypev-test--shared ()
@@ -78,7 +87,8 @@
     (should (null teamtypev-test--sent))
     (teamtypev--report-all)
     (should (equal teamtypev-test--sent
-                   '((change :tab "tab" :text "a\nb\nxyc" :point (:line 2 :character 2)))))
+                   '((change :tab "tab" :region (:from 4 :n 0 :text "xy" :length 7)))))
+    (should (equal (car teamtypev-test--texts) "a\nb\nxyc"))
     (should (= teamtypev--turn 1))
     (teamtypev--report-all)
     (should (= (length teamtypev-test--sent) 1))))
@@ -148,8 +158,10 @@
       (teamtypev-test--patch-one 2 1 0 1 0 "X"))
     (should (equal (buffer-string) "ab"))
     (should (equal (teamtypev-test--methods) '(change change close)))
-    (should buffer-read-only)
-    (should-error (teamtypev--save) :type 'user-error)))
+    ;; An ordinary buffer then, which Emacs saves.
+    (should-not buffer-read-only)
+    (should-not teamtypev--client)
+    (should-not (teamtypev--save))))
 
 (ert-deftest teamtypev-positions-count-characters-and-a-read-only-buffer-follows ()
   (teamtypev-test--with-buffer "\U0001F600\u00e9b\n"
@@ -169,7 +181,7 @@
     (insert "x")
     (teamtypev--report-all)
     (should (null teamtypev-test--sent))
-    (teamtypev--handle-notification 'the-client 'kept (list :tab "tab"))
+    (teamtypev--handle-notification 'the-client 'opened (list :tab "tab"))
     (should (equal (car teamtypev-test--texts) "abx"))))
 
 (defun teamtypev-test--lose-client (ready)
@@ -289,12 +301,12 @@
         (setq-local buffer-file-coding-system 'utf-8-dos)
         (let (saved)
           (cl-letf (((symbol-function 'jsonrpc-request)
-                     (lambda (_conn method _params)
+                     (lambda (_conn method _params &rest _)
                        (when (eq method 'save)
                          ;; As the real request leaves it, having read the answer.
                          (setq last-coding-system-used 'utf-8-unix saved t)))))
             (teamtypev--open-file (list :connection nil) file)
-            (setq-local teamtypev--opened-with nil)
+            (setq-local teamtypev--opened-with nil teamtypev--synced t)
             (insert "x")
             (save-buffer))
           (set-buffer-modified-p nil)
@@ -321,10 +333,9 @@
             (teamtypev--open-file (list :connection nil) buffer-file-name)
             (setq teamtypev-test--sent nil)
             (write-file (concat dir (car target)))
-            (should (equal (teamtypev-test--methods) '(close open)))
+            ;; Saved by Emacs before the daemon accepted the new file: it is opened again.
+            (should (equal (teamtypev-test--methods) '(close open close open)))
             (should (string-suffix-p (car target) (plist-get (cdar teamtypev-test--sent) :uri)))
-            (should (equal (plist-get (cdar teamtypev-test--sent) :text) (or (cdr target) "")))
-            (teamtypev--handle-notification nil 'kept (list :tab teamtypev--tab))
             (should (equal (plist-get (cdar teamtypev-test--sent) :text) "mine\n"))
             (setq-local teamtypev--client nil)
             (set-buffer-modified-p nil)))))

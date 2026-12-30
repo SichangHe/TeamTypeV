@@ -54,7 +54,7 @@ impl Splice {
     /// The one change from `old` to `new`. Where equal characters leave a choice, it is of whole
     /// words, each with what ends it, if one is: else another's word would end up with this one's
     /// space, and lose it with this one. Then it ends nearest the character `point` of `new`.
-    fn between(old: &str, new: &str, point: Option<usize>) -> Self {
+    pub(crate) fn between(old: &str, new: &str, point: Option<usize>) -> Self {
         let n_old = old.chars().count();
         let n_new = new.chars().count();
         let shorter = n_old.min(n_new);
@@ -146,7 +146,7 @@ impl Splice {
     }
 
     /// As the daemon takes it, for the text `before` it.
-    fn to_editor_delta(&self, before: &str) -> Result<EditorTextDelta, Misfit> {
+    pub(crate) fn to_editor_delta(&self, before: &str) -> Result<EditorTextDelta, Misfit> {
         if self.is_empty() {
             return Ok(EditorTextDelta(vec![]));
         }
@@ -367,6 +367,16 @@ impl Journal {
     }
 }
 
+/// `n` characters from `from` on are now `text`, and the whole text has `length` characters: a
+/// check that both sides have the same one.
+#[derive(Debug, Deserialize)]
+pub struct Region {
+    pub from: usize,
+    pub n: usize,
+    pub text: String,
+    pub length: usize,
+}
+
 /// From the plugin, as `method` and `params`.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
@@ -381,10 +391,14 @@ pub enum FromPlugin {
         #[serde(default)]
         resume: Option<Resume>,
     },
-    /// The whole text after a change; `point` is where the cursor is.
+    /// The text after a change: all of it, or what `region` replaced. `point` is where the
+    /// cursor is.
     Change {
         tab: String,
-        text: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        region: Option<Region>,
         #[serde(default)]
         point: Option<Position>,
     },
@@ -401,6 +415,9 @@ pub enum FromPlugin {
     },
     Close {
         tab: String,
+        /// The editor quits without saving: what the daemon does not have is not wanted.
+        #[serde(default)]
+        discard: bool,
     },
 }
 
@@ -439,6 +456,13 @@ pub enum Event {
     Gone {
         uri: String,
     },
+    /// The tab's journal cannot be written.
+    NoJournal {
+        tab: String,
+        why: String,
+    },
+    /// After [`Action::Offline`]: no daemon can run here now.
+    NoOffline(String),
 }
 
 #[derive(Debug)]
@@ -463,6 +487,9 @@ pub enum Action {
     },
     Plugin(Value),
     RetryLater,
+    /// Run a daemon in this process until [`Action::OfflineDone`], as no other runs: it saves.
+    Offline,
+    OfflineDone,
     /// Keep a text that cannot be shared any more, as no editor has it.
     Trash {
         uri: String,
@@ -487,6 +514,10 @@ enum Request {
     },
     Save {
         plugin_id: Value,
+    },
+    /// For a left tab: the answer comes after all that the daemon had to tell it.
+    Check {
+        tab: String,
     },
 }
 
@@ -517,6 +548,12 @@ struct Tab {
     /// Until [`Event::Retry`].
     is_waiting: bool,
     owner: Owner,
+    /// Saves asked while no daemon ran, by the plugin's ids.
+    saves: Vec<Value>,
+    /// Sent by a client of its own, after the editor that typed it ended.
+    is_left: bool,
+    /// The document's text as the daemon told it to this left tab, if it told anything.
+    outside: Option<String>,
     /// The daemon refused an edit; all goes as 1 change. Until an edit is answered.
     is_recovering: bool,
     n_journal_bytes: usize,
@@ -532,6 +569,9 @@ impl Tab {
             owner: Owner::Editor,
             is_recovering: false,
             n_journal_bytes: 0,
+            saves: vec![],
+            is_left: false,
+            outside: None,
         }
     }
 }
@@ -547,8 +587,8 @@ pub struct Client {
     editor_pid: u32,
     /// The daemon said that it names edits.
     is_up: bool,
-    /// The daemon cannot name edits.
-    is_too_old: bool,
+    /// [`Action::Offline`] was asked for and not yet [`Action::OfflineDone`].
+    is_offline: bool,
     is_editor_gone: bool,
     actions: Vec<Action>,
 }
@@ -577,7 +617,7 @@ impl Client {
             tabs: vec![],
             editor_pid: 0,
             is_up: false,
-            is_too_old: false,
+            is_offline: false,
             is_editor_gone: false,
             actions: vec![],
         }
@@ -598,6 +638,7 @@ impl Client {
         let mut client = Self::new(name);
         client.is_editor_gone = true;
         let mut tab = Tab::new(id, journal);
+        tab.is_left = true;
         tab.owner = if is_stale {
             Owner::GoneLongAgo
         } else {
@@ -647,6 +688,19 @@ impl Client {
                     tab.is_waiting = false;
                 }
             }
+            Event::NoJournal { tab, why } => {
+                if let Some(i) = self.index(&tab) {
+                    self.stop(i, &format!("its journal cannot be written: {why}"));
+                }
+            }
+            Event::NoOffline(why) => {
+                self.is_offline = false;
+                for tab in &mut self.tabs {
+                    for id in std::mem::take(&mut tab.saves) {
+                        self.actions.push(response(&id, Err(why.clone())));
+                    }
+                }
+            }
             Event::Gone { uri } => {
                 if let Some(i) = self.tab_of(&uri)
                     && self.tabs[i].link == Link::Off
@@ -692,9 +746,22 @@ impl Client {
             _ => 32,
         };
         let tab = &mut self.tabs[i];
+        let was_opened = tab.journal.saved.opened;
         if tab.journal.apply(&record).is_err() {
             self.stop(i, "what the editor and the client know do not fit");
             return false;
+        }
+        // Until the daemon accepts the file, nothing of it is kept: it may be one it ignores.
+        if !tab.journal.saved.opened {
+            return true;
+        }
+        if !was_opened {
+            let record = Record::All(tab.journal.saved.clone());
+            self.actions.push(Action::Rewrite {
+                tab: tab.id.clone(),
+                record,
+            });
+            return true;
         }
         tab.n_journal_bytes += n_bytes;
         if tab.n_journal_bytes > REWRITE_AFTER_BYTES + 4 * tab.journal.text.len() {
@@ -714,10 +781,12 @@ impl Client {
     }
 
     fn add(&mut self, tab: Tab) {
-        self.actions.push(Action::Rewrite {
-            tab: tab.id.clone(),
-            record: Record::All(tab.journal.saved.clone()),
-        });
+        if tab.journal.saved.opened {
+            self.actions.push(Action::Rewrite {
+                tab: tab.id.clone(),
+                record: Record::All(tab.journal.saved.clone()),
+            });
+        }
         self.tabs.push(tab);
     }
 
@@ -737,10 +806,19 @@ impl Client {
                 text,
                 resume,
             } => self.open(&tab, uri, text, resume, journal),
-            FromPlugin::Change { tab, text, point } => {
+            FromPlugin::Change {
+                tab,
+                text,
+                region,
+                point,
+            } => {
                 if let Some(i) = self.index(&tab) {
                     let turn = self.tabs[i].journal.saved.turn + 1;
-                    self.change(i, &text, point, turn);
+                    match (text, region) {
+                        (Some(text), _) => self.change(i, &text, point, turn),
+                        (None, Some(region)) if self.change_region(i, &region, turn) => {}
+                        _ => (self.actions).push(notification("resend", &json!({"tab": tab}))),
+                    }
                 }
             }
             FromPlugin::Applied { tab, seen } => {
@@ -760,9 +838,14 @@ impl Client {
                     });
                 }
             }
-            FromPlugin::Close { tab } => {
+            FromPlugin::Close { tab, discard } => {
                 if let Some(i) = self.index(&tab) {
-                    self.record(i, Record::Closing);
+                    // A tab that was never accepted has nothing to send later.
+                    if discard && !self.is_up || !self.tabs[i].journal.saved.opened {
+                        self.remove(i);
+                    } else {
+                        self.record(i, Record::Closing);
+                    }
                 }
             }
         }
@@ -777,9 +860,6 @@ impl Client {
         journal: Option<Journal>,
     ) {
         let pid = self.editor_pid;
-        if self.is_too_old {
-            return self.refuse(id, TOO_OLD);
-        }
         match (resume, journal) {
             (Some(resume), Some(mut journal)) if journal.saved.uri == uri => {
                 let saved = &mut journal.saved;
@@ -815,8 +895,6 @@ impl Client {
                     ..Saved::default()
                 };
                 self.add(Tab::new(id.to_string(), Journal { saved, text }));
-                // From now on the plugin may report: the text that it began with is journaled.
-                self.actions.push(notification("kept", &json!({"tab": id})));
             }
             (Some(_), _) => self.refuse(id, "what the client kept of this buffer is gone"),
         }
@@ -829,7 +907,35 @@ impl Client {
 
     fn change(&mut self, i: usize, text: &str, point: Option<Position>, turn: u64) {
         let point = point.and_then(|point| point.try_to_offset(text).ok());
-        for splice in Splice::all_between(&self.tabs[i].journal.text, text, point) {
+        let splices = Splice::all_between(&self.tabs[i].journal.text, text, point);
+        self.typed(i, splices, turn);
+    }
+
+    /// As [`Self::change`], for a report of what changed only: the work does not grow with the
+    /// file, as far as that can be. `false`: the two sides do not have the same text.
+    fn change_region(&mut self, i: usize, region: &Region, turn: u64) -> bool {
+        let text = &self.tabs[i].journal.text;
+        let span = byte_at(text, region.from).and_then(|from| {
+            let len = byte_at(&text[from..], region.n)?;
+            Some(&text[from..from + len])
+        });
+        let Some(old) = span else {
+            return false;
+        };
+        let length = text.chars().count() - region.n + region.text.chars().count();
+        if length != region.length {
+            return false;
+        }
+        let mut splices = Splice::all_between(old, &region.text, None);
+        for splice in &mut splices {
+            splice.from += region.from;
+        }
+        self.typed(i, splices, turn);
+        true
+    }
+
+    fn typed(&mut self, i: usize, splices: Vec<Splice>, turn: u64) {
+        for splice in splices {
             let Ok(delta) = splice.to_editor_delta(&self.tabs[i].journal.text) else {
                 return self.stop(i, "a change does not fit the text");
             };
@@ -861,16 +967,31 @@ impl Client {
     }
 
     fn save(&mut self, plugin_id: Value, tab: &str) {
-        match self.index(tab) {
+        let found = self
+            .index(tab)
+            .filter(|i| self.tabs[*i].journal.saved.opened);
+        match found {
             Some(i) if matches!(self.tabs[i].link, Link::Live { .. }) => {
-                let uri = self.tabs[i].journal.saved.uri.clone();
-                self.request(Request::Save { plugin_id }, ToDaemon::Save { uri });
+                self.ask_save(i, plugin_id);
             }
-            _ => self.actions.push(response(
+            Some(i) => {
+                self.tabs[i].saves.push(plugin_id);
+                if !self.is_up && !self.is_offline {
+                    self.is_offline = true;
+                    self.actions.push(Action::Offline);
+                }
+            }
+            None => self.actions.push(response(
                 &plugin_id,
-                Err("Not saved: the TeamTypeV daemon does not share this file now".into()),
+                Err("the TeamTypeV daemon does not share this file".into()),
             )),
         }
+    }
+
+    fn ask_save(&mut self, i: usize, plugin_id: Value) {
+        let tab = &self.tabs[i];
+        let uri = tab.journal.saved.uri.clone();
+        self.request(Request::Save { plugin_id }, ToDaemon::Save { uri });
     }
 
     fn patch(&mut self, uri: &str, revision: u64, delta: &EditorTextDelta) {
@@ -878,6 +999,16 @@ impl Client {
             return;
         };
         let tab = &self.tabs[i];
+        if tab.is_left {
+            let tab = &mut self.tabs[i];
+            let text = tab
+                .outside
+                .get_or_insert_with(|| tab.journal.saved.base.clone());
+            if let Ok(patch) = to_patch(delta, text) {
+                let _ = apply_patch(&patch, text);
+            }
+            return;
+        }
         // Else the plugin has, or had, a change that the daemon had not seen: it sends it again.
         if tab.owner != Owner::Editor
             || tab.journal.saved.closing
@@ -920,10 +1051,9 @@ impl Client {
                     self.actions
                         .push(notification("connected", &json!({"up": true})));
                 } else {
-                    self.is_too_old = true;
-                    while !self.tabs.is_empty() {
-                        self.stop(0, TOO_OLD);
-                    }
+                    // The tabs stay for the daemon that replaces it.
+                    let params = json!({"up": false, "why": TOO_OLD});
+                    self.actions.push(notification("connected", &params));
                 }
             }
             Request::Applied { tab } => {
@@ -991,7 +1121,18 @@ impl Client {
                     self.record(i, Record::Folded(n));
                 }
             }
-            Request::Save { plugin_id } => self.actions.push(response(&plugin_id, result)),
+            Request::Save { plugin_id, .. } => {
+                self.actions.push(response(&plugin_id, result));
+                let is_saving = |r: &Request| matches!(r, Request::Save { .. });
+                let is_waiting = self.tabs.iter().any(|t| !t.saves.is_empty());
+                if self.is_offline && !is_waiting && !self.requests.values().any(is_saving) {
+                    self.is_offline = false;
+                    self.actions.push(Action::OfflineDone);
+                    // It is stopping: what is sent to it now may or may not arrive.
+                    self.disconnected();
+                }
+            }
+            Request::Check { tab } => self.send_left(&tab),
         }
     }
 
@@ -1040,8 +1181,57 @@ impl Client {
             };
             edits.push(delta);
         }
+        let is_left = tab.is_left;
+        let uri = saved.uri.clone();
         let tab = tab.id.clone();
-        self.request(Request::Open { tab, session }, message);
+        self.request(
+            Request::Open {
+                tab: tab.clone(),
+                session,
+            },
+            message,
+        );
+        if is_left {
+            // First what others changed: the answer comes after it.
+            self.request(Request::Check { tab }, ToDaemon::Save { uri });
+            return;
+        }
+        for (n, delta) in (1..).zip(edits) {
+            self.send_edit(i, 0, delta, n);
+        }
+        for plugin_id in std::mem::take(&mut self.tabs[i].saves) {
+            self.ask_save(i, plugin_id);
+        }
+    }
+
+    /// Sends what an editor left only if the file and the document are still what it was typed
+    /// into: else it keeps the text as a copy.
+    fn send_left(&mut self, id: &str) {
+        let Some(i) = self.index(id) else {
+            return;
+        };
+        let tab = &self.tabs[i];
+        let journal = &tab.journal;
+        if (tab.outside.as_ref()).is_some_and(|text| *text != journal.saved.base) {
+            if tab.outside.as_ref() != Some(&journal.text) {
+                let uri = journal.saved.uri.clone();
+                let text = journal.text.clone();
+                self.actions.push(Action::Trash { uri, text });
+            }
+            return self.remove(i);
+        }
+        let mut text = journal.saved.base.clone();
+        let mut edits = vec![];
+        for entry in &journal.saved.log {
+            let Entry::Typed(splice) = entry else {
+                return self.stop(i, "the daemon lost a change that it had sent on");
+            };
+            let delta = splice.to_editor_delta(&text);
+            let Ok(delta) = delta.and_then(|delta| splice.apply(&mut text).map(|()| delta)) else {
+                return self.stop(i, "a change does not fit the text");
+            };
+            edits.push(delta);
+        }
         for (n, delta) in (1..).zip(edits) {
             self.send_edit(i, 0, delta, n);
         }
@@ -1054,7 +1244,7 @@ impl Client {
             tab.is_waiting = false;
         }
         for request in std::mem::take(&mut self.requests).into_values() {
-            if let Request::Save { plugin_id } = request {
+            if let Request::Save { plugin_id, .. } = request {
                 let why = "Not saved: the connection to the TeamTypeV daemon ended";
                 self.actions.push(response(&plugin_id, Err(why.into())));
             }

@@ -6,7 +6,7 @@
 //! plugin on stdin, keeps a connection to the daemon and 1 journal per tab, and performs the
 //! core's actions in their order.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -15,22 +15,28 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result};
 use futures::{SinkExt as _, StreamExt as _};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc;
-use tokio::time::{Instant, sleep, sleep_until};
-use tokio_util::codec::{FramedRead, FramedWrite};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 use tracing::{debug, warn};
 
-use crate::config::CONFIG_DIR;
+use crate::config::{AppConfig, CONFIG_DIR};
+use crate::daemon::{DocMessage, DocumentActorHandle};
+use crate::editor::handle_editor_connection;
 use crate::editor_protocol::{
-    EditorProtocolMessageToEditor as ToEditor, IncomingMessage, JSONRPCId, JSONRPCResponse,
-    OutgoingMessage,
+    EditorProtocolMessageFromEditor as ToDaemon, EditorProtocolMessageToEditor as ToEditor,
+    IncomingMessage, JSONRPCId, JSONRPCResponse, OutgoingMessage,
 };
-use crate::editor_session::{Action, Client, Event, FromPlugin, Journal, Record};
+use crate::editor_session::{Action, Client, Event, FromPlugin, Journal, Record, Splice};
 use crate::jsonrpc_forwarder::{ContentLengthCodec, JSONRPCForwarder as _, UnixJSONRPCForwarder};
-use crate::path::FileUri;
-use crate::trash;
+use crate::path::{AbsolutePath, FileUri};
+use crate::store::{MAX_OFFLINE_SAVE, SAVING_FILE, STORE_FILE};
+use crate::{sandbox, trash};
 
 const RECONNECT_EVERY: Duration = Duration::from_millis(200);
 const RETRY_AFTER: Duration = Duration::from_secs(1);
@@ -149,34 +155,177 @@ fn is_running(pid: u32) -> bool {
     !matches!(result, Err(nix::errno::Errno::ESRCH))
 }
 
+type Daemon = (
+    FramedRead<OwnedReadHalf, LinesCodec>,
+    FramedWrite<OwnedWriteHalf, LinesCodec>,
+);
+
+/// Takes the daemon's lock and runs one in this process, without peers, reachable only by the
+/// caller: it merges and saves by the same rules as any. A daemon that starts meanwhile waits.
+fn run_a_daemon(base_dir: &Path) -> Result<(Daemon, DocumentActorHandle)> {
+    let store = base_dir.join(sandbox::STORE_DIR);
+    anyhow::ensure!(store.join(STORE_FILE).is_file(), "there is no saved data");
+    let config = AppConfig {
+        base_dir: base_dir.to_path_buf(),
+        ..AppConfig::default()
+    };
+    fs::write(store.join(SAVING_FILE), "")?;
+    let daemon = DocumentActorHandle::new(&config, false, true)?;
+    let (ours, theirs) = UnixStream::pair()?;
+    let id = daemon.next_connection_id();
+    tokio::spawn(handle_editor_connection(theirs, daemon.clone(), id));
+    let (lines, socket) = ours.into_split();
+    let lines = FramedRead::new(lines, LinesCodec::new());
+    let socket = FramedWrite::new(socket, LinesCodec::new());
+    Ok(((lines, socket), daemon))
+}
+
+async fn stop_the_daemon(base_dir: PathBuf, daemon: DocumentActorHandle) {
+    let (stopped, has_stopped) = oneshot::channel();
+    daemon.send_message(DocMessage::Stop(stopped)).await;
+    let _ = has_stopped.await;
+    let _ = fs::remove_file(base_dir.join(sandbox::STORE_DIR).join(SAVING_FILE));
+}
+
+/// What an editor without a session says on the standard input of `teamtypev save`.
+#[derive(Deserialize)]
+struct Saving {
+    /// The text that the editor and the daemon last had in common.
+    base: String,
+    /// The editor's text now. The file gets it, merged with what others did since `base`.
+    text: String,
+    /// The session of the editor's named edits, if the daemon did not answer all of them.
+    session: Option<String>,
+    /// The editor's text after each edit of that session that has no answer, by its number.
+    #[serde(default)]
+    sent: BTreeMap<u64, String>,
+}
+
+/// Saves what an editor without a session has, through the daemon, or one run for this alone.
+/// Input that is cut off changes nothing.
+///
+/// # Errors
+///
+/// When the input is incomplete, or neither a daemon nor the saved data can take the text.
+pub async fn save(base_dir: &Path, file: &Path) -> Result<()> {
+    let mut stdin = FramedRead::new(tokio::io::stdin(), ContentLengthCodec);
+    let input = stdin.next().await.context("the input is cut off")??;
+    let saving: Saving = serde_json::from_str(&input).context("cannot read the input")?;
+    let uri = AbsolutePath::try_from(std::path::absolute(file)?)?
+        .to_file_uri()
+        .to_string();
+    let connected = (UnixJSONRPCForwarder {}).connect_stream(base_dir).await;
+    let (daemon, offline) = if let Ok(daemon) = connected {
+        (daemon, None)
+    } else {
+        let (daemon, offline) = run_a_daemon(base_dir)?;
+        (daemon, Some(offline))
+    };
+    let saved = timeout(MAX_OFFLINE_SAVE, save_through(daemon, uri, saving)).await;
+    if let Some(daemon) = offline {
+        stop_the_daemon(base_dir.to_path_buf(), daemon).await;
+    }
+    saved.context("the daemon does not answer")?
+}
+
+async fn save_through((mut lines, mut socket): Daemon, uri: String, saving: Saving) -> Result<()> {
+    let mut n_requests = 0;
+    let mut ask = async |payload: ToDaemon| -> Result<Value> {
+        n_requests += 1;
+        let id = n_requests;
+        let mut value = serde_json::to_value(IncomingMessage::Request {
+            id: id.into(),
+            payload,
+        })?;
+        value["jsonrpc"] = "2.0".into();
+        socket.send(value.to_string()).await?;
+        loop {
+            let line = lines.next().await.context("the daemon ended")??;
+            let mut answer: Value = serde_json::from_str(&line)?;
+            if answer["id"] == json!(id) {
+                anyhow::ensure!(answer["error"].is_null(), "{}", answer["error"]["message"]);
+                return Ok(answer["result"].take());
+            }
+        }
+    };
+    let mut base = saving.base;
+    if let Some(session) = saving.session {
+        let uri = uri.clone();
+        let applied = ask(ToDaemon::Applied {
+            uri,
+            session,
+            version: false,
+        });
+        // Edits that the daemon got are part of the document: sent again, they would double.
+        if let Some(n) = applied.await?["n"].as_u64()
+            && let Some((_, text)) = saving.sent.into_iter().take_while(|(i, _)| *i <= n).last()
+        {
+            base = text;
+        }
+    }
+    ask(ToDaemon::Open {
+        uri: uri.clone(),
+        content: base.clone(),
+        saves_file: false,
+        daemon_writes: true,
+        session: None,
+        version: None,
+    })
+    .await?;
+    if saving.text != base {
+        let delta = Splice::between(&base, &saving.text, None).to_editor_delta(&base);
+        let delta = delta.map_err(|_| anyhow::anyhow!("the texts cannot be compared"))?;
+        ask(ToDaemon::Edit {
+            uri: uri.clone(),
+            revision: 0,
+            delta,
+            session: None,
+            n: None,
+        })
+        .await?;
+    }
+    ask(ToDaemon::Save { uri: uri.clone() }).await?;
+    ask(ToDaemon::Close { uri }).await?;
+    Ok(())
+}
+
 enum FromDaemon {
     Connected(mpsc::UnboundedSender<String>),
     Line(String),
     Disconnected,
 }
 
+/// Passes messages on until the connection ends; `false`: nobody listens any more.
+async fn serve(
+    mut lines: FramedRead<OwnedReadHalf, LinesCodec>,
+    mut socket: FramedWrite<OwnedWriteHalf, LinesCodec>,
+    events: mpsc::UnboundedSender<FromDaemon>,
+) -> bool {
+    let (to_daemon, mut queued) = mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        while let Some(line) = queued.recv().await {
+            if socket.send(line).await.is_err() {
+                break;
+            }
+        }
+    });
+    if events.send(FromDaemon::Connected(to_daemon)).is_err() {
+        return false;
+    }
+    while let Some(Ok(line)) = lines.next().await {
+        if events.send(FromDaemon::Line(line)).is_err() {
+            return false;
+        }
+    }
+    events.send(FromDaemon::Disconnected).is_ok()
+}
+
 /// Keeps a connection to the daemon, again and again, and tells what comes of it.
 async fn keep_connected(base_dir: PathBuf, events: mpsc::UnboundedSender<FromDaemon>) {
     loop {
         match (UnixJSONRPCForwarder {}).connect_stream(&base_dir).await {
-            Ok((mut lines, mut socket)) => {
-                let (to_daemon, mut queued) = mpsc::unbounded_channel::<String>();
-                tokio::spawn(async move {
-                    while let Some(line) = queued.recv().await {
-                        if socket.send(line).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-                if events.send(FromDaemon::Connected(to_daemon)).is_err() {
-                    return;
-                }
-                while let Some(Ok(line)) = lines.next().await {
-                    if events.send(FromDaemon::Line(line)).is_err() {
-                        return;
-                    }
-                }
-                if events.send(FromDaemon::Disconnected).is_err() {
+            Ok((lines, socket)) => {
+                if !serve(lines, socket, events.clone()).await {
                     return;
                 }
             }
@@ -228,6 +377,11 @@ struct Shell {
     to_daemon: Option<mpsc::UnboundedSender<String>>,
     /// Absent for a client that sends what an editor left.
     to_plugin: Option<mpsc::UnboundedSender<String>>,
+    /// Sends what an editor left: the plugin hears from it only of texts kept as copies.
+    is_left: bool,
+    /// Where the daemon's messages come in, and the daemon that runs here while it saves.
+    events: mpsc::UnboundedSender<FromDaemon>,
+    offline: Option<(DocumentActorHandle, tokio::task::JoinHandle<bool>)>,
     retry_at: Option<Instant>,
     is_done: bool,
 }
@@ -244,8 +398,29 @@ impl Shell {
         match action {
             // Without its journal the client cannot keep its promise: it ends, and the plugin
             // says so.
-            Action::Journal { tab, record } => self.journals.append(&tab, &record)?,
-            Action::Rewrite { tab, record } => self.journals.rewrite(&tab, &record)?,
+            Action::Journal { tab, record } => {
+                if let Err(error) = self.journals.append(&tab, &record) {
+                    self.step(Event::NoJournal {
+                        tab,
+                        why: format!("{error:#}"),
+                    })?;
+                }
+            }
+            Action::Rewrite { tab, record } => {
+                if let Err(error) = self.journals.rewrite(&tab, &record) {
+                    self.step(Event::NoJournal {
+                        tab,
+                        why: format!("{error:#}"),
+                    })?;
+                }
+            }
+            Action::Offline => {
+                if let Err(error) = self.run_a_daemon() {
+                    let why = format!("no daemon can run here: {error:#}");
+                    self.step(Event::NoOffline(why))?;
+                }
+            }
+            Action::OfflineDone => self.stop_the_daemon(),
             Action::Forget { tab } => self.journals.forget(&tab),
             Action::Daemon { id, message } => {
                 let message = match id {
@@ -263,7 +438,7 @@ impl Shell {
                 }
             }
             Action::Plugin(message) => {
-                if let Some(to_plugin) = &self.to_plugin {
+                if let Some(to_plugin) = self.to_plugin.as_ref().filter(|_| !self.is_left) {
                     let _ = to_plugin.send(message.to_string());
                 }
             }
@@ -283,8 +458,31 @@ impl Shell {
             trash::keep_whole(&self.base_dir, &path, text, n.as_millis().try_into()?)
         });
         match kept {
-            Ok(file) => warn!("Text that could not be shared is in {}", file.display()),
+            Ok(file) => {
+                warn!("Text that could not be shared is in {}", file.display());
+                if let Some(to_plugin) = &self.to_plugin {
+                    let params = json!({"uri": uri, "file": file});
+                    let copied = json!({"jsonrpc": "2.0", "method": "copied", "params": params});
+                    let _ = to_plugin.send(copied.to_string());
+                }
+            }
             Err(error) => warn!("Text of {uri} could not be shared or kept: {error:#}"),
+        }
+    }
+
+    fn run_a_daemon(&mut self) -> Result<()> {
+        let ((lines, socket), daemon) = run_a_daemon(&self.base_dir)?;
+        let connection = tokio::spawn(serve(lines, socket, self.events.clone()));
+        self.offline = Some((daemon, connection));
+        Ok(())
+    }
+
+    fn stop_the_daemon(&mut self) {
+        if let Some((daemon, connection)) = self.offline.take() {
+            // Nothing that it still says counts, least of all that it ended.
+            connection.abort();
+            self.to_daemon = None;
+            tokio::spawn(stop_the_daemon(self.base_dir.clone(), daemon));
         }
     }
 
@@ -346,7 +544,11 @@ impl Shell {
 }
 
 /// Sends what editors that are gone left, each journal on a connection of its own.
-fn send_what_was_left(base_dir: &Path, name: &str) -> Vec<tokio::task::JoinHandle<()>> {
+fn send_what_was_left(
+    base_dir: &Path,
+    name: &str,
+    copies: Option<&mpsc::UnboundedSender<String>>,
+) -> Vec<tokio::task::JoinHandle<()>> {
     let mut tasks = vec![];
     for (i, tab) in Journals::new(base_dir).all().into_iter().enumerate() {
         let mut journals = Journals::new(base_dir);
@@ -360,8 +562,11 @@ fn send_what_was_left(base_dir: &Path, name: &str) -> Vec<tokio::task::JoinHandl
         let is_stale = changed.elapsed().is_ok_and(|age| age > STALE_AFTER);
         let name = format!("{name}-left{i}");
         let base_dir = base_dir.to_path_buf();
+        let copies = copies.cloned();
         tasks.push(tokio::spawn(async move {
-            if let Err(error) = send_left(base_dir, name, tab, journals, journal, is_stale).await {
+            if let Err(error) =
+                send_left(base_dir, name, tab, journals, journal, is_stale, copies).await
+            {
                 warn!("Could not send what an editor left: {error:#}");
             }
         }));
@@ -376,21 +581,25 @@ async fn send_left(
     journals: Journals,
     journal: Journal,
     is_stale: bool,
+    copies: Option<mpsc::UnboundedSender<String>>,
 ) -> Result<()> {
     let (client, actions) = Client::for_left(name, tab, journal, is_stale);
+    let (events, mut from_daemon) = mpsc::unbounded_channel();
     let mut shell = Shell {
         client,
         journals,
         base_dir: base_dir.clone(),
         to_daemon: None,
-        to_plugin: None,
+        to_plugin: copies,
+        is_left: true,
+        events: events.clone(),
+        offline: None,
         retry_at: None,
         is_done: false,
     };
     for action in actions {
         shell.perform(action)?;
     }
-    let (events, mut from_daemon) = mpsc::unbounded_channel();
     let connection = tokio::spawn(keep_connected(base_dir, events));
     while !shell.is_done {
         tokio::select! {
@@ -425,13 +634,16 @@ pub async fn run(base_dir: &Path) -> Result<()> {
     });
     let mut stdin = FramedRead::new(tokio::io::stdin(), ContentLengthCodec);
     let (events, mut from_daemon) = mpsc::unbounded_channel();
-    let connection = tokio::spawn(keep_connected(base_dir.to_path_buf(), events));
+    let connection = tokio::spawn(keep_connected(base_dir.to_path_buf(), events.clone()));
     let mut shell = Shell {
         client: Client::new(name.clone()),
         journals: Journals::new(base_dir),
         base_dir: base_dir.to_path_buf(),
         to_daemon: None,
         to_plugin: Some(to_plugin),
+        is_left: false,
+        events,
+        offline: None,
         retry_at: None,
         is_done: false,
     };
@@ -449,7 +661,7 @@ pub async fn run(base_dir: &Path) -> Result<()> {
             }
             Some(event) = from_daemon.recv() => {
                 if matches!(event, FromDaemon::Connected(_)) {
-                    left.extend(send_what_was_left(base_dir, &name));
+                    left.extend(send_what_was_left(base_dir, &name, shell.to_plugin.as_ref()));
                 }
                 shell.daemon(event)?;
             }

@@ -79,7 +79,8 @@ still possible afterwards
     - shown without timing by `vscode-plugin/verification/real-daemon.cjs`
   - the daemon is killed after saving it and before sending the answer: about 1 ms (measured), or as long as the editor does not read; at an orderly stop only if it does not read for 2 s
     - with Obsidian on a busy computer, and a new word every few ms: in 26 of 104 kills
-  - not if the editor names its edits (`named_edits.rs`, so far Obsidian): the store has their numbers
+  - not if the editor names its edits (`named_edits.rs`): the store has their numbers. Obsidian does, and Emacs through [`client --session`](editor-session.md)
+  - an editor that writes the file itself while no daemon runs does so without those numbers: `teamtypev save` takes them; Obsidian does not use it yet
   - the editor is reloaded, or loses its connection, while saving fails
 - an editor that never reports a change
 - a program that writes a whole file from an old copy

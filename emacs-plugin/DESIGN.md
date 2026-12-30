@@ -19,7 +19,7 @@ Before a change, read [what every plugin got wrong at least once](../docs/past-p
     - remote text that such a buffer cannot hold (a bare LF, a change of the byte order mark) turns it `utf-8-unix`, with the CRs visible
 - a remote edit that cannot be applied is answered with an empty edit, and the daemon sends it again
     - read-only buffers take remote edits
-    - the third failure in a row ends the sharing: the text stays, read-only, and saving refuses
+    - the third failure in a row ends the sharing: the buffer is an ordinary one again, and saving tries to share it again
 - an `edit` the daemon answers with an error means it forgot the file
     - reopen from the last acknowledged or received text, then send the difference to the buffer
     - a second error before any acknowledgement ends the sharing, as above

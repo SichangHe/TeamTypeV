@@ -63,7 +63,8 @@ impl DocumentActor {
             let is_busy = self.files.is_waiting()
                 || self.files.is_save_failing()
                 || self.files.failures().next().is_some()
-                || !self.waiting.is_empty();
+                || !self.waiting.is_empty()
+                || !self.held.is_empty();
             let Some(at) = self.wake_at().filter(|_| is_busy) else {
                 return;
             };
@@ -1553,4 +1554,64 @@ async fn an_open_that_names_a_version_of_another_history_compares_the_texts() {
         let text = actor.editor_connections[&1].server_text(&RelativePath::new("file1"));
         assert_eq!(text, Some("content1"));
     }
+}
+
+/// 🧑 "before the daemon answers an `open`, it has looked at that file since its start and merged
+/// what it found"
+#[tokio::test]
+async fn an_open_waits_for_the_text_that_its_file_holds_already() {
+    let dir = setup_filesystem_for_testing();
+    drop(started(&dir));
+    // Typed while no daemon ran, and saved by the editor itself.
+    std::fs::write(dir.path().join("file1"), "content1 typed").unwrap();
+    let mut actor = try_actor(dir.path(), true, false).expect("starts");
+    let uri = uri_of(&actor, "file1");
+    let mut reader = connect_test_editor(&mut actor, 1);
+    let open = EditorProtocolMessageFromEditor::Open {
+        uri: uri.clone(),
+        content: "content1 typed".into(),
+        saves_file: false,
+        daemon_writes: true,
+        session: Some("s".into()),
+        version: None,
+    };
+    request(&mut actor, 1, 0, open);
+    // Typed on, at the end of the earlier text, before the answer.
+    let more = EditorProtocolMessageFromEditor::Edit {
+        uri,
+        revision: 0,
+        delta: crate::types::factories::ed_delta_single((0, 14), (0, 14), " on"),
+        session: Some("s".into()),
+        n: Some(1),
+    };
+    request(&mut actor, 1, 1, more);
+    // Another editor and file do not wait with it.
+    let mut other = connect_test_editor(&mut actor, 2);
+    let open = EditorProtocolMessageFromEditor::Open {
+        uri: uri_of(&actor, "file2"),
+        content: "content2".into(),
+        saves_file: false,
+        daemon_writes: true,
+        session: None,
+        version: None,
+    };
+    request(&mut actor, 2, 2, open);
+    let messages = received(&mut actor, &mut other);
+    assert_eq!(
+        messages.iter().filter_map(answered).count(),
+        1,
+        "{messages:?}"
+    );
+    actor.settle();
+    let messages = received(&mut actor, &mut reader);
+    let answers: Vec<_> = messages.iter().filter_map(answered).collect();
+    assert_eq!(answers, [(0, true), (1, true)], "{messages:?}");
+    let edits = messages.iter().filter(|message| {
+        matches!(
+            message,
+            OutgoingMessage::Notification(EditorProtocolMessageToEditor::Edit { .. })
+        )
+    });
+    assert_eq!(edits.count(), 0, "{messages:?}");
+    assert_eq!(actor.text("file1"), Some("content1 typed on"));
 }

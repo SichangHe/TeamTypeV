@@ -291,7 +291,7 @@ pub(crate) async fn write_to_editor(
 
 /// Also goes on reading after the document actor disconnected the editor: one that is still sending
 /// would otherwise fail before it read the last answers.
-async fn handle_editor_connection(
+pub(crate) async fn handle_editor_connection(
     stream: UnixStream,
     document_handle: DocumentActorHandle,
     editor_id: EditorId,

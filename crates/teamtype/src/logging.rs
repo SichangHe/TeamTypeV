@@ -6,6 +6,7 @@
 
 use std::env;
 use std::fmt;
+use std::io;
 
 use anyhow::Result;
 use nu_ansi_term::{Color, Style};
@@ -20,19 +21,28 @@ use tracing_subscriber::fmt::{
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{EnvFilter, FmtSubscriber, fmt::time::UtcTime};
 
-pub fn initialize() -> Result<()> {
+/// `to_stderr`: stdout carries a protocol, which a line of the log would break.
+pub fn initialize(to_stderr: bool) -> Result<()> {
     let simplified_logging = env::var("RUST_LOG").is_err();
+    let writer = move || -> Box<dyn io::Write> {
+        if to_stderr {
+            Box::new(io::stderr())
+        } else {
+            Box::new(io::stdout())
+        }
+    };
 
     if simplified_logging {
         let subscriber = FmtSubscriber::builder()
             .with_env_filter(EnvFilter::new("teamtypev=info,fuzzer=info"))
             // Colors only for a terminal: redirected output and editors' logs stay plain text.
-            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+            .with_ansi(!to_stderr && io::IsTerminal::is_terminal(&io::stdout()))
             // A line that cannot be written is dropped. The default reports the failure by
             // printing, which panics when that fails too: a daemon whose terminal is gone, or
             // whose output went to a program that ended, would stop at its next line.
             .log_internal_errors(false)
             .event_format(ColoredLine)
+            .with_writer(writer)
             .finish();
         subscriber::set_global_default(subscriber).expect("Setting default log subscriber failed");
     } else {
@@ -46,6 +56,7 @@ pub fn initialize() -> Result<()> {
             .with_timer(timer)
             .with_level(true)
             .pretty()
+            .with_writer(writer)
             .log_internal_errors(false)
             .finish();
         subscriber::set_global_default(subscriber).expect("Setting default log subscriber failed");

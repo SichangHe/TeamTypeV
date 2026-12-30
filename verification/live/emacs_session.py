@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 TeamTypeV contributors
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""What people do with a file in Emacs while TeamTypeV shares it, or does not. Run by `whole_product.py`.
+
+Each case is one thing that lost, doubled or blocked text before, or an ordinary Emacs action.
+`SESSION_PLUGIN` names the folder of another `teamtypev.el`, to see a case fail with it.
+
+🧑 "List ordinary Emacs actions that touch a buffer or file [...] and try each once; that is where the
+faults were, not in the merge."
+"""
+
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from collections.abc import Callable
+from pathlib import Path
+
+LIVE = Path(__file__).resolve().parent
+EMACS = os.environ.get("TEAMTYPEV_EMACS_BINARY") or shutil.which("emacs")
+PLUGIN = os.environ.get("SESSION_PLUGIN") or str(LIVE.parent.parent / "emacs-plugin")
+WORK = Path(tempfile.mkdtemp(prefix="es.", dir="/tmp"))
+STARTED: list[subprocess.Popen[bytes]] = []
+
+
+def until(what: str, check: Callable[[], object], limit_s: float = 15) -> None:
+    end = time.monotonic() + limit_s
+    while not check():
+        if time.monotonic() > end:
+            raise AssertionError(f"no {what} after {limit_s} s")
+        time.sleep(0.05)
+
+
+def start(command: list[str], log: Path, cwd: Path, env: dict[str, str] | None = None) -> subprocess.Popen[bytes]:
+    with log.open("ab") as out:
+        process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
+    STARTED.append(process)
+    return process
+
+
+def end(process: subprocess.Popen[bytes], how: int = signal.SIGKILL) -> None:
+    if process.poll() is None:
+        os.killpg(process.pid, how)
+        _ = process.wait(10)
+
+
+class Folder:
+    """A project with its daemon."""
+
+    def __init__(self, name: str, files: dict[str, str], binary: str = "teamtypev") -> None:
+        self.path = WORK / name
+        (self.path / ".teamtypev").mkdir(parents=True, mode=0o700)
+        for file, text in files.items():
+            _ = (self.path / file).write_bytes(text.encode())
+        self.binary = binary
+        self.log = WORK / f"{name}.daemon.log"
+        self.daemon: subprocess.Popen[bytes] | None = None
+
+    def up(self) -> None:
+        _ = self.log.write_bytes(b"")
+        made = self.path / ".teamtypev/socket"
+        old_socket = self.binary != "teamtypev" and not made.exists()
+        self.daemon = start([self.binary, "share", "--directory", str(self.path), "--no-join-code"],
+                            self.log, self.path)
+        # An old daemon says nothing, but makes the socket.
+        until("daemon", lambda: b"Sharing '" in self.log.read_bytes() or (old_socket and made.exists()))
+
+    def down(self) -> None:
+        assert self.daemon
+        end(self.daemon)
+        self.daemon = None
+        time.sleep(0.5)
+
+    def read(self, file: str) -> str:
+        return (self.path / file).read_bytes().decode(errors="replace")
+
+    def outside(self, file: str, change: Callable[[str], str]) -> None:
+        """Another program changes the file."""
+        _ = (self.path / file).write_bytes(change(self.read(file)).encode())
+
+    def journals(self) -> str:
+        return "".join(f.read_text() for f in (self.path / ".teamtypev/tabs").glob("*"))
+
+
+class Emacs:
+    def __init__(self, name: str, programs: Path | None = None) -> None:
+        assert EMACS
+        self.socket = WORK / f"{name}.sock"
+        self.log = WORK / f"{name}.log"
+        env = dict(os.environ)
+        if programs:
+            env["PATH"] = f"{programs}:{env['PATH']}"
+        self.process = start([EMACS, "--quick", f"--fg-daemon={self.socket}", "--directory", PLUGIN,
+                              "--load", "teamtypev"], self.log, WORK, env)
+        until("Emacs", self.socket.exists, 40)
+        time.sleep(0.2)
+
+    def __call__(self, form: str, limit_s: float = 30) -> str:
+        client = shutil.which("emacsclient", path=f"{Path(EMACS or '').parent}:{os.environ['PATH']}")
+        assert client
+        done = subprocess.run([client, "-s", str(self.socket), "--eval", form], capture_output=True, text=True,
+                              timeout=limit_s)
+        assert done.returncode == 0, f"{form}: {done.stdout}{done.stderr}"
+        return done.stdout.strip()
+
+    def within(self, file: Path, form: str, limit_s: float = 30) -> str:
+        return self(f'(with-current-buffer (get-file-buffer "{file}") {form})', limit_s)
+
+    def open(self, file: Path, shared: bool = True) -> None:
+        _ = self(f'(progn (switch-to-buffer (find-file-noselect "{file}")) t)')
+        if shared:
+            until(f"sharing of {file.name}", lambda: self.within(file, "teamtypev--synced") == "t")
+        else:
+            time.sleep(1)
+
+    def type(self, file: Path, text: str, at: str = "(point-max)") -> None:
+        _ = self.within(file, f'(progn (goto-char {at}) (insert "{text}") t)')
+
+    def text(self, file: Path) -> str:
+        return self.within(file, "(save-restriction (widen) (buffer-substring-no-properties (point-min) (point-max)))")
+
+    def has(self, file: Path, text: str) -> bool:
+        return self.within(file, f'(save-excursion (save-restriction (widen) (goto-char 1) '
+                                 f'(if (search-forward "{text}" nil t) t)))') == "t"
+
+    def save(self, file: Path) -> None:
+        _ = self.within(file, "(progn (set-buffer-modified-p t) (let ((inhibit-message nil)) (save-buffer)) t)")
+
+    def messages(self) -> str:
+        return self('(mapconcat (lambda (name) (if (get-buffer name) (with-current-buffer name (buffer-string)) "")) '
+                    '(list "*Messages*" "*Warnings*") "")')
+
+
+def check(condition: bool, told: object) -> None:
+    if not condition:
+        raise AssertionError(str(told))
+
+
+def both_ways(folder: Folder, emacs: Emacs, name: str, mark: str) -> None:
+    """The buffer is still shared: what it gets and what it gives arrive."""
+    file = folder.path / name
+    emacs.type(file, f"mine{mark} ")
+    until(f"mine{mark} on disk", lambda: f"mine{mark}" in folder.read(name))
+    folder.outside(name, lambda text: text + f"theirs{mark}\n")
+    until(f"theirs{mark} in the buffer", lambda: emacs.has(file, f"theirs{mark}"))
+
+
+def once(text: str, *words: str) -> None:
+    for word in words:
+        check(text.count(word) == 1, f"{word!r} is there {text.count(word)} times in {text!r}")
+
+
+def shared(name: str, files: dict[str, str]) -> tuple[Folder, Emacs, Path]:
+    folder = Folder(name, files)
+    folder.up()
+    emacs = Emacs(name)
+    file = folder.path / next(iter(files))
+    emacs.open(file)
+    return folder, emacs, file
+
+
+def revert() -> None:
+    folder, emacs, file = shared("revert", {"a.txt": "hello\n"})
+    for i in "12":
+        _ = emacs.within(file, "(progn (revert-buffer t t) t)")
+        until("sharing after a revert", lambda: emacs.within(file, "teamtypev--synced") == "t")
+        both_ways(folder, emacs, "a.txt", i)
+
+
+def indirect_buffer() -> None:
+    folder, emacs, file = shared("indirect", {"a.txt": "* one\nbody\n"})
+    _ = emacs.within(file, '(progn (clone-indirect-buffer "ind" nil) t)')
+    _ = emacs('(with-current-buffer "ind" (goto-char (point-max)) (insert "indirect ") t)')
+    until("what was typed in the indirect buffer", lambda: "indirect " in folder.read("a.txt"))
+    both_ways(folder, emacs, "a.txt", "1")
+    _ = emacs('(progn (kill-buffer "ind") t)')
+    both_ways(folder, emacs, "a.txt", "2")
+
+
+def saved_without_a_daemon() -> None:
+    folder = Folder("nodaemon", {"a.txt": "hello\n", ".env": "SECRET=1\n", ".gitignore": ".env\n"})
+    emacs = Emacs("nodaemon")
+    for name in ["a.txt", ".env"]:
+        file = folder.path / name
+        emacs.open(file, shared=False)
+        emacs.type(file, "typed\\n")
+        time.sleep(0.5)
+        emacs.save(file)
+        check("typed" in folder.read(name), f"{name} was not saved: {folder.read(name)!r}")
+    check("SECRET" not in folder.journals(), "an ignored file is in a journal")
+    folder.up()
+    time.sleep(1.5)
+    file = folder.path / ".env"
+    emacs.type(file, "more\\n")
+    emacs.save(file)
+    check("more" in folder.read(".env"), "an ignored file cannot be saved with a daemon")
+    check("SECRET" not in folder.journals(), "an ignored file is in a journal")
+    until("the other file is shared", lambda: emacs.within(folder.path / "a.txt", "teamtypev--synced") == "t")
+    once(folder.read("a.txt"), "typed", "hello")
+
+
+def saved_while_the_daemon_is_away() -> None:
+    folder, emacs, file = shared("away", {"a.txt": "alpha\nbeta\n"})
+    folder.down()
+    emacs.type(file, "typed while away\\n")
+    time.sleep(0.5)
+    emacs.save(file)
+    check("typed while away" in folder.read("a.txt"), f"not saved: {folder.read('a.txt')!r} {emacs.messages()}")
+    check("Emacs writes" not in emacs.messages(), f"Emacs had to write it itself: {emacs.messages()}")
+    emacs.type(file, "and again\\n")
+    emacs.save(file)
+    # At once, while the daemon that the client ran for the first save may still be there.
+    for i in range(5):
+        emacs.type(file, f"more{i}\\n")
+        emacs.save(file)
+    check("Emacs writes" not in emacs.messages(), f"Emacs had to write it itself: {emacs.messages()}")
+    folder.up()
+    both_ways(folder, emacs, "a.txt", "1")
+    once(folder.read("a.txt"), "typed while away", "and again", "alpha", *[f"more{i}" for i in range(5)])
+
+
+def saved_while_the_daemon_hangs() -> None:
+    folder, emacs, file = shared("hangs", {"a.txt": "alpha\n"})
+    assert folder.daemon
+    os.killpg(folder.daemon.pid, signal.SIGSTOP)
+    emacs.type(file, "typed\\n")
+    emacs.save(file)
+    check("typed" in folder.read("a.txt"), "not saved")
+    os.killpg(folder.daemon.pid, signal.SIGCONT)
+    both_ways(folder, emacs, "a.txt", "1")
+
+
+def left(how: str, other: str) -> None:
+    name = f"left-{how}-{other}"
+    folder, emacs, file = shared(name, {"a.txt": "alpha\nbeta\n", "b.txt": "b\n"})
+    folder.down()
+    emacs.type(file, "IMPORTANT\\n")
+    time.sleep(0.5)
+    if how == "kill":
+        end(emacs.process)
+    else:
+        try:
+            _ = emacs("(kill-emacs)", limit_s=10)
+        except (AssertionError, subprocess.TimeoutExpired):
+            pass
+    time.sleep(3)
+    if other == "same":
+        folder.outside("a.txt", lambda text: text + "IMPORTANT\n")
+    elif other == "rewrite":
+        _ = (folder.path / "a.txt").write_text("another branch\n")
+    folder.up()
+    next_emacs = Emacs(f"{name}-next")
+    next_emacs.open(folder.path / "b.txt")
+    time.sleep(3)
+    text = folder.read("a.txt")
+    kept = "".join(f.read_text() for f in folder.path.glob(".teamtypev/trash/**/*") if f.is_file())
+    if how == "quit":
+        check(("IMPORTANT" in text) == (other == "same"), f"a quit without saving: {text!r}")
+    elif other == "none":
+        once(text, "IMPORTANT", "alpha")
+    elif other == "same":
+        once(text, "IMPORTANT", "alpha")
+    else:
+        check(text == "another branch\n", f"old text went into a replaced file: {text!r}")
+        check("IMPORTANT" in kept, f"the text is lost: {kept!r}")
+        check("was not put into" in next_emacs.messages(), f"not told: {next_emacs.messages()}")
+    check("IMPORTANT" not in folder.journals(), "the journal stays")
+
+
+def daemon_updated() -> None:
+    old = os.environ.get("SESSION_OLD_TEAMTYPEV")
+    if not old:
+        return
+    folder = Folder("old", {"a.txt": "hello\n"}, binary=old)
+    folder.up()
+    emacs = Emacs("old")
+    file = folder.path / "a.txt"
+    emacs.open(file, shared=False)
+    folder.down()
+    folder.binary = "teamtypev"
+    folder.up()
+    until("sharing with the new daemon", lambda: emacs.within(file, "teamtypev--synced") == "t")
+    both_ways(folder, emacs, "a.txt", "1")
+
+
+def full_disk() -> None:
+    """A limit on the size of the client's files stands in for a full disk."""
+    programs = WORK / "limited"
+    programs.mkdir()
+    real = shutil.which("teamtypev")
+    _ = (programs / "teamtypev").write_text(
+        f'#!/bin/sh\nif [ "$1" = client ]; then trap "" XFSZ; ulimit -f 16; fi\nexec {real} "$@"\n')
+    (programs / "teamtypev").chmod(0o755)
+    folder = Folder("full", {"a.txt": "x" * 3000 + "\n"})
+    folder.up()
+    emacs = Emacs("full", programs)
+    file = folder.path / "a.txt"
+    emacs.open(file)
+    for i in range(40):
+        emacs.type(file, f"w{i} " + "y" * 300 + " ")
+        time.sleep(0.2)
+    time.sleep(2)
+    check("journal cannot be written" in emacs.messages(), f"not told why: {emacs.messages()[-600:]}")
+    check(emacs.within(file, "buffer-read-only") == "nil", "read-only")
+    _ = emacs.within(file, "(progn (set-buffer-modified-p t) (cl-letf (((symbol-function 'ask-user-about-supersession-threat) #'ignore) ((symbol-function 'yes-or-no-p) (lambda (&rest _) t))) (basic-save-buffer)) t)")
+    once(folder.read("a.txt"), "w39 ")
+
+
+def two_emacs() -> None:
+    folder, first, file = shared("two", {"a.txt": "one\ntwo\n"})
+    second = Emacs("two-b")
+    second.open(file)
+    first.type(file, "first ", "1")
+    second.type(file, "second ")
+    until("both", lambda: first.has(file, "second") and second.has(file, "first"))
+    folder.down()
+    first.type(file, "while ", "1")
+    first.save(file)
+    folder.up()
+    until("the other has it", lambda: second.has(file, "while "))
+    once(folder.read("a.txt"), "first", "second", "while")
+
+
+def crlf_and_no_utf_8() -> None:
+    folder, emacs, file = shared("crlf", {"a.txt": "one\r\ntwo\r\n"})
+    both = folder.path / "a.txt"
+    emacs.type(file, "typed\\n")
+    until("CRLF typed", lambda: "typed\r\n" in folder.read("a.txt"))
+    folder.down()
+    emacs.type(file, "away\\n")
+    emacs.save(file)
+    check(both.read_bytes() == b"one\r\ntwo\r\ntyped\r\naway\r\n", both.read_bytes())
+    latin = folder.path / "latin.txt"
+    _ = latin.write_bytes(b"caf\xe9\n")
+    folder.up()
+    emacs.open(latin, shared=False)
+    emacs.type(latin, "typed\\n")
+    emacs.save(latin)
+    check(latin.read_bytes() == b"caf\xe9\ntyped\n", latin.read_bytes())
+
+
+def narrowed_two_windows_and_major_mode() -> None:
+    folder, emacs, file = shared("narrow", {"a.txt": "one\ntwo\nthree\n"})
+    _ = emacs.within(file, "(progn (split-window) (narrow-to-region 5 9) t)")
+    emacs.type(file, "narrow ")
+    until("typed while narrowed", lambda: "narrow " in folder.read("a.txt"))
+    _ = emacs.within(file, "(progn (widen) (text-mode) t)")
+    both_ways(folder, emacs, "a.txt", "1")
+    once(folder.read("a.txt"), "one", "two", "three", "narrow")
+
+
+def renamed() -> None:
+    """`write-file`, `rename-visited-file` and a rename as Dired does it."""
+    folder, emacs, file = shared("renamed", {"a.txt": "hello\n"})
+    forms = ['(progn (write-file "{}") t)', '(progn (rename-visited-file "{}") t)',
+             '(let ((old buffer-file-name)) (rename-file old "{0}") (set-visited-file-name "{0}" nil t) t)']
+    for i, form in enumerate(forms):
+        to = folder.path / f"renamed{i}.txt"
+        _ = emacs.within(file, form.format(to))
+        file = to
+        until(f"sharing of {to.name}", lambda: emacs.within(file, "teamtypev--synced") == "t")
+        both_ways(folder, emacs, to.name, str(i))
+
+
+def auto_revert_save_and_delete() -> None:
+    folder, emacs, file = shared("actions", {"a.txt": "hello\n"})
+    _ = emacs("(progn (setq auto-revert-interval 0.2) (global-auto-revert-mode 1) t)")
+    both_ways(folder, emacs, "a.txt", "1")
+    time.sleep(0.7)
+    both_ways(folder, emacs, "a.txt", "2")
+    emacs.save(file)
+    emacs.save(file)
+    left_over = sorted(f.name for f in folder.path.iterdir() if f.name.startswith(("#", ".#")) or f.name.endswith("~"))
+    check(not left_over, f"Emacs's own files are shared: {left_over}")
+    (folder.path / "a.txt").unlink()
+    time.sleep(1.5)
+    emacs.type(file, "after deletion ")
+    emacs.save(file)
+    until("the file again", lambda: (folder.path / "a.txt").exists() and "after deletion" in folder.read("a.txt"))
+
+
+def vc_revert_and_recover_file() -> None:
+    folder, emacs, file = shared("vc", {"a.txt": "committed\n"})
+    git = ["git", "-C", str(folder.path), "-c", "user.name=a", "-c", "user.email=a@example.org"]
+    for command in [["init", "-q"], ["add", "a.txt"], ["commit", "-qm", "a"]]:
+        _ = subprocess.run(git + command, check=True, capture_output=True, timeout=20)
+    emacs.type(file, "uncommitted\n")
+    emacs.save(file)
+    _ = emacs.within(file, "(progn (require 'vc) (vc-file-clearprops buffer-file-name) (vc-refresh-state) "
+                           "(cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)) "
+                           "((symbol-function 'y-or-n-p) (lambda (&rest _) t))) (vc-revert)) t)")
+    until("the committed text", lambda: folder.read("a.txt") == "committed\n")
+    until("sharing again", lambda: emacs.within(file, "teamtypev--synced") == "t")
+    both_ways(folder, emacs, "a.txt", "1")
+    # What a crashed Emacs had auto-saved, taken back with `recover-file`.
+    _ = (folder.path / "#a.txt#").write_text("recovered\n")
+    _ = emacs(f'(cl-letf (((symbol-function (quote yes-or-no-p)) (lambda (&rest _) t))) '
+              f'(recover-file "{file}") t)')
+    until("sharing after recovery", lambda: emacs.within(file, "teamtypev--synced") == "t")
+    until("the recovered text", lambda: folder.read("a.txt") == "recovered\n")
+    both_ways(folder, emacs, "a.txt", "2")
+
+
+def one_mebibyte_reports_only_what_changed() -> None:
+    line = "line lorem ipsum dolor sit amet consectetur\n"
+    folder, emacs, file = shared("big", {"a.txt": line * 24000})
+    # What Emacs itself needs: the rest depends on how the program was built.
+    busy_s = float(emacs.within(file, '(let ((start (float-time))) (goto-char (point-max)) '
+                                      '(dotimes (_ 20) (insert "Q") (teamtypev--report)) (- (float-time) start))', 120))
+    until("20 keys", lambda: folder.read("a.txt").endswith("Q" * 20), 60)
+    check(busy_s < 1, f"20 keys in 1 MB kept Emacs busy for {busy_s:.1f} s")
+
+
+def save_command(folder: Folder, message: dict[str, object], cut: int = 0) -> int:
+    body = json.dumps(message).encode()
+    framed = b"Content-Length: %d\r\n\r\n" % len(body) + body[:len(body) - cut]
+    command = ["teamtypev", "save", "--directory", str(folder.path), str(folder.path / "a.txt")]
+    return subprocess.run(command, input=framed, timeout=40, capture_output=True).returncode
+
+
+def an_editor_without_a_session_saves() -> None:
+    """`teamtypev save`, for other editors: after the daemon saved a word and before it could say so."""
+    folder = Folder("command", {"a.txt": "alpha\n"})
+    folder.up()
+    end_of_alpha = {"line": 1, "character": 0}
+    editor = socket.socket(socket.AF_UNIX)
+    editor.connect(str(folder.path / ".teamtypev/socket"))
+    uri = (folder.path / "a.txt").as_uri()
+    for i, (method, params) in enumerate([
+            ("open", {"uri": uri, "content": "alpha\n", "daemonWrites": True, "session": "s"}),
+            ("edit", {"uri": uri, "revision": 0, "session": "s", "n": 1,
+                      "delta": [{"range": {"start": end_of_alpha, "end": end_of_alpha}, "replacement": "word\n"}]})]):
+        message = {"jsonrpc": "2.0", "id": i, "method": method, "params": params}
+        editor.sendall(json.dumps(message).encode() + b"\n")
+    until("the word on disk", lambda: folder.read("a.txt") == "alpha\nword\n")
+    time.sleep(1)
+    folder.down()
+    editor.close()
+    saving = {"base": "alpha\n", "text": "alpha\nword\nmore\n", "session": "s", "sent": {"1": "alpha\nword\n"}}
+    check(save_command(folder, saving, cut=5) != 0, "cut-off input was taken")
+    check(folder.read("a.txt") == "alpha\nword\n", f"cut-off input changed the file: {folder.read('a.txt')!r}")
+    check(save_command(folder, saving) == 0, "not saved without a daemon")
+    check(folder.read("a.txt") == "alpha\nword\nmore\n", f"{folder.read('a.txt')!r}")
+    folder.up()
+    folder.outside("a.txt", lambda text: "first\n" + text)
+    time.sleep(1.5)
+    saving = {"base": "alpha\nword\nmore\n", "text": "alpha\nword\nmore\nlast\n"}
+    check(save_command(folder, saving) == 0, "not saved with a daemon")
+    until("both", lambda: folder.read("a.txt") == "first\nalpha\nword\nmore\nlast\n")
+
+
+CASES = [
+    revert, indirect_buffer, saved_without_a_daemon, saved_while_the_daemon_is_away, saved_while_the_daemon_hangs,
+    *[lambda how=how, other=other: left(how, other)
+      for how, other in [("kill", "none"), ("kill", "same"), ("kill", "rewrite"), ("quit", "none")]],
+    daemon_updated, full_disk, two_emacs, crlf_and_no_utf_8, narrowed_two_windows_and_major_mode, renamed,
+    auto_revert_save_and_delete, vc_revert_and_recover_file, one_mebibyte_reports_only_what_changed,
+    an_editor_without_a_session_saves,
+]
+
+
+def main() -> int:
+    wanted = sys.argv[1:]
+    failed = 0
+    for case in CASES:
+        name = case.__name__ if case.__name__ != "<lambda>" else "left {} {}".format(*case.__defaults__ or ())
+        if wanted and not any(w in name for w in wanted):
+            continue
+        try:
+            case()
+        except Exception:
+            failed += 1
+            print(f"FAILED {name}: {traceback.format_exc(limit=-3)}", flush=True)
+            if os.environ.get("SESSION_LOGS"):
+                for log in sorted(WORK.glob("*.log")):
+                    print(f"--- {log.name}: {log.read_bytes()[-1500:]!r}", flush=True)
+                for journal in sorted(WORK.glob("*/.teamtypev/tabs/*")):
+                    print(f"--- {journal}: {journal.stat().st_size} {journal.read_bytes()[-600:]!r}", flush=True)
+        for process in STARTED:
+            end(process)
+        STARTED.clear()
+    if not failed:
+        shutil.rmtree(WORK, ignore_errors=True)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

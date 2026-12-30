@@ -28,7 +28,7 @@ The editor plugin will need to spawn the command `teamtypev client` (which is ou
 Think of `teamtypev client` as the LSP Server when looking at it from the editor's perspective.
 
 `teamtypev client` passes on the daemon's protocol, described below.
-`teamtypev client --session` instead keeps unanswered edits and reconnects itself; the plugin then speaks the much smaller protocol of [`docs/editor-session.md`](https://github.com/SichangHe/TeamTypeV/blob/main/docs/editor-session.md), as the Emacs plugin does.
+`teamtypev client --session` instead keeps unanswered edits and reconnects itself; the plugin then speaks the much smaller protocol of [`docs/editor-session.md`](https://github.com/SichangHe/TeamTypeV/blob/main/docs/editor-session.md), as the Emacs plugin does. A plugin that keeps its own session and lost its connection saves with `teamtypev save` and the file's path (see its `--help`) instead of writing the file itself.
 
 ## File ownership
 
