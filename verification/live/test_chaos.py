@@ -43,3 +43,13 @@ class JudgeTest(IsolatedAsyncioTestCase):
         self.assertIn(marker, c.deleted)
         await c.lua("a", 'vim.cmd("edit! open0.txt")')
         self.assertIn(f"open0.txt: deleted {marker} is back", await c.problems())
+
+    async def test_lost_line(self) -> None:
+        """Also once the editor that typed it quit."""
+        c = self.run_state
+        marker = c.new_marker("a", "nvim", "open0.txt")
+        c.present[marker] = "open0.txt"
+        c.confirm_round()
+        await c.settle_editor_gone("a")
+        await c.start_editor("a")
+        self.assertIn(f"open0.txt: lost {marker}", await c.problems())
