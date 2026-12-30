@@ -51,7 +51,7 @@ jobs:
           neovim: true
           version: ${{ matrix.nvim-version }}
       - name: Build TeamTypeV
-        run: cargo build --profile test
+        run: cargo build --locked --profile test -p teamtypev # as the end-to-end tests do, so that they need not
       - run: nvim --version
       - name: Compile default tests
         run: cargo test --locked --no-default-features --no-run
@@ -59,6 +59,8 @@ jobs:
         run: cargo test --locked --no-default-features --no-run --test fuzzer
       - name: Run default unit tests
         run: cargo test --locked --no-default-features -p teamtypev
+      - name: Run the tests that stress the disk
+        run: cargo test --locked --no-default-features -p teamtypev --lib swapped_for_symlink -- --ignored
       - name: Run CLI tests
         run: cargo test --locked -p teamtypev --bin teamtypev --test agent_commands
       - name: Run default e2e tests
