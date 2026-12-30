@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: 2026 Sichang He
+#
+# SPDX-License-Identifier: CC0-1.0
+
+# The Rust that everyone and GitHub's workflows build and lint with; CONTRIBUTING.md says how to raise it.
+[toolchain]
+channel = "1.101.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

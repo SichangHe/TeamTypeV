@@ -1,19 +1,16 @@
 # Past problems: changing the daemon, the protocols and the proofs
 (authored by agents unless marked 🧑)
 
-read before you change `crates/` or `verification/`; each: what one saw, why, what to do
+read before you change `crates/` or `verification/`; only what no check covers
 - also: [the 4 rules](../robustness.md) of the redesign
 
 protocols
-- old and new builds dropped each other and reconnected several times a second
-    - the wire format changed, the protocol ID did not
-    - any incompatible change: raise `ALPN` in `wire.rs`, and add the old one to the test `forwarding_protocol_rejects_legacy_alpn`
-        - that test only forbids old values; nothing notices a format change (`dd80e406`)
-    - everyone in a session must then update together
+- the peers' wire format: a test in `wire.rs` fails if it changes without a new `ALPN`
+    - not seen: a change of meaning in the same bytes; then raise `ALPN` too
+    - everyone in a session must update together
 - a daemon change broke an editor, with all checks green
-    - the editor protocol has 4 clients: Neovim, VS Code, Emacs, and Obsidian in its own repository; plus `agent-edit`
-    - the plugin workflows run only when their own folder changes; the whole-product check runs a small part of the VS Code tests and nothing of Obsidian
-    - change all clients and `book/src/editor-plugin-dev-guide.md` together; run [the plugin tests](changing-a-plugin.md) by hand
+    - change all clients and `book/src/editor-plugin-dev-guide.md` together: Neovim, VS Code, Emacs, Obsidian, `agent-edit`
+    - [what no check covers](changing-a-plugin.md) of the plugins
     - a client too old for the daemon must get a clear refusal, as `daemonWrites` does (`e552ddc6`)
 
 crash and restart
@@ -24,24 +21,13 @@ crash and restart
 files changed by other programs
 - a change arrived only once some other file changed
     - the watcher ignored a kind of event; any other event is followed by a look at all files, which hides that
-    - test each change alone, with quiet before and after: `verification/live/moves.py`
+    - a new kind of change: add it to `verification/live/moves.py`, which tests each alone
 
 memory
 - a test of big pastes ran out of memory on GitHub, though it passed locally
     - not the paste but its deletion: Automerge 0.10 takes about 5 µs per deleted character on each side, and about 600 bytes where the change arrives; pasting 1.6 MB takes 15 MB
     - Automerge 0.13 is about as slow and large; smaller changes help only if applied one by one, which is slower
     - keep deletions in tests small, and measure the peak before you blame a change
-
-lints and toolchains
-- CI turned red without a code change
-    - workflows install `stable` Rust; each new release brings new Clippy lints
-    - fix the lint; then review the proof goldens that the edit moved (`corr.py update`) (`c3ce6770`, `5fb9ac20`)
-- local Clippy passed, GitHub's failed
-    - GitHub runs `clippy --all-targets --all-features`, also on macOS, and `README.md` is crate documentation, so product names there count
-    - run the same command; add names to `doc-valid-idents` in `clippy.toml` (`5ea744dc`)
-- the build for browsers broke, though everything local passed
-    - nothing local builds it unless asked
-    - `cargo build --locked -p teamtypev --lib --no-default-features --target wasm32-unknown-unknown` (`d968d5ba`)
 
 proofs
 - a passing proof was taken to say more than it does

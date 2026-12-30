@@ -28,7 +28,7 @@ async fn plugin_loaded() {
 async fn teamtypev_executable_from_nvim() {
     let nvim = Neovim::new(None).await.nvim;
     assert_eq!(
-        nvim.command_output(format!("echomsg executable('{TEAMTYPEV_DEBUG_BINARY}')").as_str())
+        nvim.command_output(format!("echomsg executable('{}')", teamtypev_binary()).as_str())
             .await
             .expect("Failed to run executable() in Neovim"),
         "1",

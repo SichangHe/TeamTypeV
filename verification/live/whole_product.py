@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import documented
+from fresh import require_fresh
 
 LIVE = Path(__file__).resolve().parent
 TASKS_MAX = 100
@@ -232,6 +233,7 @@ def main() -> int:
     _ = parser.add_argument("--lines", type=int, default=40, help="lines shown of a failed part (default: %(default)s)")
     _ = parser.add_argument("--without-emacs", action="store_true", help="where Emacs is not installed")
     args = parser.parse_args()
+    require_fresh(args.binary.resolve(strict=True))
     needed = ["git", "uvx", "nvim", "bash", "zsh", "fish", args.relay]
     if not args.without_emacs:
         needed.append(os.environ.get("TEAMTYPEV_EMACS_BINARY", "emacs"))

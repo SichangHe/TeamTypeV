@@ -9,6 +9,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: python3 -I verification/correspondence/corr.py check --repo .
+      - run: rustup toolchain install
       - run: cd verification/positions/ropey_axioms && cargo run -q --release
       - run: grep -q '^ropey = { version = "1", default-features = false }' crates/teamtype/Cargo.toml
   # Verus proofs. Peak RSS measured at ~0.4 GB per run (serial), so standard runners suffice; the old
@@ -62,6 +63,7 @@ jobs:
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
       - name: Verify
         env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}    # over rust-toolchain.toml
           ONLY: /${{ matrix.dir }}/
         run: |
           export VERUS="$(echo ~/verus/verus-x86-linux/verus)"

@@ -972,6 +972,70 @@ do
     )
 end
 
+-- What a person sees of others' edits: in a file behind a symlinked folder whose name has characters that
+-- the daemon and Neovim encode differently, and after the file is loaded again. Neovim never saves it.
+do
+    local transport = require("teamtypev.connection")
+    local original = transport.connect
+    local handlers, sent = nil, {}
+    local function record(_, method, params, reply)
+        if method ~= "cursor" then
+            table.insert(sent, { method = method, params = params })
+        end
+        if reply then
+            reply("success")
+        end
+    end
+    transport.connect = function(_, _, dispatchers)
+        handlers = dispatchers
+        return { send_notification = record, send_request = record }
+    end
+    local root = vim.fn.resolve(vim.fn.tempname())
+    vim.fn.mkdir(root .. "/real", "p")
+    assert((vim.uv or vim.loop).fs_symlink(root .. "/real", root .. "/link"))
+    local name = "a (1) [x]@+=,&!' é.txt"
+    vim.fn.writefile({ "one" }, root .. "/real/" .. name)
+    -- The daemon names the file in the resolved folder, and encodes only these characters.
+    local daemon_uri = "file://"
+        .. (root .. "/real/" .. name):gsub("[%z\1- \"#<>?`{}%%\127-\255]", function(c)
+            return ("%%%02X"):format(c:byte())
+        end)
+    plugin.config("seen", {
+        cmd = {},
+        root_dir = function(_, start)
+            start(root .. "/link")
+        end,
+    })
+    plugin.enable("seen")
+    vim.cmd("edit " .. vim.fn.fnameescape(root .. "/link/" .. name))
+    local function theirs(revision, text)
+        handlers.notification("edit", { uri = daemon_uri, revision = revision, delta = { edit(0, 0, 0, 0, text) } })
+        vim.wait(500, function()
+            return vim.startswith(vim.api.nvim_get_current_line(), text)
+        end)
+    end
+    theirs(0, "theirs ")
+    check(vim.api.nvim_get_current_line() == "theirs one", "others' edit arrives: " .. vim.api.nvim_get_current_line())
+    local saves = vim.tbl_filter(function(message)
+        return message.method == "save"
+    end, sent)
+    check(#saves == 0 and vim.fn.readfile(root .. "/real/" .. name)[1] == "one", "Neovim does not save by itself")
+
+    sent = {}
+    vim.cmd("silent edit!")
+    local line = vim.api.nvim_get_current_line()
+    theirs(0, "again ")
+    check(vim.api.nvim_get_current_line() == "again " .. line, "others' edit arrives after a reload")
+    sent = {}
+    vim.api.nvim_buf_set_text(0, 0, 0, 0, 0, { "x" })
+    check(#sent == 1 and sent[1].method == "edit", "typing is sent once after a reload")
+
+    plugin.enable("seen", false)
+    vim.cmd("bwipeout!")
+    vim.fn.delete(root, "rf")
+    transport.connect = original
+end
+
 if failures > 0 then
     print(failures .. " check(s) failed")
     vim.cmd("cquit 1")
