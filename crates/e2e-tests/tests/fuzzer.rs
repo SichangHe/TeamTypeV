@@ -61,8 +61,10 @@ async fn main() -> Result<()> {
     std::fs::remove_file(&file2)?;
 
     // Set up the actors.
-    let mut app_config = AppConfig::default();
-    app_config.base_dir = dir1;
+    let app_config = AppConfig {
+        base_dir: dir1,
+        ..AppConfig::default()
+    };
     let daemon = Daemon::new(app_config, true).await?;
 
     // Wait until iroh's DNS discovery (hopefully) works.
@@ -70,9 +72,11 @@ async fn main() -> Result<()> {
 
     let nvim = Neovim::new(Some(file1)).await;
 
-    let mut app_config2 = AppConfig::default();
-    app_config2.base_dir = dir2;
-    app_config2.peer = Some(config::Peer::SecretAddress(daemon.address.clone()));
+    let app_config2 = AppConfig {
+        base_dir: dir2,
+        peer: Some(config::Peer::SecretAddress(daemon.address.clone())),
+        ..AppConfig::default()
+    };
     let peer = Daemon::new(app_config2, false).await?;
 
     // Wait until file2 appears.
@@ -103,12 +107,12 @@ async fn main() -> Result<()> {
 
     info!("Waiting for all contents to be equal");
 
-    timeout(Duration::from_secs(5 * 60), async {
+    timeout(Duration::from_mins(5), async {
         loop {
             // Get all contents.
             for (name, actor) in &mut actors {
                 let content = actor.content().await;
-                contents.insert(name.clone(), content.clone());
+                contents.insert(name.clone(), content);
             }
 
             // If all contents are equal already, we have succeeded!
