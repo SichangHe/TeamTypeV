@@ -231,6 +231,9 @@ do
     end, sent)
     check(logical(buf) == "typed one\n", "patch applied over an unreported change: " .. logical(buf))
     check(vim.deep_equal(methods, { "change" }), "the change is reported: " .. vim.inspect(methods))
+    -- Made before the daemon had that change: it sends the patch again.
+    handlers.notification("patch", { tab = tab, turn = 0, delta = { edit(0, 0, 0, 0, "!") } })
+    check(logical(buf) == "typed one\n", "patch of an earlier turn applied: " .. logical(buf))
     plugin.enable("late", false)
     vim.cmd("bwipeout!")
     vim.fn.delete(dir, "rf")
