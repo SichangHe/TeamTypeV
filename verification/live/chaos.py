@@ -25,6 +25,8 @@ from collections import Counter
 from pathlib import Path
 from typing import final
 
+from fresh import require_fresh
+
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = Path(os.environ.get("TEAMTYPEV_BINARY", ROOT / "target/debug/teamtypev"))
 PLUGIN = Path(os.environ.get("TEAMTYPEV_NVIM_PLUGIN", ROOT / "nvim-plugin"))
@@ -108,6 +110,7 @@ class Chaos:
 
     async def setup_folders(self) -> None:
         """All folders are shared and have the same files."""
+        require_fresh(BINARY)
         for person in self.people:
             (self.work / person / ".teamtypev").mkdir(parents=True)
         anchors = "".join(f"anchor-{person}\n" for person in self.people)
