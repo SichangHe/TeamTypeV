@@ -191,9 +191,13 @@ mod others {
 
     /// The system does not tell.
     #[derive(Debug, Default)]
-    pub struct Written;
+    pub struct Written {}
 
-    #[expect(clippy::unused_self, reason = "the same as on Linux")]
+    #[expect(
+        clippy::unused_self,
+        clippy::needless_pass_by_ref_mut,
+        reason = "the same as on Linux"
+    )]
     impl Written {
         pub const fn add(&mut self, _: u64, _: &Path, _: &Path, _: &[u8]) {}
 
