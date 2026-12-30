@@ -926,7 +926,15 @@ impl DocumentActor {
                     self.forget_sessions(forgotten);
                     self.files.begin_session(session);
                 }
-                messages_to_editor.extend(self.open_in_editor(editor_id, file_path, content));
+                let is_named = matches!(
+                    message,
+                    EditorProtocolMessageFromEditor::Open {
+                        session: Some(_),
+                        ..
+                    }
+                );
+                let opened = self.open_in_editor(editor_id, file_path, content, is_named);
+                messages_to_editor.extend(opened);
             }
             ComponentMessage::Close { file_path } => {
                 let forgotten = self.named_edits.closed(file_path, editor_id);
@@ -973,13 +981,20 @@ impl DocumentActor {
         editor_id: EditorId,
         path: &RelativePath,
         content: &str,
+        // Whether edits made from `content` before the difference arrives may follow.
+        is_named: bool,
     ) -> Vec<EditorProtocolMessageToEditor> {
         let Some(shared) = self.shared_text(path) else {
             self.files.open_text(path, content);
             self.fill_editors(path, content, Some(editor_id));
             return vec![];
         };
-        let chunks = crate::types::checked_diff(content, shared);
+        let diff = if is_named {
+            crate::types::kept_diff
+        } else {
+            crate::types::checked_diff
+        };
+        let chunks = diff(content, shared);
         if let [] | [dissimilar::Chunk::Equal(_)] = chunks.as_slice() {
             return vec![];
         }

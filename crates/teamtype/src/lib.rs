@@ -22,6 +22,12 @@ pub mod editor_connection;
 #[cfg(not(target_family = "wasm"))]
 pub mod editor_protocol;
 #[cfg(not(target_family = "wasm"))]
+pub mod editor_session;
+#[cfg(not(target_family = "wasm"))]
+pub mod editor_session_shell;
+#[cfg(test)]
+mod editor_session_sim_tests;
+#[cfg(not(target_family = "wasm"))]
 pub mod exec;
 #[cfg(not(target_family = "wasm"))]
 pub mod file_core;

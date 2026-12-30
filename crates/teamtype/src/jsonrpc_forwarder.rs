@@ -114,7 +114,7 @@ impl JSONRPCForwarder<OwnedReadHalf, OwnedWriteHalf> for UnixJSONRPCForwarder {
     }
 }
 
-struct ContentLengthCodec;
+pub(crate) struct ContentLengthCodec;
 
 impl Encoder<String> for ContentLengthCodec {
     type Error = std::io::Error;

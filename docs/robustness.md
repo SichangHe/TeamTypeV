@@ -60,10 +60,12 @@ steps, each a working product
     - else 2 guesses stay (Obsidian saves the note itself): which unanswered edits an ended daemon had written, and whether a starting one merged the same text
   - stays in plugins: undo, write guards, buffer lifecycle
   - order: Emacs, Neovim, `agent-edit`, VS Code; each move deletes the plugin's own copy
+  - built, on branch `editor-session`: [the session](editor-session.md) and Emacs
 - 5 a cursor names the text version it stands in; needs a new peer protocol, so with the next forced one
 - 6 delete the old editor protocol, and models and proofs of deleted code
 
 unexplained: once in 56 runs of the whole-product part `chaos` a line deleted in Neovim returned; replaying a kill between saving and answering did not show it
+  - 1 way to it, found by the simulation of step 4: the daemon compared a file that changed while it was down by characters, deleting and typing again a line that stayed, which brought back what a peer deleted in it; not shown to be what `chaos` met
 
 not rewritten: Automerge, Iroh, `peer/links.rs`, `ot.rs`, `ot_core.rs`, `sandbox.rs`, `types.rs`, Git forwarding, undo in the plugins
 

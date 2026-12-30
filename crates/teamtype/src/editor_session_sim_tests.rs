@@ -1,0 +1,1397 @@
+// SPDX-FileCopyrightText: 2026 TeamTypeV contributors
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! 🧑 "A seeded simulation: real core, real OT and named-edit code of the daemon, a model editor
+//! that types, deletes, undoes and retypes, 2 editors and 1 peer; deaths of each part at every
+//! point, messages delayed, never reordered."
+//!
+//! Real: the client's core and journal records, `EditorConnection` with its OT, `NamedEdits`,
+//! the document and its sync with the peer. Modelled: the plugin, the pipes and sockets, and what
+//! `daemon.rs` does around those parts, saving at once. A client dies also between 2 actions of
+//! one step.
+//!
+//! The judge, after all has come to rest
+//! - editors, the daemon's document and the peer have the same text
+//! - each character, typed once, is there exactly once unless somebody deleted it, and none that
+//!   was deleted is there; what only an editor that ended held may be either
+//! - what is left of a word is in 1 piece: all type a new word only between words, so only the
+//!   session could tear it
+//! - nobody's buffer was given up
+//!
+//! Doubled, returned and torn words are counted against a bound; all else must never happen.
+//!
+//! `SIM_SEEDS=from..to` runs other seeds; a failure names its seed.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs;
+use std::path::PathBuf;
+
+use automerge::sync::State as SyncState;
+use rand::{RngExt, SeedableRng, rngs::StdRng};
+use serde_json::{Value, json};
+
+use crate::config::AppConfig;
+use crate::document::{Content, Document};
+use crate::editor_connection::EditorConnection;
+use crate::editor_protocol::{
+    EditorProtocolMessageFromEditor as ToDaemon, EditorProtocolMessageToEditor as ToEditor,
+};
+use crate::editor_session::{Action, Client, Event, FromPlugin, Journal, Record, Resume};
+use crate::named_edits::NamedEdits;
+use crate::path::RelativePath;
+use crate::types::{ComponentMessage, PatchEffect, Position, TextDelta};
+
+const FILE: &str = "f";
+/// No editor's pid.
+const PEER: u32 = 0;
+const N_EDITORS: usize = 2;
+/// Processes that send what ended editors left, after the editors' own.
+const N_LEFT: usize = 2;
+const N_STEPS: usize = 500;
+/// Of the 300 default seeds, how many may end with a word doubled, returned or torn: merging 2
+/// texts cannot tell which of equal characters was meant, so these are not all 0
+/// (`docs/editor-session.md`).
+const MAX_MERGE_FAULTS: usize = 8;
+/// Seeds beyond the 300 that found a broken rule of the core or the plugin: `resume.seen` ignored,
+/// no empty edit for a dropped patch, a patch applied over an unreported change.
+const ALSO: [u64; 3] = [2955, 1749, 5280];
+
+/// From the daemon to a client.
+enum Down {
+    Connected,
+    Answer(u64, Result<Value, String>),
+    Edit(String, usize, crate::types::EditorTextDelta),
+    Disconnected,
+}
+
+struct Daemon {
+    /// Saved: it survives the daemon.
+    doc: Document,
+    applied: HashMap<String, u64>,
+    /// What the daemon last wrote.
+    file: String,
+    is_up: bool,
+    connections: BTreeMap<usize, EditorConnection>,
+    named: NamedEdits<RelativePath>,
+}
+
+#[derive(Default)]
+struct Connection {
+    /// Which daemon connection; none while there is none.
+    id: Option<usize>,
+    up: VecDeque<(Option<u64>, ToDaemon)>,
+    down: VecDeque<Down>,
+}
+
+struct Process {
+    /// The client holds its journals locked.
+    number: usize,
+    client: Client,
+    connection: Connection,
+}
+
+#[derive(Default)]
+struct Editor {
+    is_alive: bool,
+    /// The editor's text; none before its first open and after it ended.
+    buffer: String,
+    tab: String,
+    turn: u64,
+    seen: u64,
+    is_unreported: bool,
+    /// The text of an `open` that the client has not kept yet; nothing is reported until then.
+    opened_with: Option<String>,
+    point: usize,
+    /// Characters typed of the word being typed, the last one.
+    typing: Option<(usize, char)>,
+    /// What it deleted, with the last character typed by somebody before it.
+    undo: Vec<(Option<char>, String)>,
+    /// Characters whose state the client has not been told.
+    untold: Vec<char>,
+    /// Characters that a client read, or a pipe held, and that are in no journal yet.
+    unjournaled: Vec<char>,
+    /// Sent and not yet read by the client, with the characters each one tells of.
+    out: VecDeque<(Option<Value>, FromPlugin, Vec<char>)>,
+    /// From the client.
+    inbox: VecDeque<Value>,
+    pid: u32,
+}
+
+/// Who wants a character gone.
+#[derive(Default)]
+struct Fate {
+    /// The pids of the editors that deleted it, `PEER` for the peer.
+    deleted_by: BTreeSet<u32>,
+    /// Who deleted it has ended, or undid it while another had deleted it too, or before: whether
+    /// that one meant the character that was there then, or the one typed back, is not told.
+    is_either: bool,
+    was_undone: bool,
+    /// Editors that typed it back: 2 that did so at once have typed it twice.
+    restored_by: BTreeSet<u32>,
+}
+
+impl Fate {
+    fn delete(&mut self, by: u32) {
+        self.deleted_by.insert(by);
+        self.is_either |= self.was_undone;
+    }
+}
+
+struct World {
+    rng: StdRng,
+    dir: PathBuf,
+    daemon: Daemon,
+    peer: Document,
+    peer_state: SyncState,
+    daemon_state: SyncState,
+    to_peer: VecDeque<automerge::sync::Message>,
+    from_peer: VecDeque<automerge::sync::Message>,
+    editors: Vec<Editor>,
+    processes: Vec<Option<Process>>,
+    /// Clients of editors that ended, sending what those left.
+    journals: BTreeMap<String, Vec<Record>>,
+    locks: BTreeMap<String, usize>,
+    chars: BTreeMap<char, Fate>,
+    words: Vec<Vec<char>>,
+    finished: BTreeSet<usize>,
+    next_char: u32,
+    n_connections: usize,
+    n_tabs: usize,
+    n_clients: usize,
+    n_pids: u32,
+    log: Vec<String>,
+}
+
+const TRACE: bool = false;
+
+macro_rules! trace {
+    ($($t:tt)*) => {
+        if TRACE {
+            eprintln!($($t)*);
+        }
+    };
+}
+
+fn path() -> RelativePath {
+    RelativePath::new(FILE)
+}
+
+fn offset(text: &str, position: &Position) -> usize {
+    position
+        .try_to_offset(text)
+        .expect("a position in the text")
+}
+
+/// Where a new word may start.
+fn boundaries(text: &[char]) -> Vec<usize> {
+    let is_one = |at: &usize| *at == 0 || matches!(text[at - 1], ' ' | '\n');
+    (0..=text.len()).filter(is_one).collect()
+}
+
+impl World {
+    fn new(seed: u64, dir: PathBuf) -> Self {
+        let mut doc = Document::default();
+        // Automerge orders concurrent changes by who made them: the same in every run.
+        doc.set_actor_from_hex("aa");
+        doc.set_file(Content::String(String::new()), &path());
+        let mut world = Self {
+            rng: StdRng::seed_from_u64(seed),
+            daemon: Daemon {
+                doc,
+                applied: HashMap::new(),
+                file: String::new(),
+                is_up: true,
+                connections: BTreeMap::new(),
+                named: NamedEdits::new(),
+            },
+            peer: Document::default(),
+            peer_state: SyncState::new(),
+            daemon_state: SyncState::new(),
+            to_peer: VecDeque::new(),
+            from_peer: VecDeque::new(),
+            editors: std::iter::repeat_with(Editor::default)
+                .take(N_EDITORS)
+                .collect(),
+            processes: std::iter::repeat_with(|| None)
+                .take(N_EDITORS + N_LEFT)
+                .collect(),
+            journals: BTreeMap::new(),
+            locks: BTreeMap::new(),
+            chars: BTreeMap::new(),
+            words: vec![],
+            finished: BTreeSet::new(),
+            next_char: u32::from('一'),
+            n_connections: 0,
+            n_tabs: 0,
+            n_clients: 0,
+            n_pids: 0,
+            log: vec![],
+            dir,
+        };
+        world.write_file();
+        world.peer.set_actor_from_hex("bb");
+        world.sync_peer_fully();
+        world
+    }
+
+    fn file_path(&self) -> PathBuf {
+        self.dir.join(FILE)
+    }
+
+    fn uri(&self) -> String {
+        format!("file://{}", self.file_path().display())
+    }
+
+    fn doc_text(&self) -> String {
+        match self.daemon.doc.current_file_content(&path()) {
+            Some(Content::String(text)) => text.clone(),
+            _ => panic!("the file is gone"),
+        }
+    }
+
+    fn write_file(&mut self) {
+        self.daemon.file = self.doc_text();
+        fs::write(self.file_path(), &self.daemon.file).expect("write");
+    }
+
+    fn sync_peer_fully(&mut self) {
+        loop {
+            let to_peer = self
+                .daemon
+                .doc
+                .generate_sync_message(&mut self.daemon_state);
+            if let Some(message) = &to_peer {
+                let _ = self
+                    .peer
+                    .receive_sync_message_log_patches(message.clone(), &mut self.peer_state);
+            }
+            let from_peer = self.peer.generate_sync_message(&mut self.peer_state);
+            if let Some(message) = &from_peer {
+                let _ = self
+                    .daemon
+                    .doc
+                    .receive_sync_message_log_patches(message.clone(), &mut self.daemon_state);
+            }
+            if to_peer.is_none() && from_peer.is_none() {
+                return;
+            }
+        }
+    }
+
+    fn new_word(&mut self) -> (usize, char) {
+        let c = self.new_char();
+        self.words.push(vec![c]);
+        (self.words.len() - 1, c)
+    }
+
+    fn new_char(&mut self) -> char {
+        let c = char::from_u32(self.next_char).expect("a character");
+        self.next_char += 1;
+        self.chars.insert(c, Fate::default());
+        c
+    }
+
+    /// A whole finished word and what ends it, somewhere in `text`.
+    fn pick_word(&mut self, text: &[char]) -> Option<(usize, usize)> {
+        let ends = |c: &char| matches!(c, ' ' | '\n');
+        let starts: Vec<usize> = boundaries(text)
+            .into_iter()
+            .filter(|at| *at < text.len() && !ends(&text[*at]))
+            .filter(|at| {
+                let word = self.words.iter().position(|w| w.contains(&text[*at]));
+                word.is_some_and(|w| self.finished.contains(&w))
+            })
+            .collect();
+        if starts.is_empty() {
+            return None;
+        }
+        let start = starts[self.rng.random_range(0..starts.len())];
+        let end = text[start..].iter().position(ends)?;
+        Some((start, start + end + 1))
+    }
+
+    // What people do.
+
+    fn type_in_editor(&mut self, i: usize) {
+        let mut text: Vec<char> = self.editors[i].buffer.chars().collect();
+        let typing = self.editors[i].typing.and_then(|(word, last)| {
+            let at = text.iter().position(|c| *c == last)?;
+            Some((word, at + 1))
+        });
+        let c = match typing {
+            Some((word, at)) if self.rng.random_bool(0.7) => {
+                let c = self.new_char();
+                self.words[word].push(c);
+                text.insert(at, c);
+                self.editors[i].typing = Some((word, c));
+                self.editors[i].point = at + 1;
+                c
+            }
+            _ => {
+                if let Some((word, _)) = self.editors[i].typing.take() {
+                    self.finished.insert(word);
+                }
+                let places = boundaries(&text);
+                let at = places[self.rng.random_range(0..places.len())];
+                let (word, c) = self.new_word();
+                let end = if self.rng.random_bool(0.3) { '\n' } else { ' ' };
+                text.splice(at..at, [c, end]);
+                self.editors[i].typing = Some((word, c));
+                self.editors[i].point = at + 1;
+                c
+            }
+        };
+        self.changed(i, &text, vec![c]);
+    }
+
+    fn delete_in_editor(&mut self, i: usize) {
+        self.report_if_unreported(i);
+        let mut text: Vec<char> = self.editors[i].buffer.chars().collect();
+        let Some((from, to)) = self.pick_word(&text) else {
+            return;
+        };
+        let gone: String = text.drain(from..to).collect();
+        let letters: Vec<char> = gone
+            .chars()
+            .filter(|c| self.chars.contains_key(c))
+            .collect();
+        for c in &letters {
+            self.chars
+                .get_mut(c)
+                .expect("typed")
+                .delete(self.editors[i].pid);
+        }
+        // Spaces and line ends are not told apart from one another.
+        let before = text[..from]
+            .iter()
+            .rev()
+            .find(|c| self.chars.contains_key(c));
+        let before = before.copied();
+        self.editors[i].undo.push((before, gone));
+        self.editors[i].point = from;
+        self.changed(i, &text, letters);
+        self.report(i);
+    }
+
+    /// Types back what was deleted last, as an editor's undo does.
+    fn undo_in_editor(&mut self, i: usize) {
+        self.report_if_unreported(i);
+        let Some((before, gone)) = self.editors[i].undo.pop() else {
+            return;
+        };
+        let mut text: Vec<char> = self.editors[i].buffer.chars().collect();
+        // Another one may have brought it back.
+        if gone
+            .chars()
+            .any(|c| self.chars.contains_key(&c) && text.contains(&c))
+        {
+            return;
+        }
+        let near = before.and_then(|b| text.iter().position(|c| *c == b));
+        let places = boundaries(&text);
+        // After what ends its word.
+        let at = near.map_or(0, |at| at + 2);
+        let at = places.iter().copied().find(|p| *p >= at).unwrap_or(0);
+        let letters: Vec<char> = gone
+            .chars()
+            .filter(|c| self.chars.contains_key(c))
+            .collect();
+        let pid = self.editors[i].pid;
+        for c in &letters {
+            let fate = self.chars.get_mut(c).expect("typed");
+            fate.deleted_by.remove(&pid);
+            fate.is_either |= !fate.deleted_by.is_empty();
+            fate.deleted_by.clear();
+            fate.was_undone = true;
+            fate.restored_by.insert(pid);
+        }
+        text.splice(at..at, gone.chars());
+        self.editors[i].point = at + gone.chars().count();
+        self.changed(i, &text, letters);
+        self.report(i);
+    }
+
+    fn report_if_unreported(&mut self, i: usize) {
+        if self.editors[i].is_unreported {
+            self.report(i);
+        }
+    }
+
+    fn changed(&mut self, i: usize, text: &[char], letters: Vec<char>) {
+        trace!(
+            "editor {i} {:?} -> {:?}",
+            self.editors[i].buffer,
+            text.iter().collect::<String>()
+        );
+        let editor = &mut self.editors[i];
+        editor.buffer = text.iter().collect();
+        editor.is_unreported = true;
+        editor.untold.extend(letters);
+    }
+
+    /// The peer types a word or deletes one.
+    fn type_at_peer(&mut self) {
+        let Some(Content::String(text)) = self.peer.current_file_content(&path()) else {
+            return;
+        };
+        let mut text: Vec<char> = text.chars().collect();
+        // As a peer's editor tells it: exactly what was typed or deleted.
+        let mut delta = TextDelta::default();
+        if self.rng.random_bool(0.75) {
+            let places = boundaries(&text);
+            let at = places[self.rng.random_range(0..places.len())];
+            let (word, c) = self.new_word();
+            let d = self.new_char();
+            self.words[word].push(d);
+            self.finished.insert(word);
+            delta.retain(at);
+            delta.insert(&String::from_iter([c, d, ' ']));
+        } else if let Some((from, to)) = self.pick_word(&text) {
+            delta.retain(from);
+            delta.delete(to - from);
+            for c in text.drain(from..to) {
+                if let Some(fate) = self.chars.get_mut(&c) {
+                    fate.delete(PEER);
+                }
+            }
+        }
+        self.peer
+            .apply_delta_to_doc(&delta, &path())
+            .expect("a change of the peer's text");
+        trace!(
+            "PEER types {delta:?}; {:?}",
+            self.peer.current_file_content(&path())
+        );
+    }
+
+    // The plugin.
+
+    fn send(&mut self, i: usize, id: Option<Value>, message: FromPlugin, letters: Vec<char>) {
+        self.editors[i].out.push_back((id, message, letters));
+    }
+
+    fn report(&mut self, i: usize) {
+        let editor = &mut self.editors[i];
+        if editor.opened_with.is_some() {
+            return;
+        }
+        editor.is_unreported = false;
+        editor.turn += 1;
+        let text = editor.buffer.clone();
+        let before: String = text.chars().take(editor.point).collect();
+        let line = before.matches('\n').count();
+        let character = before.chars().rev().take_while(|c| *c != '\n').count();
+        let message = FromPlugin::Change {
+            tab: editor.tab.clone(),
+            text,
+            point: Some(Position { line, character }),
+        };
+        let letters = std::mem::take(&mut editor.untold);
+        self.send(i, None, message, letters);
+    }
+
+    fn open_message(&self, i: usize, resume: Option<Resume>) -> FromPlugin {
+        FromPlugin::Open {
+            tab: self.editors[i].tab.clone(),
+            uri: self.uri(),
+            text: (self.editors[i].opened_with.clone())
+                .unwrap_or_else(|| self.editors[i].buffer.clone()),
+            resume,
+        }
+    }
+
+    /// A new editor opens the file.
+    fn start_editor(&mut self, i: usize) {
+        self.n_pids += 1;
+        self.n_tabs += 1;
+        let buffer = fs::read_to_string(self.file_path()).expect("file");
+        self.editors[i] = Editor {
+            is_alive: true,
+            buffer,
+            tab: format!("tab{}", self.n_tabs),
+            pid: self.n_pids,
+            ..Editor::default()
+        };
+        self.editors[i].opened_with = Some(self.editors[i].buffer.clone());
+        self.start_client(i, None);
+    }
+
+    fn start_client(&mut self, i: usize, resume: Option<Resume>) {
+        self.n_clients += 1;
+        self.processes[i] = Some(Process {
+            number: self.n_clients,
+            client: Client::new(format!("client{}", self.n_clients)),
+            connection: Connection::default(),
+        });
+        let editor = &mut self.editors[i];
+        editor.inbox.clear();
+        let unread = editor.out.drain(..).flat_map(|(.., letters)| letters);
+        let unread: Vec<char> = unread.collect();
+        editor.unjournaled.extend(unread);
+        let pid = self.editors[i].pid;
+        self.send(i, Some(json!(0)), FromPlugin::Hello { pid }, vec![]);
+        let open = self.open_message(i, resume);
+        self.send(i, None, open, vec![]);
+    }
+
+    /// The plugin noticed that its client ended.
+    fn resume(&mut self, i: usize) {
+        trace!(
+            "RESUME {i} turn {} seen {} {:?}",
+            self.editors[i].turn, self.editors[i].seen, self.editors[i].buffer
+        );
+        if self.editors[i].opened_with.is_some() {
+            return self.start_client(i, None);
+        }
+        // All that the buffer has is in the text of the `open`.
+        self.editors[i].is_unreported = false;
+        let resume = Resume {
+            turn: self.editors[i].turn,
+            seen: self.editors[i].seen,
+        };
+        let untold = std::mem::take(&mut self.editors[i].untold);
+        self.editors[i].unjournaled.extend(untold);
+        self.start_client(i, Some(resume));
+    }
+
+    fn plugin_reads(&mut self, i: usize) {
+        let Some(message) = self.editors[i].inbox.pop_front() else {
+            return;
+        };
+        let params = &message["params"];
+        match message["method"].as_str() {
+            Some("kept") if params["tab"] == self.editors[i].tab.as_str() => {
+                self.editors[i].opened_with = None;
+            }
+            Some("patch") => {
+                if params["tab"] != self.editors[i].tab.as_str() {
+                    return;
+                }
+                if self.editors[i].is_unreported {
+                    self.report(i);
+                } else if params["turn"] == self.editors[i].turn {
+                    self.apply(i, &params["delta"]);
+                    let editor = &mut self.editors[i];
+                    editor.seen += 1;
+                    let applied = FromPlugin::Applied {
+                        tab: editor.tab.clone(),
+                        seen: editor.seen,
+                    };
+                    self.send(i, None, applied, vec![]);
+                }
+            }
+            Some("stopped") => panic!("editor {i} gave its buffer up: {}", params["why"]),
+            _ => {}
+        }
+    }
+
+    fn apply(&mut self, i: usize, delta: &Value) {
+        trace!("editor {i} applies {delta} to {:?}", self.editors[i].buffer);
+        let delta: crate::types::EditorTextDelta =
+            serde_json::from_value(delta.clone()).expect("a delta");
+        let before = &self.editors[i].buffer;
+        let mut text: Vec<char> = before.chars().collect();
+        for op in delta.0.iter().rev() {
+            let from = offset(before, &op.range.start);
+            let to = offset(before, &op.range.end);
+            text.splice(from..to, op.replacement.chars());
+        }
+        self.editors[i].buffer = text.into_iter().collect();
+    }
+
+    // The client.
+
+    fn client_step(&mut self, i: usize, event: Event, dies_after: Option<usize>) {
+        let Some(process) = &mut self.processes[i] else {
+            return;
+        };
+        let actions = process.client.step(event);
+        trace!("  client {i} (dies after {dies_after:?}): {actions:?}");
+        let n = dies_after.map_or(actions.len(), |n| n.min(actions.len()));
+        let is_typed = |a: &Action| {
+            matches!(
+                a,
+                Action::Journal {
+                    record: Record::Typed { .. },
+                    ..
+                }
+            )
+        };
+        if i < N_EDITORS
+            && actions.iter().take(n).any(is_typed)
+            && !actions[n..].iter().any(is_typed)
+        {
+            // It is the whole text.
+            self.editors[i].unjournaled.clear();
+        }
+        for action in actions.into_iter().take(n) {
+            self.perform(i, action);
+        }
+        if dies_after.is_some() {
+            self.kill_client(i);
+        }
+    }
+
+    fn perform(&mut self, i: usize, action: Action) {
+        let round_trip = |record: &Record| -> Record {
+            let line = serde_json::to_string(record).expect("serialize");
+            serde_json::from_str(&line).expect("deserialize")
+        };
+        match action {
+            Action::Journal { tab, record } => {
+                let number = self.processes[i].as_ref().expect("alive").number;
+                assert_eq!(self.locks.get(&tab), Some(&number), "not its journal");
+                let journal = self.journals.get_mut(&tab).expect("a journal to append to");
+                journal.push(round_trip(&record));
+            }
+            Action::Rewrite { tab, record } => {
+                let number = self.processes[i].as_ref().expect("alive").number;
+                self.locks.insert(tab.clone(), number);
+                self.journals.insert(tab, vec![round_trip(&record)]);
+            }
+            Action::Forget { tab } => {
+                self.journals.remove(&tab);
+                self.locks.remove(&tab);
+            }
+            Action::Daemon { id, message } => {
+                let connection = &mut self.processes[i].as_mut().expect("alive").connection;
+                if connection.id.is_some() {
+                    connection.up.push_back((id, message));
+                }
+            }
+            Action::Plugin(message) => {
+                if i < N_EDITORS && self.editors[i].is_alive {
+                    self.editors[i].inbox.push_back(message);
+                }
+            }
+            // `Retry` is always among what may happen.
+            Action::RetryLater => {}
+            Action::Trash { uri, text } => panic!("client {i} threw away {uri}: {text}"),
+            Action::Exit => self.end_process(i),
+        }
+    }
+
+    fn client_reads_plugin(&mut self, i: usize, dies_after: Option<usize>) {
+        if i >= N_EDITORS {
+            return;
+        }
+        let Some((id, message, letters)) = self.editors[i].out.pop_front() else {
+            // The end of stdin, after all else.
+            if !self.editors[i].is_alive {
+                self.client_step(i, Event::EditorGone, dies_after);
+            }
+            return;
+        };
+        let journal = match &message {
+            FromPlugin::Open {
+                tab,
+                resume: Some(_),
+                ..
+            } => self.journals.get(tab).map(|records| {
+                Box::new(Journal::read(records.clone()).expect("a journal that can be read"))
+            }),
+            _ => None,
+        };
+        self.editors[i].unjournaled.extend(letters);
+        let event = Event::Plugin {
+            id,
+            message,
+            journal,
+        };
+        self.client_step(i, event, dies_after);
+    }
+
+    fn client_reads_daemon(&mut self, i: usize, dies_after: Option<usize>) {
+        let Some(process) = &mut self.processes[i] else {
+            return;
+        };
+        let Some(message) = process.connection.down.pop_front() else {
+            return;
+        };
+        let event = match message {
+            Down::Connected => Event::Connected,
+            Down::Answer(id, result) => Event::Answer { id, result },
+            Down::Edit(uri, revision, delta) => Event::Patch {
+                uri,
+                revision: revision as u64,
+                delta,
+            },
+            Down::Disconnected => {
+                process.connection = Connection::default();
+                Event::Disconnected
+            }
+        };
+        self.client_step(i, event, dies_after);
+    }
+
+    fn connect(&mut self, i: usize) {
+        if !self.daemon.is_up {
+            return;
+        }
+        let Some(process) = &mut self.processes[i] else {
+            return;
+        };
+        if process.connection.id.is_some() || !process.connection.down.is_empty() {
+            return;
+        }
+        self.n_connections += 1;
+        process.connection.id = Some(self.n_connections);
+        process.connection.down.push_back(Down::Connected);
+        let config = AppConfig {
+            base_dir: self.dir.clone(),
+            ..Default::default()
+        };
+        let editor = EditorConnection::new(self.n_connections.to_string(), config);
+        self.daemon.connections.insert(self.n_connections, editor);
+    }
+
+    fn end_process(&mut self, i: usize) {
+        if let Some(process) = self.processes[i].take() {
+            self.locks.retain(|_, number| *number != process.number);
+        }
+    }
+
+    fn kill_client(&mut self, i: usize) {
+        trace!("KILL client {i}");
+        let Some(process) = self.processes[i].take() else {
+            return;
+        };
+        self.locks.retain(|_, number| *number != process.number);
+        if i < N_EDITORS && !self.editors[i].is_alive {
+            let editor = &mut self.editors[i];
+            let mut letters: Vec<char> = editor.out.drain(..).flat_map(|(.., l)| l).collect();
+            letters.append(&mut editor.unjournaled);
+            self.either(letters);
+        }
+        let connection = process.connection;
+        if let Some(id) = connection.id {
+            // What it had sent may still be read.
+            let n = self.rng.random_range(0..=connection.up.len());
+            for (request, message) in connection.up.into_iter().take(n) {
+                if self.daemon.connections.contains_key(&id) {
+                    self.daemon_takes(id, request, &message);
+                }
+            }
+            self.daemon.connections.remove(&id);
+        }
+    }
+
+    fn kill_editor(&mut self, i: usize) {
+        trace!("KILL editor {i} {:?}", self.editors[i].buffer);
+        let editor = &mut self.editors[i];
+        editor.is_alive = false;
+        let mut letters = std::mem::take(&mut editor.untold);
+        // Without a client, what it has not read is gone with the editor.
+        if self.processes[i].is_none() {
+            letters.extend(editor.out.drain(..).flat_map(|(.., letters)| letters));
+            letters.append(&mut editor.unjournaled);
+        }
+        self.either(letters);
+    }
+
+    fn either(&mut self, letters: Vec<char>) {
+        for c in letters {
+            self.chars.get_mut(&c).expect("typed").is_either = true;
+        }
+    }
+
+    /// A later client of the folder sends what an ended editor left.
+    fn take_left(&mut self) {
+        let Some(i) = (N_EDITORS..N_EDITORS + N_LEFT).find(|i| self.processes[*i].is_none()) else {
+            return;
+        };
+        if !self.daemon.is_up {
+            return;
+        }
+        // Also not while the ended editor's own client still reads what it was sent.
+        let kept: Vec<u32> = (0..N_EDITORS)
+            .filter(|j| self.editors[*j].is_alive || self.processes[*j].is_some())
+            .map(|j| self.editors[j].pid)
+            .collect();
+        let left = self.journals.iter().find_map(|(tab, records)| {
+            let journal =
+                Box::new(Journal::read(records.clone()).expect("a journal that can be read"));
+            let is_left = !kept.contains(&journal.pid()) && !self.locks.contains_key(tab);
+            is_left.then(|| (tab.clone(), journal))
+        });
+        if let Some((tab, journal)) = left {
+            self.n_clients += 1;
+            let name = format!("client{}", self.n_clients);
+            let (client, actions) = Client::for_left(name, tab, *journal, false);
+            self.processes[i] = Some(Process {
+                number: self.n_clients,
+                client,
+                connection: Connection::default(),
+            });
+            for action in actions {
+                self.perform(i, action);
+            }
+            self.connect(i);
+        }
+    }
+
+    // The daemon.
+
+    fn daemon_reads(&mut self, i: usize) {
+        let Some(process) = &mut self.processes[i] else {
+            return;
+        };
+        let Some(id) = process.connection.id else {
+            return;
+        };
+        let Some((request, message)) = process.connection.up.pop_front() else {
+            return;
+        };
+        self.daemon_takes(id, request, &message);
+    }
+
+    fn put(&mut self, id: usize, message: Down) {
+        let processes = self.processes.iter_mut().flatten();
+        for process in processes {
+            if process.connection.id == Some(id) {
+                process.connection.down.push_back(message);
+                return;
+            }
+        }
+    }
+
+    fn notify(&mut self, id: usize, messages: Vec<ToEditor>) {
+        for message in messages {
+            if let ToEditor::Edit {
+                uri,
+                revision,
+                delta,
+            } = message
+            {
+                self.put(id, Down::Edit(uri, revision, delta));
+            }
+        }
+    }
+
+    /// As `daemon.rs` does.
+    fn daemon_takes(&mut self, id: usize, request: Option<u64>, message: &ToDaemon) {
+        let result = self.daemon_reacts(id, message);
+        trace!(
+            "daemon takes from {id}: {message:?} -> {result:?}; doc {:?}",
+            self.doc_text()
+        );
+        let (answer, messages) = match result {
+            Ok((value, messages)) => (Ok(value), messages),
+            Err(why) => (Err(why), vec![]),
+        };
+        if let Some(request) = request {
+            self.put(id, Down::Answer(request, answer));
+        }
+        self.notify(id, messages);
+        self.write_file();
+    }
+
+    fn daemon_reacts(
+        &mut self,
+        id: usize,
+        message: &ToDaemon,
+    ) -> Result<(Value, Vec<ToEditor>), String> {
+        let success = json!("success");
+        match message {
+            ToDaemon::DaemonWriter { .. } => return Ok((json!({"namedEdits": 1}), vec![])),
+            ToDaemon::Applied { session, .. } => {
+                let forgotten = self.daemon.named.asked(session, path(), id);
+                self.forget(forgotten);
+                return Ok((json!({"n": self.daemon.applied.get(session)}), vec![]));
+            }
+            ToDaemon::Open {
+                session: Some(session),
+                ..
+            } => {
+                let known = self.daemon.applied.contains_key(session);
+                if !self.daemon.named.may_open(session, known) {
+                    return Err("not the next message of its session".into());
+                }
+            }
+            ToDaemon::Edit { session, n, .. } => {
+                if let (Some(session), Some(n)) = (session, n) {
+                    let last = self.daemon.applied.get(session).copied();
+                    if !(self.daemon.named).may_edit(session, *n, last, &path(), id) {
+                        let connection = self.daemon.connections.get_mut(&id);
+                        connection.expect("open").invalidate_file(&path());
+                        return Err("not the next message of its session".into());
+                    }
+                }
+            }
+            _ => {}
+        }
+        let connection = self.daemon.connections.get_mut(&id).expect("open");
+        let (inside, mut messages) = connection
+            .message_from_editor(true, message)
+            .map_err(|error| error.message)?;
+        match &inside {
+            ComponentMessage::Open { content, .. } => {
+                if let ToDaemon::Open {
+                    session: Some(session),
+                    ..
+                } = message
+                {
+                    let forgotten = self.daemon.named.opened(session, path(), id);
+                    self.forget(forgotten);
+                    self.daemon.applied.insert(session.clone(), 0);
+                }
+                let shared = self.doc_text();
+                let is_named = matches!(
+                    message,
+                    ToDaemon::Open {
+                        session: Some(_),
+                        ..
+                    }
+                );
+                let diff = if is_named {
+                    crate::types::kept_diff
+                } else {
+                    crate::types::checked_diff
+                };
+                let chunks = diff(content, &shared);
+                if !matches!(chunks.as_slice(), [] | [dissimilar::Chunk::Equal(_)]) {
+                    let update = ComponentMessage::Edit {
+                        file_path: path(),
+                        delta: chunks.into(),
+                    };
+                    let connection = self.daemon.connections.get_mut(&id).expect("open");
+                    messages.extend(connection.message_from_inside(&update));
+                }
+            }
+            ComponentMessage::Close { .. } => {
+                let forgotten = self.daemon.named.closed(&path(), id);
+                self.forget(forgotten);
+            }
+            ComponentMessage::Edit { delta, .. } => {
+                self.daemon
+                    .doc
+                    .apply_delta_to_doc(delta, &path())
+                    .map_err(|error| error.to_string())?;
+                if let ToDaemon::Edit {
+                    session: Some(session),
+                    n: Some(n),
+                    ..
+                } = message
+                {
+                    self.daemon.applied.insert(session.clone(), *n);
+                }
+                self.broadcast(Some(id), &inside);
+            }
+            ComponentMessage::Cursor { .. } => {}
+        }
+        Ok((success, messages))
+    }
+
+    fn forget(&mut self, sessions: Vec<String>) {
+        for session in sessions {
+            self.daemon.applied.remove(&session);
+        }
+    }
+
+    fn broadcast(&mut self, except: Option<usize>, message: &ComponentMessage) {
+        let ids: Vec<usize> = self.daemon.connections.keys().copied().collect();
+        for id in ids {
+            if Some(id) != except {
+                let connection = self.daemon.connections.get_mut(&id).expect("open");
+                let messages = connection.message_from_inside(message);
+                self.notify(id, messages);
+            }
+        }
+    }
+
+    fn daemon_reads_peer(&mut self) {
+        let Some(message) = self.from_peer.pop_front() else {
+            return;
+        };
+        let patches = self
+            .daemon
+            .doc
+            .receive_sync_message_log_patches(message, &mut self.daemon_state);
+        for effect in PatchEffect::from_crdt_patches(&patches) {
+            if let PatchEffect::FileChange(delta) = effect {
+                let message = ComponentMessage::Edit {
+                    file_path: delta.file_path,
+                    delta: delta.delta,
+                };
+                self.broadcast(None, &message);
+            }
+        }
+        self.write_file();
+        trace!("DAEMON merged peer; {:?}", self.doc_text());
+    }
+
+    fn kill_daemon(&mut self) {
+        trace!("KILL daemon");
+        self.daemon.is_up = false;
+        self.daemon.connections.clear();
+        self.daemon.named = NamedEdits::new();
+        self.to_peer.clear();
+        self.from_peer.clear();
+        self.daemon_state = SyncState::new();
+        self.peer_state = SyncState::new();
+        for process in self.processes.iter_mut().flatten() {
+            let connection = &mut process.connection;
+            if connection.id.take().is_some() {
+                connection.up.clear();
+                // What was on its way may still arrive.
+                let n = self.rng.random_range(0..=connection.down.len());
+                connection.down.truncate(n);
+                connection.down.push_back(Down::Disconnected);
+            }
+        }
+    }
+
+    fn start_daemon(&mut self) {
+        // Another program may have written the file meanwhile.
+        let on_disk = fs::read_to_string(self.file_path()).expect("file");
+        if on_disk != self.daemon.file {
+            self.daemon.doc.update_text(&on_disk, &path());
+        }
+        self.daemon.is_up = true;
+        self.write_file();
+        trace!("DAEMON starts; {:?}", self.doc_text());
+    }
+
+    fn write_as_a_program(&mut self) {
+        trace!("PROGRAM writes");
+        let mut text: Vec<char> = fs::read_to_string(self.file_path())
+            .expect("file")
+            .chars()
+            .collect();
+        let places = boundaries(&text);
+        let at = places[self.rng.random_range(0..places.len())];
+        let (word, c) = self.new_word();
+        self.finished.insert(word);
+        text.splice(at..at, [c, '\n']);
+        let text: String = text.into_iter().collect();
+        fs::write(self.file_path(), text).expect("write");
+    }
+
+    fn sync_step(&mut self) {
+        if !self.daemon.is_up {
+            return;
+        }
+        match self.rng.random_range(0..4) {
+            0 => {
+                if let Some(m) = self
+                    .daemon
+                    .doc
+                    .generate_sync_message(&mut self.daemon_state)
+                {
+                    self.to_peer.push_back(m);
+                }
+            }
+            1 => {
+                if let Some(m) = self.peer.generate_sync_message(&mut self.peer_state) {
+                    self.from_peer.push_back(m);
+                }
+            }
+            2 => {
+                if let Some(m) = self.to_peer.pop_front() {
+                    let _ = self
+                        .peer
+                        .receive_sync_message_log_patches(m, &mut self.peer_state);
+                }
+            }
+            _ => self.daemon_reads_peer(),
+        }
+    }
+
+    fn step(&mut self) {
+        let mut i = self.rng.random_range(0..N_EDITORS);
+        let dies = self
+            .rng
+            .random_bool(0.01)
+            .then(|| self.rng.random_range(0..4));
+        let choice = self.rng.random_range(0..100);
+        self.log.push(format!("{i} {choice} {dies:?}"));
+        let is_alive = self.editors[i].is_alive;
+        let has_client = self.processes[i].is_some();
+        // A third of the pipes' and sockets' steps are those of the clients without an editor.
+        if (38..85).contains(&choice) && self.rng.random_bool(0.2) {
+            i = N_EDITORS + self.rng.random_range(0..N_LEFT);
+        }
+        match choice {
+            0..10 if is_alive => self.type_in_editor(i),
+            10..13 if is_alive => self.delete_in_editor(i),
+            13..15 if is_alive => self.undo_in_editor(i),
+            15..24 if is_alive && self.editors[i].is_unreported => self.report(i),
+            24..38 if is_alive && has_client => self.plugin_reads(i),
+            38..52 => self.client_reads_plugin(i, dies),
+            52..66 => self.client_reads_daemon(i, dies),
+            66..80 => self.daemon_reads(i),
+            80..84 => self.connect(i),
+            84 => self.client_step(i, Event::Retry, None),
+            85..93 => self.sync_step(),
+            93 => self.type_at_peer(),
+            94 if self.rng.random_bool(0.4) => {
+                if self.daemon.is_up {
+                    self.kill_daemon();
+                } else {
+                    self.start_daemon();
+                }
+            }
+            95 if !self.daemon.is_up => self.start_daemon(),
+            96 if !self.daemon.is_up => self.write_as_a_program(),
+            97 if is_alive && self.rng.random_bool(0.4) => self.kill_client(i),
+            98 if is_alive && !has_client => self.resume(i),
+            98 if !is_alive && !has_client => self.start_editor(i),
+            99 if is_alive && self.rng.random_bool(0.1) => self.kill_editor(i),
+            99 => self.take_left(),
+            _ => {}
+        }
+    }
+
+    fn is_at_rest(&self) -> bool {
+        let quiet = |p: &Process| {
+            p.connection.id.is_some() && p.connection.up.is_empty() && p.connection.down.is_empty()
+        };
+        self.editors
+            .iter()
+            .all(|e| e.is_alive && e.out.is_empty() && e.inbox.is_empty() && !e.is_unreported)
+            && (self.processes[..N_EDITORS].iter()).all(|p| p.as_ref().is_some_and(quiet))
+            && self.processes[N_EDITORS..].iter().all(Option::is_none)
+    }
+
+    /// No more typing or deaths: all goes on until nothing is left to do.
+    fn rest(&mut self) {
+        if !self.daemon.is_up {
+            self.start_daemon();
+        }
+        for round in 0.. {
+            assert!(round < 200, "no rest: {:?}", self.stuck());
+            for i in 0..N_EDITORS {
+                if !self.editors[i].is_alive {
+                    while self.processes[i].is_some() {
+                        self.connect(i);
+                        self.client_reads_plugin(i, None);
+                        self.client_reads_daemon(i, None);
+                        self.daemon_reads(i);
+                    }
+                    self.start_editor(i);
+                } else if self.processes[i].is_none() {
+                    self.resume(i);
+                }
+                self.connect(i);
+                self.client_step(i, Event::Retry, None);
+                self.plugin_reads(i);
+                if self.editors[i].is_unreported {
+                    self.report(i);
+                }
+                while !self.editors[i].out.is_empty() {
+                    self.client_reads_plugin(i, None);
+                }
+                self.client_reads_daemon(i, None);
+                self.daemon_reads(i);
+                self.plugin_reads(i);
+            }
+            self.take_left();
+            for i in N_EDITORS..N_EDITORS + N_LEFT {
+                self.connect(i);
+                self.client_reads_daemon(i, None);
+                self.daemon_reads(i);
+            }
+            self.sync_peer_fully_and_tell_editors();
+            if self.is_at_rest() && self.journals.len() == N_EDITORS {
+                break;
+            }
+        }
+    }
+
+    fn sync_peer_fully_and_tell_editors(&mut self) {
+        for _ in 0..8 {
+            if let Some(m) = self
+                .daemon
+                .doc
+                .generate_sync_message(&mut self.daemon_state)
+            {
+                self.to_peer.push_back(m);
+            }
+            while let Some(m) = self.to_peer.pop_front() {
+                let _ = self
+                    .peer
+                    .receive_sync_message_log_patches(m, &mut self.peer_state);
+            }
+            if let Some(m) = self.peer.generate_sync_message(&mut self.peer_state) {
+                self.from_peer.push_back(m);
+            }
+            while !self.from_peer.is_empty() {
+                self.daemon_reads_peer();
+            }
+        }
+    }
+
+    fn stuck(&self) -> String {
+        let editors = self
+            .editors
+            .iter()
+            .map(|e| (e.is_alive, e.out.len(), e.inbox.len(), e.is_unreported));
+        let clients = self.processes.iter().map(|p| {
+            p.as_ref().map(|p| {
+                (
+                    p.connection.id,
+                    p.connection.up.len(),
+                    p.connection.down.len(),
+                )
+            })
+        });
+        format!(
+            "{:?} {:?} {:?}",
+            editors.collect::<Vec<_>>(),
+            clients.collect::<Vec<_>>(),
+            self.journals.keys().collect::<Vec<_>>()
+        )
+    }
+
+    fn judge(&self) -> Result<(), String> {
+        let text = self.doc_text();
+        let Some(Content::String(peer)) = self.peer.current_file_content(&path()) else {
+            return Err("the peer has no file".into());
+        };
+        if *peer != text {
+            return Err(format!("peer {peer:?} is not {text:?}"));
+        }
+        for (i, editor) in self.editors.iter().enumerate() {
+            if editor.buffer != text {
+                return Err(format!("editor {i} {:?} is not {text:?}", editor.buffer));
+            }
+        }
+        let chars: Vec<char> = text.chars().collect();
+        for (c, fate) in &self.chars {
+            let n = chars.iter().filter(|d| *d == c).count();
+            let is_deleted = !fate.deleted_by.is_empty();
+            if n > fate.restored_by.len().max(1) {
+                return Err(format!("{c} doubled in {text:?}"));
+            }
+            if !fate.is_either && (n == 0) != is_deleted {
+                let what = if is_deleted { "returned" } else { "lost" };
+                return Err(format!("{c} {what} in {text:?}"));
+            }
+        }
+        let is_twice = |c: &char| self.chars[c].restored_by.len() > 1;
+        for word in self.words.iter().filter(|w| !w.iter().any(is_twice)) {
+            let at: Vec<usize> = word
+                .iter()
+                .filter_map(|c| chars.iter().position(|d| d == c))
+                .collect();
+            if at.windows(2).any(|pair| pair[1] != pair[0] + 1) {
+                let word: String = word.iter().collect();
+                return Err(format!("{word} torn in {text:?}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn run(seed: u64, n_steps: usize) -> Result<(), String> {
+    let dir = tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir())
+        .expect("directory");
+    let base = dir.path().canonicalize().expect("canonical");
+    let played = std::panic::catch_unwind(move || {
+        let mut world = World::new(seed, base);
+        for i in 0..N_EDITORS {
+            world.start_editor(i);
+        }
+        for _ in 0..n_steps {
+            world.step();
+        }
+        world.rest();
+        world.judge()
+    });
+    played.unwrap_or_else(|panic| {
+        let text = panic.downcast_ref::<String>().cloned();
+        let text = text.or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_string()));
+        Err(text.unwrap_or_default())
+    })
+}
+
+#[test]
+fn every_typed_character_survives_deaths_and_delays_exactly_once() {
+    let seeds = std::env::var("SIM_SEEDS").ok().and_then(|seeds| {
+        let (from, to) = seeds.split_once("..")?;
+        Some(from.parse().ok()?..to.parse().ok()?)
+    });
+    let mut kinds: BTreeMap<&str, Vec<(u64, String)>> = BTreeMap::new();
+    let also = if seeds.is_some() { &[][..] } else { &ALSO };
+    for seed in seeds.unwrap_or(0..300).chain(also.iter().copied()) {
+        if let Err(why) = run(seed, N_STEPS) {
+            let kind = ["doubled", "returned", "torn"]
+                .into_iter()
+                .find(|kind| why.contains(kind));
+            let kind = kind.unwrap_or("other");
+            kinds.entry(kind).or_default().push((seed, why));
+        }
+    }
+    let n_merge_faults: usize = ["doubled", "returned", "torn"]
+        .iter()
+        .filter_map(|kind| kinds.get(kind))
+        .map(Vec::len)
+        .sum();
+    for (kind, seeds) in &kinds {
+        let seeds: Vec<u64> = seeds.iter().map(|(seed, _)| *seed).collect();
+        eprintln!("{kind}: {seeds:?}");
+    }
+    // Lost text, unequal texts, a buffer given up, no rest.
+    assert_eq!(kinds.get("other"), None);
+    assert!(
+        n_merge_faults <= MAX_MERGE_FAULTS,
+        "{n_merge_faults} seeds: {kinds:?}"
+    );
+}
+
+/// The simulation rarely has a connection end while a patch is on its way to the editor.
+#[test]
+fn a_new_daemon_is_asked_only_once_no_patch_is_on_its_way() {
+    let mut client = Client::new("c".into());
+    let mut n_asked = 0;
+    let mut step = |event| {
+        let actions = client.step(event);
+        let is_ask = |a: &&Action| {
+            matches!(
+                a,
+                Action::Daemon {
+                    message: ToDaemon::Applied { .. },
+                    ..
+                }
+            )
+        };
+        n_asked += actions.iter().filter(is_ask).count();
+        n_asked
+    };
+    let plugin = |message| Event::Plugin {
+        id: None,
+        message,
+        journal: None,
+    };
+    let answer = |id| Event::Answer {
+        id,
+        result: Ok(json!({"namedEdits": 1})),
+    };
+    let tab = || "t".to_string();
+    step(plugin(FromPlugin::Open {
+        tab: tab(),
+        uri: "file:///f".into(),
+        text: String::new(),
+        resume: None,
+    }));
+    step(Event::Connected);
+    step(answer(1));
+    step(answer(2));
+    let delta = serde_json::from_value(json!([{"range": {"start": {"line": 0, "character": 0},
+        "end": {"line": 0, "character": 0}}, "replacement": "x"}]));
+    step(Event::Patch {
+        uri: "file:///f".into(),
+        revision: 0,
+        delta: delta.expect("a delta"),
+    });
+    step(Event::Disconnected);
+    step(Event::Connected);
+    assert_eq!(step(answer(3)), 0, "while the patch is on its way");
+    let applied = FromPlugin::Applied {
+        tab: tab(),
+        seen: 1,
+    };
+    assert_eq!(step(plugin(applied)), 1);
+}

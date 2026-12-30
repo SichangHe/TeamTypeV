@@ -75,11 +75,6 @@ class Emacs:
             await asyncio.sleep(0.1)
         raise RuntimeError(f"Emacs does not share {name}")
 
-    async def reopen(self, name: str) -> None:
-        # Emacs asks whether to drop a changed buffer; this is the "yes".
-        _ = await self.in_file(name, "(progn (set-buffer-modified-p nil) (kill-buffer))")
-        await self.open(name)
-
     async def press(self, name: str, *keys: str) -> None:
         """Each of `keys`, in Emacs Lisp's notation, at once; others' edits may arrive in between."""
         for some in keys:
@@ -189,19 +184,19 @@ async def play(world: Chaos) -> None:
     await settle(world, emacs, "the sharer's daemon was killed while all typed")
 
     if emacs:
+        client = "(process-id (jsonrpc--process (plist-get teamtypev--client :connection)))"
+
+        async def kill_the_client() -> None:
+            await asyncio.sleep(0.5)
+            os.kill(int(await emacs.in_file(OPEN_FILES[0], client)), signal.SIGKILL)
+
+        _ = await asyncio.gather(everybody("abc"), kill_the_client())
+        await settle(world, emacs, "the client under Emacs was killed while all typed")
         await stop("b", signal.SIGKILL)
-        for _ in range(100):
-            if await emacs.in_file(OPEN_FILES[0], "buffer-read-only") == "t":
-                break
-            await asyncio.sleep(0.1)
-        else:
-            raise SystemExit("FAIL: Emacs lets one type although its daemon was killed")
-        await everybody("ac")
+        _ = await asyncio.gather(everybody("abc"))
+        _ = await asyncio.gather(everybody("abc"), kill_the_client())
         await start("b")
-        for name in OPEN_FILES:
-            await emacs.reopen(name)
-        await everybody("abc")
-        await settle(world, emacs, "the daemon under Emacs was killed")
+        await settle(world, emacs, "Emacs typed on while its daemon, then its client too, was killed")
         await emacs.close()
 
 

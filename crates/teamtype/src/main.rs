@@ -132,7 +132,7 @@ async fn main() -> Result<()> {
     // will go away but the remote networking connections would stay up! This is a fundamental issue
     // with the daemon module and merits refactoring so the long running socket and network
     // listeners properly listen to the mpsc channel or receive and process a cancellation token.
-    if !matches!(cli.command, Commands::Client) {
+    if !matches!(cli.command, Commands::Client { .. }) {
         teamtypev::perf::init(&directory);
         teamtypev::perf::event("proc.start", &[]);
     }
@@ -140,7 +140,7 @@ async fn main() -> Result<()> {
     teamtypev::daemon::end_program_when_directory_is_lost();
     let daemon = match cli.command {
         Commands::Perf => unreachable!("Handled before the daemon starts"),
-        Commands::Client => return run_client(directory.clone()).await,
+        Commands::Client { session } => return run_client(directory.clone(), session).await,
         Commands::Git { .. } => unreachable!("Handled before directory setup"),
         Commands::Guide { .. } | Commands::Tunnel { .. } => {
             unreachable!("Handled before the directory setup")
@@ -334,7 +334,14 @@ fn parse_share_config(command: Commands, directory: PathBuf) -> AppConfig {
     }
 }
 
-async fn run_client(directory: PathBuf) -> Result<()> {
+async fn run_client(directory: PathBuf, is_session: bool) -> Result<()> {
+    if is_session {
+        teamtypev::editor_session_shell::run(&directory)
+            .await
+            .context("The editor session failed")?;
+        // A thread that reads stdin would keep the program alive.
+        exit(0);
+    }
     let jsonrpc_forwarder = UnixJSONRPCForwarder {};
     jsonrpc_forwarder
         .connection(&directory)
@@ -420,7 +427,7 @@ fn get_temporary_directory(cli: &Cli) -> Result<Option<TempDir>> {
                 Ok(None)
             }
         }
-        Commands::Client
+        Commands::Client { .. }
         | Commands::Git { .. }
         | Commands::Tunnel { .. }
         | Commands::AgentEdit { .. }

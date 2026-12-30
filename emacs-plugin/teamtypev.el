@@ -9,27 +9,20 @@
 (require 'jsonrpc)
 (require 'cl-lib)
 
-;;; Client Management
+;;; The session
+;; `teamtypev client --session' keeps it: what the daemon knows, unanswered edits, reconnecting.
+;; This plugin reports each change as the whole text, applies a patch only when nothing newer is
+;; unreported, and tells a new client its counts and text.  See docs/editor-session.md.
 
-;; Registry of active clients. Each client is a plist with:
-;; :root-dir - the root directory containing .teamtypev
-;; :process - the teamtypev client process
-;; :connection - the JSON-RPC connection
-;; :files - hash table mapping file paths to file state
 ;; 🧑 "Treat us as a separate project."
 (defvar teamtypev--clients nil
-  "List of active TeamTypeV clients.")
-
-;;; File State (buffer-local variables)
-
-(defvar-local teamtypev--editor-revision 0
-  "Number of operations this editor has made to the current buffer.")
-
-(defvar-local teamtypev--daemon-revision 0
-  "Number of operations received from the daemon for the current buffer.")
+  "The running clients, each a plist with :root-dir, :connection, :ready and :restarts.")
 
 (defvar-local teamtypev--client nil
-  "The teamtypev client associated with this buffer.")
+  "The teamtypev client of the current buffer, while it is shared.")
+
+(defvar-local teamtypev--tab nil
+  "The name of the buffer's session; a new one for each opening.")
 
 (defvar-local teamtypev--file nil
   "The file of the session, which `buffer-file-name' no longer names after a rename.")
@@ -38,36 +31,34 @@
   "Whether native writes are forbidden for this buffer.")
 
 (defvar-local teamtypev--synced nil
-  "Non-nil once the daemon acknowledged `open' for this buffer in the session.
-Edits from the daemon are applied only then: before, or after a close,
-they belong to another session.")
+  "Non-nil once the daemon shares the file.")
 
-(defvar-local teamtypev--session nil
-  "A fresh object per `open' request.
-It tells the answer to an old request from the answer to the current one.")
+(defvar-local teamtypev--turn 0
+  "How many changes were reported.")
 
-(defvar-local teamtypev--shadow nil
-  "The text of the buffer as the daemon knows it.
-That is the content sent at open, with every edit sent or received since
-applied.  Local changes are computed against it.")
+(defvar-local teamtypev--seen 0
+  "How many patches were applied.")
 
-(defvar-local teamtypev--ignore-changes nil
-  "When non-nil, buffer changes are ignored and not sent to daemon.")
+(defvar-local teamtypev--tick nil
+  "`buffer-chars-modified-tick' as of the text that the client last got.")
+
+(defvar-local teamtypev--opened-with nil
+  "The text that the buffer was opened with, until the client has kept it.
+Nothing is reported before that, and a new client is given this text first.")
 
 (defvar-local teamtypev--failures 0
-  "Number of edits from the daemon that failed to apply in a row.")
+  "Number of patches that failed to apply in a row.")
 
-(defvar-local teamtypev--confirmed nil
-  "The last text that the daemon is known to know: it acknowledged it, or edited it since.")
+(defvar-local teamtypev--ignore-changes nil
+  "When non-nil, buffer changes are others'.")
 
-(defvar-local teamtypev--recovering nil
-  "Non-nil from the reopening after a rejected edit until the daemon accepts an edit.")
+(defvar teamtypev--unreported nil
+  "Buffers with changes to report.")
 
 ;; A change of major mode kills the other local variables; the buffer stays shared.
-(dolist (variable '(teamtypev--editor-revision teamtypev--daemon-revision teamtypev--client
-                    teamtypev--shared teamtypev--synced teamtypev--session teamtypev--shadow
-                    teamtypev--ignore-changes teamtypev--failures teamtypev--confirmed
-                    teamtypev--recovering teamtypev--file))
+(dolist (variable '(teamtypev--client teamtypev--tab teamtypev--file teamtypev--shared
+                    teamtypev--synced teamtypev--turn teamtypev--seen teamtypev--tick
+                    teamtypev--opened-with teamtypev--failures teamtypev--ignore-changes))
   (put variable 'permanent-local t))
 
 ;;; Utility Functions
@@ -147,59 +138,75 @@ STARTS, if given, is `teamtypev--line-starts' of TEXT, to look up many positions
 
 (defun teamtypev--find-or-create-client (root-dir)
   "Find or create a TeamTypeV client for ROOT-DIR."
-  ;; Look for existing client for this root directory.
-  (let ((client (cl-find-if (lambda (c) (string= (plist-get c :root-dir) root-dir))
-                            teamtypev--clients)))
-    (or client
-        (teamtypev--create-client root-dir))))
+  (or (cl-find-if (lambda (c) (string= (plist-get c :root-dir) root-dir)) teamtypev--clients)
+      (teamtypev--create-client root-dir)))
 
-(defun teamtypev--create-client (root-dir)
-  "Create a new TeamTypeV client for ROOT-DIR."
+(defun teamtypev--create-client (root-dir &optional restarts)
+  "Create a new TeamTypeV client for ROOT-DIR, after RESTARTS, the times at which one ended."
   (let* ((default-directory root-dir) ; Set working directory for the process.
-         (process-name (format "teamtypev-%s" root-dir))
          (process (make-process
-                   :name process-name
+                   :name (format "teamtypev-%s" root-dir)
                    :buffer nil ; Do not append output of this process to any buffer.
-                   :command '("teamtypev" "client")
+                   :command '("teamtypev" "client" "--session")
                    :connection-type 'pipe
                    :noquery t))
          (connection (make-instance 'jsonrpc-process-connection
                                     :process process
                                     :notification-dispatcher #'teamtypev--handle-notification
-                                    :on-shutdown `(lambda (_conn)
-                                                    (teamtypev--daemon-lost ,root-dir))))
-         (client (list :root-dir root-dir
-                       :process process
-                       :connection connection
-                       :files (make-hash-table :test 'equal))))
+                                    :on-shutdown #'teamtypev--client-lost))
+         (client (list :root-dir root-dir :connection connection :ready nil :restarts restarts)))
     (push client teamtypev--clients)
-    (message "Connected to TeamTypeV daemon in %s" root-dir)
+    ;; This file is dynamically bound, so the callbacks get `client' by backquote.
+    (jsonrpc-async-request connection 'hello `(:pid ,(emacs-pid))
+                           :success-fn `(lambda (_) (plist-put ',client :ready t))
+                           :error-fn #'ignore
+                           :timeout nil)
     client))
 
-(defun teamtypev--connection-ended-p ()
-  "Whether the connection of the current buffer's client has ended.
-jsonrpc.el then first reports an error of its own for each unanswered request; after that,
-`teamtypev--daemon-lost' does what is needed."
-  (when-let ((process (plist-get teamtypev--client :process)))
-    (not (process-live-p process))))
+(defun teamtypev--buffers (client)
+  "The buffers that CLIENT shares."
+  (cl-remove-if-not (lambda (buffer) (eq (buffer-local-value 'teamtypev--client buffer) client))
+                    (buffer-list)))
 
-(defun teamtypev--daemon-lost (root-dir)
-  "Tell the user the daemon for ROOT-DIR is gone and stop edits that would not be shared."
-  (setq teamtypev--clients
-        (cl-remove-if (lambda (c) (string= (plist-get c :root-dir) root-dir)) teamtypev--clients))
-  (let (unconfirmed)
-    (dolist (buffer (buffer-list))
-      (with-current-buffer buffer
-        (when (and teamtypev--client (string= (plist-get teamtypev--client :root-dir) root-dir))
-          (unless (equal teamtypev--confirmed (teamtypev--buffer-content))
-            (push (buffer-name) unconfirmed))
-          (setq-local teamtypev--client nil)
-          (setq buffer-read-only t))))
-    (message "Connection to TeamTypeV daemon in %s lost. Restart the daemon, then reopen the files.%s" root-dir
-             (if unconfirmed
-                 (format " What you typed last may be only in the buffer %s: copy it from there first."
-                         (string-join unconfirmed ", "))
-               ""))))
+(defun teamtypev--client-lost (connection)
+  "Start a client anew for the buffers of the one that had CONNECTION, which ended."
+  (when-let ((client (cl-find connection teamtypev--clients
+                              :key (lambda (c) (plist-get c :connection)))))
+    (setq teamtypev--clients (delq client teamtypev--clients))
+    (when-let ((buffers (teamtypev--buffers client)))
+      (let* ((root-dir (plist-get client :root-dir))
+             (restarts (cl-remove-if (lambda (at) (> (- (float-time) at) 60))
+                                     (cons (float-time) (plist-get client :restarts)))))
+        (cond
+         ((not (plist-get client :ready))
+          (dolist (buffer buffers)
+            (with-current-buffer buffer
+              (teamtypev--stopped
+               "`teamtypev client --session' did not start: update TeamTypeV"))))
+         ((> (length restarts) 3)
+          (dolist (buffer buffers)
+            (with-current-buffer buffer
+              (teamtypev--stopped "`teamtypev client' keeps ending"))))
+         (t
+          (message "TeamTypeV: the client in %s ended; starting it again" root-dir)
+          (let ((new (teamtypev--create-client root-dir restarts)))
+            (dolist (buffer buffers)
+              (with-current-buffer buffer
+                (setq-local teamtypev--client new)
+                (if teamtypev--opened-with
+                    (teamtypev--send 'open (teamtypev--open-params teamtypev--opened-with))
+                  ;; The text holds all that was not reported.
+                  (setq-local teamtypev--tick (buffer-chars-modified-tick))
+                  (teamtypev--send
+                   'open (append (teamtypev--open-params (teamtypev--buffer-content))
+                                 `(:resume (:turn ,teamtypev--turn
+                                            :seen ,teamtypev--seen))))))))))))))
+
+(defun teamtypev--send (method params)
+  "Send the notification METHOD with PARAMS to the current buffer's client."
+  ;; A client that ended takes nothing; `teamtypev--client-lost' tells the next one all.
+  (ignore-errors
+    (jsonrpc-notify (plist-get teamtypev--client :connection) method params)))
 
 ;;; File Operations
 
@@ -227,105 +234,49 @@ jsonrpc.el then first reports an error of its own for each unanswered request; a
     (add-hook 'write-contents-functions #'teamtypev--save nil t)
     (teamtypev--track-changes)))
 
-(defun teamtypev--open-answered (filepath session)
-  "Handle the daemon's answer to the `open' request SESSION for FILEPATH.
-The answer of an older request (the buffer was closed and reopened meanwhile) must not start the
-current session: the daemon's edits for the old session precede the answer to the new `open'."
-  (when-let ((buffer (find-buffer-visiting filepath)))
-    (with-current-buffer buffer
-      (setq-local teamtypev--shared t)
-      ;; The daemon sends this session's edits after the answer to `open'.
-      (when (eq teamtypev--session session)
-        (setq-local teamtypev--synced t))))
-  (message "TeamTypeV: tracking %s" filepath))
-
-(cl-defun teamtypev--open-file (client filepath &optional base)
-  "Open FILEPATH with CLIENT.
-With BASE, the text the daemon has for it, send the buffer's difference from it as an edit."
+(cl-defun teamtypev--open-file (client filepath &optional disk)
+  "Share the current buffer, which visits FILEPATH, through CLIENT.
+With DISK, the text of the file, open with it and report the buffer's text as a change."
   (unless (memq (coding-system-base buffer-file-coding-system)
                 '(utf-8 utf-8-auto utf-8-with-signature prefer-utf-8 us-ascii undecided))
     (message "TeamTypeV: %s is not shared, because only UTF-8 files are and Emacs read it as %s"
              filepath buffer-file-coding-system)
     (cl-return-from teamtypev--open-file nil))
-  (condition-case err
-      (jsonrpc-request (plist-get client :connection) 'daemonWriter '(:check t))
-    (error
-     (message "TeamTypeV needs a daemon with daemon-owned saves: %S" err)
-     (cl-return-from teamtypev--open-file nil)))
   (teamtypev--protect-files)
   ;; This hook is buffer-local of itself: a global `add-hook' reaches only one buffer.
   (add-hook 'write-contents-functions #'teamtypev--save nil t)
   (setq-local teamtypev--client client)
-  (setq-local teamtypev--recovering nil)
-  (teamtypev--send-open filepath (or base (teamtypev--buffer-content)))
-  (teamtypev--resync))
-
-(defun teamtypev--send-open (filepath content)
-  "Start a session for FILEPATH, visited by the current buffer, from the text CONTENT."
-  (setq-local teamtypev--editor-revision 0)
-  (setq-local teamtypev--daemon-revision 0)
+  (setq-local teamtypev--tab (format "%x-%x" (emacs-pid) (random most-positive-fixnum)))
+  (setq-local teamtypev--file filepath)
+  (setq-local teamtypev--turn 0)
+  (setq-local teamtypev--seen 0)
   (setq-local teamtypev--failures 0)
   (setq-local teamtypev--synced nil)
-  (setq-local teamtypev--session (list 'session))
-  (setq-local teamtypev--shadow content)
-  (setq-local teamtypev--confirmed content)
-  (setq-local teamtypev--file filepath)
+  (setq-local teamtypev--opened-with (or disk (teamtypev--buffer-content)))
+  (setq-local teamtypev--tick (and (not disk) (buffer-chars-modified-tick)))
+  (teamtypev--track-changes)
+  (teamtypev--send 'open (teamtypev--open-params teamtypev--opened-with)))
 
-  (let* ((uri (teamtypev--path-to-uri filepath))
-         (session teamtypev--session)
-         (connection (plist-get teamtypev--client :connection)))
-
-    ;; Requests must not block: a blocking `jsonrpc-request' returns at the response and leaves
-    ;; an edit notification that follows it unread until the daemon sends more data.
-    (teamtypev--track-changes)
-    (jsonrpc-async-request
-     connection 'open `(:uri ,uri :content ,content :daemonWrites t)
-     ;; This file is dynamically bound, so the callbacks get `filepath' by backquote.
-     :success-fn `(lambda (_result) (teamtypev--open-answered ,filepath ',session))
-     :error-fn `(lambda (err)
-                  (message "TeamTypeV error opening file: %S" err)
-                  (when-let ((buffer (find-buffer-visiting ,filepath)))
-                    (with-current-buffer buffer
-                      (when (and (eq teamtypev--session ',session) (not (teamtypev--connection-ended-p)))
-                        (if teamtypev--recovering
-                            (teamtypev--give-up (plist-get err :message))
-                          (setq-local teamtypev--client nil)
-                          (setq-local teamtypev--synced nil))))))
-     ;; The daemon answers once it has saved, which takes as long as its disk is full. After a dropped
-     ;; answer the buffer would send edits but take none.
-     :timeout nil)))
-
-(defun teamtypev--recover (why)
-  "Open the file again after the daemon rejected an edit because of WHY, and so forgot the file.
-The daemon gets the last text it knew, then the difference to the buffer, so that nothing typed is lost."
-  (if teamtypev--recovering
-      (teamtypev--give-up why)
-    (message "TeamTypeV: the daemon rejected an edit of %s (%s). Reopening it." buffer-file-name why)
-    (teamtypev--send-open buffer-file-name teamtypev--confirmed)
-    (setq-local teamtypev--recovering t)
-    (teamtypev--resync)))
-
-(defun teamtypev--edit-answered (buffer session text error)
-  "Handle the daemon's answer to an edit of SESSION in BUFFER that led to TEXT, rejected with ERROR."
-  (when (buffer-live-p buffer)
-    (with-current-buffer buffer
-      ;; Answers to earlier sessions, such as the edits following a rejected one, do not count.
-      (when (and teamtypev--client (eq teamtypev--session session)
-                 (not (and error (teamtypev--connection-ended-p))))
-        (if error
-            (teamtypev--recover (plist-get error :message))
-          (setq-local teamtypev--confirmed text)
-          (setq-local teamtypev--recovering nil))))))
+(defun teamtypev--open-params (text)
+  "The `open' of the current buffer with TEXT."
+  `(:tab ,teamtypev--tab :uri ,(teamtypev--path-to-uri teamtypev--file) :text ,text))
 
 (defun teamtypev--close-file ()
   "Close the current file in TeamTypeV."
-  (when (and teamtypev--client (or teamtypev--file buffer-file-name))
-    (let* ((uri (teamtypev--path-to-uri (or teamtypev--file buffer-file-name)))
-           (connection (plist-get teamtypev--client :connection)))
-      (jsonrpc-notify connection 'close `(:uri ,uri))
-      (setq-local teamtypev--synced nil)
-      (setq-local teamtypev--session nil)
-      (setq-local teamtypev--client nil))))
+  (when teamtypev--client
+    (teamtypev--report)
+    (teamtypev--send 'close `(:tab ,teamtypev--tab))
+    (setq-local teamtypev--synced nil)
+    (setq-local teamtypev--client nil)))
+
+(defun teamtypev--stopped (why)
+  "Stop sharing the current buffer because of WHY."
+  (if (and (not teamtypev--synced) (not teamtypev--shared) (= teamtypev--turn 0))
+      ;; It never was: it stays an ordinary buffer.
+      (progn
+        (message "TeamTypeV error opening file: %s" why)
+        (setq-local teamtypev--client nil))
+    (teamtypev--give-up why)))
 
 (defun teamtypev--give-up (why)
   "Stop sharing the current buffer because of WHY.
@@ -355,78 +306,40 @@ Its text stays.  It becomes read-only and refuses to save, so that it cannot ove
 
 ;;; Change Tracking
 
-(defun teamtypev--send-edit (start end replacement)
-  "Send the edit replacing START to END (zero-based (LINE . CHARACTER) pairs) with REPLACEMENT.
-With nil START the delta is empty."
-  (let ((delta (if start
-                   `[(:range (:start (:line ,(car start) :character ,(cdr start))
-                              :end (:line ,(car end) :character ,(cdr end)))
-                      :replacement ,replacement)]
-                 []))
-        (uri (teamtypev--path-to-uri buffer-file-name))
-        (connection (plist-get teamtypev--client :connection)))
-    ;; Protocol: send with the number of daemon edits applied, then count it as ours.
-    (let ((revision teamtypev--daemon-revision))
-      (setq-local teamtypev--editor-revision (1+ teamtypev--editor-revision))
-      (jsonrpc-async-request
-       connection 'edit
-       `(:uri ,uri :revision ,revision :delta ,delta)
-       ;; This file is dynamically bound, so the callbacks get their values by backquote.
-       ;; The default success callback fails on the daemon\'s string result.
-       :success-fn `(lambda (_result)
-                      (teamtypev--edit-answered ,(current-buffer) ',teamtypev--session ,teamtypev--shadow nil))
-       :error-fn `(lambda (err)
-                    (teamtypev--edit-answered ,(current-buffer) ',teamtypev--session nil err))
-       ;; A dropped answer would leave `teamtypev--confirmed' behind the daemon.
-       :timeout nil))))
+(defun teamtypev--point ()
+  "Where the cursor is in the shared text."
+  (save-restriction
+    (widen)
+    (save-excursion
+      (let ((column (- (point) (line-beginning-position)))
+            (line (1- (line-number-at-pos (point) t))))
+        (list :line line
+              :character (+ column (if (= line 0) (length (teamtypev--bom)) 0)))))))
 
-(defun teamtypev--send-difference (old new)
-  "Send the edit that turns the text OLD into NEW, if they differ."
-  (let* ((limit (min (length old) (length new)))
-         (prefix 0)
-         (suffix 0))
-    (while (and (< prefix limit) (eq (aref old prefix) (aref new prefix)))
-      (setq prefix (1+ prefix)))
-    (while (and (< (+ prefix suffix) limit)
-                (eq (aref old (- (length old) suffix 1)) (aref new (- (length new) suffix 1))))
-      (setq suffix (1+ suffix)))
-    (unless (and (= prefix (length old)) (= prefix (length new)))
-      (teamtypev--send-edit (teamtypev--offset-to-line-col old prefix)
-                            (teamtypev--offset-to-line-col old (- (length old) suffix))
-                            (substring new prefix (- (length new) suffix))))))
+(defun teamtypev--report (&optional even-unchanged)
+  "Give the client the buffer's text if it changed, or if EVEN-UNCHANGED."
+  (when (and teamtypev--client (not teamtypev--opened-with)
+             (or even-unchanged (not (eql teamtypev--tick (buffer-chars-modified-tick)))))
+    (setq-local teamtypev--turn (1+ teamtypev--turn))
+    (setq-local teamtypev--tick (buffer-chars-modified-tick))
+    (teamtypev--send 'change `(:tab ,teamtypev--tab :text ,(teamtypev--buffer-content)
+                               :point ,(teamtypev--point)))))
 
-(defun teamtypev--resync ()
-  "Make the daemon's text, `teamtypev--shadow', the buffer's, by sending the difference."
-  (when teamtypev--shadow
-    (let ((text (teamtypev--buffer-content)))
-      (unless (equal text teamtypev--shadow)
-        (let ((old teamtypev--shadow))
-          (setq-local teamtypev--shadow text)
-          (teamtypev--send-difference old text))))))
+(defun teamtypev--report-all ()
+  "Report the buffers that changed."
+  (let ((buffers teamtypev--unreported))
+    (setq teamtypev--unreported nil)
+    (dolist (buffer buffers)
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer
+          (teamtypev--report))))))
 
-(defun teamtypev--after-change (beg end len)
-  "Send the change of the region BEG to END, which replaced LEN characters, to the daemon.
-The old text is taken from `teamtypev--shadow', not from where Emacs says it changed: some commands
-(`upcase-region', `replace-regexp-in-region', ...) report regions that do not match, and some
-report an after-change without a before-change.  If the report does not fit what is in the buffer,
-the difference is sent instead, so that the daemon never has text other than the buffer's."
-  (unless teamtypev--ignore-changes
-    (when (and teamtypev--client teamtypev--shadow)
-      (let* ((old teamtypev--shadow)
-             (text (teamtypev--buffer-content))
-             (from (1- beg))
-             (to (+ from len))
-             (replacement (and (<= 0 from) (<= end (1+ (length text))) (substring text from (1- end))))
-             (expected (and replacement (<= to (length old))
-                            (concat (substring old 0 from) replacement (substring old to)))))
-        (setq-local teamtypev--shadow text)
-        (cond
-         ((equal old text))             ; Nothing changed.
-         ((and expected (equal expected text))
-          (teamtypev--send-edit (teamtypev--offset-to-line-col old from)
-                                (teamtypev--offset-to-line-col old to)
-                                replacement))
-         (t (teamtypev--send-difference old text)))))))
+(defun teamtypev--after-change (&rest _)
+  "Report the current buffer once what changes it has ended."
+  (unless (or teamtypev--ignore-changes (memq (current-buffer) teamtypev--unreported))
+    (unless teamtypev--unreported
+      (run-at-time 0 nil #'teamtypev--report-all))
+    (push (current-buffer) teamtypev--unreported)))
 
 (defun teamtypev--track-changes ()
   "Start tracking changes for the current buffer."
@@ -436,10 +349,9 @@ the difference is sent instead, so that the daemon never has text other than the
 (defun teamtypev--save ()
   "Ask the daemon to save this shared buffer without writing it from Emacs."
   (when (or teamtypev--shared teamtypev--client)
-    (unless teamtypev--client (user-error "TeamTypeV daemon is disconnected"))
-    (jsonrpc-request
-     (plist-get teamtypev--client :connection) 'save
-     `(:uri ,(teamtypev--path-to-uri buffer-file-name)))
+    (unless teamtypev--client (user-error "TeamTypeV no longer shares this buffer"))
+    (teamtypev--report)
+    (jsonrpc-request (plist-get teamtypev--client :connection) 'save `(:tab ,teamtypev--tab))
     (set-visited-file-modtime)
     ;; `basic-save-buffer' gives the buffer this coding system, here that of the daemon's answer, and
     ;; so would drop its CRLF line ends.
@@ -450,51 +362,58 @@ the difference is sent instead, so that the daemon never has text other than the
 
 ;;; Protocol Message Handlers
 
-(defun teamtypev--handle-notification (_conn method params)
-  "Handle JSON-RPC notifications from daemon."
-  (cond
-   ((string= method "edit")
-    (teamtypev--handle-edit-notification params))
-   ;; Where the cursors of others are is not shown.
-   ((string= method "cursor"))
-   (t
-    (message "Unknown teamtypev notification: %s" method))))
-
-(defun teamtypev--handle-edit-notification (params)
-  "Handle an 'edit' notification from the daemon.
-
-Protocol: `teamtypev--daemon-revision' counts the daemon edits applied, `teamtypev--editor-revision' our
-own edits sent.  An edit is applied iff its revision equals `teamtypev--editor-revision'; otherwise the
-daemon will send a transformed one.  An edit that cannot be applied is answered with an empty delta
-\(counted as our own edit), so that the daemon does not think we applied it."
-  (let* ((uri (plist-get params :uri))
-         (revision (plist-get params :revision))
-         (delta (plist-get params :delta))
-         (filepath (teamtypev--uri-to-path uri))
-         (buffer (find-buffer-visiting filepath)))
-
-    (when buffer
+(defun teamtypev--handle-notification (connection method params)
+  "Handle the notification METHOD with PARAMS from the client of CONNECTION."
+  (let* ((method (format "%s" method))
+         (tab (plist-get params :tab))
+         (buffer (and tab (cl-find-if
+                           (lambda (buffer)
+                             (and (equal (buffer-local-value 'teamtypev--tab buffer) tab)
+                                  (buffer-local-value 'teamtypev--client buffer)))
+                           (buffer-list)))))
+    (cond
+     ;; Where the cursors of others are is not shown.
+     ((string= method "cursor"))
+     ((string= method "connected")
+      (when (eq (plist-get params :up) :json-false)
+        (message "TeamTypeV: no daemon. What you type is kept and shared once one runs; nothing is saved until then.")))
+     ;; What a client that ended still had on its way does not count.
+     ((and buffer (eq connection (plist-get (buffer-local-value 'teamtypev--client buffer)
+                                            :connection)))
       (with-current-buffer buffer
-        (when (and teamtypev--client teamtypev--synced)
-          ;; Normally a no-op: the buffer is what the daemon knows.
-          (teamtypev--resync))
-        ;; Edits for a buffer that is not synced (open not acknowledged yet, or closed) belong to
-        ;; another session.
-        (when (and teamtypev--client teamtypev--synced (eql revision teamtypev--editor-revision))
-          (if (teamtypev--apply-delta delta)
-              (progn
-                (setq-local teamtypev--failures 0)
-                (setq-local teamtypev--daemon-revision (1+ teamtypev--daemon-revision))
-                (setq-local teamtypev--confirmed teamtypev--shadow)
-                ;; If something else changed the buffer while applying (hooks), tell the daemon.
-                (teamtypev--resync))
-            ;; The daemon sends the edit again after the empty one.
-            (setq-local teamtypev--failures (1+ teamtypev--failures))
-            (if (< teamtypev--failures 3)
-                (progn
-                  (message "TeamTypeV: could not apply an edit from the daemon, answering with an empty edit")
-                  (teamtypev--send-edit nil nil nil))
-              (teamtypev--give-up "an edit from the daemon keeps failing"))))))))
+        (pcase method
+          ("kept"
+           (setq-local teamtypev--opened-with nil)
+           (teamtypev--report))
+          ("opened"
+           (setq-local teamtypev--shared t)
+           (setq-local teamtypev--synced t)
+           (message "TeamTypeV: tracking %s" teamtypev--file))
+          ("patch" (teamtypev--patch params))
+          ("stopped" (teamtypev--stopped (plist-get params :why)))
+          (_ (message "Unknown teamtypev notification: %s" method))))))))
+
+(defun teamtypev--patch (params)
+  "Apply the patch of PARAMS to the current buffer, unless something newer must be reported."
+  (cond
+   ((not (eql teamtypev--tick (buffer-chars-modified-tick))) (teamtypev--report))
+   ((eql (plist-get params :turn) teamtypev--turn)
+    (if-let ((new (teamtypev--apply-delta (plist-get params :delta))))
+        (progn
+          (setq-local teamtypev--failures 0)
+          (setq-local teamtypev--seen (1+ teamtypev--seen))
+          (setq-local teamtypev--tick (buffer-chars-modified-tick))
+          (teamtypev--send 'applied `(:tab ,teamtypev--tab :seen ,teamtypev--seen))
+          ;; If something else changed the buffer while applying (hooks), tell the client.
+          (unless (equal new (teamtypev--buffer-content))
+            (teamtypev--report t)))
+      ;; The daemon sends the patch again after a report.
+      (setq-local teamtypev--failures (1+ teamtypev--failures))
+      (if (< teamtypev--failures 3)
+          (progn
+            (message "TeamTypeV: could not apply a patch, asking for it again")
+            (teamtypev--report t))
+        (teamtypev--give-up "a patch keeps failing"))))))
 
 (defun teamtypev--resolve-delta (text delta)
   "The list of (BEG END REPLACEMENT) in offsets of TEXT for DELTA, sorted by position, or nil.
@@ -690,7 +609,7 @@ Emacs picks the changes within a region by guesswork, which can hit their text."
         (setq pending-undo-list nil)))))
 
 (defun teamtypev--apply-delta (delta)
-  "Apply DELTA to the current buffer.  Return non-nil if it was applied.
+  "Apply DELTA to the current buffer.  Return the shared text that it makes if it was applied.
 If it cannot be applied (a position does not exist, the buffer is read-only, ...) the buffer is unchanged.
 The edits refer to the text before any of them, so they are applied from the end."
   (setq-local teamtypev--ignore-changes t)
@@ -698,7 +617,7 @@ The edits refer to the text before any of them, so they are applied from the end
   (unwind-protect
       ;; A buffer the user made read-only still shows the shared file.
       (let* ((inhibit-read-only t)
-             (text teamtypev--shadow)
+             (text (teamtypev--buffer-content))
              (changes (catch 'teamtypev-invalid (teamtypev--resolve-delta text delta))))
         (when (and (listp changes) text)
           (let ((new (teamtypev--apply-changes text changes))
@@ -733,9 +652,7 @@ The edits refer to the text before any of them, so they are applied from the end
                           ;; Pushed from the last change to the first, so sorted.
                           (teamtypev--rebase-history applied))
                         (teamtypev--end-stale-undo))))
-                  ;; What the daemon expects the buffer to be now.
-                  (setq-local teamtypev--shadow new)
-                  t)
+                  new)
               (error nil)))))
     (setq-local teamtypev--ignore-changes nil)))
 
@@ -766,6 +683,7 @@ The edits refer to the text before any of them, so they are applied from the end
   (add-hook 'find-file-hook #'teamtypev--file-opened)
   (add-hook 'after-change-major-mode-hook #'teamtypev--after-major-mode)
   (add-hook 'kill-buffer-hook #'teamtypev--close-file)
+  (add-hook 'kill-emacs-hook #'teamtypev--report-all)
   (add-hook 'after-set-visited-file-name-hook #'teamtypev--visited-file-renamed)
   (advice-add 'verify-visited-file-modtime :around #'teamtypev--verify-file-modtime)
   (teamtypev--prevent-prompt-when-file-changes-on-disk))

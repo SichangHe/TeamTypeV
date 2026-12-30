@@ -195,7 +195,13 @@ A file or image missing here? The sharer's ignore rules decide what is shared. R
     ///
     /// Opens a JSON-RPC connection to the daemon (the running `teamtypev share` or `join`) on
     /// stdin/stdout. Editor plugins start this themselves.
-    Client,
+    Client {
+        /// Keep the editor's session here: the plugin only tells changes and applies patches.
+        ///
+        /// Appends every change to a file in `.teamtypev/tabs/`; else takes very little.
+        #[arg(long)]
+        session: bool,
+    },
     /// Reach a port that the sharer forwards (`share --forward-port`) on localhost.
     ///
     /// Needs no shared directory.

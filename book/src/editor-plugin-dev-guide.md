@@ -27,6 +27,9 @@ So if your editor plugin system allows connecting to an LSP, you'll hopefully ca
 The editor plugin will need to spawn the command `teamtypev client` (which is our helper tool to connect to a running TeamTypeV daemon), and speak JSON-RPC (with Content-Length headers) with the standard input/output of that process.
 Think of `teamtypev client` as the LSP Server when looking at it from the editor's perspective.
 
+`teamtypev client` passes on the daemon's protocol, described below.
+`teamtypev client --session` instead keeps unanswered edits and reconnects itself; the plugin then speaks the much smaller protocol of [`docs/editor-session.md`](https://github.com/SichangHe/TeamTypeV/blob/main/docs/editor-session.md), as the Emacs plugin does.
+
 ## File ownership
 
 A file is *owned* by the editors that sent an "open" message for it, until each of them sends "close".
