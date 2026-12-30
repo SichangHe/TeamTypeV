@@ -3308,6 +3308,22 @@ mod tests {
         }
     }
 
+    /// Nothing else happens any more: the daemon wakes up for it.
+    #[test]
+    fn a_file_that_rests_goes_to_the_disk_itself() {
+        let mut folder = Folder::with("one\n");
+        fs::write(folder.file(), "one\ntwo\n").expect("written");
+        folder.reconcile(false).expect("works");
+        let until = folder.now + 2 * SYNC_AFTER;
+        while let Some(at) = folder.files().wake_at().filter(|at| *at < until) {
+            folder.now = at;
+            folder.reconcile(false).expect("works");
+        }
+        folder.assert_has("one\ntwo\n", "at rest");
+        let path = folder.path.clone();
+        assert!(folder.files().entries[&path].is_synced);
+    }
+
     /// Typing for long in a big file: neither the store nor what is written to it grows with the file.
     #[test]
     fn the_store_has_no_text_twice() {

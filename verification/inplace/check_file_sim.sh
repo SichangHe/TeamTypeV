@@ -14,9 +14,13 @@ run() {
     # A broken rule may also make a call never end. Building first, so that only the tests are timed.
     (cd "$tmp" && $CARGO test --locked -p teamtypev --lib --no-default-features \
         --config profile.test.package.teamtypev.opt-level=1 --no-run >"$tmp/log" 2>&1 || exit
-    timeout 600 $CARGO test --locked -p teamtypev --lib --no-default-features \
-        --config profile.test.package.teamtypev.opt-level=1 -- files_sim files::tests store::tests >"$tmp/log" 2>&1
-    code=$?; [ $code != 124 ] || echo "test result: FAILED panicked at a call that
+    code=0 # The simulation takes minutes, so only if the other tests notice nothing.
+    for tests in "files::tests store::tests" files_sim; do
+        # shellcheck disable=SC2086 # several words
+        timeout 600 $CARGO test --locked -p teamtypev --lib --no-default-features \
+            --config profile.test.package.teamtypev.opt-level=1 -- $tests >"$tmp/log" 2>&1 || { code=$?; break; }
+    done
+    [ $code != 124 ] || echo "test result: FAILED panicked at a call that
 never ends" >>"$tmp/log"; exit $code)
 }
 run || { echo "BAD the simulation fails without a broken rule"; tail -30 "$tmp/log"; exit 1; }
