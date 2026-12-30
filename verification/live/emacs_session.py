@@ -557,6 +557,58 @@ def a_save_that_cannot_be_stored_ends() -> None:
     folder.up()
 
 
+STUB_CLIENT = """#!/usr/bin/env python3
+# Answers a save and sends a patch in one write, as a client does while somebody else types.
+import json, sys
+
+def read():
+    header = b""
+    while not header.endswith(b"\\r\\n\\r\\n"):
+        byte = sys.stdin.buffer.read(1)
+        if not byte:
+            sys.exit()
+        header += byte
+    return json.loads(sys.stdin.buffer.read(int(header.split()[1])))
+
+def framed(message):
+    body = json.dumps({"jsonrpc": "2.0", **message}).encode()
+    return b"Content-Length: %d\\r\\n\\r\\n" % len(body) + body
+
+def send(*messages):
+    sys.stdout.buffer.write(b"".join(map(framed, messages)))
+    sys.stdout.buffer.flush()
+
+turn = 0
+while True:
+    got = read()
+    method, params = got.get("method"), got.get("params", {})
+    turn += method == "change"
+    if method == "hello":
+        send({"id": got["id"], "result": {}})
+    elif method == "open":
+        send({"method": "opened", "params": {"tab": params["tab"]}})
+    elif method == "save":
+        start = {"line": 0, "character": 0}
+        delta = [{"range": {"start": start, "end": start}, "replacement": "theirs "}]
+        send({"id": got["id"], "result": "success"},
+             {"method": "patch", "params": {"tab": params["tab"], "turn": turn, "delta": delta}})
+"""
+
+
+def patch_behind_the_answer_to_a_save() -> None:
+    """What comes in one piece with the answer to a save must not wait for the next message."""
+    programs = WORK / "stub"
+    programs.mkdir()
+    _ = (programs / "teamtypev").write_text(STUB_CLIENT)
+    (programs / "teamtypev").chmod(0o755)
+    folder = Folder("behind", {"a.txt": "one\n"})
+    emacs = Emacs("behind", programs)
+    file = folder.path / "a.txt"
+    emacs.open(file)
+    emacs.save(file)
+    until("the patch in the buffer", lambda: emacs.has(file, "theirs"), 5)
+
+
 CASES = [
     revert, indirect_buffer, saved_without_a_daemon, saved_while_the_daemon_is_away, saved_while_the_daemon_hangs,
     *[lambda how=how, other=other: left(how, other)
@@ -567,7 +619,7 @@ CASES = [
     *[lambda how=how: asked_before_overwriting(how) for how in ["hung", "unreadable"]], write_protected,
     changed_without_a_hook,
     *[lambda how=how: ended_by_a_signal(how) for how in [signal.SIGTERM, signal.SIGHUP]],
-    a_save_that_cannot_be_stored_ends,
+    a_save_that_cannot_be_stored_ends, patch_behind_the_answer_to_a_save,
 ]
 
 

@@ -460,11 +460,22 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
   (add-hook 'after-change-functions #'teamtypev--after-change nil t))
 
 ;; 🧑 "their save just tells teamtype to write"
+(defun teamtypev--read-on (connection)
+  "Read what CONNECTION got behind the answer to a request."
+  ;; The answer leaves `jsonrpc-request' by a throw out of the process filter, so that what came in
+  ;; one piece with it, such as a patch, would wait until the client says something again.
+  (when (cl-typep connection 'jsonrpc-process-connection)
+    (let ((process (jsonrpc--process connection)))
+      (run-at-time 0 nil (process-filter process) process ""))))
+
 (defun teamtypev--ask-to-save ()
   "Report what is unreported, and ask the client to save."
   (teamtypev--report)
-  (jsonrpc-request (plist-get teamtypev--client :connection) 'save
-                   `(:tab ,teamtypev--tab :text ,(teamtypev--buffer-content)) :timeout 15))
+  (let ((connection (plist-get teamtypev--client :connection)))
+    (unwind-protect
+        (jsonrpc-request connection 'save
+                         `(:tab ,teamtypev--tab :text ,(teamtypev--buffer-content)) :timeout 15)
+      (teamtypev--read-on connection))))
 
 (defun teamtypev--save ()
   "Ask TeamTypeV to save this shared buffer.
