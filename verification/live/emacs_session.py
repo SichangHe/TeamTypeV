@@ -280,6 +280,21 @@ def left(how: str, other: str) -> None:
     check("IMPORTANT" not in folder.journals(), "the journal stays")
 
 
+def deleted_while_the_daemon_is_away() -> None:
+    folder, emacs, file = shared("deleted", {"a.txt": "alpha\n"})
+    folder.down()
+    file.unlink()
+    folder.up()
+    until("told", lambda: "no longer shared" in emacs.messages())
+    time.sleep(3)
+    check(not file.exists(), "created again")
+    emacs.type(file, "typed\\n")
+    emacs.save(file)
+    check("typed" in folder.read("a.txt"), "not saved")
+    until("sharing again", lambda: emacs.within(file, "teamtypev--synced") == "t")
+    both_ways(folder, emacs, "a.txt", "1")
+
+
 def daemon_updated() -> None:
     old = os.environ.get("SESSION_OLD_TEAMTYPEV")
     if not old:
@@ -613,7 +628,7 @@ CASES = [
     revert, indirect_buffer, saved_without_a_daemon, saved_while_the_daemon_is_away, saved_while_the_daemon_hangs,
     *[lambda how=how, other=other: left(how, other)
       for how, other in [("kill", "none"), ("kill", "same"), ("kill", "rewrite"), ("quit", "none")]],
-    daemon_updated, full_disk, two_emacs, crlf_and_no_utf_8, narrowed_two_windows_and_major_mode, renamed,
+    deleted_while_the_daemon_is_away, daemon_updated, full_disk, two_emacs, crlf_and_no_utf_8, narrowed_two_windows_and_major_mode, renamed,
     auto_revert_save_and_delete, vc_revert_and_recover_file, one_mebibyte_reports_only_what_changed,
     an_editor_without_a_session_saves,
     *[lambda how=how: asked_before_overwriting(how) for how in ["hung", "unreadable"]], write_protected,

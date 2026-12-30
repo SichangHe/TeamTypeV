@@ -549,7 +549,9 @@ Then, as without TeamTypeV, the user is asked before what another program wrote 
        (t
         (dolist (buffer (buffer-list))
           (with-current-buffer buffer
-            (when (and teamtypev--unshared-because (not teamtypev--client))
+            ;; Opening a file that was deleted would create it again.
+            (when (and teamtypev--unshared-because (not teamtypev--client)
+                       buffer-file-name (file-exists-p buffer-file-name))
               (teamtypev--file-opened)))))))
      ((string= method "copied")
       (let ((file (teamtypev--uri-to-path (plist-get params :uri)))
