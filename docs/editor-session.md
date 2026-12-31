@@ -37,13 +37,23 @@ Only the session: the daemon, or without one the client. A file that the editor 
 - the user's way out, Neovim's `:w!`, or yes to Emacs's question: `close` with `drop`, then the editor writes, then shares the buffer anew
 - a change that no hook told of (seen before the next one by the tick): report the whole text
 
+## An editor that brings texts back
+VS Code, after a reload, a crash or a quit, shows an unsaved file again as it backed it up. It writes a backup 1 s after the last change, so none while somebody keeps typing: a backup is any age.
+- such a plugin always says `resuming`; its tabs' journals stay until it closes the tab, also after it has ended and all is sent; without anything to send, 29 days
+- it keeps each tab's name by file; a new tab with the brought text is `open {tab: new, restored: old}`, reported from `opened` on
+- the client first sends what the old journal has that the document lacks; the new tab waits behind it, then starts from the brought text, and gets the rest as patches. Nothing of the brought text is sent as typed: nothing doubles, and nothing that others deleted comes back by it
+- no copy only for the latest text, or an earlier one of which nothing was removed since (its characters are all still there, in order); else, so also for a text that the tab never had (a journal remembers 10 000, at most about 200 KiB), or without its journal (another running client holds it, or what was left went to the trash): a copy goes to `.teamtypev/trash` (`copied`), and the tab shows the shared text
+- equal texts, as after typing and removing: which one is meant does not matter, as none is sent. But the backup may be newer than the client's latest, with what was removed typed again and never heard of: so the copy for an earlier text that has what the latest lacks
+- not guessed: typing that the backup has and the client never heard of is only in the copy. It cannot be told from others' text that the client does not know the tab to have
+- its clients send what ended editors left only after `hello`, and not the tabs that they resume
+
 ## Messages
 JSON-RPC with `Content-Length`, as before. Notifications, except `hello` and `save`.
 
 | plugin to client | |
 |---|---|
-| `hello {pid}` | first; answered with the client's `pid` |
-| `open {tab, uri, text, resume?: {turn, seen}}` | |
+| `hello {pid, resuming?: [tab]}` | first; answered with the client's `pid`. `resuming`: this editor [brings texts back](#an-editor-that-brings-texts-back), now these tabs' |
+| `open {tab, uri, text, resume?: {turn, seen}, restored?: tab}` | |
 | `change {tab, region or text, point?}` | `point` (cursor) tells where among equal characters the change was |
 | `applied {tab, seen}` | after each patch that was applied |
 | `save {tab, text}` | an error if the client has another `text`: then report the whole text and save again |
@@ -102,6 +112,7 @@ The daemon's answer to that `open` crosses them and comes again, transformed, as
 
 - no journal although `turn` or `seen` is not 0, or counts that the journal cannot explain: `stopped`, never a guess
 - what an ended editor left is sent only if the file and the document still have the text it was typed into; else it goes to `.teamtypev/trash` as a text file (`copied`): the user may have put it in by hand, or checked out another file
+- a patch counts only after the `open` of its session is answered: before, it may be of an earlier tab of the file
 - `applied` = `null`: nothing of the session arrived, or the daemon forgot it (30 days, or 10 000 sessions): from `base`; a left journal that old goes to the trash too
 
 ## Saving without a daemon
@@ -148,14 +159,16 @@ found by the simulation, not by reading
 2 editors, 1 peer and a program, 500 random steps with kills of each part, 20 000 seeds
 - never: lost text (a copy in the trash counts as kept), unequal texts, a buffer given up, a word there twice, one person's words at 1 place out of order
 - it cannot express an `open` that overtakes the daemon's reading of a changed file: its editors never write the file themselves, and its client opens with its own `base`, not the file's text. That fault is tested at the daemon only; the order check has seen nothing but what undo moves
-- 86 seeds (0.4%): a word torn that stays whole if the same actions, each on what its author saw then, are replayed in Automerge alone, with either side arriving first. A torn word that is torn there too is not counted
+- 89 seeds (0.4%), and 98 with editors that bring texts back: a word torn that stays whole if the same actions, each on what its author saw then, are replayed in Automerge alone, with either side arriving first. A torn word that is torn there too is not counted
   - cause: the editor protocol places by position, with no anchor. `ab⏎`: others add `z ` after the line break and then delete the break, while the editor types `c` at the start of line 2; result `abz c`, Automerge `abcz `
   - closing it needs anchors in the editor protocol, or the client working on the Automerge document
 - what an ended editor deleted may stay, as its text is then only a copy
-- the test runs 300 seeds and 3 more; any failure fails it
+- each of the 2 tests (editors that bring texts back, or do not) runs 300 seeds, the second 3 more; any failure but a known torn word fails it
+- with editors that bring texts back: nothing doubled; none lost without a copy; a copy for 3193 of 5208 texts brought back, many more than in use, as the simulated backups are mostly old. A client that instead takes what differs for typed doubles text, loses it and brings deleted text back
 - it fails on each broken rule tried: unnumbered edits, no version in `open` or in `applied`, `seen` ignored, any patch passed on, no empty edit, journal after sending, `open` with the editor's text, 1 change per report, no `kept_diff`, a patch over an unreported change; a unit test fails without the wait for patches
 
 ## Limits
+- an `open` without a version, so every first `open` of a tab, brought back or not, is compared as text with the document: what the editor deletes before `opened`, of text that the daemon's patches move meanwhile, can return (19 of 20 000 seeds with editors that bring texts back)
 - typing without a pause delays others' changes, as before
 - the client still handles the whole text per change: its time per key grows with the file (20 keys in 1 MB reach the disk in 0.2 s, release build)
 - a daemon that forgot a session while it had an unanswered edit: that edit may be there twice

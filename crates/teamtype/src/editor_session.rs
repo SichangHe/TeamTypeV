@@ -11,6 +11,7 @@
 //! text when the daemon or the client dies.
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,6 +26,9 @@ const REWRITE_AFTER_BYTES: usize = 64 * 1024;
 
 /// More changes than this in 1 report go as 1.
 const MAX_SPLICES: usize = 32;
+/// How many past texts of a tab a journal remembers, for an editor that restores them; at most
+/// about 200 KiB of it. An editor's backup that is older is kept as a copy.
+const MAX_PAST: usize = 10_000;
 /// The plugin knows this one by its words.
 const TEXTS_DIFFER: &str = "the texts differ";
 const TOO_OLD: &str = "update the TeamTypeV daemon: it cannot name edits";
@@ -229,11 +233,26 @@ pub struct Saved {
     /// The daemon answered an `open` of this tab.
     opened: bool,
     closing: bool,
+    /// The editor may bring this text back after it ended, as it was at any earlier time: the
+    /// journal stays until the tab is closed, with what leads back to earlier texts.
+    #[serde(default)]
+    restores: bool,
+    /// [`digest`] of each earlier text, the newest last.
+    #[serde(default)]
+    past: VecDeque<u64>,
+}
+
+/// Tells texts apart. Another build may compute another one: then a copy is made where none was
+/// needed.
+fn digest(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Record {
-    All(Saved),
+    All(Box<Saved>),
     Typed {
         splice: Splice,
         turn: u64,
@@ -272,7 +291,7 @@ impl Journal {
         let Some(Record::All(saved)) = records.next() else {
             return Err(Misfit);
         };
-        let mut journal = Self::from_saved(saved)?;
+        let mut journal = Self::from_saved(*saved)?;
         for record in records {
             journal.apply(&record)?;
         }
@@ -316,9 +335,9 @@ impl Journal {
 
     fn apply(&mut self, record: &Record) -> Result<(), Misfit> {
         match record {
-            Record::All(saved) => *self = Self::from_saved(saved.clone())?,
+            Record::All(saved) => *self = Self::from_saved(Saved::clone(saved))?,
             Record::Typed { splice, turn } => {
-                splice.apply(&mut self.text)?;
+                self.change_text(splice)?;
                 self.saved.log.push_back(Entry::Typed(splice.clone()));
                 self.drop_pending();
                 self.saved.turn = *turn;
@@ -330,7 +349,9 @@ impl Journal {
             Record::Applied(seen) => {
                 while self.saved.seen < *seen {
                     let patch = self.saved.pending.pop_front().ok_or(Misfit)?;
-                    apply_patch(&patch, &mut self.text)?;
+                    for splice in patch.iter().rev() {
+                        self.change_text(splice)?;
+                    }
                     self.saved.log.push_back(Entry::Patch(patch));
                     self.saved.seen += 1;
                 }
@@ -362,6 +383,45 @@ impl Journal {
             self.fold(entry)?;
         }
         Ok(())
+    }
+
+    fn change_text(&mut self, splice: &Splice) -> Result<(), Misfit> {
+        if self.saved.restores {
+            self.saved.past.push_back(digest(&self.text));
+            if self.saved.past.len() > MAX_PAST {
+                self.saved.past.pop_front();
+            }
+        }
+        splice.apply(&mut self.text)
+    }
+
+    /// Whether the editor's `restored` text holds nothing that may be typing which never came
+    /// here: the tab had it, and each of its characters is still there, in this order, so that
+    /// nothing of it was removed since, or typed again unheard.
+    fn holds_all_of(&self, restored: &str) -> bool {
+        // With the patches that the editor may have applied and not said.
+        let mut latest = self.text.clone();
+        let is_latest = self
+            .saved
+            .pending
+            .iter()
+            .any(|patch| apply_patch(patch, &mut latest).is_ok() && latest == restored);
+        let mut rest = self.text.chars();
+        is_latest
+            || self.text == restored
+            || self.saved.past.contains(&digest(restored))
+                && restored.chars().all(|c| rest.any(|d| d == c))
+    }
+
+    /// Whether the document has all that the editor typed.
+    #[must_use]
+    pub fn is_all_sent(&self) -> bool {
+        self.n_typed() == 0
+    }
+
+    #[must_use]
+    pub fn restores(&self) -> bool {
+        self.saved.restores
     }
 
     /// The editor will not apply the patches that were on their way.
@@ -402,6 +462,10 @@ pub struct Region {
 pub enum FromPlugin {
     Hello {
         pid: u32,
+        /// The editor brings back the texts of tabs that an ended one of its kind had, these
+        /// ones; so it may do with those that it opens now.
+        #[serde(default)]
+        resuming: Option<Vec<String>>,
     },
     Open {
         tab: String,
@@ -409,6 +473,9 @@ pub enum FromPlugin {
         text: String,
         #[serde(default)]
         resume: Option<Resume>,
+        /// `text` was brought back from the tab of this name of an editor that ended.
+        #[serde(default)]
+        restored: Option<String>,
     },
     /// The text after a change: all of it, or what `region` replaced. `point` is where the
     /// cursor is.
@@ -567,6 +634,9 @@ enum Link {
     /// `open` was sent; `seen` as it was then.
     Live {
         seen_at_open: u64,
+        /// The daemon answered it: what it sent before that answer is of an earlier tab of the
+        /// file.
+        is_answered: bool,
     },
 }
 
@@ -614,6 +684,14 @@ impl Tab {
     }
 }
 
+/// The editor, as its `hello` told.
+#[derive(Default)]
+struct Process {
+    pid: u32,
+    /// It may bring back the text of a tab after it ended.
+    restores: bool,
+}
+
 pub struct Client {
     /// Random; no other client makes the same session names.
     name: String,
@@ -622,7 +700,7 @@ pub struct Client {
     requests: HashMap<u64, Request>,
     /// In the order of their opening: of 2 tabs of a file only the first is connected.
     tabs: Vec<Tab>,
-    editor_pid: u32,
+    editor: Process,
     daemon: Daemon,
     /// [`Action::Offline`] was asked for and not yet [`Action::OfflineDone`].
     is_offline: bool,
@@ -654,7 +732,7 @@ impl Client {
             n_requests: 0,
             requests: HashMap::new(),
             tabs: vec![],
-            editor_pid: 0,
+            editor: Process::default(),
             daemon: Daemon::Absent,
             is_offline: false,
             is_busy: false,
@@ -673,7 +751,9 @@ impl Client {
         mut journal: Journal,
         is_stale: bool,
     ) -> (Self, Vec<Action>) {
-        journal.drop_pending();
+        if !journal.saved.restores {
+            journal.drop_pending();
+        }
         journal.saved.closing = true;
         let mut client = Self::new(name);
         client.is_editor_gone = true;
@@ -816,7 +896,7 @@ impl Client {
             return true;
         }
         if !was_opened {
-            let record = Record::All(tab.journal.saved.clone());
+            let record = Record::All(Box::new(tab.journal.saved.clone()));
             self.actions.push(Action::Rewrite {
                 tab: tab.id.clone(),
                 record,
@@ -824,9 +904,10 @@ impl Client {
             return true;
         }
         tab.n_journal_bytes += n_bytes;
-        if tab.n_journal_bytes > REWRITE_AFTER_BYTES + 4 * tab.journal.text.len() {
+        let n_kept = 4 * tab.journal.text.len() + 2 * 21 * tab.journal.saved.past.len();
+        if tab.n_journal_bytes > REWRITE_AFTER_BYTES + n_kept {
             tab.n_journal_bytes = 0;
-            let record = Record::All(tab.journal.saved.clone());
+            let record = Record::All(Box::new(tab.journal.saved.clone()));
             self.actions.push(Action::Rewrite {
                 tab: tab.id.clone(),
                 record,
@@ -844,7 +925,7 @@ impl Client {
         if tab.journal.saved.opened {
             self.actions.push(Action::Rewrite {
                 tab: tab.id.clone(),
-                record: Record::All(tab.journal.saved.clone()),
+                record: Record::All(Box::new(tab.journal.saved.clone())),
             });
         }
         self.tabs.push(tab);
@@ -852,8 +933,9 @@ impl Client {
 
     fn plugin(&mut self, id: Option<Value>, message: FromPlugin, journal: Option<Journal>) {
         match message {
-            FromPlugin::Hello { pid } => {
-                self.editor_pid = pid;
+            FromPlugin::Hello { pid, resuming } => {
+                self.editor.pid = pid;
+                self.editor.restores = resuming.is_some();
                 if let Some(id) = id {
                     self.actions
                         .push(response(&id, Ok(json!({"pid": std::process::id()}))));
@@ -870,7 +952,15 @@ impl Client {
                 uri,
                 text,
                 resume,
+                restored: None,
             } => self.open(&tab, uri, text, resume, journal),
+            FromPlugin::Open {
+                tab,
+                uri,
+                text,
+                restored: Some(old),
+                ..
+            } => self.open_restored(&tab, uri, text, &old, journal),
             FromPlugin::Change {
                 tab,
                 text,
@@ -915,6 +1005,7 @@ impl Client {
                     {
                         self.remove(i);
                     } else {
+                        self.tabs[i].journal.saved.restores = false;
                         self.record(i, Record::Closing);
                     }
                 }
@@ -930,7 +1021,7 @@ impl Client {
         resume: Option<Resume>,
         journal: Option<Journal>,
     ) {
-        let pid = self.editor_pid;
+        let pid = self.editor.pid;
         match (resume, journal) {
             (Some(resume), Some(mut journal)) if journal.saved.uri == uri => {
                 let saved = &mut journal.saved;
@@ -963,6 +1054,7 @@ impl Client {
                     uri,
                     pid,
                     base: text.clone(),
+                    restores: self.editor.restores,
                     ..Saved::default()
                 };
                 let ahead = text.clone();
@@ -970,6 +1062,49 @@ impl Client {
             }
             (Some(_), _) => self.refuse(id, "what the client kept of this buffer is gone"),
         }
+    }
+
+    /// A tab whose text the editor brought back from `old`: it starts from that text, and gets the
+    /// shared one from the daemon as changes. Nothing of it goes to the daemon as typed, so nothing
+    /// is doubled, and nothing that others deleted comes back. A text that may hold typing that
+    /// was never reported, which cannot be told from others' text, is kept as a copy.
+    fn open_restored(
+        &mut self,
+        id: &str,
+        uri: String,
+        text: String,
+        old: &str,
+        journal: Option<Journal>,
+    ) {
+        let journal = journal.filter(|journal| journal.saved.uri == uri);
+        if !(journal.as_ref()).is_some_and(|journal| journal.holds_all_of(&text)) {
+            let (uri, text) = (uri.clone(), text.clone());
+            self.actions.push(Action::Trash { uri, text });
+        }
+        if let Some(mut journal) = journal {
+            // What the document may lack of it goes first: the new tab waits behind it.
+            journal.saved.restores = false;
+            journal.saved.past.clear();
+            journal.saved.closing = true;
+            journal.saved.pid = self.editor.pid;
+            journal.drop_pending();
+            if journal.is_all_sent() {
+                self.actions.push(Action::Forget { tab: old.into() });
+            } else {
+                let mut tab = Tab::new(old.to_string(), journal);
+                tab.owner = Owner::Gone;
+                self.add(tab);
+            }
+        }
+        let saved = Saved {
+            uri,
+            pid: self.editor.pid,
+            base: text.clone(),
+            restores: self.editor.restores,
+            ..Saved::default()
+        };
+        let ahead = text.clone();
+        self.add(Tab::new(id.to_string(), Journal { saved, text, ahead }));
     }
 
     fn refuse(&mut self, tab: &str, why: &str) {
@@ -1015,7 +1150,7 @@ impl Client {
                 return;
             }
             let tab = &self.tabs[i];
-            if let Link::Live { seen_at_open } = tab.link {
+            if let Link::Live { seen_at_open, .. } = tab.link {
                 let revision = tab.journal.saved.seen - seen_at_open;
                 self.send_edit(i, revision, delta, tab.journal.last_n());
             }
@@ -1084,7 +1219,13 @@ impl Client {
         // Else the plugin has, or had, a change that the daemon had not seen: it sends it again.
         if tab.owner != Owner::Editor
             || tab.journal.saved.closing
-            || !matches!(tab.link, Link::Live { .. })
+            || !matches!(
+                tab.link,
+                Link::Live {
+                    is_answered: true,
+                    ..
+                }
+            )
             || revision != tab.journal.last_n()
         {
             return;
@@ -1164,6 +1305,9 @@ impl Client {
                 };
                 match result {
                     Ok(_) => {
+                        if let Link::Live { is_answered, .. } = &mut self.tabs[i].link {
+                            *is_answered = true;
+                        }
                         if !self.tabs[i].journal.saved.opened
                             && self.record(i, Record::Opened)
                             && self.tabs[i].owner == Owner::Editor
@@ -1228,6 +1372,7 @@ impl Client {
         let tab = &mut self.tabs[i];
         tab.link = Link::Live {
             seen_at_open: tab.journal.saved.seen,
+            is_answered: false,
         };
         let saved = &tab.journal.saved;
         let message = ToDaemon::Open {
@@ -1289,6 +1434,7 @@ impl Client {
                 let text = journal.text.clone();
                 self.actions.push(Action::Trash { uri, text });
             }
+            self.tabs[i].journal.saved.restores = false;
             return self.remove(i);
         }
         let mut text = journal.saved.base.clone();
@@ -1342,7 +1488,9 @@ impl Client {
             tab.owner = Owner::Gone;
             // Not journaled: a plugin that only restarted this client may still resume.
             tab.journal.saved.closing = true;
-            tab.journal.drop_pending();
+            if !tab.journal.saved.restores {
+                tab.journal.drop_pending();
+            }
         }
         if self.daemon != Daemon::Up {
             // What needs no daemon goes first.
@@ -1363,6 +1511,8 @@ impl Client {
                 text: tab.journal.text.clone(),
             });
         }
+        // Its text is in the buffer or in the copy.
+        self.tabs[i].journal.saved.restores = false;
         self.remove(i);
     }
 
@@ -1377,7 +1527,12 @@ impl Client {
                 },
             });
         }
-        self.actions.push(Action::Forget { tab: tab.id });
+        // Unless the user closed it, the editor may yet bring the text back.
+        let is_kept =
+            tab.journal.saved.restores && tab.journal.saved.opened && tab.owner != Owner::Editor;
+        if !is_kept {
+            self.actions.push(Action::Forget { tab: tab.id });
+        }
     }
 
     /// Does what has become possible.

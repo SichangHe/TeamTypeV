@@ -424,6 +424,10 @@ struct Shell {
     to_plugin: Option<mpsc::UnboundedSender<String>>,
     /// Sends what an editor left: the plugin hears from it only of texts kept as copies.
     is_left: bool,
+    /// The plugin said what it resumes, so what editors left may be sent.
+    has_hello: bool,
+    /// Tabs of ended editors that this plugin brings back: theirs to send.
+    resuming: Vec<String>,
     /// Where the daemon's messages come in, and the daemon that runs here while it saves.
     events: mpsc::UnboundedSender<FromDaemon>,
     /// With what ends this program if that daemon does not end in time.
@@ -584,8 +588,16 @@ impl Shell {
                 return Ok(());
             }
         };
+        if let FromPlugin::Hello { resuming, .. } = &message {
+            self.has_hello = true;
+            self.resuming = resuming.clone().unwrap_or_default();
+        }
         let journal = match &message {
             FromPlugin::Open {
+                restored: Some(tab),
+                ..
+            }
+            | FromPlugin::Open {
                 tab,
                 resume: Some(_),
                 ..
@@ -608,9 +620,13 @@ fn send_what_was_left(
     base_dir: &Path,
     name: &str,
     copies: Option<&mpsc::UnboundedSender<String>>,
+    resuming: &[String],
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut tasks = vec![];
     for (i, tab) in Journals::new(base_dir).all().into_iter().enumerate() {
+        if resuming.contains(&tab) {
+            continue;
+        }
         let mut journals = Journals::new(base_dir);
         let Some((journal, changed)) = journals.take(&tab) else {
             continue;
@@ -620,6 +636,13 @@ fn send_what_was_left(
             continue;
         }
         let is_stale = changed.elapsed().is_ok_and(|age| age > STALE_AFTER);
+        // Kept only for a text that an editor may bring back, and no editor does so for this long.
+        if journal.restores() && journal.is_all_sent() {
+            if is_stale {
+                journals.forget(&tab);
+            }
+            continue;
+        }
         let name = format!("{name}-left{i}");
         let base_dir = base_dir.to_path_buf();
         let copies = copies.cloned();
@@ -652,6 +675,8 @@ async fn send_left(
         to_daemon: None,
         to_plugin: copies,
         is_left: true,
+        has_hello: true,
+        resuming: vec![],
         events: events.clone(),
         offline: None,
         retry_at: None,
@@ -702,6 +727,8 @@ pub async fn run(base_dir: &Path) -> Result<()> {
         to_daemon: None,
         to_plugin: Some(to_plugin),
         is_left: false,
+        has_hello: false,
+        resuming: vec![],
         events,
         offline: None,
         retry_at: None,
@@ -715,7 +742,11 @@ pub async fn run(base_dir: &Path) -> Result<()> {
         tokio::select! {
             message = stdin.next(), if has_tried && deadline.is_none() => {
                 if let Some(Ok(message)) = message {
+                    let had_hello = shell.has_hello;
                     shell.plugin(&message)?;
+                    if !had_hello && shell.has_hello && shell.to_daemon.is_some() {
+                        left.extend(send_what_was_left(base_dir, &name, shell.to_plugin.as_ref(), &shell.resuming));
+                    }
                 } else {
                     deadline = Some(Instant::now() + LAST_ANSWERS);
                     shell.step(Event::EditorGone)?;
@@ -723,10 +754,11 @@ pub async fn run(base_dir: &Path) -> Result<()> {
             }
             Some(event) = from_daemon.recv() => {
                 has_tried = true;
-                if matches!(event, FromDaemon::Connected(_)) {
-                    left.extend(send_what_was_left(base_dir, &name, shell.to_plugin.as_ref()));
-                }
+                let is_new = matches!(event, FromDaemon::Connected(_));
                 shell.daemon(event)?;
+                if is_new && shell.has_hello {
+                    left.extend(send_what_was_left(base_dir, &name, shell.to_plugin.as_ref(), &shell.resuming));
+                }
             }
             () = sleep_until(shell.retry_at.unwrap_or_else(Instant::now)), if shell.retry_at.is_some() => {
                 shell.retry_at = None;
