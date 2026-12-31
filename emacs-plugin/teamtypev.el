@@ -45,7 +45,7 @@ There are GROWN more characters between them than at that report.")
   "Non-nil when the client's text is not the one that `teamtypev--region' counts from.")
 
 (defvar-local teamtypev--common nil
-  "Hash of the shared text that the daemon last showed to have, so that the file held it then.")
+  "The shared text that the daemon last showed to have, so that the file held it then.")
 
 (defconst teamtypev--n-reported-kept 3
   "How many of the texts that the client was given may still be written to the file.")
@@ -203,12 +203,19 @@ STARTS, if given, is `teamtypev--line-starts' of TEXT, to look up many positions
                            :timeout nil)
     client))
 
+(defun teamtypev--base-buffers ()
+  "The buffers that are not indirect.
+An indirect buffer has a copy of its base buffer's variables, which are not its own."
+  (cl-remove-if #'buffer-base-buffer (buffer-list)))
+
+(defun teamtypev--synced-p ()
+  "Whether the current buffer's text is shared, which its base buffer knows."
+  (buffer-local-value 'teamtypev--synced (or (buffer-base-buffer) (current-buffer))))
+
 (defun teamtypev--buffers (client)
   "The buffers that CLIENT shares."
-  ;; An indirect buffer has a copy of its base buffer's variables, which are not its own.
-  (cl-remove-if-not (lambda (buffer) (and (eq (buffer-local-value 'teamtypev--client buffer) client)
-                                          (not (buffer-base-buffer buffer))))
-                    (buffer-list)))
+  (cl-remove-if-not (lambda (buffer) (eq (buffer-local-value 'teamtypev--client buffer) client))
+                    (teamtypev--base-buffers)))
 
 (defun teamtypev--client-lost (connection)
   "Start a client anew for the buffers of the one that had CONNECTION, which ended."
@@ -281,7 +288,7 @@ STARTS, if given, is `teamtypev--line-starts' of TEXT, to look up many positions
   "Whether writing the buffer over its file loses nothing of another's."
   (or (not (file-exists-p buffer-file-name))
       (let ((disk (teamtypev--disk-text buffer-file-name)))
-        (or (equal (secure-hash 'sha1 disk) teamtypev--common)
+        (or (equal disk teamtypev--common)
             (member disk teamtypev--reported)
             (equal disk (teamtypev--buffer-content))))))
 
@@ -329,7 +336,7 @@ With DISK, the text of the file, open with it and report the buffer's text as a 
   (setq-local teamtypev--region nil)
   (setq-local teamtypev--whole (and disk t))
   (setq-local teamtypev--opened-with (or disk (teamtypev--buffer-content)))
-  (setq-local teamtypev--common (secure-hash 'sha1 teamtypev--opened-with))
+  (setq-local teamtypev--common teamtypev--opened-with)
   (teamtypev--note-reported teamtypev--opened-with)
   (setq-local teamtypev--hooked-tick (buffer-chars-modified-tick))
   (setq-local teamtypev--tick (and (not disk) (buffer-chars-modified-tick)))
@@ -386,7 +393,7 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
     ;; A file that holds the newest text given will not get an older one written over it.
     (when (and newest (file-exists-p buffer-file-name)
                (equal (teamtypev--disk-text buffer-file-name) newest))
-      (setq-local teamtypev--common (secure-hash 'sha1 newest))
+      (setq-local teamtypev--common newest)
       (setq-local teamtypev--reported (list newest)))
     (teamtypev--send 'close `(:tab ,teamtypev--tab :discard :json-false))
     (setq-local teamtypev--held nil)
@@ -414,7 +421,7 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
   (setq-local teamtypev--dead-journals nil)
   ;; Emacs wrote the file: nothing older that a client was given is to come again.
   (when teamtypev--unshared-because
-    (setq-local teamtypev--common (secure-hash 'sha1 (teamtypev--buffer-content)))
+    (setq-local teamtypev--common (teamtypev--buffer-content))
     (setq-local teamtypev--reported nil))
   (cond
    ;; Accepted meanwhile, it would be taken for the older text of the file.
@@ -610,7 +617,7 @@ and the user says to write it anyway.  Only then does Emacs write what TeamTypeV
        (setq-local teamtypev--unshared-because why)
        nil)
       (_
-       (setq-local teamtypev--common (secure-hash 'sha1 (teamtypev--buffer-content)))
+       (setq-local teamtypev--common (teamtypev--buffer-content))
        (setq-local teamtypev--reported nil)
        (set-visited-file-modtime)
        ;; `basic-save-buffer' gives the buffer this coding system, here that of the answer,
@@ -639,10 +646,9 @@ and the user says to write it anyway.  Only then does Emacs write what TeamTypeV
          (tab (plist-get params :tab))
          (buffer (and tab (cl-find-if
                            (lambda (buffer)
-                             (and (not (buffer-base-buffer buffer))
-                                  (equal (buffer-local-value 'teamtypev--tab buffer) tab)
+                             (and (equal (buffer-local-value 'teamtypev--tab buffer) tab)
                                   (buffer-local-value 'teamtypev--client buffer)))
-                           (buffer-list)))))
+                           (teamtypev--base-buffers)))))
     (cond
      ;; Where the cursors of others are is not shown.
      ((string= method "cursor"))
@@ -652,10 +658,10 @@ and the user says to write it anyway.  Only then does Emacs write what TeamTypeV
         (display-warning 'teamtypev (plist-get params :why)))
        ((eq (plist-get params :up) :json-false)
         (when (cl-some (lambda (buffer) (buffer-local-value 'teamtypev--synced buffer))
-                       (buffer-list))
+                       (teamtypev--base-buffers))
           (message "TeamTypeV: no daemon. What you type is shared once one runs; saving still works.")))
        (t
-        (dolist (buffer (buffer-list))
+        (dolist (buffer (teamtypev--base-buffers))
           (with-current-buffer buffer
             ;; Opening a file that was deleted would create it again.
             (when (and teamtypev--unshared-because (not teamtypev--client)
@@ -699,7 +705,7 @@ and the user says to write it anyway.  Only then does Emacs write what TeamTypeV
           (setq-local teamtypev--seen (1+ teamtypev--seen))
           (setq-local teamtypev--tick (buffer-chars-modified-tick))
           (setq-local teamtypev--hooked-tick teamtypev--tick)
-          (setq-local teamtypev--common (secure-hash 'sha1 (teamtypev--buffer-content)))
+          (setq-local teamtypev--common new)
           (setq-local teamtypev--reported nil)
           (teamtypev--send 'applied `(:tab ,teamtypev--tab :seen ,teamtypev--seen))
           ;; If something else changed the buffer while applying (hooks), tell the client.
@@ -1021,14 +1027,31 @@ its own line and what is typed next does not join theirs."
                    thereis (and minibuffer
                                 (is-it (buffer-local-value 'teamtypev--minibuffer-from minibuffer))))))))
 
+(defconst teamtypev--slice-s 0.2
+  "How long patches are applied before Emacs is left to answer.")
+
+(defconst teamtypev--apply-gc-bytes (ash 1 26)
+  "The least `gc-cons-threshold' while patches are applied: each makes copies of the whole text.")
+
+(defvar teamtypev--release-timer nil
+  "The timer that applies the patches that a slice left.")
+
 (defun teamtypev--apply-held ()
-  "Apply the patches of the current buffer that wait, unless they still must."
-  (while (and teamtypev--held teamtypev--client (not (teamtypev--must-wait-p)))
-    (teamtypev--patch (pop teamtypev--held))))
+  "Apply the patches that wait, in order, while none has to.
+After `teamtypev--slice-s', or when a key waits, the rest come later, so that Emacs answers in between."
+  (let ((gc-cons-threshold (max gc-cons-threshold teamtypev--apply-gc-bytes))
+        (end (+ (float-time) teamtypev--slice-s))
+        (more t))
+    (while (and more teamtypev--held teamtypev--client (not (teamtypev--must-wait-p)))
+      (teamtypev--patch (pop teamtypev--held))
+      (setq more (and (< (float-time) end) (not (input-pending-p)))))
+    (when (and (not more) teamtypev--held (not (memq teamtypev--release-timer timer-list)))
+      ;; Not at once: a timer that is due may run before a key is read.
+      (setq teamtypev--release-timer (run-at-time 0.01 nil #'teamtypev--apply-all-held)))))
 
 (defun teamtypev--apply-all-held ()
   "Apply the patches that wait in any buffer, as far as they may."
-  (dolist (buffer (buffer-list))
+  (dolist (buffer (teamtypev--base-buffers))
     (when (buffer-local-value 'teamtypev--held buffer)
       (with-current-buffer buffer
         (teamtypev--apply-held)))))
@@ -1055,7 +1078,7 @@ its own line and what is typed next does not join theirs."
 (defun teamtypev--verify-file-modtime (original &optional buffer)
   "Let the daemon reconcile disk changes for shared BUFFER before a save."
   (with-current-buffer (or buffer (current-buffer))
-    (if teamtypev--synced
+    (if (teamtypev--synced-p)
         t
       (funcall original buffer))))
 
@@ -1063,7 +1086,7 @@ its own line and what is typed next does not join theirs."
   "Disables the supersession check, which is coming up because the daemon writes to disk."
   (defun teamtypev--suppress-supersession-check (original-fn &rest args)
   "Suppress supersession checks for teamtypev-controlled buffers."
-  (if teamtypev--synced
+  (if (teamtypev--synced-p)
       nil ; Return nil = don't prompt, proceed with edit.
       (apply original-fn args)))
 

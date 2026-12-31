@@ -39,6 +39,10 @@ Before a change, read [what every plugin got wrong at least once](../docs/past-p
   active: both read positions as numbers and then wait for the user (`query-replace` its matches, a command
   given the region before it prompts). They are applied by a timer, so once the command has ended
     - other commands that read positions and then wait for a key without a minibuffer are not covered
+    - many that waited are applied in slices of 0.2 s, so that Emacs answers keys in between; each patch is
+      said to be applied once its text is in the buffer, and a command that must hold stops the rest. Each patch
+      copies the whole text several times, so `gc-cons-threshold` is raised meanwhile
+- An indirect buffer has copies of its base buffer's variables: the session reads only those of base buffers
 - Undo takes back the user's own changes only.
     - Edits from others are applied outside `buffer-undo-list`, and the recorded positions move with them.
     - Where an edit from others touches recorded text, or lands where text was deleted, that undo group and all older ones are dropped.
