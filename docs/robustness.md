@@ -51,7 +51,7 @@ steps, each a working product
   - replaces `doc`, `pending-writes`, `displaced-*`, `.base`, `removed-*`, `open-files`, the base entries in the shared document, `was_written`
   - an older program must refuse the new store, not start empty beside it
 - 4 one editor session for all editors
-  - in `main`: [the session, and `teamtypev save` for a missing daemon](editor-session.md); Emacs and Neovim use it. Next: `agent-edit`, VS Code; then Obsidian uses `teamtypev save`
+  - in `main`: [the session, and `teamtypev save` for a missing daemon](editor-session.md); Emacs and Neovim use it. Next: VS Code; then Obsidian uses `teamtypev save`
   - `teamtypev client` keeps the tab's text, unanswered edits and reconnecting; for the other editors it only passes bytes on
   - a plugin reports changes, applies a patch only when it has reported nothing newer, and sends its full text when unsure
   - without a daemon, a plugin must not guess what the file already holds: it gives its named edits to a command that opens the store under the daemon's lock, applies them, writes the file and ends
@@ -60,7 +60,12 @@ steps, each a working product
       - measured as Obsidian quits, on Linux: a synchronous start passed on all 300 KB in 11 ms, a detached one only 146 KB; macOS not tested
     - else 2 guesses stay (Obsidian saves the note itself): which unanswered edits an ended daemon had written, and whether a starting one merged the same text
   - stays in plugins: undo, write guards, buffer lifecycle
-  - order: Emacs, Neovim, `agent-edit`, VS Code; each move deletes the plugin's own copy
+  - order: Emacs, Neovim, VS Code; each move deletes the plugin's own copy
+  - `agent-edit` does not move onto the session: it is one short edit with no buffer, and the session has no idea of the same command run again; using it in-process needs a new driver bigger than what is below. It uses what the session rests on, in `agent_edit.rs`:
+    - its edit is named (session, `n` = 1); after a lost connection it asks `applied`, whose answer is final, or without a daemon reads it from the store. So it says that an edit is in or not; only if neither answers within 10 s, that it is not known
+    - from before the edit is sent until its caller is told, a record under `.teamtypev/agent-edits/` names the session, under a hash of (agent, file, old, new), locked while the run lives. The same command run again within 1 h takes an unlocked record: the edit is in → it says so and applies nothing; else it applies anew
+    - while the daemon hangs, it waits
+    - an older daemon, which cannot name edits, is refused before anything is sent
   - built, on branch `editor-session`: [the session](editor-session.md) and Emacs
 - 5 a cursor names the text version it stands in; needs a new peer protocol, so with the next forced one
 - 6 delete the old editor protocol, and models and proofs of deleted code

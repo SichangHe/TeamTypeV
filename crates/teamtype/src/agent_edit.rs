@@ -6,11 +6,18 @@
 //!
 //! Going through the daemon instead of the file on disk matters because the daemon ignores disk
 //! changes to a file that an editor has open.
+//!
+//! An edit is made once or not at all, also if the daemon or this program ends in the middle. The
+//! edit is named (see `named_edits`), so that after a lost connection the daemon, or without one
+//! its store, tells whether it has it, and then takes no more of that name. A run that was
+//! interrupted before it could tell its caller leaves a [`Record`], which answers the same command
+//! run again. Design: `docs/robustness.md`.
 
-use std::io::Write;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use futures::{SinkExt, StreamExt};
@@ -18,15 +25,33 @@ use serde_json::Value;
 use teamtypev::editor_protocol::{EditorProtocolMessageFromEditor, IncomingMessage};
 use teamtypev::jsonrpc_forwarder::{JSONRPCForwarder, UnixJSONRPCForwarder};
 use teamtypev::path::AbsolutePath;
+use teamtypev::store::Store;
 use teamtypev::types::{EditorTextDelta, EditorTextOp, TextDelta};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::watch;
+use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 
 use crate::agent_core::{self, Act, Exchange, Find, Msg};
 
+const PROBE_ID: usize = 0;
 const OPEN_ID: usize = 1;
 const BARRIER_ID: usize = 2;
 const EDIT_ID: usize = 3;
+const APPLIED_ID: usize = 5;
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the daemon or its store is tried after the daemon went away in the middle of an edit.
+const GONE_WAIT: Duration = Duration::from_secs(10);
+/// A record older than this answers nothing and is removed.
+const RECORD_LIFE: Duration = Duration::from_hours(1);
+const NO_EDIT_SENT: &str = "Daemon did not answer in time. No edit was sent.";
+const NEEDS_DAEMON: &str =
+    "Agent edit needs a running daemon (`teamtypev share` or `teamtypev join`)";
+const TOO_OLD: &str = "Agent edit rejected: the TeamTypeV daemon is too old for it. Nothing was changed. Update TeamTypeV and start the daemon again";
+
+type Daemon = (
+    FramedRead<OwnedReadHalf, LinesCodec>,
+    FramedWrite<OwnedWriteHalf, LinesCodec>,
+);
 
 #[derive(Clone, Copy)]
 enum Delivery {
@@ -44,27 +69,15 @@ async fn await_confirmation(
     timeout: Duration,
 ) -> Result<()> {
     tokio::pin!(exchange);
-    let result = match tokio::time::timeout(timeout, &mut exchange).await {
+    match tokio::time::timeout(timeout, &mut exchange).await {
         Ok(result) => result,
-        Err(_) if matches!(*delivery.borrow(), Delivery::Unsent) => {
-            bail!("Daemon did not answer in time. No edit was sent.")
-        }
+        Err(_) if matches!(*delivery.borrow(), Delivery::Unsent) => bail!(NO_EDIT_SENT),
         Err(_) => {
             eprintln!(
-                "Still waiting for confirmation. Interrupting will not cancel the edit. Do not retry."
+                "Still waiting for confirmation. Interrupting will not cancel the edit. To learn the outcome then, run the same command again: it will not be applied twice."
             );
             exchange.await
         }
-    };
-    let phase = *delivery.borrow();
-    match phase {
-        Delivery::Unsent | Delivery::Rejected => result,
-        Delivery::Pending => result.context(
-            "Edit outcome unknown. It may still apply. Check the shared text before retrying.",
-        ),
-        Delivery::Accepted => result.context(
-            "Daemon accepted the edit but did not confirm closing the file. Do not resend the edit.",
-        ),
     }
 }
 
@@ -128,8 +141,11 @@ fn replace_once(current: &str, old: &str, new: &str) -> Result<String> {
 
 // 🧑 "support an agent command line tool whose edits cannot be silently overwritten by editor edits"
 // 🧑 "make sure this actually works and that agents cannot overwrite editor changes"
-/// Replaces the only occurrence of `old` in `file` with `new`, returning the agent's post-edit
-/// view for its snapshot. A lost reply after submission leaves the outcome uncertain.
+/// Replaces the only occurrence of `old` in `file` with `new`, returning the content for the
+/// agent's snapshot. An error means that the edit was not made and will not be, unless it says that
+/// this is not known.
+///
+/// The record that is returned is to be removed once the caller was told of the success.
 ///
 /// The edit is computed from the file's current content on disk, which the daemon writes, so a
 /// stale snapshot held by the caller cannot revert other people's changes. The daemon then opens
@@ -137,83 +153,290 @@ fn replace_once(current: &str, old: &str, new: &str) -> Result<String> {
 /// request without ranges follows as a barrier: its response arrives after any such edit. Edits
 /// by others that arrive after the barrier are merged by the daemon like concurrent edits between
 /// editors.
-pub async fn run(directory: &Path, file: &Path, old: &str, new: &str) -> Result<String> {
-    run_replacing(directory, file, Some(old), new).await
+pub async fn run(
+    directory: &Path,
+    agent: &str,
+    file: &Path,
+    old: &str,
+    new: &str,
+) -> Result<(String, Option<Record>)> {
+    let command = serde_json::to_vec(&(agent, file, old, new))?;
+    let key = blake3::hash(&command).to_hex();
+    run_replacing(directory, Some(&key), file, Some(old), new).await
 }
 
 /// Makes `file` hold exactly `text`, as one edit that keeps what others changed outside the part
 /// that differs. For restoring an earlier version. Fails like `run` without a running daemon.
-pub async fn restore(directory: &Path, file: &Path, text: &str) -> Result<String> {
-    run_replacing(directory, file, None, text).await
+/// Running it again changes nothing that it made already, so it leaves no record.
+pub async fn restore(directory: &Path, file: &Path, text: &str) -> Result<()> {
+    run_replacing(directory, None, file, None, text).await?;
+    Ok(())
 }
 
-/// `old` is the only text replaced, or the whole text when `None`.
+/// `old` is the only text replaced, or the whole text when `None`. `key` names the command whose
+/// records are kept.
 async fn run_replacing(
     directory: &Path,
+    key: Option<&str>,
     file: &Path,
     old: Option<&str>,
     new: &str,
-) -> Result<String> {
+) -> Result<(String, Option<Record>)> {
     let path = directory.join(file);
     // The daemon would create a missing file with `expected` as its content.
     if !path.is_file() {
         bail!("Agent edit rejected: {} is not a file", path.display());
     }
-    let expected = String::from_utf8(teamtypev::sandbox::read_file(directory, &path)?)
-        .with_context(|| format!("Could not read {}", path.display()))?;
+    let uri = AbsolutePath::try_from(path.clone())?
+        .to_file_uri()
+        .to_string();
+    let read = || {
+        String::from_utf8(teamtypev::sandbox::read_file(directory, &path)?)
+            .with_context(|| format!("Could not read {}", path.display()))
+    };
+    for (record, session, is_done) in key.map_or_else(Vec::new, |key| interrupted(directory, key)) {
+        let is_in = is_done
+            || tokio::time::timeout(TIMEOUT, is_applied(directory, &uri, &session))
+                .await
+                .context(NO_EDIT_SENT)??;
+        if is_in {
+            eprintln!(
+                "An earlier, interrupted run of this command had already made this edit. Nothing was applied now."
+            );
+            return Ok((read()?, Some(record)));
+        }
+        record.remove();
+    }
+    let expected = read()?;
     let replacement = replace_in(&expected, old, new)?;
     if single_op(&expected, &replacement)?.is_none() {
-        return Ok(replacement);
+        return Ok((replacement, None));
     }
-    let uri = AbsolutePath::try_from(path)?.to_file_uri().to_string();
+    let session = format!("agent-edit-{:032x}", rand::random::<u128>());
+    let mut record = None;
     let (updates, delivery) = watch::channel(Delivery::Unsent);
-    await_confirmation(
-        &delivery,
-        exchange(directory, uri, expected, old, new, &updates),
-        TIMEOUT,
-    )
-    .await?;
-    Ok(replacement)
+    let edit = Edit {
+        directory,
+        uri: &uri,
+        session: &session,
+        key,
+        disk: expected,
+        old,
+        new,
+    };
+    let result =
+        await_confirmation(&delivery, exchange(edit, &mut record, &updates), TIMEOUT).await;
+    let phase = *delivery.borrow();
+    match (result, phase) {
+        // Once the daemon confirmed the edit, it has saved it.
+        (Ok(()), _) | (Err(_), Delivery::Accepted) => Ok((replacement, record)),
+        (Err(error), Delivery::Pending) => {
+            let is_in = is_applied(directory, &uri, &session)
+                .await
+                .with_context(|| {
+                    format!(
+                        "{error:#}. It is not known whether the edit is in. Run the same command again once a daemon runs: it will not be applied twice"
+                    )
+                })?;
+            if is_in {
+                return Ok((replacement, record));
+            }
+            if let Some(record) = record {
+                record.remove();
+            }
+            Err(error.context("Agent edit failed: the daemon did not take it. Nothing was changed"))
+        }
+        (Err(error), Delivery::Unsent | Delivery::Rejected) => {
+            if let Some(record) = record {
+                record.remove();
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn send(
+    daemon: &mut Daemon,
+    id: usize,
+    payload: EditorProtocolMessageFromEditor,
+) -> Result<()> {
+    let request = IncomingMessage::Request {
+        id: id.into(),
+        payload,
+    };
+    Ok(daemon.1.send(serde_json::to_string(&request)?).await?)
+}
+
+/// The answer to request `id`. A daemon tells a new editor where the others' cursors are before it.
+async fn answer_to(daemon: &mut Daemon, id: usize) -> Result<Value> {
+    loop {
+        let line = daemon.0.next().await;
+        let line = line.context("Daemon closed the connection before answering")??;
+        let message: Value = serde_json::from_str(&line)?;
+        if message["id"] == id {
+            return Ok(message);
+        }
+    }
+}
+
+/// A daemon that cannot name edits is sent nothing but this question.
+async fn ensure_names_edits(daemon: &mut Daemon) -> Result<()> {
+    let question = EditorProtocolMessageFromEditor::DaemonWriter { named_edits: true };
+    send(daemon, PROBE_ID, question).await?;
+    let answer = answer_to(daemon, PROBE_ID).await?;
+    anyhow::ensure!(answer["result"]["namedEdits"] == 1, TOO_OLD);
+    Ok(())
+}
+
+/// Whether the edit of `session` is in the shared text. The answer is final: a daemon that was asked
+/// takes nothing more of the session, and one that ended cannot. Without a daemon its store tells.
+async fn is_applied(directory: &Path, uri: &str, session: &str) -> Result<bool> {
+    let ask = async |mut daemon: Daemon| {
+        ensure_names_edits(&mut daemon).await?;
+        let question = EditorProtocolMessageFromEditor::Applied {
+            uri: uri.to_owned(),
+            session: session.to_owned(),
+            version: false,
+        };
+        send(&mut daemon, APPLIED_ID, question).await?;
+        let answer = answer_to(&mut daemon, APPLIED_ID).await?;
+        anyhow::ensure!(
+            answer.get("result").is_some(),
+            "Daemon did not tell: {answer}"
+        );
+        Ok(answer["result"]["n"] == 1)
+    };
+    let deadline = Instant::now() + GONE_WAIT;
+    loop {
+        let answer = match (UnixJSONRPCForwarder {}).connect_stream(directory).await {
+            Ok(daemon) => ask(daemon).await,
+            Err(_) => Store::open(directory)
+                .map(|(_, saved)| saved.applied.get(session).is_some_and(|it| it.n == 1)),
+        };
+        match answer {
+            Err(error) if error.to_string() != TOO_OLD && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            answer => return answer,
+        }
+    }
+}
+
+/// What a run leaves until it has told its caller the outcome, so that the same command run again
+/// does not make the edit twice. It is a file named `<hash of the command>.<session>`, locked while
+/// the run lives, to which `done` is appended once the daemon confirmed the edit.
+pub struct Record {
+    path: PathBuf,
+    file: File,
+}
+
+fn records_dir(directory: &Path) -> PathBuf {
+    directory.join(".teamtypev/agent-edits")
+}
+
+impl Record {
+    fn create(directory: &Path, key: &str, session: &str) -> Result<Self> {
+        let dir = records_dir(directory);
+        teamtypev::sandbox::create_dir_all(directory, &dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        let temp = tempfile::NamedTempFile::new_in(&dir)?;
+        temp.as_file().try_lock()?;
+        temp.as_file().sync_all()?;
+        let path = dir.join(format!("{key}.{session}"));
+        let file = temp.persist(&path)?;
+        Ok(Self { path, file })
+    }
+
+    pub fn remove(self) {
+        if let Err(error) = std::fs::remove_file(&self.path) {
+            eprintln!("Could not remove {}: {error}", self.path.display());
+        }
+    }
+}
+
+/// The records that interrupted runs of the command `key` left, each with its session and whether
+/// the daemon had confirmed it; locked, so that no other run takes them. Removes all that are old.
+fn interrupted(directory: &Path, key: &str) -> Vec<(Record, String, bool)> {
+    let entries = std::fs::read_dir(records_dir(directory))
+        .into_iter()
+        .flatten();
+    let unlocked = entries.filter_map(|entry| {
+        let path = entry.ok()?.path();
+        let file = File::open(&path).ok()?;
+        file.try_lock().ok()?;
+        let age = file.metadata().ok()?.modified().ok()?.elapsed();
+        Some((Record { path, file }, age.unwrap_or_default()))
+    });
+    let mut found = vec![];
+    for (mut record, age) in unlocked {
+        if age > RECORD_LIFE {
+            record.remove();
+            continue;
+        }
+        let name = record.path.file_name().and_then(|name| name.to_str());
+        let Some(session) = name.and_then(|name| name.strip_prefix(key)?.strip_prefix('.')) else {
+            continue;
+        };
+        let session = session.to_owned();
+        let mut text = String::new();
+        let is_done = record.file.read_to_string(&mut text).is_ok() && text == "done\n";
+        found.push((record, session, is_done));
+    }
+    found
+}
+
+/// One edit to send.
+struct Edit<'a> {
+    directory: &'a Path,
+    uri: &'a str,
+    session: &'a str,
+    key: Option<&'a str>,
+    disk: String,
+    old: Option<&'a str>,
+    new: &'a str,
 }
 
 async fn exchange(
-    directory: &Path,
-    uri: String,
-    disk: String,
-    old: Option<&str>,
-    new: &str,
+    edit: Edit<'_>,
+    record: &mut Option<Record>,
     delivery: &watch::Sender<Delivery>,
 ) -> Result<()> {
-    let (mut from_daemon, mut to_daemon) = UnixJSONRPCForwarder {}
+    let Edit {
+        directory,
+        uri,
+        session,
+        key,
+        disk,
+        old,
+        new,
+    } = edit;
+    let mut daemon = UnixJSONRPCForwarder {}
         .connect_stream(directory)
         .await
-        .context("Agent edit needs a running daemon (`teamtypev share` or `teamtypev join`)")?;
+        .context(NEEDS_DAEMON)?;
+    ensure_names_edits(&mut daemon).await?;
     let requests = [
         (
             OPEN_ID,
             EditorProtocolMessageFromEditor::Open {
-                uri: uri.clone(),
+                uri: uri.to_owned(),
                 content: disk.clone(),
                 saves_file: false,
                 daemon_writes: true,
-                session: None,
+                session: Some(session.to_owned()),
                 version: None,
             },
         ),
         (
             BARRIER_ID,
             EditorProtocolMessageFromEditor::Cursor {
-                uri: uri.clone(),
+                uri: uri.to_owned(),
                 ranges: vec![],
             },
         ),
     ];
     for (id, payload) in requests {
-        let request = IncomingMessage::Request {
-            id: id.into(),
-            payload,
-        };
-        to_daemon.send(serde_json::to_string(&request)?).await?;
+        send(&mut daemon, id, payload).await?;
     }
     // The text the daemon holds, as this connection learns it: the disk's text plus every edit
     // the daemon sent before the barrier. It differs from the disk while file writes wait (for
@@ -225,15 +448,10 @@ async fn exchange(
         seen: 0,
         edit_sent: false,
     };
-    let close = |uri: &str, id: usize| {
-        serde_json::to_string(&IncomingMessage::Request {
-            id: id.into(),
-            payload: EditorProtocolMessageFromEditor::Close {
-                uri: uri.to_owned(),
-            },
-        })
+    let close = || EditorProtocolMessageFromEditor::Close {
+        uri: uri.to_owned(),
     };
-    while let Some(line) = from_daemon.next().await {
+    while let Some(line) = daemon.0.next().await {
         let message: Value = serde_json::from_str(&line?)?;
         if let Some(error) = message.get("error") {
             if message["id"] == EDIT_ID + 1 {
@@ -245,7 +463,7 @@ async fn exchange(
             bail!("Agent edit rejected: {error}");
         }
         // The transitions are the verified `agent_core::step`.
-        let msg = if message["method"] == "edit" && message["params"]["uri"] == uri.as_str() {
+        let msg = if message["method"] == "edit" && message["params"]["uri"] == uri {
             Msg::DaemonEdit
         } else if message["id"] == BARRIER_ID {
             Msg::Barrier
@@ -282,26 +500,32 @@ async fn exchange(
                 let Some(op) = single_op(&daemon_text, &replacement)? else {
                     // The daemon's text already has the replacement.
                     delivery.send_replace(Delivery::Accepted);
-                    to_daemon.send(close(&uri, EDIT_ID + 1)?).await?;
+                    send(&mut daemon, EDIT_ID + 1, close()).await?;
                     continue;
                 };
-                let edit = IncomingMessage::Request {
-                    id: EDIT_ID.into(),
-                    payload: EditorProtocolMessageFromEditor::Edit {
-                        uri: uri.clone(),
-                        revision: state.seen,
-                        delta: EditorTextDelta(vec![op]),
-                        session: None,
-                        n: None,
-                    },
+                let edit = EditorProtocolMessageFromEditor::Edit {
+                    uri: uri.to_owned(),
+                    revision: state.seen,
+                    delta: EditorTextDelta(vec![op]),
+                    session: Some(session.to_owned()),
+                    n: Some(1),
                 };
-                let request = serde_json::to_string(&edit)?;
+                if let Some(key) = key {
+                    *record = Some(Record::create(directory, key, session).context(
+                        "Agent edit rejected: could not record it. Nothing was changed",
+                    )?);
+                }
                 delivery.send_replace(Delivery::Pending);
-                to_daemon.send(request).await?;
+                send(&mut daemon, EDIT_ID, edit).await?;
             }
             Act::SendClose => {
                 delivery.send_replace(Delivery::Accepted);
-                to_daemon.send(close(&uri, EDIT_ID + 1)?).await?;
+                // Closing makes the daemon forget the session, so only a record that tells of
+                // the success may let it.
+                if let Some(record) = record.as_mut() {
+                    writeln!(record.file, "done")?;
+                }
+                send(&mut daemon, EDIT_ID + 1, close()).await?;
             }
             // The daemon writes the file to disk when it handles the close.
             Act::Done => return Ok(()),
@@ -540,17 +764,6 @@ mod tests {
         assert!(reply.send(()).is_ok());
         wait.await?;
 
-        for (phase, expected) in [
-            (Delivery::Pending, "outcome unknown"),
-            (Delivery::Accepted, "accepted the edit"),
-            (Delivery::Rejected, "rejected"),
-        ] {
-            updates.send_replace(phase);
-            let error = await_confirmation(&delivery, async { bail!("rejected") }, TIMEOUT)
-                .await
-                .expect_err("the exchange returned an error");
-            assert!(error.to_string().contains(expected));
-        }
         Ok(())
     }
 
