@@ -184,7 +184,9 @@ async fn main() -> Result<()> {
             if let Err(error) =
                 agent_edit::save_snapshot(&directory, &agent, &file, content.as_bytes())
             {
-                eprintln!("Agent edit succeeded, but saving its snapshot failed: {error}");
+                agent_edit::tell(&format!(
+                    "Agent edit succeeded, but saving its snapshot failed: {error}"
+                ));
             }
             // Last: until here, the same command run again is told that the edit is in.
             if let Some(record) = record {

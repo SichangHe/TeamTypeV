@@ -38,6 +38,7 @@ const OPEN_ID: usize = 1;
 const BARRIER_ID: usize = 2;
 const EDIT_ID: usize = 3;
 const APPLIED_ID: usize = 5;
+const SAVE_ID: usize = 6;
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the daemon or its store is tried after the daemon went away in the middle of an edit.
 const GONE_WAIT: Duration = Duration::from_secs(10);
@@ -49,6 +50,16 @@ const NEEDS_DAEMON: &str =
 const TOO_OLD: &str = "Agent edit rejected: the TeamTypeV daemon is too old for it. Nothing was changed. Update TeamTypeV and start the daemon again";
 
 const FORGOTTEN: &str = "the daemon no longer remembers it. Nothing was applied now. Look at the file, and run the command again if the edit is missing";
+
+const HUNG_RERUN: &str = "It is not known whether the edit of an earlier, interrupted run of this command is in: the daemon does not answer. Nothing was sent now. Run the same command again once the daemon answers";
+const UNCHECKED: &str = "An earlier, interrupted run of this command made this edit, the file does not show it, and the daemon cannot be asked for its text, so it is not known whether the edit is still there. Nothing was applied now. Run the same command again once the daemon answers";
+const UNDONE: &str = "An earlier, interrupted run of this command made this edit, and it was changed or undone since. Nothing was applied now. The same command run again applies it";
+
+/// Prints to standard error. Once an edit may be sent, a caller that closed it must not turn a
+/// success into a failure, as the panic of `eprintln!` would.
+pub fn tell(message: &str) {
+    let _ = writeln!(std::io::stderr(), "{message}");
+}
 
 type Daemon = (
     FramedRead<OwnedReadHalf, LinesCodec>,
@@ -75,8 +86,8 @@ async fn await_confirmation(
         Ok(result) => result,
         Err(_) if matches!(*delivery.borrow(), Delivery::Unsent) => bail!(NO_EDIT_SENT),
         Err(_) => {
-            eprintln!(
-                "Still waiting for confirmation. Interrupting will not cancel the edit. To learn the outcome then, run the same command again: it will not be applied twice."
+            tell(
+                "Still waiting for confirmation. Interrupting will not cancel the edit. To learn the outcome then, run the same command again: it will not be applied twice.",
             );
             exchange.await
         }
@@ -202,14 +213,29 @@ async fn run_replacing(
         } else {
             tokio::time::timeout(TIMEOUT, is_applied(directory, &uri, &session))
                 .await
-                .context(NO_EDIT_SENT)??
+                .context(HUNG_RERUN)??
         };
         match is_in {
             Some(true) => {
-                eprintln!(
-                    "An earlier, interrupted run of this command had already made this edit. Nothing was applied now."
-                );
-                return Ok((read()?, Some(record)));
+                // Only a command with `old` leaves a record.
+                let old = old.unwrap_or_default();
+                let is_there =
+                    |text: &str| text.contains(new) && (new.contains(old) || !text.contains(old));
+                // The disk may lag behind the shared text, so the daemon writes it first.
+                let written = tokio::time::timeout(TIMEOUT, write_out(directory, &uri, read()?))
+                    .await
+                    .context(UNCHECKED)
+                    .and_then(|written| written.context(UNCHECKED));
+                let text = read()?;
+                if is_there(&text) {
+                    tell(
+                        "An earlier, interrupted run of this command had already made this edit. Nothing was applied now.",
+                    );
+                    return Ok((text, Some(record)));
+                }
+                written?;
+                record.remove();
+                bail!(UNDONE);
             }
             Some(false) => record.remove(),
             None => {
@@ -306,6 +332,31 @@ async fn ensure_names_edits(daemon: &mut Daemon) -> Result<()> {
     Ok(())
 }
 
+/// Has the daemon write the shared text of the file, whose text on disk is `disk` now.
+async fn write_out(directory: &Path, uri: &str, disk: String) -> Result<()> {
+    let mut daemon = UnixJSONRPCForwarder {}.connect_stream(directory).await?;
+    ensure_names_edits(&mut daemon).await?;
+    let open = EditorProtocolMessageFromEditor::Open {
+        uri: uri.to_owned(),
+        content: disk,
+        saves_file: false,
+        daemon_writes: true,
+        session: None,
+        version: None,
+    };
+    send(&mut daemon, OPEN_ID, open).await?;
+    let save = EditorProtocolMessageFromEditor::Save {
+        uri: uri.to_owned(),
+    };
+    send(&mut daemon, SAVE_ID, save).await?;
+    let answer = answer_to(&mut daemon, SAVE_ID).await?;
+    anyhow::ensure!(
+        answer.get("result").is_some(),
+        "Daemon did not save: {answer}"
+    );
+    Ok(())
+}
+
 /// Whether the edit of `session` is in the shared text. The answer is final: a daemon that was asked
 /// takes nothing more of the session, and one that ended cannot. Without a daemon its store tells.
 ///
@@ -370,7 +421,10 @@ impl Record {
 
     pub fn remove(self) {
         if let Err(error) = std::fs::remove_file(&self.path) {
-            eprintln!("Could not remove {}: {error}", self.path.display());
+            tell(&format!(
+                "Could not remove {}: {error}",
+                self.path.display()
+            ));
         }
     }
 }

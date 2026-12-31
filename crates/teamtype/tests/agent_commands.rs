@@ -1572,19 +1572,20 @@ impl Held {
     }
 }
 
+fn edit_args<'a>(old: &'a str, new: &'a str) -> [&'a str; 7] {
+    [
+        "agent-edit",
+        "--file",
+        "note.txt",
+        "--old",
+        old,
+        "--new",
+        new,
+    ]
+}
+
 fn spawn_edit(directory: &Path, new: &str) -> std::process::Child {
-    spawn(
-        directory,
-        &[
-            "agent-edit",
-            "--file",
-            "note.txt",
-            "--old",
-            "mark",
-            "--new",
-            new,
-        ],
-    )
+    spawn(directory, &edit_args("mark", new))
 }
 
 fn spawn(directory: &Path, args: &[&str]) -> std::process::Child {
@@ -1625,8 +1626,12 @@ fn wait_for_note(directory: &Path, text: &str) {
 
 /// Runs an edit that is killed once the daemon has it, before it can tell.
 fn interrupted_edit(directory: &Path, new: &str) {
+    interrupted(directory, &edit_args("mark", new));
+}
+
+fn interrupted(directory: &Path, args: &[&str]) {
     let held = Held::new(directory, HeldAt::Applied);
-    let mut edit = spawn_edit(directory, new);
+    let mut edit = spawn(directory, args);
     held.wait();
     edit.kill().expect("kill the edit");
     let _ = edit.wait();
@@ -1841,4 +1846,64 @@ fn the_rerun_of_an_interrupted_restore_changes_nothing_more() {
     let said = successful(agent(dir.path(), &restore));
     assert!(said.contains("already holds that text"), "{said}");
     assert_eq!(note(dir.path()), "one mark two\n");
+}
+
+#[test]
+fn a_rerun_while_the_daemon_hangs_says_that_it_does_not_know() {
+    use nix::sys::signal::Signal::{SIGCONT, SIGSTOP};
+    let (dir, daemon) = shared_mark();
+    interrupted_edit(dir.path(), "mark+X");
+    wait_for_note(dir.path(), "one mark+X two\n");
+    daemon.signal(SIGSTOP);
+    let (succeeded, said) = edit_mark(dir.path(), "mark+X");
+    daemon.signal(SIGCONT);
+    assert!(
+        !succeeded && said.contains("not known") && !said.contains("No edit was sent"),
+        "{said}"
+    );
+    let (succeeded, said) = edit_mark(dir.path(), "mark+X");
+    assert!(succeeded && said.contains(ALREADY), "{said}");
+    assert_eq!(note(dir.path()), "one mark+X two\n");
+}
+
+#[test]
+fn a_success_is_one_though_nobody_reads_standard_error() {
+    let (dir, _daemon) = shared_mark();
+    interrupted_edit(dir.path(), "mark+X");
+    wait_for_note(dir.path(), "one mark+X two\n");
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let status = Command::new(env!("CARGO_BIN_EXE_teamtypev"))
+        .arg("--directory")
+        .arg(dir.path())
+        .current_dir(dir.path())
+        .env_remove("TEAMTYPEV_AGENT")
+        .args(edit_args("mark", "mark+X"))
+        .stderr(writer)
+        .status()
+        .expect("rerun");
+    assert!(status.success(), "{status}");
+    assert_eq!(note(dir.path()), "one mark+X two\n");
+}
+
+#[test]
+fn a_rerun_of_an_edit_that_was_undone_says_so_and_the_next_makes_it() {
+    let file = "one mark two\n";
+    // An insertion, and a deletion, whose `new` is empty.
+    for (old, new, undo) in [
+        ("mark", "mark+X", ("mark+X", "mark")),
+        ("mark ", "", ("one two", file.trim_end())),
+    ] {
+        let (dir, _daemon) = shared_mark();
+        let args = edit_args(old, new);
+        let edited = file.replace(old, new);
+        interrupted(dir.path(), &args);
+        wait_for_note(dir.path(), &edited);
+        successful(agent(dir.path(), &edit_args(undo.0, undo.1)));
+        let (succeeded, said) = finish(spawn(dir.path(), &args));
+        assert!(!succeeded && said.contains("changed or undone"), "{said}");
+        assert_eq!(note(dir.path()), file);
+        successful(agent(dir.path(), &args));
+        wait_for_note(dir.path(), &edited);
+    }
 }
