@@ -269,7 +269,7 @@ def saved_while_the_daemon_is_away() -> None:
     for i in range(5):
         nvim.type(file, f"more{i}")
         check(nvim.command("write") == "", nvim.messages())
-    check("Neovim writes" not in nvim.messages(), f"Neovim had to write it itself: {nvim.messages()}")
+    check("is not saved" not in nvim.messages(), f"a save failed: {nvim.messages()}")
     folder.up()
     nvim.until_shared(file)
     both_ways(folder, nvim, "a.txt", "1")
@@ -314,23 +314,113 @@ def killed_client() -> None:
     once(folder.read("a.txt"), "alpha", *[f"w{i};" for i in range(3)], *[f"after{i};" for i in range(3)])
 
 
-def saved_while_stopped(who: str) -> None:
-    """A daemon or client that hangs: the save ends, and so can Neovim."""
-    folder, nvim, file = shared(f"hangs-{who}", {"a.txt": "alpha\n"})
+def typed_once(folder: Folder, nvim: Nvim) -> None:
+    """In the file, in the buffer and in another editor, also once all has settled."""
+    file = folder.path / "a.txt"
+    second = Nvim(f"second-{folder.path.name}")
+    second.open(file)
+    time.sleep(3)
+    for text in [folder.read("a.txt"), nvim.text(file), second.text(file)]:
+        once(text, "alpha", "typed")
+
+
+def daemon_hangs() -> None:
+    """The save fails and nothing is written beside the daemon, which gets the text when it goes on."""
+    folder, nvim, file = shared("hung", {"a.txt": "alpha\n"})
+    assert folder.daemon
+    os.kill(folder.daemon.pid, signal.SIGSTOP)
+    nvim.type(file, "typed")
+    folder.outside("a.txt", lambda text: text + "another's\n")
+    told = ""
+    for limit_s in [22, 6]:
+        began = time.monotonic()
+        told += nvim.command("write", 40)
+        check(time.monotonic() - began < limit_s, f"waited more than {limit_s} s")
+        check(nvim.modified(file), "claims to be saved")
+    check("What you typed is kept. :w! writes the file anyway" in told, told)
+    check("changed on disk" not in told, told)
+    check(folder.read("a.txt") == "alpha\nanother's\n", folder.read("a.txt"))
+    os.kill(folder.daemon.pid, signal.SIGCONT)
+    time.sleep(2)
+    check(nvim.command("write") == "" and not nvim.modified(file), nvim.messages())
+    typed_once(folder, nvim)
+    once(folder.read("a.txt"), "another's")
+
+
+def client_hangs() -> None:
+    folder, nvim, file = shared("stuck", {"a.txt": "alpha\n"})
+    pid = client_pid(nvim)
+    os.kill(pid, signal.SIGSTOP)
+    nvim.type(file, "typed")
+    _ = nvim.command("write", 40)
+    check(not nvim.modified(file), f"not saved: {nvim.messages()}")
+    check(client_pid(nvim) != pid, "the client was not replaced")
+    typed_once(folder, nvim)
+
+
+def ended_while_saving(who: str) -> None:
+    """The one that the save waits for is killed: the save ends well all the same."""
+    folder, nvim, file = shared(f"ended-{who}", {"a.txt": "alpha\n"})
     assert folder.daemon
     pid = folder.daemon.pid if who == "daemon" else client_pid(nvim)
     os.kill(pid, signal.SIGSTOP)
     nvim.type(file, "typed")
+    nvim.keys(":write<CR>")
+    time.sleep(1)
+    if who == "daemon":
+        folder.down()
+        folder.up()
+    else:
+        os.kill(pid, signal.SIGKILL)
+    until("saved", lambda: not nvim.modified(file), 30)
+    check("not saved" not in nvim.messages(), nvim.messages())
+    typed_once(folder, nvim)
+
+
+def quit_with_a_hung_daemon() -> None:
+    """`:wqa` waits once, not for each file, and `:w!` is the way out. (Neovim does not tell a plugin of
+    the `!` of `:wqa!`.)"""
+    names = ["a.txt", "b.txt", "c.txt"]
+    folder, nvim, _ = shared("wqa-hung", {name: "alpha\n" for name in names})
+    assert folder.daemon
+    check(nvim.command("set hidden") == "", nvim.messages())
+    for name in names:
+        nvim.open(folder.path / name)
+    os.kill(folder.daemon.pid, signal.SIGSTOP)
+    for name in names:
+        nvim.type(folder.path / name, "typed")
     began = time.monotonic()
-    nvim.keys(":wq<CR>")
-    try:
-        until("the end", nvim.gone, 30)
-    finally:
-        os.kill(pid, signal.SIGCONT)
-    check(time.monotonic() - began < 25, "too slow")
-    until("typed on disk", lambda: "typed" in folder.read("a.txt"))
-    time.sleep(3)
-    once(folder.read("a.txt"), "alpha")
+    nvim.keys(":wqa<CR>")
+    until("all tried", lambda: nvim.messages().count("is not saved") == 3, 40)
+    check(time.monotonic() - began < 25, "waited for each file")
+    check(all(nvim.modified(folder.path / name) for name in names), "claims to be saved")
+    nvim.keys("<CR>")
+    for name in names:
+        nvim.open(folder.path / name, shared=False)
+        _ = nvim.command("write!", 40)
+    nvim.keys(":qa<CR>")
+    until("the end", nvim.gone, 30)
+    for name in names:
+        once(folder.read(name), "alpha", "typed")
+    os.kill(folder.daemon.pid, signal.SIGCONT)
+
+
+def no_usable_store() -> None:
+    """Neither a daemon nor the saved data: only `:w!` writes."""
+    folder, nvim, file = shared("broken", {"a.txt": "alpha\n"})
+    folder.down()
+    for part in (folder.path / ".teamtypev/doc").glob("store*"):
+        part.unlink()
+    nvim.type(file, "typed")
+    told = nvim.command("write", 40)
+    check(nvim.modified(file) and folder.read("a.txt") == "alpha\n", folder.read("a.txt"))
+    check(":w! writes the file anyway" in told, told)
+    check(nvim.command("write!", 40) == "" and not nvim.modified(file), nvim.messages())
+    once(folder.read("a.txt"), "alpha", "typed")
+    check("typed" not in folder.journals(), f"to be sent again: {folder.journals()}")
+    nvim.type(file, "more")
+    check(nvim.command("write") == "" and not nvim.modified(file), nvim.messages())
+    once(folder.read("a.txt"), "alpha", "typed", "more")
 
 
 def interrupted_save() -> None:
@@ -512,30 +602,6 @@ def ignored_file_and_deleted_file() -> None:
     both_ways(folder, nvim, "a.txt", "1")
 
 
-def overwrite_is_asked() -> None:
-    """A save that fails never silently replaces what others wrote."""
-    programs = WORK / "old-client"
-    programs.mkdir()
-    real = shutil.which("teamtypev")
-    _ = (programs / "teamtypev").write_text(f'#!/bin/sh\necho $$ > {WORK}/client.pid\nexec {real} "$@"\n')
-    (programs / "teamtypev").chmod(0o755)
-    folder, nvim, file = shared("ask", {"a.txt": "alpha\n"}, programs)
-    pid = int((WORK / "client.pid").read_text())
-    os.kill(pid, signal.SIGSTOP)
-    nvim.type(file, "mine")
-    _ = (folder.path / "a.txt").write_text("another's\n")
-    nvim.keys(":wq<CR>")
-    time.sleep(18)
-    nvim.keys("n")
-    time.sleep(1)
-    check(not nvim.gone(), "quit although not saved")
-    check(folder.read("a.txt") == "another's\n", folder.read("a.txt"))
-    check(nvim.modified(file), "claims to be saved")
-    nvim.keys("<CR>:q!<CR>")
-    until("a way out", nvim.gone)
-    os.kill(pid, signal.SIGCONT)
-
-
 def daemon_never_answers() -> None:
     """One that hangs from the start, or speaks otherwise: nothing may wait for it without a limit."""
     folder = Folder("mute", {"a.txt": "alpha\n"})
@@ -580,9 +646,12 @@ CASES: list[Callable[[], None]] = [
     saved_while_the_daemon_is_away,
     killed_daemon,
     killed_client,
-    *[lambda who=who: saved_while_stopped(who) for who in ["daemon", "client"]],
+    daemon_hangs,
+    client_hangs,
+    *[lambda who=who: ended_while_saving(who) for who in ["daemon", "client"]],
+    quit_with_a_hung_daemon,
+    no_usable_store,
     interrupted_save,
-    overwrite_is_asked,
     *[lambda how=how: left(how, "none") for how in ["kill", "term", "hup", "quit"]],
     lambda: left("term", "same"),
     lambda: left("term", "rewrite"),

@@ -16,6 +16,10 @@ local helpers = require("teamtypev.helpers")
 local M = {}
 
 local SAVE_WAIT_MS = 16000
+-- For the next saves once one found the daemon not answering: `:wa` waits for it once.
+local HUNG_WAIT_MS = 1000
+local PROBE_WAIT_MS = 2000
+local RESTART_WAIT_MS = 5000
 local QUIT_WAIT_MS = 2000
 local BOM = "\239\187\191"
 
@@ -23,7 +27,8 @@ local BOM = "\239\187\191"
 local configurations = {}
 
 -- The running clients, one per configuration and folder: `name`, `root_dir`, `cmd`, `rpc`, `answered`
--- (`hello` was), `down` (no daemon) and `restarts`, the times at which one ended.
+-- (`hello` was), `pid`, `down` (no daemon), `is_hung` (the daemon answered no save) and `restarts`, the
+-- times at which one ended.
 local clients = {}
 
 -- The sessions by buffer: `client`, `id`, `path`, `uri`, `turn`, `seen`, `tick` (the `changedtick` that
@@ -173,14 +178,15 @@ local function restore(tab)
     end
 end
 
--- Ends a session. `discard`: the user chose to leave the buffer unsaved.
-local function close(buf, discard)
+-- Ends a session. `discard`: the user chose to leave the buffer unsaved. `drop`: Neovim writes the file
+-- itself, so what the daemon has not answered is not to be sent to it.
+local function close(buf, discard, drop)
     local tab = tabs[buf]
     if tab then
-        if not discard then
+        if not discard and not drop then
             report(tab)
         end
-        send(tab, "close", { discard = discard })
+        send(tab, "close", { discard = discard, drop = drop })
         restore(tab)
         tabs[buf] = nil
         cursor.untrack_cursor(buf)
@@ -277,39 +283,74 @@ local function not_saved(buf, why)
     vim.api.nvim_err_writeln(("TeamTypeV: %s is not saved: %s"):format(vim.api.nvim_buf_get_name(buf), why))
 end
 
--- Asks the client to save. Returns true, or nil and why not, and whether the user interrupted.
+-- Whether the client answers. If so, it has recorded all that was reported to it before.
+local function client_answers(client)
+    local answered = false
+    local rpc = client.rpc
+    -- No tab has this name, so the client refuses it at once, and does nothing else.
+    rpc:send_request("save", { tab = "" }, function()
+        answered = true
+    end)
+    vim.wait(PROBE_WAIT_MS, function()
+        return answered or client.rpc ~= rpc
+    end, 10)
+    return answered
+end
+
+-- Asks the client to save. A client that ended, or does not answer, is replaced and asked once more.
+-- Returns true, or nil, why not, whether the user interrupted, and whether the text is kept.
 local function save_through_session(tab)
-    local why
-    for _ = 1, 3 do
-        report(tab)
-        local rpc = tab.client.rpc
-        if not rpc then
-            return nil, "the client ended"
-        end
-        local answered, err = false, nil
-        rpc:send_request("save", { tab = tab.id, text = shared_text(tab.buf) }, function(e)
-            answered, err = true, e
-        end)
-        local done, code = vim.wait(SAVE_WAIT_MS, function()
-            return answered or tab.client.rpc ~= rpc or tabs[tab.buf] ~= tab
-        end, 10)
-        if not done then
-            return nil, code == -2 and "interrupted" or "no answer", code == -2
-        end
-        if not answered then
-            return nil, "the session ended"
-        end
-        if not err then
-            return true
-        end
-        why = err.message
-        if not why:find("the texts differ", 1, true) then
-            break
-        end
-        -- The client has another text than the buffer, whatever made it so.
-        report(tab, true)
+    local client = tab.client
+    local has_restarted, n_differences = false, 0
+    local function is_shared()
+        return tabs[tab.buf] == tab
     end
-    return nil, why
+    while is_shared() do
+        report(tab)
+        local rpc = client.rpc
+        local answered, err = false, nil
+        if rpc then
+            rpc:send_request("save", { tab = tab.id, text = shared_text(tab.buf) }, function(e)
+                answered, err, client.is_hung = true, e, false
+            end)
+            local _, code = vim.wait(client.is_hung and HUNG_WAIT_MS or SAVE_WAIT_MS, function()
+                return answered or client.rpc ~= rpc or not is_shared()
+            end, 10)
+            if code == -2 then
+                return nil, "interrupted", true
+            end
+        end
+        if answered then
+            if not err then
+                return true
+            end
+            if not err.message:find("the texts differ", 1, true) or n_differences == 2 then
+                return nil, err.message, false, is_shared()
+            end
+            -- The client has another text than the buffer, whatever made it so.
+            n_differences = n_differences + 1
+            report(tab, true)
+        elseif is_shared() then
+            if rpc and client.rpc == rpc then
+                if client_answers(client) then
+                    client.is_hung = true
+                    return nil, "the TeamTypeV daemon does not answer", false, is_shared()
+                end
+                -- The next one resumes from what this one recorded.
+                if client.pid then
+                    vim.loop.kill(client.pid, "sigkill")
+                end
+            end
+            if has_restarted then
+                return nil, "`teamtypev client` does not answer", false, false
+            end
+            has_restarted = true
+            vim.wait(RESTART_WAIT_MS, function()
+                return not is_shared() or client.rpc ~= nil and client.rpc ~= rpc
+            end, 10)
+        end
+    end
+    return nil, "it is no longer shared"
 end
 
 -- 🧑 "their save just tells teamtype to write"
@@ -319,8 +360,13 @@ local function save(buf)
     local forced = vim.v.cmdbang == 1
     vim.api.nvim_exec_autocmds("BufWritePre", { buffer = buf })
     local writable = vim.fn.getfperm(path) == "" or vim.fn.filewritable(path) == 1
-    if tab and tab.synced and writable then
-        local saved, why, interrupted = save_through_session(tab)
+    local drop = false
+    -- Only the session writes a file that it shares, unless the user says `!`.
+    if tab and tab.synced then
+        if not writable and not forced then
+            return not_saved(buf, "it is read-only (:w! writes it)")
+        end
+        local saved, why, interrupted, is_kept = save_through_session(tab)
         if saved then
             tab.common = shared_text(buf)
             local current = tab.tick == vim.api.nvim_buf_get_changedtick(buf)
@@ -334,7 +380,13 @@ local function save(buf)
         if interrupted then
             return not_saved(buf, why)
         end
-        warn(("could not save, so Neovim writes %s itself: %s"):format(path, why))
+        if not forced then
+            local kept = is_kept and ". What you typed is kept" or ""
+            return not_saved(buf, why .. kept .. ". :w! writes the file anyway")
+        end
+        warn(("could not save, so Neovim writes %s itself and shares it anew: %s"):format(path, why))
+        close(buf, false, true)
+        tab, drop = nil, true
     end
     local common = tab and tab.common or gone and gone.common
     if not forced and not file_is_known(buf, path, common) then
@@ -351,6 +403,9 @@ local function save(buf)
         gone.common = shared_text(buf)
     end
     vim.api.nvim_exec_autocmds("BufWritePost", { buffer = buf })
+    if drop then
+        open_buffer(buf)
+    end
 end
 
 -- Writing the shared file goes through the session, which alone knows what others typed. Other paths
@@ -640,8 +695,9 @@ function start_client(client)
     })
     client.rpc = rpc
     if rpc then
-        rpc:send_request("hello", { pid = vim.fn.getpid() }, function(err)
+        rpc:send_request("hello", { pid = vim.fn.getpid() }, function(err, result)
             client.answered = not err
+            client.pid = result and result.pid
         end)
     end
 end

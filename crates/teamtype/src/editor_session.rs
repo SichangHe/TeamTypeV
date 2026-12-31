@@ -440,6 +440,9 @@ pub enum FromPlugin {
         /// The editor quits without saving: what the daemon does not have is not wanted.
         #[serde(default)]
         discard: bool,
+        /// The editor writes the file itself: what has no answer is not to be sent.
+        #[serde(default)]
+        drop: bool,
     },
 }
 
@@ -536,11 +539,21 @@ enum Request {
     },
     Save {
         plugin_id: Value,
+        tab: String,
     },
     /// For a left tab: the answer comes after all that the daemon had to tell it.
     Check {
         tab: String,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Daemon {
+    Absent,
+    /// Connected, with `Hello` not yet answered.
+    Greeting,
+    /// It answered, and takes named edits.
+    Up,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -607,8 +620,7 @@ pub struct Client {
     /// In the order of their opening: of 2 tabs of a file only the first is connected.
     tabs: Vec<Tab>,
     editor_pid: u32,
-    /// The daemon said that it names edits.
-    is_up: bool,
+    daemon: Daemon,
     /// [`Action::Offline`] was asked for and not yet [`Action::OfflineDone`].
     is_offline: bool,
     is_editor_gone: bool,
@@ -638,7 +650,7 @@ impl Client {
             requests: HashMap::new(),
             tabs: vec![],
             editor_pid: 0,
-            is_up: false,
+            daemon: Daemon::Absent,
             is_offline: false,
             is_editor_gone: false,
             actions: vec![],
@@ -699,6 +711,7 @@ impl Client {
             } => self.plugin(id, message, journal.map(|journal| *journal)),
             Event::EditorGone => self.editor_gone(),
             Event::Connected => {
+                self.daemon = Daemon::Greeting;
                 let message = ToDaemon::DaemonWriter { named_edits: true };
                 self.request(Request::Hello, message);
             }
@@ -830,10 +843,13 @@ impl Client {
             FromPlugin::Hello { pid } => {
                 self.editor_pid = pid;
                 if let Some(id) = id {
-                    self.actions.push(response(&id, Ok(json!({}))));
+                    self.actions
+                        .push(response(&id, Ok(json!({"pid": std::process::id()}))));
                 }
-                self.actions
-                    .push(notification("connected", &json!({"up": self.is_up})));
+                self.actions.push(notification(
+                    "connected",
+                    &json!({"up": self.daemon == Daemon::Up}),
+                ));
             }
             FromPlugin::Open {
                 tab,
@@ -875,10 +891,14 @@ impl Client {
                     });
                 }
             }
-            FromPlugin::Close { tab, discard } => {
+            FromPlugin::Close { tab, discard, drop } => {
                 if let Some(i) = self.index(&tab) {
-                    // A tab that was never accepted has nothing to send later.
-                    if discard && !self.is_up || !self.tabs[i].journal.saved.opened {
+                    // A tab that was never accepted has nothing to send later. Nor has one whose
+                    // editor writes the file itself (`drop`), lest the daemon get it twice.
+                    if drop
+                        || discard && self.daemon != Daemon::Up
+                        || !self.tabs[i].journal.saved.opened
+                    {
                         self.remove(i);
                     } else {
                         self.record(i, Record::Closing);
@@ -1017,13 +1037,7 @@ impl Client {
             Some(i) if matches!(self.tabs[i].link, Link::Live { .. }) => {
                 self.ask_save(i, plugin_id);
             }
-            Some(i) => {
-                self.tabs[i].saves.push(plugin_id);
-                if !self.is_up && !self.is_offline {
-                    self.is_offline = true;
-                    self.actions.push(Action::Offline);
-                }
-            }
+            Some(i) => self.tabs[i].saves.push(plugin_id),
             None => self.actions.push(response(
                 &plugin_id,
                 Err("the TeamTypeV daemon does not share this file".into()),
@@ -1034,7 +1048,8 @@ impl Client {
     fn ask_save(&mut self, i: usize, plugin_id: Value) {
         let tab = &self.tabs[i];
         let uri = tab.journal.saved.uri.clone();
-        self.request(Request::Save { plugin_id }, ToDaemon::Save { uri });
+        let tab = tab.id.clone();
+        self.request(Request::Save { plugin_id, tab }, ToDaemon::Save { uri });
     }
 
     fn patch(&mut self, uri: &str, revision: u64, delta: &EditorTextDelta) {
@@ -1085,9 +1100,11 @@ impl Client {
     fn answer(&mut self, request: Request, result: Result<Value, String>) {
         match request {
             Request::Hello => {
+                // One that is too old stays as good as absent.
+                self.daemon = Daemon::Absent;
                 let names = result.is_ok_and(|answer| answer["namedEdits"] == 1);
                 if names {
-                    self.is_up = true;
+                    self.daemon = Daemon::Up;
                     self.actions
                         .push(notification("connected", &json!({"up": true})));
                 } else {
@@ -1278,15 +1295,17 @@ impl Client {
     }
 
     fn disconnected(&mut self) {
-        self.is_up = false;
+        self.daemon = Daemon::Absent;
         for tab in &mut self.tabs {
             tab.link = Link::Off;
             tab.is_waiting = false;
         }
+        // Saved by the next daemon, or without one: the editor only waits.
         for request in std::mem::take(&mut self.requests).into_values() {
-            if let Request::Save { plugin_id, .. } = request {
-                let why = "Not saved: the connection to the TeamTypeV daemon ended";
-                self.actions.push(response(&plugin_id, Err(why.into())));
+            if let Request::Save { plugin_id, tab } = request
+                && let Some(i) = self.index(&tab)
+            {
+                self.tabs[i].saves.push(plugin_id);
             }
         }
         if self.is_editor_gone {
@@ -1311,7 +1330,7 @@ impl Client {
             tab.journal.saved.closing = true;
             tab.journal.drop_pending();
         }
-        if !self.is_up {
+        if self.daemon != Daemon::Up {
             // What needs no daemon goes first.
             self.drive();
             self.leave();
@@ -1359,7 +1378,7 @@ impl Client {
                 self.remove(i);
                 continue;
             }
-            if self.is_up
+            if self.daemon == Daemon::Up
                 && tab.link == Link::Off
                 && !tab.is_waiting
                 && self.tab_of(tab.journal.uri()) == Some(i)
@@ -1386,6 +1405,12 @@ impl Client {
                 }
             }
             i += 1;
+        }
+        // A daemon that has yet to answer `Hello` holds the store's lock: none can run here.
+        let is_waiting = self.tabs.iter().any(|t| !t.saves.is_empty());
+        if is_waiting && self.daemon == Daemon::Absent && !self.is_offline {
+            self.is_offline = true;
+            self.actions.push(Action::Offline);
         }
         if self.is_editor_gone && self.tabs.is_empty() {
             self.actions.push(Action::Exit);

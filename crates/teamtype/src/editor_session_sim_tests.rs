@@ -1069,6 +1069,7 @@ impl World {
         let close = FromPlugin::Close {
             tab: self.editors[i].tab.clone(),
             discard: true,
+            drop: false,
         };
         self.send(i, None, close, vec![]);
         while self.processes[i].is_some() && !self.editors[i].out.is_empty() {

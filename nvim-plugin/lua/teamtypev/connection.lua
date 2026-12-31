@@ -14,9 +14,7 @@ end
 
 -- `callback` gets the error, or nil.
 function Connection:send_request(method, params, callback)
-    self.connection.request(method, params, function(err)
-        callback(err)
-    end)
+    self.connection.request(method, params, callback)
 end
 
 -- Start the client, and return a handle on the connection.

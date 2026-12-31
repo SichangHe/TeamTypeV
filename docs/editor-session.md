@@ -25,6 +25,15 @@ Step 4 of the [robustness plan](robustness.md): `teamtypev client --session` kee
 - client gone: start a new one and `open` each buffer with `resume`, its `turn`, `seen` and present text; ignore all that still comes from the old one
 
 it keeps undo and the buffer's life; it never stops the user from saving
+
+## Who writes a shared file
+Only the session: the daemon, or without one the client. A file that the editor wrote beside them held text that they then got as an edit too, so twice.
+- the editor waits 16 s for `save` (Emacs 15 s); a daemon that goes away or comes meanwhile is the client's business
+- no answer: the editor asks the client for something that it refuses at once
+  - the client answers: the daemon hangs. The save fails, the buffer stays modified, the text is in the journal. The next saves wait 1 s, so that saving all waits once
+  - it does not: the editor kills it, starts one that resumes, and asks once more
+- a save that fails for any other reason (no usable saved data, say) is told the same way
+- the user's way out, Neovim's `:w!`, or yes to Emacs's question: `close` with `drop`, then the editor writes, then shares the buffer anew
 - a change that no hook told of (seen before the next one by the tick): report the whole text
 
 ## Messages
@@ -32,13 +41,13 @@ JSON-RPC with `Content-Length`, as before. Notifications, except `hello` and `sa
 
 | plugin to client | |
 |---|---|
-| `hello {pid}` | first |
+| `hello {pid}` | first; answered with the client's `pid` |
 | `open {tab, uri, text, resume?: {turn, seen}}` | |
 | `change {tab, region or text, point?}` | `point` (cursor) tells where among equal characters the change was |
 | `applied {tab, seen}` | after each patch that was applied |
 | `save {tab, text}` | an error if the client has another `text`: then report the whole text and save again |
 | `cursor {tab, ranges}` | |
-| `close {tab, discard}` | `discard`: the user chose to leave the buffer unsaved; a signal that ends the editor is no such choice |
+| `close {tab, discard, drop?}` | `discard`: the user chose to leave the buffer unsaved; a signal that ends the editor is no such choice. `drop`: the editor writes the file itself, so what has no answer is forgotten |
 
 | client to plugin | |
 |---|---|
@@ -97,7 +106,9 @@ The daemon's answer to that `open` crosses them and comes again, transformed, as
 ## Saving without a daemon
 The client takes the store's lock, runs the daemon's document actor in its own process, without peers and reachable only by itself, sends what has no answer by the same names, saves, and lets go. So the merge, the dedup and the write are the daemon's.
 - a daemon that starts meanwhile waits for the lock (marker `.teamtypev/saving`, at most 30 s)
-- neither a daemon nor the saved data can be used (damaged, newer version, full disk), or a daemon hangs for 15 s: the save fails, and Emacs writes the file itself. It asks first if the file holds neither the buffer's text nor the last that the daemon showed to have. That text may be there twice later
+- neither a daemon nor the saved data can be used (damaged, newer version, full disk): the save fails ([who writes](#who-writes-a-shared-file))
+- a save whose daemon goes away is asked of the next one, or made without one
+- while a daemon that was found has not answered `hello`, the save waits for it: it holds the lock
 - no save holds the lock longer than 25 s: the program ends, whatever blocks it
 - `teamtypev save FILE` does the same for an editor without a session: `{base, text, session?, sent?}` on stdin, with its length
 
@@ -135,7 +146,7 @@ found by the simulation, not by reading
 2 editors, 1 peer and a program, 500 random steps with kills of each part, 20 000 seeds
 - never: lost text (a copy in the trash counts as kept), unequal texts, a buffer given up, a word there twice, one person's words at 1 place out of order
 - it cannot express an `open` that overtakes the daemon's reading of a changed file: its editors never write the file themselves, and its client opens with its own `base`, not the file's text. That fault is tested at the daemon only; the order check has seen nothing but what undo moves
-- 83 seeds (0.4%): a word torn that stays whole if the same actions, each on what its author saw then, are replayed in Automerge alone, with either side arriving first. A torn word that is torn there too is not counted
+- 86 seeds (0.4%): a word torn that stays whole if the same actions, each on what its author saw then, are replayed in Automerge alone, with either side arriving first. A torn word that is torn there too is not counted
   - cause: the editor protocol places by position, with no anchor. `ab⏎`: others add `z ` after the line break and then delete the break, while the editor types `c` at the start of line 2; result `abz c`, Automerge `abcz `
   - closing it needs anchors in the editor protocol, or the client working on the Automerge document
 - what an ended editor deleted may stay, as its text is then only a copy
@@ -147,4 +158,5 @@ found by the simulation, not by reading
 - the client still handles the whole text per change: its time per key grows with the file (20 keys in 1 MB reach the disk in 0.2 s, release build)
 - a daemon that forgot a session while it had an unanswered edit: that edit may be there twice
 - an editor that stops reading grows the client's memory
+- after `:w!` past a hung daemon, what that daemon had already received may be there twice once it goes on: it merges its edits with a file that holds them. Telling it to drop them needs a way to reach it
 - without a daemon the files are written only at a save

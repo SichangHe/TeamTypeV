@@ -311,6 +311,8 @@ fn end_unless_saved() -> std::sync::mpsc::Sender<()> {
 
 enum FromDaemon {
     Connected(mpsc::UnboundedSender<String>),
+    /// The first attempt to connect found no daemon.
+    Absent,
     Line(String),
     Disconnected,
 }
@@ -342,6 +344,7 @@ async fn serve(
 
 /// Keeps a connection to the daemon, again and again, and tells what comes of it.
 async fn keep_connected(base_dir: PathBuf, events: mpsc::UnboundedSender<FromDaemon>) {
+    let mut is_first = true;
     loop {
         match (UnixJSONRPCForwarder {}).connect_stream(&base_dir).await {
             Ok((lines, socket)) => {
@@ -349,8 +352,14 @@ async fn keep_connected(base_dir: PathBuf, events: mpsc::UnboundedSender<FromDae
                     return;
                 }
             }
-            Err(error) => debug!("No daemon yet: {error:#}"),
+            Err(error) => {
+                debug!("No daemon yet: {error:#}");
+                if is_first && events.send(FromDaemon::Absent).is_err() {
+                    return;
+                }
+            }
         }
+        is_first = false;
         sleep(RECONNECT_EVERY).await;
     }
 }
@@ -517,6 +526,7 @@ impl Shell {
 
     fn daemon(&mut self, event: FromDaemon) -> Result<()> {
         match event {
+            FromDaemon::Absent => Ok(()),
             FromDaemon::Connected(to_daemon) => {
                 self.to_daemon = Some(to_daemon);
                 let gone = self.client.disconnected_files().filter(|uri| {
@@ -678,9 +688,11 @@ pub async fn run(base_dir: &Path) -> Result<()> {
     };
     let mut left = vec![];
     let mut deadline = None;
+    // Not before it is known whether a daemon is there: a save would else run one beside it.
+    let mut has_tried = false;
     while !shell.is_done {
         tokio::select! {
-            message = stdin.next(), if deadline.is_none() => {
+            message = stdin.next(), if has_tried && deadline.is_none() => {
                 if let Some(Ok(message)) = message {
                     shell.plugin(&message)?;
                 } else {
@@ -689,6 +701,7 @@ pub async fn run(base_dir: &Path) -> Result<()> {
                 }
             }
             Some(event) = from_daemon.recv() => {
+                has_tried = true;
                 if matches!(event, FromDaemon::Connected(_)) {
                     left.extend(send_what_was_left(base_dir, &name, shell.to_plugin.as_ref()));
                 }

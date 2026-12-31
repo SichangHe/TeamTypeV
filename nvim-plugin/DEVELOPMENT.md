@@ -50,9 +50,10 @@ The plugin (`lua/teamtypev.lua`) keeps per buffer the tab, `turn`, `seen` and th
 ## Writing and renaming
 
 - `:w` of a shared buffer asks the session to save: the daemon, or without one the client, writes the file
+  ([who writes](../docs/editor-session.md#who-writes-a-shared-file))
     - `modified` stays set until then, as in any buffer
-    - a save that fails or gets no answer in 16 s: Neovim writes the file, asking as above; Ctrl-C ends the wait
-    - a save that did not happen leaves the buffer `modified`, so `:wq` does not quit
+    - a save that fails leaves the buffer `modified`, so `:wq` does not quit; Ctrl-C ends the wait
+    - `:w!` and `:wq!` write the file past the session and share the buffer anew
 - another path is written as Neovim would
 - `:saveas` and `:file` close the old file, then open the new name
 
@@ -69,6 +70,13 @@ The plugin (`lua/teamtypev.lua`) keeps per buffer the tab, `turn`, `seen` and th
 `u` also takes back what others typed since the text it returns to, and that is then shared.
 Neovim offers no way to change its undo history: `undolevels=-1` drops all of it, `undojoin` joins others' text to
 the user's own. A second undo system is not worth its faults.
+
+## Limits
+
+- Neovim does not tell a plugin of the `!` of `:wa!`, `:wqa!` and `:xa!`: with a hung daemon, `:w!` each buffer
+- after `kill -9`, recovering from the swap file and writing puts back old text over what others wrote since
+- a shared file has no undo file and no backup
+- `:w ++ff=dos` writes a shared buffer with its own line ends
 
 ## Deployment
 

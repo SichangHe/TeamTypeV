@@ -27,6 +27,9 @@ Before a change, read [what every plugin got wrong at least once](../docs/past-p
     - a new name outside every shared directory ends the sharing
 - integration tests use `TEAMTYPEV_BINARY` to select the daemon
   - VS Code tests use `TEAMTYPEV_EMACS_BINARY` for native Emacs instead of Docker
+- Only the session writes a shared file ([who writes](../docs/editor-session.md#who-writes-a-shared-file))
+    - a save that fails asks whether to write it anyway; no leaves the buffer modified
+    - a write-protected file is saved as Emacs saves any: it asks, then writes
 - Undo takes back the user's own changes only.
     - Edits from others are applied outside `buffer-undo-list`, and the recorded positions move with them.
     - Where an edit from others touches recorded text, or lands where text was deleted, that undo group and all older ones are dropped.
