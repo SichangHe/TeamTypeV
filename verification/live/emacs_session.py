@@ -23,6 +23,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 LIVE = Path(__file__).resolve().parent
@@ -30,6 +31,8 @@ EMACS = os.environ.get("TEAMTYPEV_EMACS_BINARY") or shutil.which("emacs")
 PLUGIN = os.environ.get("SESSION_PLUGIN") or str(LIVE.parent.parent / "emacs-plugin")
 WORK = Path(tempfile.mkdtemp(prefix="es.", dir="/tmp"))
 STARTED: list[subprocess.Popen[bytes]] = []
+# `home` and `started`: the HOME and programs of the case that this thread runs, if it runs beside others.
+HERE = threading.local()
 
 
 def until(what: str, check: Callable[[], object], limit_s: float = 15) -> None:
@@ -41,10 +44,12 @@ def until(what: str, check: Callable[[], object], limit_s: float = 15) -> None:
 
 
 def start(command: list[str], log: Path, cwd: Path, env: dict[str, str] | None = None) -> subprocess.Popen[bytes]:
+    if home := getattr(HERE, "home", None):
+        env = dict(env or os.environ, HOME=home)
     with log.open("ab") as out:
         process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out,
                                    stderr=subprocess.STDOUT, start_new_session=True)
-    STARTED.append(process)
+    getattr(HERE, "started", STARTED).append(process)
     return process
 
 
@@ -708,15 +713,13 @@ def patch_behind_the_answer_to_a_save() -> None:
 
 
 CASES = [
-    revert, indirect_buffer, saved_without_a_daemon, saved_while_the_daemon_is_away, saved_while_the_daemon_hangs,
-    client_hangs, *[lambda who=who: ended_while_saving(who) for who in ["daemon", "client"]],
-    all_saved_while_the_daemon_hangs,
+    revert, indirect_buffer, saved_without_a_daemon, saved_while_the_daemon_is_away,
     *[lambda how=how, other=other: left(how, other)
       for how, other in [("kill", "none"), ("kill", "same"), ("kill", "rewrite"), ("quit", "none")]],
     deleted_while_the_daemon_is_away, daemon_updated, full_disk, two_emacs, crlf_and_no_utf_8, narrowed_two_windows_and_major_mode, renamed,
     auto_revert_save_and_delete, vc_revert_and_recover_file, one_mebibyte_reports_only_what_changed,
     an_editor_without_a_session_saves,
-    *[lambda how=how: asked_before_overwriting(how) for how in ["hung", "unreadable"]], write_protected,
+    write_protected,
     changed_without_a_hook,
     *[lambda how=how: ended_by_a_signal(how) for how in [signal.SIGTERM, signal.SIGHUP]],
     a_save_that_cannot_be_stored_ends, patch_behind_the_answer_to_a_save,
@@ -733,34 +736,71 @@ def end_the_rest() -> None:
             continue
 
 
-def run_cases(cases: list[Callable[[], None]]) -> int:
-    """Runs those of `cases` whose names have an argument of the command line in them, or all."""
-    wanted = sys.argv[1:]
-    failed = 0
-    for case in cases:
-        name = case.__name__
-        if name == "<lambda>":
-            name = " ".join([*case.__code__.co_names, *map(str, case.__defaults__ or ())])
-        if wanted and not any(w in name for w in wanted):
-            continue
+def run_case(case: Callable[[], None], name: str) -> bool:
+    try:
+        case()
+    except Exception:
+        print(f"FAILED {name}: {traceback.format_exc(limit=-3)}", flush=True)
+        if os.environ.get("SESSION_LOGS"):
+            for log in sorted(WORK.glob("*.log")):
+                print(f"--- {log.name}: {log.read_bytes()[-1500:]!r}", flush=True)
+            for journal in sorted(WORK.glob("*/.teamtypev/tabs/*")):
+                print(f"--- {journal}: {journal.stat().st_size} {journal.read_bytes()[-600:]!r}", flush=True)
+        return False
+    return True
+
+
+def run_at_home(case: Callable[[], None], name: str) -> bool:
+    """`run_case` with a HOME of its own for all that the case starts, beside other cases. It ends what
+    it started at once, as what piles up passes the limit on processes and threads."""
+    HERE.home, HERE.started = tempfile.mkdtemp(prefix="home.", dir=WORK), []
+    passed = run_case(case, name)
+    for process in HERE.started:
+        end(process)
+    mark = f"HOME={HERE.home}".encode()
+    for process in Path("/proc").glob("[0-9]*"):
         try:
-            case()
-        except Exception:
-            failed += 1
-            print(f"FAILED {name}: {traceback.format_exc(limit=-3)}", flush=True)
-            if os.environ.get("SESSION_LOGS"):
-                for log in sorted(WORK.glob("*.log")):
-                    print(f"--- {log.name}: {log.read_bytes()[-1500:]!r}", flush=True)
-                for journal in sorted(WORK.glob("*/.teamtypev/tabs/*")):
-                    print(f"--- {journal}: {journal.stat().st_size} {journal.read_bytes()[-600:]!r}", flush=True)
-        for process in STARTED:
-            end(process)
-        STARTED.clear()
-        end_the_rest()
-    if not failed:
+            if mark in (process / "environ").read_bytes().split(b"\0"):
+                os.kill(int(process.name), signal.SIGKILL)
+        except OSError:
+            continue
+    return passed
+
+
+def end_all() -> None:
+    for process in STARTED:
+        end(process)
+    STARTED.clear()
+    end_the_rest()
+
+
+def run_cases(cases: list[Callable[[], None]], waiting: list[Callable[[], None]], at_once: int) -> int:
+    """Runs those of `cases` and `waiting` whose names have an argument of the command line in them, or all.
+    Those of `waiting`, which mostly wait, run first, `at_once` of them at a time."""
+    wanted = sys.argv[1:]
+
+    def named(these: list[Callable[[], None]]) -> list[tuple[Callable[[], None], str]]:
+        both = [(case, case.__name__ if case.__name__ != "<lambda>" else
+                 " ".join([*case.__code__.co_names, *map(str, case.__defaults__ or ())])) for case in these]
+        return [(case, name) for case, name in both if not wanted or any(w in name for w in wanted)]
+
+    with ThreadPoolExecutor(at_once) as pool:
+        passed = list(pool.map(lambda both: run_at_home(*both), named(waiting)))
+    end_all()
+    for case, name in named(cases):
+        passed.append(run_case(case, name))
+        end_all()
+    if all(passed):
         shutil.rmtree(WORK, ignore_errors=True)
-    return 1 if failed else 0
+        return 0
+    return 1
+
+WAITING = [
+    saved_while_the_daemon_hangs, client_hangs, all_saved_while_the_daemon_hangs,
+    *[lambda who=who: ended_while_saving(who) for who in ["daemon", "client"]],
+    *[lambda how=how: asked_before_overwriting(how) for how in ["hung", "unreadable"]],
+]
 
 
 if __name__ == "__main__":
-    sys.exit(run_cases(CASES))
+    sys.exit(run_cases(CASES, WAITING, 4))

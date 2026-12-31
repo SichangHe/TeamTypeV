@@ -646,12 +646,7 @@ CASES: list[Callable[[], None]] = [
     saved_while_the_daemon_is_away,
     killed_daemon,
     killed_client,
-    daemon_hangs,
-    client_hangs,
-    *[lambda who=who: ended_while_saving(who) for who in ["daemon", "client"]],
-    quit_with_a_hung_daemon,
     no_usable_store,
-    interrupted_save,
     *[lambda how=how: left(how, "none") for how in ["kill", "term", "hup", "quit"]],
     lambda: left("term", "same"),
     lambda: left("term", "rewrite"),
@@ -665,9 +660,17 @@ CASES: list[Callable[[], None]] = [
     cursor_rule,
     ignored_file_and_deleted_file,
     older_client,
+]
+
+WAITING: list[Callable[[], None]] = [
+    daemon_hangs,
+    client_hangs,
+    *[lambda who=who: ended_while_saving(who) for who in ["daemon", "client"]],
+    quit_with_a_hung_daemon,
+    interrupted_save,
     daemon_never_answers,
 ]
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_cases(CASES))
+    raise SystemExit(run_cases(CASES, WAITING, 4))
