@@ -57,6 +57,15 @@ There are GROWN more characters between them than at that report.")
   "The journals that a client which gave up left of this buffer: once it is saved, the file has
 their text, and a later client is not to report that it lacks it.")
 
+(defvar-local teamtypev--held nil
+  "The patches that wait until the user's command ends, in their order.  They count as not applied.")
+
+(defvar-local teamtypev--minibuffer-from nil
+  "In a minibuffer, the buffer that it was opened from.")
+
+(defvar teamtypev--replacing nil
+  "The buffers in which `perform-replace' runs.")
+
 (defvar-local teamtypev--turn 0
   "How many changes were reported.")
 
@@ -84,7 +93,8 @@ Nothing is reported before that, and a new client is given this text first.")
                     teamtypev--synced teamtypev--turn teamtypev--seen teamtypev--tick
                     teamtypev--opened-with teamtypev--failures teamtypev--ignore-changes
                     teamtypev--region teamtypev--hooked-tick teamtypev--whole
-                    teamtypev--common teamtypev--reported teamtypev--dead-journals))
+                    teamtypev--common teamtypev--reported teamtypev--dead-journals
+                    teamtypev--held))
   (put variable 'permanent-local t))
 
 ;;; Utility Functions
@@ -223,6 +233,10 @@ STARTS, if given, is `teamtypev--line-starts' of TEXT, to look up many positions
               (teamtypev--stopped "`teamtypev client' keeps ending"))))
          (t
           (message "TeamTypeV: the client in %s ended; starting it again" root-dir)
+          ;; The new one sends what the buffers lack.
+          (dolist (buffer buffers)
+            (with-current-buffer buffer
+              (setq-local teamtypev--held nil)))
           (let ((new (teamtypev--create-client root-dir restarts)))
             (dolist (buffer buffers)
               (with-current-buffer buffer
@@ -333,6 +347,7 @@ DROP: Emacs writes the file itself, so what the daemon has not answered is not t
     (unless drop (teamtypev--report))
     (teamtypev--send 'close `(:tab ,teamtypev--tab :discard ,(if discard t :json-false)
                               :drop ,(if drop t :json-false)))
+    (setq-local teamtypev--held nil)
     (setq-local teamtypev--synced nil)
     (setq-local teamtypev--client nil)))
 
@@ -374,6 +389,7 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
       (setq-local teamtypev--common (secure-hash 'sha1 newest))
       (setq-local teamtypev--reported (list newest)))
     (teamtypev--send 'close `(:tab ,teamtypev--tab :discard :json-false))
+    (setq-local teamtypev--held nil)
     (setq-local teamtypev--client nil)
     (setq-local teamtypev--synced nil)
     (when was-shared
@@ -450,6 +466,8 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
   (when (and teamtypev--client (not teamtypev--opened-with)
              (or even-unchanged (not (eql teamtypev--tick (buffer-chars-modified-tick)))))
     (setq-local teamtypev--turn (1+ teamtypev--turn))
+      ;; Those that wait were made before this: the daemon sends them again.
+      (setq-local teamtypev--held nil)
     (let ((part (teamtypev--changed-part)))
       (setq-local teamtypev--tick (buffer-chars-modified-tick))
       (setq-local teamtypev--region nil)
@@ -664,7 +682,9 @@ and the user says to write it anyway.  Only then does Emacs write what TeamTypeV
           ("resend"
            (setq-local teamtypev--whole t)
            (teamtypev--report t))
-          ("patch" (teamtypev--patch params))
+          ("patch"
+           (setq-local teamtypev--held (append teamtypev--held (list params)))
+           (teamtypev--apply-held))
           ("stopped" (teamtypev--stopped (plist-get params :why)))
           (_ (message "Unknown teamtypev notification: %s" method))))))))
 
@@ -984,6 +1004,52 @@ its own line and what is typed next does not join theirs."
       (set-marker-insertion-type (car cursor) nil))
     passed))
 
+;;; Patches that wait
+
+;; Commands that read positions and then wait for the user change other text if others' lines are
+;; added meanwhile: `perform-replace' keeps the match as numbers, and a command given the region gets
+;; numbers before it prompts.  So the patches of such a buffer wait, which the session allows.
+
+(defun teamtypev--must-wait-p ()
+  "Whether a command of the user that the current buffer's patches would upset is under way."
+  (let ((buffer (or (buffer-base-buffer) (current-buffer))))
+    (cl-flet ((is-it (other) (and (buffer-live-p other)
+                                  (eq (or (buffer-base-buffer other) other) buffer))))
+      (or (cl-some #'is-it teamtypev--replacing)
+          (cl-loop for depth from 1 to (minibuffer-depth)
+                   for minibuffer = (get-buffer (format " *Minibuf-%d*" depth))
+                   thereis (and minibuffer
+                                (is-it (buffer-local-value 'teamtypev--minibuffer-from minibuffer))))))))
+
+(defun teamtypev--apply-held ()
+  "Apply the patches of the current buffer that wait, unless they still must."
+  (while (and teamtypev--held teamtypev--client (not (teamtypev--must-wait-p)))
+    (teamtypev--patch (pop teamtypev--held))))
+
+(defun teamtypev--apply-all-held ()
+  "Apply the patches that wait in any buffer, as far as they may."
+  (dolist (buffer (buffer-list))
+    (when (buffer-local-value 'teamtypev--held buffer)
+      (with-current-buffer buffer
+        (teamtypev--apply-held)))))
+
+(defun teamtypev--apply-all-held-soon ()
+  "Apply the patches that wait once the command that is under way has ended."
+  ;; A timer runs when Emacs next waits, so after what the command still does with what it read.
+  (run-at-time 0 nil #'teamtypev--apply-all-held))
+
+(defun teamtypev--note-minibuffer ()
+  "Note which buffer the minibuffer that is being set up was opened from."
+  (let ((window (minibuffer-selected-window)))
+    (setq-local teamtypev--minibuffer-from (and window (window-buffer window)))))
+
+(defun teamtypev--hold-while-replacing (replace &rest args)
+  "Call REPLACE, which is `perform-replace', with ARGS while the buffer's patches wait."
+  (unwind-protect
+      (let ((teamtypev--replacing (cons (current-buffer) teamtypev--replacing)))
+        (apply replace args))
+    (teamtypev--apply-all-held-soon)))
+
 ;;; User Interface Modifications
 
 (defun teamtypev--verify-file-modtime (original &optional buffer)
@@ -1018,6 +1084,9 @@ its own line and what is typed next does not join theirs."
   (add-hook 'after-save-hook #'teamtypev--after-save)
   (add-hook 'after-set-visited-file-name-hook #'teamtypev--visited-file-renamed)
   (advice-add 'verify-visited-file-modtime :around #'teamtypev--verify-file-modtime)
+  (add-hook 'minibuffer-setup-hook #'teamtypev--note-minibuffer)
+  (add-hook 'minibuffer-exit-hook #'teamtypev--apply-all-held-soon)
+  (advice-add 'perform-replace :around #'teamtypev--hold-while-replacing)
   (teamtypev--prevent-prompt-when-file-changes-on-disk))
 (teamtypev--setup)
 

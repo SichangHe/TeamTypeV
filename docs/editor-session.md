@@ -21,6 +21,7 @@ Step 4 of the [robustness plan](robustness.md): `teamtypev client --session` kee
 - a buffer is shared only from `opened` on: until then, and for a file that is ignored or refused, the editor treats it as its own, and no journal holds its text
 - report each change as the changed region `{from, n, text, length}` in characters, `length` of the whole text after it, or as the whole text when unsure; a region that does not fit is answered with `resend`
 - apply a patch iff its `turn` is yours and nothing is unreported, then say `applied`; else report what is unreported, and drop it
+- a patch may wait, in its order, while a command of the user is under way that another's line would upset: it counts as not applied until then. A report or a new client drops those that wait, and they come again
   - a patch that fails to apply: report the text, also if unchanged; the patch comes again
 - client gone: start a new one and `open` each buffer with `resume`, its `turn`, `seen` and present text; ignore all that still comes from the old one
 
@@ -161,3 +162,4 @@ found by the simulation, not by reading
 - an editor that stops reading grows the client's memory
 - once an editor wrote the file itself past a hung daemon, what that daemon had already received may be there twice when it goes on. An editor does so after `:w!`, or after `:w` of a file that is no longer shared as its client died more than 3 times in a minute: it merges its edits with a file that holds them. Telling it to drop them needs a way to reach it
 - without a daemon the files are written only at a save
+- others' text waits in a buffer for as long as such a command lasts, without a time limit: a minibuffer left open, or a `query-replace` not answered, in Emacs; a command line or an operator that waits, in Neovim

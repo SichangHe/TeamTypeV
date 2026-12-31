@@ -789,6 +789,87 @@ def patch_behind_the_answer_to_a_save() -> None:
     until("the patch in the buffer", lambda: emacs.has(file, "theirs"), 5)
 
 
+MID = "keep one\naaa two\naaa three\naaa four\nkeep five\n"
+
+
+def press(emacs: Emacs, keys: str) -> None:
+    """Type `keys`, which Emacs reads as it reads the keyboard's."""
+    _ = emacs("(progn (setq unread-command-events (append unread-command-events "
+              f'(listify-key-sequence (kbd "{keys}")))) t)')
+    time.sleep(0.7)
+
+
+def mid_command(name: str) -> tuple[Folder, Emacs, Path]:
+    folder, emacs, file = shared(name, {"a.txt": MID})
+    _ = emacs.within(file, "(progn (transient-mark-mode 1) (goto-char 1) t)")
+    return folder, emacs, file
+
+
+def a_line_from_another(folder: Folder, emacs: Emacs, file: Path) -> None:
+    """A line above, which the buffer is not to get while the command is under way."""
+    folder.outside("a.txt", lambda text: "others\n" + text)
+    time.sleep(1.5)
+    check("others" not in emacs.text(file), f"applied mid-command: {emacs.text(file)!r}")
+
+
+def ends_as(folder: Folder, emacs: Emacs, file: Path, made: str) -> None:
+    until("both changes in the file", lambda: folder.read("a.txt") == "others\n" + made, 15)
+    until("both changes in the buffer", lambda: emacs.text(file) == json.dumps("others\n" + made), 15)
+
+
+def a_line_of_another_waits_for_the_command(how: str) -> None:
+    """A command that read positions changes the text it was meant for, though another adds a line
+    above in its middle; so does one that is quit."""
+    before, after, made = {
+        "query-replace": ("M-% aaa RET bbb RET y", "y y", MID.replace("aaa", "bbb")),
+        "query-replace-all": ("M-% aaa RET bbb RET y", "!", MID.replace("aaa", "bbb")),
+        "query-replace-quit": ("M-% aaa RET bbb RET y", "C-g", MID.replace("aaa", "bbb", 1)),
+        "query-replace-edit": ("M-% aaa RET bbb RET y C-r", "C-M-c !", MID.replace("aaa", "bbb")),
+        "rectangle": ("C-n C-SPC C-n C-n C-f C-x r t Z", "RET", "keep one\nZaa two\nZaa three\nZaa four\nkeep five\n"),
+        "rectangle-quit": ("C-n C-SPC C-n C-n C-f C-x r t Z", "C-g", MID),
+    }[how]
+    folder, emacs, file = mid_command(how)
+    press(emacs, before)
+    a_line_from_another(folder, emacs, file)
+    press(emacs, after)
+    ends_as(folder, emacs, file, made)
+
+
+def saved_while_a_patch_waits() -> None:
+    """In a recursive edit of `query-replace`: the save ends at once."""
+    folder, emacs, file = mid_command("save-held")
+    press(emacs, "M-% aaa RET bbb RET y C-r")
+    a_line_from_another(folder, emacs, file)
+    began = time.monotonic()
+    press(emacs, "M-> m i n e RET C-x C-s")
+    until("saved", lambda: "mine" in folder.read("a.txt") and not modified(emacs, file), 10)
+    check(time.monotonic() - began < 8, "the save waited")
+    check("is not saved" not in emacs.messages() and "not save" not in emacs.messages(), emacs.messages())
+    check("others" not in emacs.text(file), f"applied mid-command: {emacs.text(file)!r}")
+    press(emacs, "C-M-c q")
+    ends_as(folder, emacs, file, MID.replace("aaa", "bbb", 1) + "mine\n")
+
+
+def client_ended_while_a_patch_waits() -> None:
+    """The next client sends it: it is there once. Nothing waits in another buffer meanwhile."""
+    folder, emacs, file = mid_command("restart-held")
+    other = folder.path / "b.txt"
+    _ = other.write_text("other\n")
+    emacs.open(other)
+    emacs.open(file)
+    pid = client_pid(emacs, file)
+    press(emacs, "M-x")
+    a_line_from_another(folder, emacs, file)
+    folder.outside("b.txt", lambda text: "more\n" + text)
+    until("the other buffer", lambda: emacs.has(other, "more"))
+    os.kill(pid, signal.SIGKILL)
+    until("a new client", lambda: client_pid(emacs, file) not in [0, pid])
+    time.sleep(1.5)
+    check("others" not in emacs.text(file), f"applied mid-command: {emacs.text(file)!r}")
+    press(emacs, "C-g")
+    ends_as(folder, emacs, file, MID)
+
+
 CASES = [
     revert, indirect_buffer, saved_without_a_daemon, saved_while_the_daemon_is_away,
     *[lambda how=how, other=other: left(how, other)
@@ -878,6 +959,11 @@ WAITING = [
     *[lambda how=how: asked_before_overwriting(how) for how in ["hung", "unreadable"]],
     *[lambda starts=starts: saved_while_the_store_is_taken(starts) for starts in [False, True]],
     an_editor_without_a_session_saves,
+    *[lambda how=how: a_line_of_another_waits_for_the_command(how)
+      for how in ["query-replace", "query-replace-all", "query-replace-quit", "query-replace-edit", "rectangle",
+                  "rectangle-quit"]],
+    saved_while_a_patch_waits,
+    client_ended_while_a_patch_waits,
 ]
 
 
