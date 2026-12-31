@@ -11,6 +11,7 @@ Tries each ordinary Emacs action that touches a buffer or file once; that is whe
 not in the merge.
 """
 
+import fcntl
 import json
 import os
 import shutil
@@ -441,6 +442,41 @@ def save_command(folder: Folder, message: dict[str, object], cut: int = 0) -> in
     return subprocess.run(command, input=framed, timeout=40, capture_output=True).returncode
 
 
+def hold_the_store(folder: Folder, then: Callable[[], None] = lambda: None) -> threading.Thread:
+    """Have the store's lock for 4 s, as a daemon that starts or ends, then do `then`. The marker of
+    a saving client goes meanwhile, as when another such client ends."""
+    held = (folder.path / ".teamtypev/doc/lock").open("w")
+    fcntl.flock(held, fcntl.LOCK_EX)
+
+    def release() -> None:
+        end = time.monotonic() + 4
+        while time.monotonic() < end:
+            (folder.path / ".teamtypev/doc/saving").unlink(missing_ok=True)
+            time.sleep(0.05)
+        held.close()
+        then()
+
+    thread = threading.Thread(target=release)
+    thread.start()
+    return thread
+
+
+def saved_while_the_store_is_taken(daemon_starts: bool) -> None:
+    """The save waits for the store, and does not fail because another has it for a moment."""
+    folder, emacs, file = shared(f"taken-{daemon_starts}", {"a.txt": "alpha\n"})
+    folder.down()
+    emacs.type(file, "typed\\n")
+    holder = hold_the_store(folder, folder.up if daemon_starts else lambda: None)
+    began = time.monotonic()
+    asked = save_answering(emacs, file, "nil")
+    check(asked == "nil" and not modified(emacs, file), f"not saved: {asked} {emacs.messages()}")
+    check(time.monotonic() - began < 15, "waited too long")
+    holder.join()
+    if not daemon_starts:
+        folder.up()
+    typed_once(folder, emacs)
+
+
 def an_editor_without_a_session_saves() -> None:
     """`teamtypev save`, for other editors: after the daemon saved a word and before it could say so."""
     folder = Folder("command", {"a.txt": "alpha\n"})
@@ -462,7 +498,9 @@ def an_editor_without_a_session_saves() -> None:
     saving = {"base": "alpha\n", "text": "alpha\nword\nmore\n", "session": "s", "sent": {"1": "alpha\nword\n"}}
     check(save_command(folder, saving, cut=5) != 0, "cut-off input was taken")
     check(folder.read("a.txt") == "alpha\nword\n", f"cut-off input changed the file: {folder.read('a.txt')!r}")
+    holder = hold_the_store(folder)
     check(save_command(folder, saving) == 0, "not saved without a daemon")
+    holder.join()
     check(folder.read("a.txt") == "alpha\nword\nmore\n", f"{folder.read('a.txt')!r}")
     folder.up()
     folder.outside("a.txt", lambda text: "first\n" + text)
@@ -757,7 +795,6 @@ CASES = [
       for how, other in [("kill", "none"), ("kill", "same"), ("kill", "rewrite"), ("quit", "none")]],
     deleted_while_the_daemon_is_away, daemon_updated, full_disk, two_emacs, crlf_and_no_utf_8, narrowed_two_windows_and_major_mode, renamed,
     auto_revert_save_and_delete, vc_revert_and_recover_file, one_mebibyte_reports_only_what_changed,
-    an_editor_without_a_session_saves,
     write_protected,
     changed_without_a_hook,
     *[lambda how=how: ended_by_a_signal(how) for how in [signal.SIGTERM, signal.SIGHUP]],
@@ -839,6 +876,8 @@ WAITING = [
     saved_while_the_daemon_hangs, client_hangs, all_saved_while_the_daemon_hangs,
     *[lambda who=who: ended_while_saving(who) for who in ["daemon", "client"]],
     *[lambda how=how: asked_before_overwriting(how) for how in ["hung", "unreadable"]],
+    *[lambda starts=starts: saved_while_the_store_is_taken(starts) for starts in [False, True]],
+    an_editor_without_a_session_saves,
 ]
 
 

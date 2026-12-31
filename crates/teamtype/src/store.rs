@@ -375,6 +375,27 @@ impl Drop for Lock {
     }
 }
 
+/// Another program has the store or the socket. It may let go soon.
+#[derive(Debug)]
+pub struct Busy(pub String);
+
+impl fmt::Display for Busy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Busy {}
+
+/// Whether another has the lock of the store in `dir` now.
+pub(crate) fn is_locked(dir: &Path) -> Result<bool> {
+    match File::create(dir.join(LOCK_FILE))?.try_lock() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 /// The waits before it is believed that another TeamTypeV runs: 1.5 s in all.
 const RELEASE_WAITS_MS: [u64; 5] = [50, 100, 200, 400, 750];
 
@@ -407,8 +428,10 @@ pub fn lock(base_dir: &Path, dir: &Path) -> Result<Arc<Lock>> {
     }
     ensure!(
         is_ours,
-        "Another TeamTypeV already shares '{}'. Only one at a time can",
-        base_dir.display()
+        Busy(format!(
+            "Another TeamTypeV already shares '{}'. Only one at a time can",
+            base_dir.display()
+        ))
     );
     Ok(Arc::new(Lock(lock)))
 }

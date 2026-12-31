@@ -488,6 +488,9 @@ pub enum Event {
     },
     /// After [`Action::Offline`]: no daemon can run here now.
     NoOffline(String),
+    /// After [`Action::Offline`]: the store is taken for the moment, as a daemon starts or ends, or
+    /// another client saves. The saves go on waiting.
+    Busy,
 }
 
 #[derive(Debug)]
@@ -623,6 +626,8 @@ pub struct Client {
     daemon: Daemon,
     /// [`Action::Offline`] was asked for and not yet [`Action::OfflineDone`].
     is_offline: bool,
+    /// After [`Event::Busy`], until [`Event::Retry`].
+    is_busy: bool,
     is_editor_gone: bool,
     actions: Vec<Action>,
 }
@@ -652,6 +657,7 @@ impl Client {
             editor_pid: 0,
             daemon: Daemon::Absent,
             is_offline: false,
+            is_busy: false,
             is_editor_gone: false,
             actions: vec![],
         }
@@ -732,6 +738,7 @@ impl Client {
                 }
             }
             Event::Retry => {
+                self.is_busy = false;
                 for tab in &mut self.tabs {
                     tab.is_waiting = false;
                 }
@@ -748,6 +755,11 @@ impl Client {
                         self.actions.push(response(&id, Err(why.clone())));
                     }
                 }
+            }
+            Event::Busy => {
+                self.is_offline = false;
+                self.is_busy = true;
+                self.actions.push(Action::RetryLater);
             }
             Event::Gone { uri } => {
                 if let Some(i) = self.tab_of(&uri)
@@ -1410,7 +1422,7 @@ impl Client {
         }
         // A daemon that has yet to answer `Hello` holds the store's lock: none can run here.
         let is_waiting = self.tabs.iter().any(|t| !t.saves.is_empty());
-        if is_waiting && self.daemon == Daemon::Absent && !self.is_offline {
+        if is_waiting && self.daemon == Daemon::Absent && !self.is_offline && !self.is_busy {
             self.is_offline = true;
             self.actions.push(Action::Offline);
         }

@@ -106,6 +106,7 @@ The daemon's answer to that `open` crosses them and comes again, transformed, as
 ## Saving without a daemon
 The client takes the store's lock, runs the daemon's document actor in its own process, without peers and reachable only by itself, sends what has no answer by the same names, saves, and lets go. So the merge, the dedup and the write are the daemon's.
 - a daemon that starts meanwhile waits for the lock (marker `.teamtypev/saving`, at most 30 s)
+- the lock is taken, or a daemon just answers at its socket: one starts or ends, or another client saves. The save waits, and the client tries again each second, to connect or else to save itself, until the editor gives up on the daemon; `teamtypev save` gives up after 10 s
 - neither a daemon nor the saved data can be used (damaged, newer version, full disk): the save fails ([who writes](#who-writes-a-shared-file))
 - a save whose daemon goes away is asked of the next one, or made without one
 - while a daemon that was found has not answered `hello`, the save waits for it: it holds the lock

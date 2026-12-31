@@ -187,6 +187,8 @@ struct World {
     /// Clients of editors that ended, sending what those left.
     journals: BTreeMap<String, Vec<Record>>,
     locks: BTreeMap<String, usize>,
+    /// For how many steps a daemon that starts or ends still has the store.
+    n_locked_steps: usize,
     chars: BTreeMap<char, Fate>,
     words: Vec<Vec<char>>,
     acts: Vec<Act>,
@@ -260,6 +262,7 @@ impl World {
                 .collect(),
             journals: BTreeMap::new(),
             locks: BTreeMap::new(),
+            n_locked_steps: 0,
             chars: BTreeMap::new(),
             words: vec![],
             acts: vec![],
@@ -935,6 +938,14 @@ impl World {
             Action::Offline if self.daemon.is_up => {
                 self.client_step(i, Event::NoOffline("a daemon runs".into()), None);
             }
+            Action::Offline if self.n_locked_steps > 0 || self.rng.random_bool(0.3) => {
+                // A daemon that starts or ends has the store.
+                if self.n_locked_steps == 0 {
+                    self.n_locked_steps = self.rng.random_range(1..60);
+                }
+                trace!("BUSY for client {i}");
+                self.client_step(i, Event::Busy, None);
+            }
             Action::Offline => {
                 trace!("OFFLINE save by client {i}");
                 self.start_daemon();
@@ -1472,6 +1483,7 @@ impl World {
     }
 
     fn step(&mut self) {
+        self.n_locked_steps = self.n_locked_steps.saturating_sub(1);
         self.observe_all();
         let mut i = self.rng.random_range(0..N_EDITORS);
         let dies = self
@@ -1545,6 +1557,7 @@ impl World {
 
     /// No more typing or deaths: all goes on until nothing is left to do.
     fn rest(&mut self) {
+        self.n_locked_steps = 0;
         if self.daemon.offline_for.is_some() {
             self.kill_daemon();
         }
@@ -1844,6 +1857,10 @@ fn a_save_after_an_offline_save_runs_a_daemon_again() {
     }
     assert!(done, "the save did not end");
     assert!(is_offline(&client.step(save(2))));
+    // Another has the store: the save waits, and is tried again later.
+    let waits = client.step(Event::Busy);
+    assert!(matches!(waits[..], [Action::RetryLater]), "{waits:?}");
+    assert!(is_offline(&client.step(Event::Retry)));
 }
 
 /// A session of which edit `n` is applied, at a version that `note_sent` still tells.
