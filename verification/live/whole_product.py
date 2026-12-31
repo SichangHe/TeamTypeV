@@ -48,6 +48,7 @@ class Part:
 PARTS = {
     "commands": Part(["python3", str(LIVE / "commands.py")]),
     "editors": Part(["python3", str(LIVE / "editors.py")]),
+    "nvim session": Part(["python3", str(LIVE / "nvim_session.py")], limit_factor=5),
     "emacs session": Part(["python3", str(LIVE / "emacs_session.py")], limit_factor=3),
     "people": Part(["bash", str(LIVE / "people.sh")], {"N_PEOPLE": "3", "N_ROUNDS": "5"}),
     "chaos": Part(["python3", str(LIVE / "chaos.py"), "--work", "chaos", "--people", "3", "--rounds", "1",
@@ -176,6 +177,8 @@ def environment(work: Path, binary: Path) -> dict[str, str]:
     }
     if emacs := os.environ.get("TEAMTYPEV_EMACS_BINARY"):
         env["TEAMTYPEV_EMACS_BINARY"] = emacs
+    if plugin := os.environ.get("TEAMTYPEV_NVIM_PLUGIN"):
+        env["TEAMTYPEV_NVIM_PLUGIN"] = plugin
     return env
 
 

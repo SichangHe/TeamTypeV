@@ -114,15 +114,21 @@ const ACCEPT_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 ///
 /// When one answers, or when it cannot be told.
 pub fn ensure_alone(base_dir: &Path) -> Result<()> {
+    if !store::until_released(|| Ok(!is_running(base_dir)?))? {
+        bail!(store::Busy(
+            "TeamTypeV already runs for this directory, in another `teamtypev share` or `teamtypev join`. Use that one, or stop it with Ctrl+C before starting again."
+                .into()
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a daemon answers at the socket of `base_dir`.
+pub(crate) fn is_running(base_dir: &Path) -> Result<bool> {
     let socket_path = base_dir
         .join(config::CONFIG_DIR)
         .join(config::DEFAULT_SOCKET_NAME);
-    if !store::until_released(|| Ok(!is_answered(&socket_path)?))? {
-        bail!(
-            "TeamTypeV already runs for this directory, in another `teamtypev share` or `teamtypev join`. Use that one, or stop it with Ctrl+C before starting again."
-        );
-    }
-    Ok(())
+    is_answered(&socket_path)
 }
 
 fn is_answered(socket_path: &Path) -> Result<bool> {
@@ -375,6 +381,18 @@ mod tests {
         });
         ensure_alone(dir.path()).expect("nobody shares the folder");
         left_open.join().expect("closed");
+    }
+
+    /// A client that cannot save for itself because a daemon just started waits, instead of failing.
+    #[test]
+    fn a_folder_with_a_daemon_is_refused_as_busy() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let config = dir.path().join(config::CONFIG_DIR);
+        fs::create_dir(&config).expect("a config folder");
+        let socket = config.join(config::DEFAULT_SOCKET_NAME);
+        let _listener = std::os::unix::net::UnixListener::bind(socket).expect("a socket");
+        let refusal = ensure_alone(dir.path()).expect_err("it is shared");
+        assert!(refusal.is::<store::Busy>(), "{refusal:#}");
     }
 
     #[test]

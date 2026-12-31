@@ -37,8 +37,8 @@ use crate::editor_protocol::{
 use crate::editor_session::{Action, Client, Event, FromPlugin, Journal, Record, Splice};
 use crate::jsonrpc_forwarder::{ContentLengthCodec, JSONRPCForwarder as _, UnixJSONRPCForwarder};
 use crate::path::{AbsolutePath, FileUri};
-use crate::store::{SAVING_FILE, STORE_FILE};
-use crate::{sandbox, trash};
+use crate::store::{self, Busy, SAVING_FILE, STORE_FILE};
+use crate::{editor, sandbox, trash};
 
 const RECONNECT_EVERY: Duration = Duration::from_millis(200);
 const RETRY_AFTER: Duration = Duration::from_secs(1);
@@ -167,6 +167,10 @@ type Daemon = (
 fn run_a_daemon(base_dir: &Path) -> Result<(Daemon, DocumentActorHandle)> {
     let store = base_dir.join(sandbox::STORE_DIR);
     anyhow::ensure!(store.join(STORE_FILE).is_file(), "there is no saved data");
+    // Asked before the marker is written: with it, taking the lock would wait and block.
+    if store::is_locked(&store)? || editor::is_running(base_dir)? {
+        return Err(Busy("a daemon or another client has the store".into()).into());
+    }
     let config = AppConfig {
         base_dir: base_dir.to_path_buf(),
         ..AppConfig::default()
@@ -217,12 +221,21 @@ pub async fn save(base_dir: &Path, file: &Path) -> Result<()> {
     let uri = AbsolutePath::try_from(std::path::absolute(file)?)?
         .to_file_uri()
         .to_string();
-    let connected = (UnixJSONRPCForwarder {}).connect_stream(base_dir).await;
-    let (daemon, offline) = if let Ok(daemon) = connected {
-        (daemon, None)
-    } else {
-        let (daemon, offline) = run_a_daemon(base_dir)?;
-        (daemon, Some(offline))
+    let give_up = Instant::now() + BUSY_LIMIT;
+    let (daemon, offline) = loop {
+        if let Ok(daemon) = (UnixJSONRPCForwarder {}).connect_stream(base_dir).await {
+            break (daemon, None);
+        }
+        match run_a_daemon(base_dir) {
+            Ok((daemon, offline)) => break (daemon, Some(offline)),
+            Err(error) if error.is::<Busy>() && Instant::now() < give_up => {
+                sleep(RECONNECT_EVERY).await;
+            }
+            Err(error) if error.is::<Busy>() => {
+                return Err(error.context("the TeamTypeV daemon does not answer"));
+            }
+            Err(error) => return Err(error),
+        }
     };
     save_through(daemon, uri, saving).await?;
     if let Some(daemon) = offline {
@@ -292,6 +305,9 @@ async fn save_through((mut lines, mut socket): Daemon, uri: String, saving: Savi
     Ok(())
 }
 
+/// How long `save` waits for a daemon that starts or ends, or another that saves.
+const BUSY_LIMIT: Duration = Duration::from_secs(10);
+
 /// Within this, whoever takes the lock to save lets go of it; a daemon that waits gets it then.
 const SAVE_LIMIT: Duration = Duration::from_secs(25);
 
@@ -311,6 +327,8 @@ fn end_unless_saved() -> std::sync::mpsc::Sender<()> {
 
 enum FromDaemon {
     Connected(mpsc::UnboundedSender<String>),
+    /// The first attempt to connect found no daemon.
+    Absent,
     Line(String),
     Disconnected,
 }
@@ -342,6 +360,7 @@ async fn serve(
 
 /// Keeps a connection to the daemon, again and again, and tells what comes of it.
 async fn keep_connected(base_dir: PathBuf, events: mpsc::UnboundedSender<FromDaemon>) {
+    let mut is_first = true;
     loop {
         match (UnixJSONRPCForwarder {}).connect_stream(&base_dir).await {
             Ok((lines, socket)) => {
@@ -349,8 +368,14 @@ async fn keep_connected(base_dir: PathBuf, events: mpsc::UnboundedSender<FromDae
                     return;
                 }
             }
-            Err(error) => debug!("No daemon yet: {error:#}"),
+            Err(error) => {
+                debug!("No daemon yet: {error:#}");
+                if is_first && events.send(FromDaemon::Absent).is_err() {
+                    return;
+                }
+            }
         }
+        is_first = false;
         sleep(RECONNECT_EVERY).await;
     }
 }
@@ -441,8 +466,13 @@ impl Shell {
             }
             Action::Offline => {
                 if let Err(error) = self.run_a_daemon() {
-                    let why = format!("no daemon can run here: {error:#}");
-                    self.step(Event::NoOffline(why))?;
+                    if error.is::<Busy>() {
+                        debug!("Saving waits: {error:#}");
+                        self.step(Event::Busy)?;
+                    } else {
+                        let why = format!("no daemon can run here: {error:#}");
+                        self.step(Event::NoOffline(why))?;
+                    }
                 }
             }
             Action::OfflineDone => self.stop_the_daemon(),
@@ -517,6 +547,7 @@ impl Shell {
 
     fn daemon(&mut self, event: FromDaemon) -> Result<()> {
         match event {
+            FromDaemon::Absent => Ok(()),
             FromDaemon::Connected(to_daemon) => {
                 self.to_daemon = Some(to_daemon);
                 let gone = self.client.disconnected_files().filter(|uri| {
@@ -678,9 +709,11 @@ pub async fn run(base_dir: &Path) -> Result<()> {
     };
     let mut left = vec![];
     let mut deadline = None;
+    // Not before it is known whether a daemon is there: a save would else run one beside it.
+    let mut has_tried = false;
     while !shell.is_done {
         tokio::select! {
-            message = stdin.next(), if deadline.is_none() => {
+            message = stdin.next(), if has_tried && deadline.is_none() => {
                 if let Some(Ok(message)) = message {
                     shell.plugin(&message)?;
                 } else {
@@ -689,6 +722,7 @@ pub async fn run(base_dir: &Path) -> Result<()> {
                 }
             }
             Some(event) = from_daemon.recv() => {
+                has_tried = true;
                 if matches!(event, FromDaemon::Connected(_)) {
                     left.extend(send_what_was_left(base_dir, &name, shell.to_plugin.as_ref()));
                 }

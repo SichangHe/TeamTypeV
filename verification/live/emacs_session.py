@@ -11,6 +11,7 @@ Tries each ordinary Emacs action that touches a buffer or file once; that is whe
 not in the merge.
 """
 
+import fcntl
 import json
 import os
 import shutil
@@ -19,9 +20,11 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 LIVE = Path(__file__).resolve().parent
@@ -29,6 +32,8 @@ EMACS = os.environ.get("TEAMTYPEV_EMACS_BINARY") or shutil.which("emacs")
 PLUGIN = os.environ.get("SESSION_PLUGIN") or str(LIVE.parent.parent / "emacs-plugin")
 WORK = Path(tempfile.mkdtemp(prefix="es.", dir="/tmp"))
 STARTED: list[subprocess.Popen[bytes]] = []
+# `home` and `started`: the HOME and programs of the case that this thread runs, if it runs beside others.
+HERE = threading.local()
 
 
 def until(what: str, check: Callable[[], object], limit_s: float = 15) -> None:
@@ -40,10 +45,12 @@ def until(what: str, check: Callable[[], object], limit_s: float = 15) -> None:
 
 
 def start(command: list[str], log: Path, cwd: Path, env: dict[str, str] | None = None) -> subprocess.Popen[bytes]:
+    if home := getattr(HERE, "home", None):
+        env = dict(env or os.environ, HOME=home)
     with log.open("ab") as out:
         process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out,
                                    stderr=subprocess.STDOUT, start_new_session=True)
-    STARTED.append(process)
+    getattr(HERE, "started", STARTED).append(process)
     return process
 
 
@@ -215,28 +222,17 @@ def saved_while_the_daemon_is_away() -> None:
     time.sleep(0.5)
     emacs.save(file)
     check("typed while away" in folder.read("a.txt"), f"not saved: {folder.read('a.txt')!r} {emacs.messages()}")
-    check("Emacs writes" not in emacs.messages(), f"Emacs had to write it itself: {emacs.messages()}")
+    check("is not saved" not in emacs.messages(), f"a save failed: {emacs.messages()}")
     emacs.type(file, "and again\\n")
     emacs.save(file)
     # At once, while the daemon that the client ran for the first save may still be there.
     for i in range(5):
         emacs.type(file, f"more{i}\\n")
         emacs.save(file)
-    check("Emacs writes" not in emacs.messages(), f"Emacs had to write it itself: {emacs.messages()}")
+    check("is not saved" not in emacs.messages(), f"a save failed: {emacs.messages()}")
     folder.up()
     both_ways(folder, emacs, "a.txt", "1")
     once(folder.read("a.txt"), "typed while away", "and again", "alpha", *[f"more{i}" for i in range(5)])
-
-
-def saved_while_the_daemon_hangs() -> None:
-    folder, emacs, file = shared("hangs", {"a.txt": "alpha\n"})
-    assert folder.daemon
-    os.killpg(folder.daemon.pid, signal.SIGSTOP)
-    emacs.type(file, "typed\\n")
-    emacs.save(file)
-    check("typed" in folder.read("a.txt"), "not saved")
-    os.killpg(folder.daemon.pid, signal.SIGCONT)
-    both_ways(folder, emacs, "a.txt", "1")
 
 
 def left(how: str, other: str) -> None:
@@ -278,6 +274,21 @@ def left(how: str, other: str) -> None:
         warned = next_emacs('(with-current-buffer "*Warnings*" (buffer-substring-no-properties 1 (point-max)))')
         check("\\n  IMPORTANT" in warned.partition("Not in the file: ")[2], f"lines not named: {warned}")
     check("IMPORTANT" not in folder.journals(), "the journal stays")
+
+
+def deleted_while_the_daemon_is_away() -> None:
+    folder, emacs, file = shared("deleted", {"a.txt": "alpha\n"})
+    folder.down()
+    file.unlink()
+    folder.up()
+    until("told", lambda: "no longer shared" in emacs.messages())
+    time.sleep(3)
+    check(not file.exists(), "created again")
+    emacs.type(file, "typed\\n")
+    emacs.save(file)
+    check("typed" in folder.read("a.txt"), "not saved")
+    until("sharing again", lambda: emacs.within(file, "teamtypev--synced") == "t")
+    both_ways(folder, emacs, "a.txt", "1")
 
 
 def daemon_updated() -> None:
@@ -431,6 +442,41 @@ def save_command(folder: Folder, message: dict[str, object], cut: int = 0) -> in
     return subprocess.run(command, input=framed, timeout=40, capture_output=True).returncode
 
 
+def hold_the_store(folder: Folder, then: Callable[[], None] = lambda: None) -> threading.Thread:
+    """Have the store's lock for 4 s, as a daemon that starts or ends, then do `then`. The marker of
+    a saving client goes meanwhile, as when another such client ends."""
+    held = (folder.path / ".teamtypev/doc/lock").open("w")
+    fcntl.flock(held, fcntl.LOCK_EX)
+
+    def release() -> None:
+        end = time.monotonic() + 4
+        while time.monotonic() < end:
+            (folder.path / ".teamtypev/doc/saving").unlink(missing_ok=True)
+            time.sleep(0.05)
+        held.close()
+        then()
+
+    thread = threading.Thread(target=release)
+    thread.start()
+    return thread
+
+
+def saved_while_the_store_is_taken(daemon_starts: bool) -> None:
+    """The save waits for the store, and does not fail because another has it for a moment."""
+    folder, emacs, file = shared(f"taken-{daemon_starts}", {"a.txt": "alpha\n"})
+    folder.down()
+    emacs.type(file, "typed\\n")
+    holder = hold_the_store(folder, folder.up if daemon_starts else lambda: None)
+    began = time.monotonic()
+    asked = save_answering(emacs, file, "nil")
+    check(asked == "nil" and not modified(emacs, file), f"not saved: {asked} {emacs.messages()}")
+    check(time.monotonic() - began < 15, "waited too long")
+    holder.join()
+    if not daemon_starts:
+        folder.up()
+    typed_once(folder, emacs)
+
+
 def an_editor_without_a_session_saves() -> None:
     """`teamtypev save`, for other editors: after the daemon saved a word and before it could say so."""
     folder = Folder("command", {"a.txt": "alpha\n"})
@@ -452,7 +498,9 @@ def an_editor_without_a_session_saves() -> None:
     saving = {"base": "alpha\n", "text": "alpha\nword\nmore\n", "session": "s", "sent": {"1": "alpha\nword\n"}}
     check(save_command(folder, saving, cut=5) != 0, "cut-off input was taken")
     check(folder.read("a.txt") == "alpha\nword\n", f"cut-off input changed the file: {folder.read('a.txt')!r}")
+    holder = hold_the_store(folder)
     check(save_command(folder, saving) == 0, "not saved without a daemon")
+    holder.join()
     check(folder.read("a.txt") == "alpha\nword\nmore\n", f"{folder.read('a.txt')!r}")
     folder.up()
     folder.outside("a.txt", lambda text: "first\n" + text)
@@ -472,6 +520,137 @@ def save_answering(emacs: Emacs, file: Path, answer: str) -> str:
       asked)""", 60)
 
 
+def typed_once(folder: Folder, emacs: Emacs) -> None:
+    """In the file, in the buffer and in another editor, also once all has settled."""
+    file = folder.path / "a.txt"
+    second = Emacs(f"second-{folder.path.name}")
+    second.open(file)
+    time.sleep(3)
+    for text in [folder.read("a.txt"), emacs.text(file), second.text(file)]:
+        once(text, "alpha", "typed")
+
+
+def client_pid(emacs: Emacs, file: Path) -> int:
+    return int(emacs.within(file, "(process-id (jsonrpc--process (plist-get teamtypev--client :connection)))"))
+
+
+def modified(emacs: Emacs, file: Path) -> bool:
+    return emacs.within(file, "(buffer-modified-p)") == "t"
+
+
+def saved_while_the_daemon_hangs() -> None:
+    """The save fails and nothing is written beside the daemon, which gets the text when it goes on."""
+    folder, emacs, file = shared("hangs", {"a.txt": "alpha\n"})
+    assert folder.daemon
+    os.killpg(folder.daemon.pid, signal.SIGSTOP)
+    emacs.type(file, "typed\\n")
+    folder.outside("a.txt", lambda text: text + "another's\n")
+    for limit_s in [22, 6]:
+        began = time.monotonic()
+        asked = save_answering(emacs, file, "nil")
+        check(time.monotonic() - began < limit_s, f"waited more than {limit_s} s")
+        check("What you typed is kept.  Write it anyway?" in asked, f"not asked: {asked}")
+        check(modified(emacs, file), "claims to be saved")
+    check(folder.read("a.txt") == "alpha\nanother's\n", folder.read("a.txt"))
+    os.killpg(folder.daemon.pid, signal.SIGCONT)
+    time.sleep(2)
+    check(save_answering(emacs, file, "nil") == "nil" and not modified(emacs, file), "not saved")
+    typed_once(folder, emacs)
+    once(folder.read("a.txt"), "another's")
+
+
+def client_hangs() -> None:
+    folder, emacs, file = shared("stuck", {"a.txt": "alpha\n"})
+    pid = client_pid(emacs, file)
+    os.kill(pid, signal.SIGSTOP)
+    emacs.type(file, "typed\\n")
+    asked = save_answering(emacs, file, "nil")
+    check(asked == "nil" and not modified(emacs, file), f"not saved: {asked} {emacs.messages()}")
+    check(client_pid(emacs, file) != pid, "the client was not replaced")
+    typed_once(folder, emacs)
+
+
+def ended_while_saving(who: str) -> None:
+    """The one that the save waits for is killed: the save ends well all the same."""
+    folder, emacs, file = shared(f"ended-{who}", {"a.txt": "alpha\n"})
+    assert folder.daemon
+    # Emacs sees that a client is stopped, so here the daemon keeps the save waiting.
+    client = client_pid(emacs, file)
+    os.kill(folder.daemon.pid, signal.SIGSTOP)
+    emacs.type(file, "typed\\n")
+    asked: list[str] = []
+    saving = threading.Thread(target=lambda: asked.append(save_answering(emacs, file, "nil")))
+    saving.start()
+    time.sleep(1)
+    if who == "daemon":
+        folder.down()
+        folder.up()
+    else:
+        os.kill(client, signal.SIGKILL)
+        os.kill(folder.daemon.pid, signal.SIGCONT)
+    saving.join(40)
+    check(asked == ["nil"] and not modified(emacs, file), f"not saved: {asked} {emacs.messages()}")
+    typed_once(folder, emacs)
+
+
+def give_up(emacs: Emacs, file: Path) -> None:
+    """Kill the client until the plugin starts no more."""
+    # In 1 form: between 2, another client may take the place of the one asked about. One that is killed
+    # before it answered `hello` counts as one that does not start.
+    ready = ("(if (plist-get teamtypev--client :ready) "
+             "(process-id (jsonrpc--process (plist-get teamtypev--client :connection))) 0)")
+    pid = 0
+    for _ in range(4):
+        until("a new client", lambda: int(emacs.within(file, ready)) not in [0, pid])
+        pid = int(emacs.within(file, ready))
+        os.kill(pid, signal.SIGKILL)
+    until("given up", lambda: "keeps ending" in emacs.messages())
+
+
+def client_gives_up(daemon: str) -> None:
+    """A client that keeps ending: only the user's own typing reached the file, so nothing is asked, and no
+    later Emacs says that the file lacks what it has."""
+    name = f"gives-up-{daemon}"
+    folder, emacs, file = shared(name, {"a.txt": "alpha\n"})
+    emacs.type(file, "first\n")
+    until("first on disk", lambda: "first" in folder.read("a.txt"))
+    if daemon == "down":
+        folder.down()
+    emacs.type(file, "typed\n")
+    time.sleep(0.5)
+    give_up(emacs, file)
+    emacs.type(file, "late\n")
+    asked = save_answering(emacs, file, "nil")
+    check(asked == "nil" and not modified(emacs, file), f"asked: {asked}")
+    end(emacs.process)
+    if daemon == "down":
+        folder.up()
+    later = Emacs(f"{name}-later")
+    later.open(folder.path / "a.txt", shared=False)
+    time.sleep(4)
+    check("put into" not in later.messages(), later.messages())
+    once(folder.read("a.txt"), "alpha", "first", "typed", "late")
+
+
+def all_saved_while_the_daemon_hangs() -> None:
+    """Saving several waits once, not for each, and the answer yes writes them."""
+    names = ["a.txt", "b.txt", "c.txt"]
+    folder, emacs, _ = shared("wqa-hung", {name: "alpha\n" for name in names})
+    assert folder.daemon
+    for name in names:
+        emacs.open(folder.path / name)
+    os.killpg(folder.daemon.pid, signal.SIGSTOP)
+    for name in names:
+        emacs.type(folder.path / name, "typed\\n")
+    began = time.monotonic()
+    _ = emacs("(cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))) (save-some-buffers t) t)", 60)
+    check(time.monotonic() - began < 25, "waited for each file")
+    for name in names:
+        once(folder.read(name), "alpha", "typed")
+        check(not modified(emacs, folder.path / name), f"{name} still modified")
+    os.killpg(folder.daemon.pid, signal.SIGCONT)
+
+
 def asked_before_overwriting(how: str) -> None:
     """The save fails after another program changed the file: Emacs asks, as it does without the plugin."""
     name = f"ask-{how}"
@@ -485,10 +664,11 @@ def asked_before_overwriting(how: str) -> None:
     emacs.type(file, "mine\\n")
     folder.outside("a.txt", lambda text: "NEWER\n" + text)
     asked = save_answering(emacs, file, "nil")
-    check("Save anyway" in asked, f"not asked: {asked}")
+    check("Write it anyway" in asked, f"not asked: {asked}")
     check(folder.read("a.txt") == "NEWER\none\ntwo\n", f"overwritten: {folder.read('a.txt')!r}")
     _ = save_answering(emacs, file, "t")
     check(folder.read("a.txt") == "one\ntwo\nmine\n", f"not saved when wanted: {folder.read('a.txt')!r}")
+    check("mine" not in folder.journals(), f"to be sent again: {folder.journals()}")
 
 
 def write_protected() -> None:
@@ -610,45 +790,96 @@ def patch_behind_the_answer_to_a_save() -> None:
 
 
 CASES = [
-    revert, indirect_buffer, saved_without_a_daemon, saved_while_the_daemon_is_away, saved_while_the_daemon_hangs,
+    revert, indirect_buffer, saved_without_a_daemon, saved_while_the_daemon_is_away,
     *[lambda how=how, other=other: left(how, other)
       for how, other in [("kill", "none"), ("kill", "same"), ("kill", "rewrite"), ("quit", "none")]],
-    daemon_updated, full_disk, two_emacs, crlf_and_no_utf_8, narrowed_two_windows_and_major_mode, renamed,
+    deleted_while_the_daemon_is_away, daemon_updated, full_disk, two_emacs, crlf_and_no_utf_8, narrowed_two_windows_and_major_mode, renamed,
     auto_revert_save_and_delete, vc_revert_and_recover_file, one_mebibyte_reports_only_what_changed,
-    an_editor_without_a_session_saves,
-    *[lambda how=how: asked_before_overwriting(how) for how in ["hung", "unreadable"]], write_protected,
+    write_protected,
     changed_without_a_hook,
     *[lambda how=how: ended_by_a_signal(how) for how in [signal.SIGTERM, signal.SIGHUP]],
     a_save_that_cannot_be_stored_ends, patch_behind_the_answer_to_a_save,
 ]
 
 
-def main() -> int:
-    wanted = sys.argv[1:]
-    failed = 0
-    for case in CASES:
-        name = case.__name__
-        if name == "<lambda>":
-            name = " ".join([*case.__code__.co_names, *map(str, case.__defaults__ or ())])
-        if wanted and not any(w in name for w in wanted):
-            continue
+def end_the_rest() -> None:
+    """Ends what an editor of this run started and a case left stopped."""
+    for process in Path("/proc").glob("[0-9]*"):
         try:
-            case()
-        except Exception:
-            failed += 1
-            print(f"FAILED {name}: {traceback.format_exc(limit=-3)}", flush=True)
-            if os.environ.get("SESSION_LOGS"):
-                for log in sorted(WORK.glob("*.log")):
-                    print(f"--- {log.name}: {log.read_bytes()[-1500:]!r}", flush=True)
-                for journal in sorted(WORK.glob("*/.teamtypev/tabs/*")):
-                    print(f"--- {journal}: {journal.stat().st_size} {journal.read_bytes()[-600:]!r}", flush=True)
-        for process in STARTED:
-            end(process)
-        STARTED.clear()
-    if not failed:
+            if os.readlink(process / "cwd").startswith(f"{WORK}/"):
+                os.kill(int(process.name), signal.SIGKILL)
+        except OSError:
+            continue
+
+
+def run_case(case: Callable[[], None], name: str) -> bool:
+    try:
+        case()
+    except Exception:
+        print(f"FAILED {name}: {traceback.format_exc(limit=-3)}", flush=True)
+        if os.environ.get("SESSION_LOGS"):
+            for log in sorted(WORK.glob("*.log")):
+                print(f"--- {log.name}: {log.read_bytes()[-1500:]!r}", flush=True)
+            for journal in sorted(WORK.glob("*/.teamtypev/tabs/*")):
+                print(f"--- {journal}: {journal.stat().st_size} {journal.read_bytes()[-600:]!r}", flush=True)
+        return False
+    return True
+
+
+def run_at_home(case: Callable[[], None], name: str) -> bool:
+    """`run_case` with a HOME of its own for all that the case starts, beside other cases. It ends what
+    it started at once, as what piles up passes the limit on processes and threads."""
+    HERE.home, HERE.started = tempfile.mkdtemp(prefix="home.", dir=WORK), []
+    passed = run_case(case, name)
+    for process in HERE.started:
+        end(process)
+    mark = f"HOME={HERE.home}".encode()
+    for process in Path("/proc").glob("[0-9]*"):
+        try:
+            if mark in (process / "environ").read_bytes().split(b"\0"):
+                os.kill(int(process.name), signal.SIGKILL)
+        except OSError:
+            continue
+    return passed
+
+
+def end_all() -> None:
+    for process in STARTED:
+        end(process)
+    STARTED.clear()
+    end_the_rest()
+
+
+def run_cases(cases: list[Callable[[], None]], waiting: list[Callable[[], None]], at_once: int) -> int:
+    """Runs those of `cases` and `waiting` whose names have an argument of the command line in them, or all.
+    Those of `waiting`, which mostly wait, run first, `at_once` of them at a time."""
+    wanted = sys.argv[1:]
+
+    def named(these: list[Callable[[], None]]) -> list[tuple[Callable[[], None], str]]:
+        both = [(case, case.__name__ if case.__name__ != "<lambda>" else
+                 " ".join([*case.__code__.co_names, *map(str, case.__defaults__ or ())])) for case in these]
+        return [(case, name) for case, name in both if not wanted or any(w in name for w in wanted)]
+
+    with ThreadPoolExecutor(at_once) as pool:
+        passed = list(pool.map(lambda both: run_at_home(*both), named(waiting)))
+    end_all()
+    for case, name in named(cases):
+        passed.append(run_case(case, name))
+        end_all()
+    if all(passed):
         shutil.rmtree(WORK, ignore_errors=True)
-    return 1 if failed else 0
+        return 0
+    return 1
+
+WAITING = [
+    *[lambda daemon=daemon: client_gives_up(daemon) for daemon in ["up", "down"]],
+    saved_while_the_daemon_hangs, client_hangs, all_saved_while_the_daemon_hangs,
+    *[lambda who=who: ended_while_saving(who) for who in ["daemon", "client"]],
+    *[lambda how=how: asked_before_overwriting(how) for how in ["hung", "unreadable"]],
+    *[lambda starts=starts: saved_while_the_store_is_taken(starts) for starts in [False, True]],
+    an_editor_without_a_session_saves,
+]
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_cases(CASES, WAITING, 4))

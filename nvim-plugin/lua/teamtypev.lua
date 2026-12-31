@@ -9,22 +9,43 @@ local cursor = require("teamtypev.cursor")
 local debug = require("teamtypev.logging").debug
 local helpers = require("teamtypev.helpers")
 
+-- `teamtypev client --session` keeps what the daemon knows: unanswered edits, reconnecting, saving
+-- without a daemon. Here, a change is reported as the whole text, a patch is applied only when nothing
+-- newer is unreported, and a new client is told the counts and the text. See docs/editor-session.md.
+
 local M = {}
+
+local SAVE_WAIT_MS = 16000
+-- For the next saves once one found the daemon not answering: `:wa` waits for it once.
+local HUNG_WAIT_MS = 1000
+local PROBE_WAIT_MS = 2000
+local RESTART_WAIT_MS = 5000
+local QUIT_WAIT_MS = 2000
+local BOM = "\239\187\191"
+local N_REPORTED_KEPT = 3
 
 -- Registry of possible configurations.
 local configurations = {}
 
--- The active clients. Each client has:
--- name: The name of the configuration (available options: the keys in the above dictionary)
--- files: a registry of files that are synced
--- root_dir: the root directory
--- connection: a JSON-RPC connection
--- buffers: list of attached buffers
--- sessions: the last `open` of each attached buffer
--- waiting: files to share that no daemon answered for yet, as buffer -> the text last read or saved. Until
---     then they are ordinary files that Neovim writes. Every opened file is in here, in `sessions` or in
---     `files`, whatever happens to the connection, unless the daemon refused it.
+-- The running clients, one per configuration and folder: `name`, `root_dir`, `cmd`, `rpc`, `answered`
+-- (`hello` was), `pid`, `down` (no daemon), `is_hung` (the daemon answered no save) and `restarts`, the
+-- times at which one ended.
 local clients = {}
+
+-- The sessions by buffer: `client`, `id`, `path`, `uri`, `turn`, `seen`, `tick` (the `changedtick` that
+-- the client has the text of), `synced` (the daemon shares it; until then the buffer is an ordinary one),
+-- `opened_with` (the text of `open`, until then), `common` (the last text that the file is known to hold) and
+-- `reported`, the last texts that the client was given: the daemon may have written any of them.
+local tabs = {}
+
+-- Buffers that the client refused or stopped sharing, by buffer: `why`, `common`, `reported` and `was_shared`.
+local unshared = {}
+
+-- The journals, by buffer, that a client which gave up left: once the buffer is saved, the file has their text,
+-- and a later client is not to report that it lacks it.
+local dead_journals = {}
+
+local write_guards = vim.api.nvim_create_augroup("TeamtypevWriteGuard", {})
 
 function M.config(name, cfg)
     if cfg.cmd == nil then
@@ -50,18 +71,21 @@ function M.enable(name, enable)
 end
 
 function M.status()
+    if unshared[vim.api.nvim_get_current_buf()] then
+        return "TeamTypeV: not shared"
+    end
     if #clients == 0 then
         return ""
     end
 
     for _, client in ipairs(clients) do
-        if next(client.waiting) then
+        if client.down or not client.rpc then
             return "TeamTypeV: offline"
         end
-        for _, state in pairs(client.files) do
-            if state.pending then
-                return "TeamTypeV: offline"
-            end
+    end
+    for _, tab in pairs(tabs) do
+        if not tab.synced then
+            return "TeamTypeV: offline"
         end
     end
     local result = "TeamTypeV: "
@@ -76,213 +100,590 @@ function M.status()
     return result
 end
 
--- The state of the file shown in `bufnr`, if `uri` names that buffer and the file is synced (the daemon
--- acknowledged `open` and the buffer was not closed since). Never creates buffers.
-local function find_file_state(client, uri)
-    local ok, fname = pcall(vim.uri_to_fname, uri)
-    for bufnr, state in pairs(client.files) do
-        if
-            state.uri == uri or (ok and vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_get_name(bufnr) == fname)
-        then
-            return bufnr, state
+local function warn(message)
+    vim.notify("TeamTypeV: " .. message, vim.log.levels.WARN)
+end
+
+-- The text that the daemon shares for this buffer.
+local function shared_text(buf)
+    local lines = changetracker.get_all_lines_respecting_eol(buf)
+    if vim.bo[buf].bomb then
+        lines[1] = BOM .. lines[1]
+    end
+    return table.concat(lines, "\n")
+end
+
+-- The text of the file, or nil.
+local function disk_text(path)
+    local file = io.open(path, "rb")
+    if not file then
+        return nil
+    end
+    local text = file:read("*a")
+    file:close()
+    return text
+end
+
+-- A client that ended takes nothing; the next one is told all.
+local function send(tab, method, params)
+    local rpc = tab.client.rpc
+    if rpc then
+        params.tab = tab.id
+        rpc:send_notification(method, params)
+    end
+end
+
+-- Keeps the last few texts that the client was given: it may not have had the daemon write them yet. An
+-- older one on disk was put there by somebody, such as who removed a line or restored a version.
+local function note_reported(tab, text)
+    if tab.reported[#tab.reported] ~= text then
+        table.insert(tab.reported, text)
+        if #tab.reported > N_REPORTED_KEPT then
+            table.remove(tab.reported, 1)
         end
     end
 end
 
--- Stops sharing a buffer that cannot be kept in step with the daemon. Its text stays, and writing it
--- stays a no-op, so that it cannot overwrite what others typed.
-local function give_up(client, bufnr, state, why)
-    state.pending, state.gave_up = {}, true
-    client.connection:send_notification("close", { uri = state.uri })
-    vim.bo[bufnr].modified = true
-    vim.notify(
-        ("TeamTypeV stopped sharing %s: %s. Copy what you need, then reload it with :edit!"):format(state.uri, why),
-        vim.log.levels.ERROR
-    )
+local function send_open(tab, text, resume)
+    note_reported(tab, text)
+    send(tab, "open", { uri = tab.uri, text = text, resume = resume })
 end
 
--- Take an operation from the daemon and apply it to the editor.
---
--- Protocol: `daemon_revision` counts the daemon operations applied, `editor_revision` our own operations sent.
--- An edit is applied iff its revision equals `editor_revision`; otherwise the daemon will send a transformed one.
--- An edit that cannot be applied is answered with an empty delta (counted as our own operation), so that
--- the daemon's idea of what we applied stays right.
-local function process_operation_for_editor(client, method, parameters)
-    if method == "edit" then
-        -- Edits for files without synced state (not yet acknowledged, or closed) belong to no live session: drop them.
-        local bufnr, state = find_file_state(client, parameters.uri)
-        if state == nil or state.pending then
-            debug("Ignoring edit for a file that is not synced: " .. tostring(parameters.uri))
-            return
-        end
+-- Where the new text of the last change ends in the shared text, which tells which of equal characters
+-- is new: after `yyp` it is the second line, though the cursor is at its start.
+local function point(buf, at)
+    if not at then
+        return nil
+    end
+    local row, column = unpack(at)
+    -- Neovim counts whole lines: without a final newline, the text ends with the last one.
+    local n_rows = vim.api.nvim_buf_line_count(buf)
+    if row >= n_rows and not vim.bo[buf].eol then
+        row, column = n_rows - 1, math.huge
+    end
+    local line = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+    local bom = (row == 0 and vim.bo[buf].bomb) and 1 or 0
+    return { line = row, character = vim.fn.strchars(line:sub(1, math.min(column, #line))) + bom }
+end
 
-        -- Check if operation is up-to-date to our content.
-        -- If it's not, ignore it! The daemon will send a transformed one later.
-        if parameters.revision == state.editor_revision then
-            local applied, reason = changetracker.apply_delta(bufnr, parameters.delta)
-            if applied then
-                state.daemon_revision = state.daemon_revision + 1
-                state.confirmed = changetracker.get_all_lines_respecting_eol(bufnr)
-                state.n_failures = 0
-            else
-                vim.api.nvim_err_writeln("[teamtypev] Could not apply an edit from the daemon: " .. tostring(reason))
-                -- The daemon sends the edit again after the empty one.
-                state.n_failures = state.n_failures + 1
-                if state.n_failures < 3 then
-                    state.send({}, changetracker.get_all_lines_respecting_eol(bufnr))
-                else
-                    give_up(client, bufnr, state, "an edit from the daemon keeps failing")
+-- Gives the client the text if the buffer changed since the last report, or if `even_unchanged`.
+local function report(tab, even_unchanged)
+    if tabs[tab.buf] ~= tab or tab.opened_with or not vim.api.nvim_buf_is_loaded(tab.buf) then
+        return
+    end
+    local tick = vim.api.nvim_buf_get_changedtick(tab.buf)
+    if tick == tab.tick and not even_unchanged then
+        return
+    end
+    tab.turn, tab.tick = tab.turn + 1, tick
+    local text = shared_text(tab.buf)
+    note_reported(tab, text)
+    send(tab, "change", { text = text, point = point(tab.buf, tab.changed_at) })
+    tab.changed_at = nil
+end
+
+-- One report for all changes that a command makes in one go.
+local function report_soon(tab)
+    if not tab.report_due then
+        tab.report_due = true
+        vim.schedule(function()
+            tab.report_due = false
+            report(tab)
+        end)
+    end
+end
+
+-- The buffer is an ordinary one again.
+local function restore(tab)
+    if tab.synced and vim.api.nvim_buf_is_valid(tab.buf) then
+        vim.bo[tab.buf].autoread = tab.autoread
+        vim.b[tab.buf].teamtypev = nil
+    end
+end
+
+-- Ends a session. `discard`: the user chose to leave the buffer unsaved. `drop`: Neovim writes the file
+-- itself, so what the daemon has not answered is not to be sent to it.
+local function close(buf, discard, drop)
+    local tab = tabs[buf]
+    if tab then
+        if not discard and not drop then
+            report(tab)
+        end
+        send(tab, "close", { discard = discard, drop = drop })
+        restore(tab)
+        tabs[buf] = nil
+        cursor.untrack_cursor(buf)
+    end
+    unshared[buf] = nil
+    if vim.api.nvim_buf_is_valid(buf) then
+        vim.api.nvim_clear_autocmds({ group = write_guards, buffer = buf })
+    end
+end
+
+-- The buffer is an ordinary one again; sharing is tried anew when it is saved.
+local function stopped(tab, why)
+    local before = unshared[tab.buf]
+    send(tab, "close", { discard = false })
+    restore(tab)
+    tabs[tab.buf] = nil
+    cursor.untrack_cursor(tab.buf)
+    -- A file that holds the newest text given will not get an older one written over it.
+    local newest = tab.reported[#tab.reported]
+    if disk_text(tab.path) == newest then
+        tab.common, tab.reported = newest, { newest }
+    end
+    unshared[tab.buf] = {
+        why = why,
+        common = tab.common,
+        reported = tab.reported,
+        was_shared = tab.synced or (before and before.was_shared),
+    }
+    if tab.synced then
+        warn(
+            ("%s is no longer shared: %s. :w writes it as an ordinary file and tries to share it again."):format(
+                tab.path,
+                why
+            )
+        )
+    elseif not before or before.why ~= why then
+        vim.notify(("TeamTypeV: %s is not shared: %s"):format(tab.path, why), vim.log.levels.INFO)
+    end
+end
+
+-- Why the text of the buffer cannot be the shared one, or nil.
+local function unshareable(buf)
+    local encoding = vim.bo[buf].fileencoding
+    if encoding ~= "" and encoding ~= "utf-8" then
+        return "only UTF-8 files are shared, and Neovim read it as " .. encoding
+    end
+    if vim.bo[buf].fileformat == "mac" then
+        return "files with CR line ends are not shared"
+    end
+end
+
+local function open_tab(client, buf)
+    local path = vim.api.nvim_buf_get_name(buf)
+    local why = unshareable(buf)
+    if why then
+        vim.notify(("TeamTypeV: %s is not shared: %s"):format(path, why), vim.log.levels.INFO)
+        return
+    end
+    local tab = {
+        buf = buf,
+        client = client,
+        id = ("%x-%x%x"):format(vim.fn.getpid(), vim.loop.hrtime(), math.random(0, 0xffffff)),
+        path = path,
+        uri = vim.uri_from_bufnr(buf),
+        turn = 0,
+        seen = 0,
+        n_failures = 0,
+        reported = vim.list_extend({}, unshared[buf] and unshared[buf].reported or {}),
+    }
+    tabs[buf] = tab
+    -- What was typed before is reported once the daemon has the file.
+    local typed = vim.bo[buf].modified
+    tab.opened_with = typed and (disk_text(path) or "") or shared_text(buf)
+    tab.common = tab.opened_with
+    tab.tick = not typed and vim.api.nvim_buf_get_changedtick(buf) or nil
+    vim.api.nvim_buf_attach(buf, false, {
+        on_bytes = function(_, _, _, row, column, _, _, _, _, new_rows, new_column)
+            if tabs[buf] ~= tab then
+                return true
+            end
+            tab.changed_at = { row + new_rows, new_rows == 0 and column + new_column or new_column }
+            report_soon(tab)
+        end,
+    })
+    send_open(tab, tab.opened_with)
+end
+
+local open_buffer
+
+local function share_again(buf)
+    -- Opening a file that was deleted would create it again.
+    if unshared[buf] and vim.api.nvim_buf_is_loaded(buf) and vim.loop.fs_stat(vim.api.nvim_buf_get_name(buf)) then
+        open_buffer(buf)
+    end
+end
+
+-- Whether writing the buffer over its file loses nothing of another's.
+local function file_is_known(buf, path, common, reported)
+    local disk = disk_text(path)
+    return disk == nil or disk == common or disk == shared_text(buf) or vim.tbl_contains(reported or {}, disk)
+end
+
+local function remove_dead_journals(buf)
+    for _, journal in ipairs(dead_journals[buf] or {}) do
+        os.remove(journal)
+    end
+    dead_journals[buf] = nil
+end
+
+local function not_saved(buf, why)
+    vim.bo[buf].modified = true
+    vim.api.nvim_err_writeln(("TeamTypeV: %s is not saved: %s"):format(vim.api.nvim_buf_get_name(buf), why))
+end
+
+-- Whether the client answers. If so, it has recorded all that was reported to it before.
+local function client_answers(client)
+    local answered = false
+    local rpc = client.rpc
+    -- No tab has this name, so the client refuses it at once, and does nothing else.
+    rpc:send_request("save", { tab = "" }, function()
+        answered = true
+    end)
+    vim.wait(PROBE_WAIT_MS, function()
+        return answered or client.rpc ~= rpc
+    end, 10)
+    return answered
+end
+
+-- Asks the client to save. A client that ended, or does not answer, is replaced and asked once more.
+-- Returns true, or nil, why not, whether the user interrupted, and whether the text is kept.
+local function save_through_session(tab)
+    local client = tab.client
+    local has_restarted, n_differences = false, 0
+    local function is_shared()
+        return tabs[tab.buf] == tab
+    end
+    while is_shared() do
+        report(tab)
+        local rpc = client.rpc
+        local answered, err = false, nil
+        if rpc then
+            rpc:send_request("save", { tab = tab.id, text = shared_text(tab.buf) }, function(e)
+                answered, err, client.is_hung = true, e, false
+            end)
+            local _, code = vim.wait(client.is_hung and HUNG_WAIT_MS or SAVE_WAIT_MS, function()
+                return answered or client.rpc ~= rpc or not is_shared()
+            end, 10)
+            if code == -2 then
+                return nil, "interrupted", true
+            end
+        end
+        if answered then
+            if not err then
+                return true
+            end
+            if not err.message:find("the texts differ", 1, true) or n_differences == 2 then
+                return nil, err.message, false, is_shared()
+            end
+            -- The client has another text than the buffer, whatever made it so.
+            n_differences = n_differences + 1
+            report(tab, true)
+        elseif is_shared() then
+            if rpc and client.rpc == rpc then
+                if client_answers(client) then
+                    client.is_hung = true
+                    return nil, "the TeamTypeV daemon does not answer", false, is_shared()
+                end
+                -- The next one resumes from what this one recorded.
+                if client.pid then
+                    vim.loop.kill(client.pid, "sigkill")
                 end
             end
+            if has_restarted then
+                return nil, "`teamtypev client` does not answer", false, false
+            end
+            has_restarted = true
+            vim.wait(RESTART_WAIT_MS, function()
+                return not is_shared() or client.rpc ~= nil and client.rpc ~= rpc
+            end, 10)
         end
-    elseif method == "cursor" then
-        cursor.set_cursor(parameters.uri, parameters.userid, parameters.name, parameters.ranges)
-    else
-        print("Unknown method: " .. method)
+    end
+    return nil, "it is no longer shared"
+end
+
+-- 🧑 "their save just tells teamtype to write"
+local function save(buf)
+    local tab, gone = tabs[buf], unshared[buf]
+    local path = vim.api.nvim_buf_get_name(buf)
+    local forced = vim.v.cmdbang == 1
+    vim.api.nvim_exec_autocmds("BufWritePre", { buffer = buf })
+    local writable = vim.fn.getfperm(path) == "" or vim.fn.filewritable(path) == 1
+    local drop = false
+    -- Only the session writes a file that it shares, unless the user says `!`.
+    if tab and tab.synced then
+        if not writable and not forced then
+            return not_saved(buf, "it is read-only (:w! writes it)")
+        end
+        local saved, why, interrupted, is_kept = save_through_session(tab)
+        if saved then
+            remove_dead_journals(buf)
+            tab.common = shared_text(buf)
+            local current = tab.tick == vim.api.nvim_buf_get_changedtick(buf)
+            vim.bo[buf].modified = false
+            if current then
+                tab.tick = vim.api.nvim_buf_get_changedtick(buf)
+            end
+            vim.api.nvim_exec_autocmds("BufWritePost", { buffer = buf })
+            return
+        end
+        if interrupted then
+            return not_saved(buf, why)
+        end
+        if not forced then
+            local kept = is_kept and ". What you typed is kept" or ""
+            return not_saved(buf, why .. kept .. ". :w! writes the file anyway")
+        end
+        warn(("could not save, so Neovim writes %s itself and shares it anew: %s"):format(path, why))
+        close(buf, false, true)
+        tab, drop = nil, true
+    end
+    local common = tab and tab.common or gone and gone.common
+    local reported = tab and tab.reported or gone and gone.reported
+    if not forced and not file_is_known(buf, path, common, reported) then
+        local question = ("%s has changed on disk. Overwrite it?"):format(path)
+        if vim.fn.confirm(question, "&Yes\n&No", 2) ~= 1 then
+            return not_saved(buf, "the file has changed on disk (:w! overwrites it)")
+        end
+    end
+    local ok, err = pcall(vim.cmd, ("noautocmd write! %s"):format(vim.v.cmdarg))
+    if not ok then
+        return not_saved(buf, err)
+    end
+    if gone then
+        gone.common = shared_text(buf)
+    end
+    remove_dead_journals(buf)
+    vim.api.nvim_exec_autocmds("BufWritePost", { buffer = buf })
+    if drop then
+        open_buffer(buf)
     end
 end
 
--- Disabling 'autoread' prevents Neovim from reloading the file when it changes externally,
--- but only in the case where the buffer hasn't been modified in Neovim already.
--- For the conflicting case, we prevent a popup dialog by setting the FileChangedShell autocommand below.
--- Without a local value the option reads as nil and the global one applies, so set it always: since 0.13,
--- Neovim watches such files itself, and its reload detaches our change listener.
-local function ensure_autoread_is_off(buf)
-    vim.bo[buf].autoread = false
-end
-
-local write_guards = vim.api.nvim_create_augroup("TeamtypevWriteGuard", {})
-
--- In teamtypev-enabled buffers, "writing" is no longer a concept. We also want to avoid error messages
--- when the file has changed on disk, so make writing the shared file a no-op. Other paths are written.
-local function disable_writing(buf)
+-- Writing the shared file goes through the session, which alone knows what others typed. Other paths
+-- are written as usual.
+local function guard_writes(buf)
     vim.api.nvim_clear_autocmds({ group = write_guards, buffer = buf })
-    return vim.api.nvim_create_autocmd({ "BufWriteCmd", "FileWriteCmd", "FileAppendCmd" }, {
+    vim.api.nvim_create_autocmd({ "BufWriteCmd", "FileWriteCmd", "FileAppendCmd" }, {
         group = write_guards,
         buffer = buf,
+        nested = true,
         callback = function(ev)
-            -- Trigger this autocommand so that plugins like autoformatters still work.
-            vim.api.nvim_exec_autocmds("BufWritePre", {
-                buffer = buf,
-            })
-            if vim.fn.fnamemodify(ev.match, ":p") ~= vim.api.nvim_buf_get_name(buf) then
-                -- The write Neovim would have done: `'[` and `']` hold its range.
-                vim.cmd(
-                    ("noautocmd '[,']write%s %s %s%s"):format(
-                        vim.v.cmdbang == 1 and "!" or "",
-                        vim.v.cmdarg,
-                        ev.event == "FileAppendCmd" and ">> " or "",
-                        vim.fn.fnameescape(ev.match)
-                    )
-                )
+            local own = vim.fn.fnamemodify(ev.match, ":p") == vim.api.nvim_buf_get_name(buf)
+            if own and ev.event == "BufWriteCmd" then
+                return save(buf)
             end
+            if own then
+                return not_saved(buf, "a part of a shared file cannot be written over it")
+            end
+            vim.api.nvim_exec_autocmds("BufWritePre", { buffer = buf })
+            -- The write Neovim would have done: `'[` and `']` hold its range.
+            vim.cmd(
+                ("noautocmd '[,']write%s %s %s%s"):format(
+                    vim.v.cmdbang == 1 and "!" or "",
+                    vim.v.cmdarg,
+                    ev.event == "FileAppendCmd" and ">> " or "",
+                    vim.fn.fnameescape(ev.match)
+                )
+            )
         end,
     })
 end
 
--- Merges what was typed while the connection was gone, once it is back.
--- Opens the file again from `state.base`, a text the daemon knew, and replays what was typed since.
-local function resume(client, buf, state, rpc)
-    local params = { uri = state.uri, content = table.concat(state.base, "\n"), daemonWrites = true }
-    rpc:send_request("open", params, function()
-        if client.connection ~= rpc or client.files[buf] ~= state then
-            return
+local cursor_marks = vim.api.nvim_create_namespace("TeamtypevOwnCursor")
+
+-- A line that others put exactly at a cursor in column 0 goes before it, so that what is typed next does not
+-- join that line. Neovim does so itself, but not for the cursor of the current window in insert mode.
+-- Returns, by window, a mark that stays with the text of each cursor that this concerns.
+local function cursors_to_keep(buf, delta)
+    local marks = {}
+    for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+        local row, column = unpack(vim.api.nvim_win_get_cursor(win))
+        for _, change in ipairs(delta) do
+            local from, to = change.range.start, change.range["end"]
+            if
+                column == 0
+                and from.line == row - 1
+                and from.character == 0
+                and to.line == from.line
+                and to.character == 0
+                and change.replacement:sub(-1) == "\n"
+            then
+                marks[win] = vim.api.nvim_buf_set_extmark(buf, cursor_marks, row - 1, 0, {})
+            end
         end
-        local pending = state.pending
-        state.confirmed = state.base
-        state.pending, state.base = nil, nil
-        state.editor_revision, state.daemon_revision = 0, 0
-        state.recovering = state.recovering and #pending > 0
-        for _, change in ipairs(pending) do
-            state.send(change.delta, change.lines)
-        end
-    end, function(err)
-        if err.message == "Git is running; retry opening when the command finishes" then
-            vim.defer_fn(function()
-                if client.connection == rpc and client.files[buf] == state and state.pending then
-                    resume(client, buf, state, rpc)
-                end
-            end, 2000)
-        end
-    end)
+    end
+    return marks
 end
 
--- The daemon rejected an edit and forgot the file: open it again from the last text it acknowledged.
-local function recover(client, bufnr, state, why)
-    if state.recovering then
-        give_up(client, bufnr, state, why)
+local function apply_patch(tab, patch)
+    local buf = tab.buf
+    if vim.api.nvim_buf_get_changedtick(buf) ~= tab.tick then
+        -- The daemon sends the patch again after the report.
+        return report(tab)
+    end
+    if patch.turn ~= tab.turn then
         return
     end
-    vim.notify(
-        ("TeamTypeV: the daemon rejected an edit of %s (%s). Reopening it."):format(state.uri, why),
-        vim.log.levels.WARN
-    )
-    local lines = changetracker.get_all_lines_respecting_eol(bufnr)
-    local delta = changetracker.delta_between(state.confirmed, lines)
-    state.recovering = true
-    state.base, state.pending = state.confirmed, delta and { { delta = delta, lines = lines } } or {}
-    resume(client, bufnr, state, client.connection)
-end
-
-local function track_edits(client, bufnr, uri, initial_lines)
-    local state = {
-        uri = uri,
-        -- Number of operations the daemon has made.
-        daemon_revision = 0,
-        -- Number of operations we have made.
-        editor_revision = 0,
-        -- The logical lines of the last text the daemon is known to know.
-        confirmed = initial_lines,
-        -- The edits since then, in order: sent, but not answered.
-        unanswered = {},
-        -- Edits from the daemon that failed in a row.
-        n_failures = 0,
-    }
-    client.files[bufnr] = state
-
-    function state.send(delta, lines)
-        state.editor_revision = state.editor_revision + 1
-        local rpc = client.connection
-        table.insert(state.unanswered, { delta = delta, lines = lines })
-        vim.bo[bufnr].modified = true
-        local params = { uri = uri, delta = delta, revision = state.daemon_revision }
-        rpc:send_request("edit", params, function()
-            if client.connection == rpc and client.files[bufnr] == state and not state.pending then
-                state.confirmed, state.recovering = lines, false
-                table.remove(state.unanswered, 1)
-                if #state.unanswered == 0 then
-                    vim.bo[bufnr].modified = false
+    if vim.bo[buf].bomb then
+        for _, change in ipairs(patch.delta) do
+            for _, position in ipairs({ change.range.start, change.range["end"] }) do
+                if position.line == 0 then
+                    position.character = math.max(position.character - 1, 0)
                 end
             end
-        end, function(err)
-            -- Later edits of a rejected one fail too, while `pending` is set.
-            if client.connection == rpc and client.files[bufnr] == state and not state.pending then
-                state.unanswered = {}
-                recover(client, bufnr, state, err.message)
+        end
+    end
+    local modified, fileformat = vim.bo[buf].modified, vim.bo[buf].fileformat
+    local marked, cursors = pcall(cursors_to_keep, buf, patch.delta)
+    if not marked then
+        debug("could not mark cursors: " .. cursors)
+        cursors = {}
+    end
+    -- No autocommand of another plugin may change the text in the middle of a patch, or keep it from being
+    -- finished. Restoring 'eventignore' fires `OptionSet`, which may fail after the value is set.
+    local ignored = vim.o.eventignore
+    vim.o.eventignore = "all"
+    local applied, reason = changetracker.apply_delta(buf, patch.delta)
+    if applied then
+        -- The daemon writes what others typed: it is nothing of this user's to save. (Before the tick is
+        -- taken, as this changes it.)
+        vim.bo[buf].modified = modified
+    end
+    pcall(function()
+        vim.o.eventignore = ignored
+    end)
+    if applied then
+        tab.n_failures, tab.seen = 0, tab.seen + 1
+        tab.tick = vim.api.nvim_buf_get_changedtick(buf)
+        tab.common = shared_text(buf)
+        -- Said before anything else is done: whatever fails then, the daemon must not take the patch for typing.
+        send(tab, "applied", { seen = tab.seen })
+    end
+    for win, mark in pairs(cursors) do
+        local moved, why = pcall(function()
+            local at = vim.api.nvim_buf_get_extmark_by_id(buf, cursor_marks, mark, {})
+            if applied and at[1] then
+                -- The mark may be after the last line, where no cursor can be.
+                local row = math.min(at[1] + 1, vim.api.nvim_buf_line_count(buf))
+                vim.api.nvim_win_set_cursor(win, { row, at[2] })
             end
         end)
+        if not moved then
+            debug("could not move a cursor: " .. why)
+        end
     end
+    vim.api.nvim_buf_clear_namespace(buf, cursor_marks, 0, -1)
+    if applied then
+        if vim.bo[buf].fileformat ~= fileformat then
+            report(tab, true)
+        end
+        return
+    end
+    tab.n_failures = tab.n_failures + 1
+    if tab.n_failures >= 5 then
+        return stopped(tab, "a patch keeps failing: " .. tostring(reason))
+    end
+    -- Neovim may not allow a change right now.
+    vim.defer_fn(function()
+        report(tab, true)
+    end, 200 * tab.n_failures)
+end
 
-    changetracker.track_changes(bufnr, initial_lines, function(delta, lines)
-        if state.pending then
-            table.insert(state.pending, { delta = delta, lines = lines })
-            vim.bo[bufnr].modified = true
+local function send_cursor(tab, ranges)
+    if tabs[tab.buf] == tab and tab.synced then
+        -- The position is one in the new text.
+        report(tab)
+        send(tab, "cursor", { ranges = ranges })
+    end
+end
+
+local function on_opened(tab)
+    local buf = tab.buf
+    if not tab.synced then
+        tab.synced, tab.autoread = true, vim.bo[buf].autoread
+        -- Without a local value the global one applies, so set it always: since 0.13, Neovim watches such
+        -- files itself.
+        vim.bo[buf].autoread = false
+        -- Set while the daemon shares the buffer, for status lines and scripts.
+        vim.b[buf].teamtypev = true
+        guard_writes(buf)
+        cursor.track_cursor(buf, function(ranges)
+            send_cursor(tab, ranges)
+        end)
+    end
+    unshared[buf] = nil
+    debug("Tracking Edits")
+    -- Neovim counts `changedtick` up once more after `BufRead`: that alone is nothing to report.
+    if tab.opened_with == shared_text(buf) then
+        tab.tick = vim.api.nvim_buf_get_changedtick(buf)
+    end
+    tab.opened_with = nil
+    report(tab)
+end
+
+-- Names the first lines of `copy` that `file` lacks.
+local function missing_lines(copy, file)
+    local there, missing = {}, {}
+    for _, line in ipairs(vim.split(disk_text(file) or "", "\n", { plain = true })) do
+        there[line] = true
+    end
+    for _, line in ipairs(vim.split(disk_text(copy) or "", "\n", { plain = true })) do
+        if line ~= "" and not there[line] then
+            table.insert(missing, "\n  " .. line)
+        end
+    end
+    if #missing == 0 then
+        return ""
+    end
+    return ". Not in the file:"
+        .. table.concat(missing, "", 1, math.min(#missing, 3))
+        .. (#missing > 3 and ("\n  and %d more lines"):format(#missing - 3) or "")
+end
+
+local function on_notification(client, method, params)
+    if method == "cursor" then
+        cursor.set_cursor(params.uri, params.userid, params.name, params.ranges)
+    elseif method == "connected" then
+        if params.why then
+            warn(params.why)
+        elseif params.up then
+            client.down = false
+            for buf in pairs(unshared) do
+                share_again(buf)
+            end
         else
-            state.send(delta, lines)
+            client.down = true
+            for _, tab in pairs(tabs) do
+                if tab.client == client and tab.synced then
+                    vim.notify("TeamTypeV offline. What you type is shared once a daemon runs; saving still works.")
+                    break
+                end
+            end
         end
-    end, function()
-        -- False once the file was closed (and maybe reopened): not part of this session anymore.
-        return client.files[bufnr] == state
-    end)
-    cursor.track_cursor(bufnr, function(ranges)
-        if client.files[bufnr] ~= state or state.pending then
-            return
+    elseif method == "copied" then
+        local file = vim.uri_to_fname(params.uri)
+        warn(
+            ("What an ended Neovim had typed into %s was not put into it, as the file has changed since: it is in %s%s"):format(
+                file,
+                params.file,
+                missing_lines(params.file, file)
+            )
+        )
+    else
+        for _, tab in pairs(tabs) do
+            if tab.id == params.tab and tab.client == client and vim.api.nvim_buf_is_loaded(tab.buf) then
+                if method == "opened" then
+                    on_opened(tab)
+                elseif method == "patch" then
+                    apply_patch(tab, params)
+                elseif method == "resend" then
+                    report(tab, true)
+                elseif method == "stopped" then
+                    stopped(tab, params.why)
+                end
+                return
+            end
         end
-        local params = { uri = uri, ranges = ranges }
-        -- Even though it's not "needed" we're sending requests in this case
-        -- to ensure we're processing/seeing potential errors.
-        client.connection:send_request("cursor", params)
-    end)
+    end
+end
+
+local function tabs_of(client)
+    return vim.tbl_filter(function(tab)
+        return tab.client == client
+    end, vim.tbl_values(tabs))
 end
 
 local function remove_client(client)
@@ -294,131 +695,76 @@ local function remove_client(client)
     end
 end
 
-local function release_open_guard(buf, session)
-    if session and session.guard then
-        vim.api.nvim_del_autocmd(session.guard)
-        session.guard = nil
-        vim.bo[buf].autoread = session.autoread
-    end
-end
+local start_client
 
-local function on_open_answer(client, buf_nr, uri, lines, session)
-    -- The buffer may have been closed (or closed and reopened) while waiting for the daemon.
-    if client.sessions[buf_nr] ~= session then
+local function client_ended(client)
+    client.rpc = nil
+    if vim.v.exiting ~= vim.NIL then
         return
     end
-    if not vim.api.nvim_buf_is_loaded(buf_nr) or not vim.tbl_contains(client.buffers, buf_nr) then
-        return
+    local open = tabs_of(client)
+    client.restarts = vim.tbl_filter(function(at)
+        return vim.loop.now() - at < 60000
+    end, client.restarts)
+    table.insert(client.restarts, vim.loop.now())
+    local why
+    if not client.answered then
+        why = "`teamtypev client --session` did not start: update TeamTypeV"
+    elseif #client.restarts > 3 then
+        why = "`teamtypev client` keeps ending"
     end
-    debug("Tracking Edits")
-    track_edits(client, buf_nr, uri, lines)
-end
-
--- Opens a buffer in the daemon. `lines` is the text of its file; the buffer may have more, which is sent then.
-local function share(client, buf_nr, lines)
-    table.insert(client.buffers, buf_nr)
-    local uri = vim.uri_from_bufnr(buf_nr)
-    -- A fresh object per `open` request: the answer to an older request (the buffer was closed and reopened
-    -- meanwhile) must not start the current session, since the daemon's edits for the old session arrive
-    -- before the answer to the new `open`, and only then are they dropped.
-    local session = { lines = lines, autoread = vim.bo[buf_nr].autoread }
-    client.sessions[buf_nr] = session
-
-    -- A disk write here would let the watcher import the same text that track_edits sends on open.
-    ensure_autoread_is_off(buf_nr)
-    session.guard = disable_writing(buf_nr)
-    local function release()
-        release_open_guard(buf_nr, session)
-    end
-    client.connection:send_request("daemonWriter", { check = true }, function()
-        if client.sessions[buf_nr] ~= session then
-            return
+    if why or #open == 0 then
+        for _, tab in ipairs(open) do
+            dead_journals[tab.buf] = dead_journals[tab.buf] or {}
+            table.insert(dead_journals[tab.buf], client.root_dir .. "/.teamtypev/tabs/" .. tab.id)
+            stopped(tab, why)
         end
-        local content = table.concat(lines, "\n")
-        client.connection:send_request("open", { uri = uri, content = content, daemonWrites = true }, function()
-            session.guard, session.lines = nil, nil
-            on_open_answer(client, buf_nr, uri, lines, session)
-        end, release)
-    end, release)
+        remove_client(client)
+        return
+    end
+    vim.notify(("TeamTypeV: the client in %s ended; starting it again"):format(client.root_dir))
+    start_client(client)
+    if not client.rpc then
+        return
+    end
+    for _, tab in ipairs(open) do
+        if tab.opened_with then
+            send_open(tab, tab.opened_with)
+        else
+            -- The text holds all that was not reported.
+            tab.tick = vim.api.nvim_buf_get_changedtick(tab.buf)
+            send_open(tab, shared_text(tab.buf), { turn = tab.turn, seen = tab.seen })
+        end
+    end
 end
 
-local function connect(client)
+function start_client(client)
     local rpc
-    local function disconnected()
-        if client.connection ~= rpc then
-            return
-        end
-        client.connection = nil
-        for buf, session in pairs(client.sessions) do
-            if session.guard then
-                -- Killed before it answered `open`: what was typed since is only in the buffer.
-                client.waiting[buf] = session.lines
-                release_open_guard(buf, session)
-            end
-        end
-        client.sessions = {}
-        for _, state in pairs(client.files) do
-            if not state.pending then
-                -- Not from the text of the buffer: the daemon would take out of it what it lacks. An edit that it
-                -- saved, but was killed before it could answer, is there twice afterwards.
-                state.base, state.pending, state.unanswered = state.confirmed, state.unanswered, {}
-            end
-        end
-        for i = #client.buffers, 1, -1 do
-            if not client.files[client.buffers[i]] then
-                table.remove(client.buffers, i)
-            end
-        end
-        local has_files = next(client.files) ~= nil
-        if not has_files and (not next(client.waiting) or not rpc) then
-            remove_client(client)
-            return
-        end
-        if not client.retry_ms then
-            if has_files then
-                vim.notify("TeamTypeV offline. Keep buffers open until edits sync.", vim.log.levels.WARN)
-            else
-                vim.notify("TeamTypeV unavailable in " .. client.root_dir .. ". Files are shared once it runs.")
-            end
-        end
-        client.retry_ms = math.min((client.retry_ms or 500) * 2, 15000)
-        vim.defer_fn(function()
-            if next(client.files) or next(client.waiting) then
-                connect(client)
-            else
-                remove_client(client)
-            end
-        end, client.retry_ms)
+    local cmd = vim.deepcopy(client.cmd)
+    if #cmd > 0 and not vim.tbl_contains(cmd, "--session") then
+        table.insert(cmd, "--session")
     end
-    rpc = connection.connect(configurations[client.name].cfg.cmd, client.root_dir, {
-        notification = function(m, p)
-            if client.connection == rpc then
-                process_operation_for_editor(client, m, p)
+    client.answered = false
+    rpc = connection.connect(cmd, client.root_dir, {
+        notification = function(method, params)
+            if client.rpc == rpc then
+                on_notification(client, method, params)
             end
         end,
         on_error = function(code, ...)
             print("TeamTypeV connection error: ", code, vim.inspect({ ... }))
         end,
-        on_exit = vim.schedule_wrap(disconnected),
-    })
-    client.connection = rpc
-    if not rpc then
-        disconnected()
-    elseif client.retry_ms then
-        rpc:send_request("daemonWriter", { check = true }, function()
-            if client.connection == rpc then
-                client.retry_ms = nil
-                for buf, state in pairs(client.files) do
-                    if not state.gave_up then
-                        resume(client, buf, state, rpc)
-                    end
-                end
-                local waiting = client.waiting
-                client.waiting = {}
-                for buf, lines in pairs(waiting) do
-                    share(client, buf, lines)
-                end
+        on_exit = vim.schedule_wrap(function()
+            if client.rpc == rpc then
+                client_ended(client)
             end
+        end),
+    })
+    client.rpc = rpc
+    if rpc then
+        rpc:send_request("hello", { pid = vim.fn.getpid() }, function(err, result)
+            client.answered = not err
+            client.pid = result and result.pid
         end)
     end
 end
@@ -429,16 +775,20 @@ local function find_or_create_client(config_name, root_dir)
             return client
         end
     end
-    local client = { name = config_name, root_dir = root_dir, files = {}, sessions = {}, buffers = {}, waiting = {} }
-    table.insert(clients, client)
-    connect(client)
-    return client
+    local client = { name = config_name, root_dir = root_dir, cmd = configurations[config_name].cfg.cmd, restarts = {} }
+    start_client(client)
+    if client.rpc then
+        table.insert(clients, client)
+        return client
+    end
 end
 
 local function activate_config_for_buffer(config_name, buf_nr, root_dir)
+    if tabs[buf_nr] then
+        return
+    end
     local client = find_or_create_client(config_name, root_dir)
-    if vim.tbl_contains(client.buffers, buf_nr) then
-        -- Already tracked (e.g. the file was re-read with `:edit!`): tracking it twice would send every edit twice.
+    if not client then
         return
     end
 
@@ -449,28 +799,22 @@ local function activate_config_for_buffer(config_name, buf_nr, root_dir)
         vim.bo[buf_nr].eol = false
     end
 
-    local lines = changetracker.get_all_lines_respecting_eol(buf_nr)
-
     -- Ensure that the file exists on disk before we "open" it in the daemon,
     -- to prevent a warning that the file has been created externally (W13).
     -- This resolves issue #92.
-    if string.find(vim.uri_from_bufnr(buf_nr), "file://") == 1 and vim.fn.filereadable(filename) == 0 then
+    if string.find(vim.uri_from_bufnr(buf_nr), "file://") == 1 and not vim.loop.fs_stat(filename) then
         vim.api.nvim_buf_call(buf_nr, function()
-            vim.cmd("silent write")
+            pcall(vim.cmd, "silent write")
         end)
         if vim.fn.getfsize(filename) == 0 then
-            lines = { "" }
+            vim.bo[buf_nr].eol = false
         end
     end
 
-    if client.connection and not client.retry_ms then
-        share(client, buf_nr, lines)
-    elseif vim.tbl_contains(clients, client) then
-        client.waiting[buf_nr] = lines
-    end
+    open_tab(client, buf_nr)
 end
 
-local function open_buffer(buf_nr)
+function open_buffer(buf_nr)
     local buf_name = vim.api.nvim_buf_get_name(buf_nr)
 
     -- Early return to avoid unnamed buffers such as diagnostics
@@ -504,57 +848,23 @@ local function open_buffer(buf_nr)
     end
 end
 
-local function on_buffer_open()
-    open_buffer(tonumber(vim.fn.expand("<abuf>")))
+local function on_buffer_open(ev)
+    -- Read again before the daemon had it: the text of `open` is not what the buffer came from anymore.
+    if tabs[ev.buf] and not tabs[ev.buf].synced then
+        close(ev.buf, false)
+    end
+    open_buffer(ev.buf)
 end
 
--- Ends the sharing of a buffer. Returns whether it was shared.
-local function close_buffer(buf_nr)
-    local closed_file = vim.api.nvim_buf_get_name(buf_nr)
-
-    if closed_file == "" then
-        -- This is a temporary buffer without a name.
-        return false
-    end
-
-    debug("close_buffer: " .. closed_file)
-
-    local was_shared = false
-    -- Find the correct client, and remove this buffer from it.
-    for _, client in ipairs(clients) do
-        if client.waiting[buf_nr] then
-            was_shared = true
-            client.waiting[buf_nr] = nil
-        end
-        for j, buffer in ipairs(client.buffers) do
-            if buffer == buf_nr then
-                was_shared = true
-                vim.api.nvim_clear_autocmds({ group = write_guards, buffer = buf_nr })
-                client.files[buf_nr] = nil
-                local session = client.sessions[buf_nr]
-                release_open_guard(buf_nr, session)
-                if session then
-                    vim.bo[buf_nr].autoread = session.autoread
-                end
-                client.sessions[buf_nr] = nil
-
-                local uri = vim.uri_from_bufnr(buf_nr)
-                if client.connection then
-                    client.connection:send_notification("close", { uri = uri })
-                end
-                table.remove(client.buffers, j)
-            end
-        end
-    end
-    return was_shared
-end
-
--- Neovim wrote a file that waits for the daemon: that is the text the daemon will find.
+-- Neovim wrote a file itself that is not shared.
 local function on_written(ev)
-    for _, client in ipairs(clients) do
-        if client.waiting[ev.buf] and not vim.bo[ev.buf].modified then
-            client.waiting[ev.buf] = changetracker.get_all_lines_respecting_eol(ev.buf)
-        end
+    local tab = tabs[ev.buf]
+    if tab and not tab.synced and not vim.bo[ev.buf].modified then
+        -- Accepted now, `open` would be taken for the older text of the file.
+        close(ev.buf, false)
+        open_buffer(ev.buf)
+    elseif unshared[ev.buf] then
+        share_again(ev.buf)
     end
 end
 
@@ -563,7 +873,10 @@ end
 local renaming = {}
 
 local function on_rename_start(ev)
-    renaming[ev.buf] = close_buffer(ev.buf) or nil
+    if tabs[ev.buf] or unshared[ev.buf] then
+        close(ev.buf, false)
+        renaming[ev.buf] = true
+    end
 end
 
 local function on_rename_end(ev)
@@ -575,6 +888,30 @@ local function on_rename_end(ev)
             end
         end)
     end
+end
+
+-- A buffer that goes away with unsaved changes was told to drop them, unless a signal ends Neovim.
+local function discards(buf)
+    return vim.bo[buf].modified and vim.v.dying == 0
+end
+
+local function on_quit()
+    for buf in pairs(tabs) do
+        close(buf, discards(buf))
+    end
+    -- Neovim must not end before all that it sent is in the pipe: wait for an answer to the last of it.
+    local waiting = 0
+    for _, client in ipairs(clients) do
+        if client.rpc then
+            waiting = waiting + 1
+            client.rpc:send_request("hello", { pid = vim.fn.getpid() }, function()
+                waiting = waiting - 1
+            end)
+        end
+    end
+    vim.wait(QUIT_WAIT_MS, function()
+        return waiting <= 0
+    end, 10)
 end
 
 local function print_info()
@@ -595,25 +932,33 @@ local function print_info()
 end
 
 local function activate_plugin()
-    vim.api.nvim_create_autocmd({ "BufRead" }, { callback = on_buffer_open })
-    vim.api.nvim_create_autocmd({ "BufNewFile" }, { callback = on_buffer_open })
+    vim.api.nvim_create_autocmd({ "BufRead", "BufNewFile" }, { callback = on_buffer_open })
     vim.api.nvim_create_autocmd("BufUnload", {
-        callback = function()
-            close_buffer(tonumber(vim.fn.expand("<abuf>")))
+        callback = function(ev)
+            close(ev.buf, discards(ev.buf))
         end,
     })
+    vim.api.nvim_create_autocmd("VimLeavePre", { callback = on_quit })
     vim.api.nvim_create_autocmd("BufWritePost", { callback = on_written })
     vim.api.nvim_create_autocmd("BufFilePre", { callback = on_rename_start })
     vim.api.nvim_create_autocmd("BufFilePost", { callback = on_rename_end })
 
-    -- This autocommand prevents that, when a file changes on disk while Neovim has the file open,
-    -- it should not attempt to reload it. Related to issue #176. Other files get Neovim's default.
+    -- 'fileformat', 'endofline' and 'bomb' change the text without changing any line.
+    vim.api.nvim_create_autocmd("OptionSet", {
+        pattern = { "fileformat", "endofline", "bomb" },
+        callback = function()
+            local tab = tabs[vim.api.nvim_get_current_buf()]
+            if tab then
+                report(tab, true)
+            end
+        end,
+    })
+
+    -- The daemon writes shared files, so Neovim must not reload them or ask. Other files get Neovim's default.
     vim.api.nvim_create_autocmd("FileChangedShell", {
         callback = function(ev)
-            for _, client in ipairs(clients) do
-                if vim.tbl_contains(client.buffers, ev.buf) then
-                    return
-                end
+            if tabs[ev.buf] and tabs[ev.buf].synced then
+                return
             end
             vim.v.fcs_choice = "ask"
         end,
@@ -625,13 +970,5 @@ local function activate_plugin()
 end
 
 activate_plugin()
-
--- For tests only.
-M._internal = {
-    on_open_answer = on_open_answer,
-    process_operation_for_editor = process_operation_for_editor,
-    track_edits = track_edits,
-    connect = connect,
-}
 
 return M

@@ -10,6 +10,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 - Text that another program goes on writing to a file which it opened before TeamTypeV wrote it is no longer lost, on Linux. It was if others read the file at the same moment.
 - Emacs asks before a save overwrites what it does not know, and keeps unsaved typing when a signal ends it.
+- Emacs no longer creates a file again that was deleted while the daemon was away.
 - Emacs can always save. Without a daemon the client saves by the daemon's rules; ignored and refused files are ordinary files. A failure to share says why and heals by itself.
 - `teamtypev save FILE` lets another editor plugin save while it has no connection, without doubling text.
 - A daemon no longer answers the opening of a file before it has read what changed in it while it was down.
@@ -17,6 +18,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 - `teamtypev client --session` keeps the editor's session, so that typing is not lost or doubled when the daemon or the client is killed. In rare cases a word is torn, or a deleted word is back. The Emacs plugin uses it; update TeamTypeV together with the plugin.
 - `applied` can also say which version of the document the editor's text came from, and a named `open` may name it, so that the daemon merges what was typed instead of comparing 2 texts. Older plugins work as before.
 - Emacs: a line that others add where your cursor rests at the start of a line now goes before the cursor, so that what you type next does not join it.
+- The Neovim plugin uses `teamtypev client --session`; update TeamTypeV together with the plugin. As in any buffer, a shared one is now `modified` after typing until `:w`, which saves through the session, also without a daemon. `u` still takes back others' text typed since.
 - A file changed while the daemon was down is merged word by word, so that text which others delete meanwhile does not tear the new words apart.
 
 # 0.9.2 (2026-07-08)

@@ -47,6 +47,16 @@ There are GROWN more characters between them than at that report.")
 (defvar-local teamtypev--common nil
   "Hash of the shared text that the daemon last showed to have, so that the file held it then.")
 
+(defconst teamtypev--n-reported-kept 3
+  "How many of the texts that the client was given may still be written to the file.")
+
+(defvar-local teamtypev--reported nil
+  "The last texts that the client was given, newest first: the daemon may have written any of them.")
+
+(defvar-local teamtypev--dead-journals nil
+  "The journals that a client which gave up left of this buffer: once it is saved, the file has
+their text, and a later client is not to report that it lacks it.")
+
 (defvar-local teamtypev--turn 0
   "How many changes were reported.")
 
@@ -74,7 +84,7 @@ Nothing is reported before that, and a new client is given this text first.")
                     teamtypev--synced teamtypev--turn teamtypev--seen teamtypev--tick
                     teamtypev--opened-with teamtypev--failures teamtypev--ignore-changes
                     teamtypev--region teamtypev--hooked-tick teamtypev--whole
-                    teamtypev--common))
+                    teamtypev--common teamtypev--reported teamtypev--dead-journals))
   (put variable 'permanent-local t))
 
 ;;; Utility Functions
@@ -173,7 +183,8 @@ STARTS, if given, is `teamtypev--line-starts' of TEXT, to look up many positions
                                     :process process
                                     :notification-dispatcher #'teamtypev--handle-notification
                                     :on-shutdown #'teamtypev--client-lost))
-         (client (list :root-dir root-dir :connection connection :ready nil :restarts restarts)))
+         ;; `:hung': the daemon answered no save.
+         (client (list :root-dir root-dir :connection connection :ready nil :hung nil :restarts restarts)))
     (push client teamtypev--clients)
     ;; This file is dynamically bound, so the callbacks get `client' by backquote.
     (jsonrpc-async-request connection 'hello `(:pid ,(emacs-pid))
@@ -207,6 +218,8 @@ STARTS, if given, is `teamtypev--line-starts' of TEXT, to look up many positions
          ((> (length restarts) 3)
           (dolist (buffer buffers)
             (with-current-buffer buffer
+              (push (expand-file-name (concat ".teamtypev/tabs/" teamtypev--tab) root-dir)
+                    teamtypev--dead-journals)
               (teamtypev--stopped "`teamtypev client' keeps ending"))))
          (t
           (message "TeamTypeV: the client in %s ended; starting it again" root-dir)
@@ -255,7 +268,15 @@ STARTS, if given, is `teamtypev--line-starts' of TEXT, to look up many positions
   (or (not (file-exists-p buffer-file-name))
       (let ((disk (teamtypev--disk-text buffer-file-name)))
         (or (equal (secure-hash 'sha1 disk) teamtypev--common)
+            (member disk teamtypev--reported)
             (equal disk (teamtypev--buffer-content))))))
+
+(defun teamtypev--note-reported (text)
+  "Note that the client was given TEXT.
+Only the last few are kept, which the daemon may not have written yet.  An older one on disk was
+put there by somebody, such as who removed a line or restored a version."
+  (unless (equal text (car teamtypev--reported))
+    (setq-local teamtypev--reported (seq-take (cons text teamtypev--reported) teamtypev--n-reported-kept))))
 
 (defun teamtypev--protect-files ()
   "Keep Emacs from writing backup and auto-save files, or reverting, in a shared buffer."
@@ -295,6 +316,7 @@ With DISK, the text of the file, open with it and report the buffer's text as a 
   (setq-local teamtypev--whole (and disk t))
   (setq-local teamtypev--opened-with (or disk (teamtypev--buffer-content)))
   (setq-local teamtypev--common (secure-hash 'sha1 teamtypev--opened-with))
+  (teamtypev--note-reported teamtypev--opened-with)
   (setq-local teamtypev--hooked-tick (buffer-chars-modified-tick))
   (setq-local teamtypev--tick (and (not disk) (buffer-chars-modified-tick)))
   (teamtypev--track-changes)
@@ -304,11 +326,13 @@ With DISK, the text of the file, open with it and report the buffer's text as a 
   "The `open' of the current buffer with TEXT."
   `(:tab ,teamtypev--tab :uri ,(teamtypev--path-to-uri teamtypev--file) :text ,text))
 
-(defun teamtypev--close-file (&optional discard)
-  "Close the current file in TeamTypeV.  DISCARD: what the daemon does not have is not wanted."
+(defun teamtypev--close-file (&optional discard drop)
+  "Close the current file in TeamTypeV.  DISCARD: what the daemon does not have is not wanted.
+DROP: Emacs writes the file itself, so what the daemon has not answered is not to be sent to it."
   (when (and teamtypev--client (not (buffer-base-buffer)))
-    (teamtypev--report)
-    (teamtypev--send 'close `(:tab ,teamtypev--tab :discard ,(if discard t :json-false)))
+    (unless drop (teamtypev--report))
+    (teamtypev--send 'close `(:tab ,teamtypev--tab :discard ,(if discard t :json-false)
+                              :drop ,(if drop t :json-false)))
     (setq-local teamtypev--synced nil)
     (setq-local teamtypev--client nil)))
 
@@ -342,7 +366,13 @@ With DISK, the text of the file, open with it and report the buffer's text as a 
 (defun teamtypev--stopped (why)
   "Stop sharing the current buffer because of WHY.
 It stays an ordinary buffer, which Emacs saves: it asks first if the file changed meanwhile."
-  (let ((was-shared teamtypev--synced))
+  (let ((was-shared teamtypev--synced)
+        (newest (car teamtypev--reported)))
+    ;; A file that holds the newest text given will not get an older one written over it.
+    (when (and newest (file-exists-p buffer-file-name)
+               (equal (teamtypev--disk-text buffer-file-name) newest))
+      (setq-local teamtypev--common (secure-hash 'sha1 newest))
+      (setq-local teamtypev--reported (list newest)))
     (teamtypev--send 'close `(:tab ,teamtypev--tab :discard :json-false))
     (setq-local teamtypev--client nil)
     (setq-local teamtypev--synced nil)
@@ -363,6 +393,9 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
 
 (defun teamtypev--after-save ()
   "Try again to share a buffer that is not, now that its file holds its text."
+  (dolist (journal teamtypev--dead-journals)
+    (when (file-exists-p journal) (delete-file journal)))
+  (setq-local teamtypev--dead-journals nil)
   (cond
    ;; Accepted meanwhile, it would be taken for the older text of the file.
    ((and teamtypev--client (not teamtypev--synced))
@@ -417,6 +450,7 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
       (setq-local teamtypev--tick (buffer-chars-modified-tick))
       (setq-local teamtypev--region nil)
       (setq-local teamtypev--whole nil)
+      (teamtypev--note-reported (teamtypev--buffer-content))
       (teamtypev--send 'change `(:tab ,teamtypev--tab ,@part)))))
 
 (defun teamtypev--report-all ()
@@ -463,54 +497,105 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
   "Read what CONNECTION got behind the answer to a request."
   ;; The answer leaves `jsonrpc-request' by a throw out of the process filter, so that what came in
   ;; one piece with it, such as a patch, would wait until the client says something again.
-  (when (cl-typep connection 'jsonrpc-process-connection)
+  (when (and (cl-typep connection 'jsonrpc-process-connection)
+             (process-live-p (jsonrpc--process connection)))
     (let ((process (jsonrpc--process connection)))
       (run-at-time 0 nil (process-filter process) process ""))))
 
 ;; 🧑 "their save just tells teamtype to write"
-(defun teamtypev--ask-to-save ()
-  "Report what is unreported, and ask the client to save."
+(defun teamtypev--ask-to-save (limit-s)
+  "Report what is unreported, and ask the client to save within LIMIT-S."
   (teamtypev--report)
   (let ((connection (plist-get teamtypev--client :connection)))
     (unwind-protect
         (jsonrpc-request connection 'save
-                         `(:tab ,teamtypev--tab :text ,(teamtypev--buffer-content)) :timeout 15)
+                         `(:tab ,teamtypev--tab :text ,(teamtypev--buffer-content))
+                         :timeout limit-s)
       (teamtypev--read-on connection))))
+
+(defun teamtypev--client-answers (connection)
+  "Whether the client of CONNECTION answers.
+If so, it has recorded all that was reported to it before."
+  (condition-case failure
+      ;; No tab has this name, so the client refuses it at once, and does nothing else.
+      (progn (jsonrpc-request connection 'save '(:tab "") :timeout 2) t)
+    ;; Also a plain `error', which Emacs signals on sending to a stopped process.
+    (error (and (alist-get 'jsonrpc-error-code (cdr failure))
+               (process-live-p (jsonrpc--process connection))))))
+
+(defun teamtypev--session-save ()
+  "Have the client save.  One that ended, or does not answer, is replaced and asked once more.
+Return nil once saved, else why not, with whether the text is kept."
+  (let ((differences 0)
+        restarted saved failed)
+    (while (not (or saved failed))
+      (let* ((client teamtypev--client)
+             (connection (plist-get client :connection))
+             (process (jsonrpc--process connection)))
+        (condition-case failure
+            (progn
+              (teamtypev--ask-to-save (if (plist-get client :hung) 1 15))
+              (plist-put client :hung nil)
+              (setq saved t))
+          (error
+           (let ((why (or (alist-get 'jsonrpc-error-message (cdr failure))
+                          (error-message-string failure)))
+                 (code (alist-get 'jsonrpc-error-code (cdr failure))))
+             (cond
+              ;; The client's answer: jsonrpc gives one that ended a code as well.
+              ((and code (process-live-p process))
+               (plist-put client :hung nil)
+               (if (and (string-match-p "the texts differ" why) (< differences 2))
+                   (progn
+                     ;; The client has another text than the buffer, whatever made it so.
+                     (setq differences (1+ differences))
+                     (setq-local teamtypev--whole t)
+                     (teamtypev--report t))
+                 (setq failed (cons why t))))
+              ((and (process-live-p process) (teamtypev--client-answers connection))
+               (plist-put client :hung t)
+               (setq failed (cons "the TeamTypeV daemon does not answer" t)))
+              (restarted
+               (setq failed (list "`teamtypev client' does not answer")))
+              (t
+               (setq restarted t)
+               ;; The next one resumes from what this one recorded.
+               (when (process-live-p process) (kill-process process))
+               (with-timeout (5)
+                 (while (eq teamtypev--client client)
+                   (accept-process-output nil 0.05)))
+               (unless (and teamtypev--client (not (eq teamtypev--client client)))
+                 (setq failed (list why))))))))))
+    failed))
 
 (defun teamtypev--save ()
   "Ask TeamTypeV to save this shared buffer.
-Return nil, for Emacs to write the file itself, if the buffer is not shared or that fails.
-Then, as without TeamTypeV, the user is asked before what another program wrote is overwritten."
+Return nil, for Emacs to write the file itself, if the buffer is not shared, or if saving failed
+and the user says to write it anyway.  Only then does Emacs write what TeamTypeV shares."
   (when (and teamtypev--client teamtypev--synced (not (buffer-base-buffer))
              ;; Emacs asks before it writes a write-protected file.
              (file-writable-p buffer-file-name))
-    (condition-case failure
-        (progn
-          (condition-case refusal
-              (teamtypev--ask-to-save)
-            (jsonrpc-error
-             (unless (string-match-p "the texts differ" (error-message-string refusal))
-               (signal (car refusal) (cdr refusal)))
-             ;; The client has another text than the buffer, whatever made it so.
-             (setq-local teamtypev--whole t)
-             (teamtypev--report t)
-             (teamtypev--ask-to-save)))
-          (setq-local teamtypev--common (secure-hash 'sha1 (teamtypev--buffer-content)))
-          (set-visited-file-modtime)
-          ;; `basic-save-buffer' gives the buffer this coding system, here that of the answer,
-          ;; and so would drop its CRLF line ends.
-          (setq last-coding-system-used buffer-file-coding-system)
-          ;; Emacs leaves this to a hook that did the saving; the buffer would stay modified.
-          (set-buffer-modified-p nil)
-          t)
-      (error
-       (message "TeamTypeV could not save, so Emacs writes %s itself: %s"
-                buffer-file-name (error-message-string failure))
-       (unless (or (teamtypev--file-is-known)
-                   (yes-or-no-p (format "%s has changed since visited or saved.  Save anyway? "
-                                        (file-name-nondirectory buffer-file-name))))
-         (user-error "Save not confirmed"))
-       nil))))
+    (pcase (teamtypev--session-save)
+      (`(,why . ,kept)
+       (unless (yes-or-no-p (format "TeamTypeV did not save %s: %s.%s  Write it anyway? "
+                                    (file-name-nondirectory buffer-file-name) why
+                                    (if kept "  What you typed is kept." "")))
+         (user-error "TeamTypeV: %s is not saved: %s" buffer-file-name why))
+       (teamtypev--close-file nil t)
+       ;; Else Emacs, which minds the file again from here on, asks a second time.
+       (set-visited-file-modtime)
+       ;; `teamtypev--after-save' shares it anew.
+       (setq-local teamtypev--unshared-because why)
+       nil)
+      (_
+       (setq-local teamtypev--common (secure-hash 'sha1 (teamtypev--buffer-content)))
+       (set-visited-file-modtime)
+       ;; `basic-save-buffer' gives the buffer this coding system, here that of the answer,
+       ;; and so would drop its CRLF line ends.
+       (setq last-coding-system-used buffer-file-coding-system)
+       ;; Emacs leaves this to a hook that did the saving; the buffer would stay modified.
+       (set-buffer-modified-p nil)
+       t))))
 
 ;;; Protocol Message Handlers
 
@@ -549,7 +634,9 @@ Then, as without TeamTypeV, the user is asked before what another program wrote 
        (t
         (dolist (buffer (buffer-list))
           (with-current-buffer buffer
-            (when (and teamtypev--unshared-because (not teamtypev--client))
+            ;; Opening a file that was deleted would create it again.
+            (when (and teamtypev--unshared-because (not teamtypev--client)
+                       buffer-file-name (file-exists-p buffer-file-name))
               (teamtypev--file-opened)))))))
      ((string= method "copied")
       (let ((file (teamtypev--uri-to-path (plist-get params :uri)))
@@ -838,15 +925,25 @@ The edits refer to the text before any of them, so they are applied from the end
                             (push (list (car change) (cadr change) (length (caddr change)))
                                   applied)))))
                       (when (consp buffer-undo-list)
-                        (if reshown
-                            (progn (teamtypev--forget-history buffer-undo-list)
-                                   (setq buffer-undo-list nil))
-                          ;; Pushed from the last change to the first, so sorted.
-                          (teamtypev--rebase-history applied))
-                        (teamtypev--end-stale-undo))))
-                  (mapc #'teamtypev--move-cursor passed)
+                        (condition-case err
+                            (progn
+                              (if reshown
+                                  (progn (teamtypev--forget-history buffer-undo-list)
+                                         (setq buffer-undo-list nil))
+                                ;; Pushed from the last change to the first, so sorted.
+                                (teamtypev--rebase-history applied))
+                              (teamtypev--end-stale-undo))
+                          ;; A history that does not fit the text would damage it.
+                          (error (setq buffer-undo-list nil)
+                                 (message "TeamTypeV: the undo history is dropped: %S" err))))))
+                  (dolist (cursor passed)
+                    (condition-case err
+                        (teamtypev--move-cursor cursor)
+                      (error (message "TeamTypeV: could not move a cursor: %S" err))))
                   new)
-              (error nil)))))
+              ;; Once the buffer has the text, it must be said to be applied, or it would count as
+              ;; typed.
+              (error (and (equal (teamtypev--buffer-content) new) new))))))
     (setq-local teamtypev--ignore-changes nil)))
 
 ;;; Cursors
