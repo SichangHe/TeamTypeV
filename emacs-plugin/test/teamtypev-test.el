@@ -121,6 +121,18 @@
             (should-not (known "d"))))  ; the newest was written
       (delete-file file))))
 
+;; A patch comes only once the daemon has saved all it was given before.
+(ert-deftest teamtypev-after-a-patch-no-older-text-is-overwritten-unasked ()
+  (let ((file (make-temp-file "teamtypev-test")))
+    (unwind-protect
+        (teamtypev-test--with-buffer "a\n"
+          (setq-local buffer-file-name file)
+          (teamtypev--note-reported "typed\n")
+          (teamtypev-test--patch-one 0 0 0 0 0 "X")
+          (write-region "typed\n" nil file nil 'silent)
+          (should-not (teamtypev--file-is-known)))
+      (delete-file file))))
+
 ;; Else the daemon would take the text of the patch for typed, and it would be there twice.
 (ert-deftest teamtypev-what-fails-after-a-patch-leaves-it-applied ()
   (dolist (fails '(teamtypev--move-cursor teamtypev--rebase-history teamtypev--end-stale-undo))
@@ -171,6 +183,62 @@
     (should (= teamtypev--seen 0))
     (teamtypev-test--patch-one 1 0 0 0 0 "D")
     (should (equal (buffer-string) "Dabx"))))
+
+;; An indirect buffer has a copy of its base buffer's variables, the patches that wait among them.
+(ert-deftest teamtypev-an-indirect-buffer-applies-nothing-that-waits ()
+  (teamtypev-test--with-buffer "ab\n"
+    (let (clone)
+      (cl-letf (((symbol-function 'teamtypev--must-wait-p) (lambda () t)))
+        (teamtypev-test--patch-one 0 0 0 0 0 "X"))
+      (unwind-protect
+          (progn
+            (setq clone (make-indirect-buffer (current-buffer) " *teamtypev clone*" t))
+            (teamtypev--apply-all-held)
+            (should (equal (buffer-string) "Xab\n"))
+            ;; The client is told once, and nothing else.
+            (should (equal (teamtypev-test--methods) '(applied)))
+            (should (= teamtypev--seen 1))
+            ;; Nor does its copy tell whether the text is shared.
+            (setq-local teamtypev--synced nil)
+            (with-current-buffer clone
+              (should-not (teamtypev--synced-p))))
+        (kill-buffer clone)))))
+
+;; Many patches that waited must not keep Emacs from answering.
+(defun teamtypev-test--hold (n)
+  "Make N patches wait, each adding a line at the top."
+  (cl-letf (((symbol-function 'teamtypev--must-wait-p) (lambda () t)))
+    (dotimes (_ n)
+      (teamtypev-test--patch-one 0 0 0 0 0 "X\n"))))
+
+(ert-deftest teamtypev-patches-that-waited-are-applied-in-slices ()
+  (teamtypev-test--with-buffer "a\n"
+    (teamtypev-test--hold 3)
+    (let ((teamtypev--slice-s 0) teamtypev--release-timer)
+      (teamtypev--apply-held)
+      (should (equal (buffer-string) "X\na\n"))
+      (should (equal (teamtypev-test--methods) '(applied)))
+      (should (memq teamtypev--release-timer timer-list))
+      ;; A command that must hold stops the rest.
+      (cl-letf (((symbol-function 'teamtypev--must-wait-p) (lambda () t)))
+        (teamtypev--apply-held))
+      (should (= (length teamtypev--held) 2))
+      (teamtypev--apply-held)
+      (teamtypev--apply-held)
+      (should (equal (buffer-string) "X\nX\nX\na\n"))
+      (should (= teamtypev--seen 3))
+      (cancel-timer teamtypev--release-timer))))
+
+;; Each patch copies the whole text: with Emacs's own threshold, collecting took most of the time.
+(ert-deftest teamtypev-patches-that-waited-are-applied-without-much-collecting ()
+  (teamtypev-test--with-buffer (apply #'concat (make-list 5000 (concat (make-string 60 ?x) "\n")))
+    (teamtypev-test--hold 100)
+    (let ((teamtypev--slice-s 1000)
+          (gc-cons-threshold 800000)
+          (before gcs-done))
+      (teamtypev--apply-held)
+      (should (= teamtypev--seen 100))
+      (should (< (- gcs-done before) 12)))))
 
 (ert-deftest teamtypev-a-change-without-a-hook-is-reported-before-a-patch ()
   (teamtypev-test--with-buffer "ab"

@@ -23,6 +23,9 @@ local RESTART_WAIT_MS = 5000
 local QUIT_WAIT_MS = 2000
 local BOM = "\239\187\191"
 local N_REPORTED_KEPT = 3
+local HELD_POLL_MS = 500
+-- How long others' text waits for a completion menu that nothing is chosen from.
+local MENU_WAIT_MS = 2000
 
 -- Registry of possible configurations.
 local configurations = {}
@@ -175,7 +178,8 @@ local function report(tab, even_unchanged)
     if tick == tab.tick and not even_unchanged then
         return
     end
-    tab.turn, tab.tick = tab.turn + 1, tick
+    -- Those that wait were made before this: the daemon sends them again.
+    tab.turn, tab.tick, tab.held = tab.turn + 1, tick, {}
     local text = shared_text(tab.buf)
     note_reported(tab, text)
     send(tab, "change", { text = text, point = point(tab.buf, tab.changed_at) })
@@ -229,7 +233,7 @@ local function stopped(tab, why)
     cursor.untrack_cursor(tab.buf)
     -- A file that holds the newest text given will not get an older one written over it.
     local newest = tab.reported[#tab.reported]
-    if disk_text(tab.path) == newest then
+    if newest and disk_text(tab.path) == newest then
         tab.common, tab.reported = newest, { newest }
     end
     unshared[tab.buf] = {
@@ -277,6 +281,8 @@ local function open_tab(client, buf)
         turn = 0,
         seen = 0,
         n_failures = 0,
+        -- Patches that wait until the user's command ends.
+        held = {},
         reported = vim.list_extend({}, unshared[buf] and unshared[buf].reported or {}),
     }
     tabs[buf] = tab
@@ -410,7 +416,7 @@ local function save(buf)
         local saved, why, interrupted, is_kept = save_through_session(tab)
         if saved then
             remove_dead_journals(buf)
-            tab.common = shared_text(buf)
+            tab.common, tab.reported = shared_text(buf), {}
             local current = tab.tick == vim.api.nvim_buf_get_changedtick(buf)
             vim.bo[buf].modified = false
             if current then
@@ -443,7 +449,7 @@ local function save(buf)
         return not_saved(buf, err)
     end
     if gone then
-        gone.common = shared_text(buf)
+        gone.common, gone.reported = shared_text(buf), {}
     end
     remove_dead_journals(buf)
     vim.api.nvim_exec_autocmds("BufWritePost", { buffer = buf })
@@ -548,7 +554,8 @@ local function apply_patch(tab, patch)
     if applied then
         tab.n_failures, tab.seen = 0, tab.seen + 1
         tab.tick = vim.api.nvim_buf_get_changedtick(buf)
-        tab.common = shared_text(buf)
+        -- The daemon saved all it was given before it made the patch: nothing older comes again.
+        tab.common, tab.reported = shared_text(buf), {}
         -- Said before anything else is done: whatever fails then, the daemon must not take the patch for typing.
         send(tab, "applied", { seen = tab.seen })
     end
@@ -580,6 +587,95 @@ local function apply_patch(tab, patch)
     vim.defer_fn(function()
         report(tab, true)
     end, 200 * tab.n_failures)
+end
+
+-- Whether the user is in a blockwise insert, which the mode alone does not tell.
+local in_block_insert = false
+
+local END_COMPLETION = "<Plug>(TeamtypevEndCompletion)"
+
+local function is_completing()
+    return vim.api.nvim_get_mode().mode:find("^[iR]v?[cx]") ~= nil
+end
+
+-- Whether the patch changes nothing on the cursor line or above it, nor, while text is selected, on the line
+-- where the selection starts or above it.
+local function is_below_cursor(patch)
+    local row = math.max(vim.api.nvim_win_get_cursor(0)[1], vim.fn.line("v"))
+    for _, change in ipairs(patch.delta) do
+        if change.range.start.line < row or change.range["end"].line < row then
+            return false
+        end
+    end
+    return true
+end
+
+-- Whether the patch must wait, as Neovim is in the middle of a command that remembers a line number of the
+-- buffer, so that a line that others add or remove above would make it change the wrong text. In modes in
+-- which Neovim waits for a key and runs no callbacks, such as after `r`, there is nothing to do.
+local function must_wait(buf, patch)
+    if buf ~= vim.api.nvim_get_current_buf() then
+        return false
+    end
+    local mode = vim.api.nvim_get_mode().mode
+    return in_block_insert
+        or mode:find("^no") ~= nil -- an operator waits for its motion
+        or mode:find("^c") ~= nil -- the command line, which may name lines
+        or mode == "r?" -- `:s///c` asks
+        -- A selection, visual or select, of characters, lines or a block.
+        or (is_completing() or mode:find("^[vVsS\22\19]") ~= nil) and not is_below_cursor(patch)
+end
+
+-- A menu in which nothing is chosen, as one that opened by itself while the user types.
+local function has_unused_menu()
+    return is_completing() and vim.fn.pumvisible() == 1 and vim.fn.complete_info({ "selected" }).selected == -1
+end
+
+-- Applies the patches that wait, as far as the user's command allows. A menu that nothing is chosen from is
+-- ended after a while: one that opens by itself would else hide others' text for as long as the user types.
+local function apply_held(tab)
+    while tab.held[1] and tabs[tab.buf] == tab and vim.api.nvim_buf_is_loaded(tab.buf) do
+        if must_wait(tab.buf, tab.held[1]) then
+            tab.held_since = tab.held_since or vim.loop.now()
+            if vim.loop.now() - tab.held_since >= MENU_WAIT_MS and has_unused_menu() then
+                -- Before what the user has typed, and decided only when it is reached.
+                local keys = vim.api.nvim_replace_termcodes(END_COMPLETION, true, false, true)
+                vim.api.nvim_feedkeys(keys, "mi", false)
+            end
+            return
+        end
+        tab.held_since = nil
+        apply_patch(tab, table.remove(tab.held, 1))
+    end
+end
+
+local function apply_all_held()
+    for _, tab in pairs(tabs) do
+        apply_held(tab)
+    end
+end
+
+-- What `END_COMPLETION` types: end the completion, keeping the text, and apply what waits before the next
+-- key that the user has typed opens another menu.
+local function end_completion()
+    if has_unused_menu() then
+        return "<C-x><C-z><Cmd>lua require('teamtypev').apply_held()<CR>"
+    end
+    return ""
+end
+
+-- Events tell when a command ends; this is in case one does not.
+local function watch_held(tab)
+    if tab.held[1] and not tab.is_watched then
+        tab.is_watched = true
+        vim.defer_fn(function()
+            tab.is_watched = false
+            apply_held(tab)
+            if tabs[tab.buf] == tab then
+                watch_held(tab)
+            end
+        end, HELD_POLL_MS)
+    end
 end
 
 local function send_cursor(tab, ranges)
@@ -668,7 +764,9 @@ local function on_notification(client, method, params)
                 if method == "opened" then
                     on_opened(tab)
                 elseif method == "patch" then
-                    apply_patch(tab, params)
+                    table.insert(tab.held, params)
+                    apply_held(tab)
+                    watch_held(tab)
                 elseif method == "resend" then
                     report(tab, true)
                 elseif method == "stopped" then
@@ -703,6 +801,10 @@ local function client_ended(client)
         return
     end
     local open = tabs_of(client)
+    for _, tab in ipairs(open) do
+        -- They count as not applied: the next client sends what the buffer lacks.
+        tab.held = {}
+    end
     client.restarts = vim.tbl_filter(function(at)
         return vim.loop.now() - at < 60000
     end, client.restarts)
@@ -931,7 +1033,10 @@ local function print_info()
     print(result)
 end
 
+M.apply_held = apply_all_held
+
 local function activate_plugin()
+    vim.keymap.set("i", END_COMPLETION, end_completion, { expr = true })
     vim.api.nvim_create_autocmd({ "BufRead", "BufNewFile" }, { callback = on_buffer_open })
     vim.api.nvim_create_autocmd("BufUnload", {
         callback = function(ev)
@@ -942,6 +1047,23 @@ local function activate_plugin()
     vim.api.nvim_create_autocmd("BufWritePost", { callback = on_written })
     vim.api.nvim_create_autocmd("BufFilePre", { callback = on_rename_start })
     vim.api.nvim_create_autocmd("BufFilePost", { callback = on_rename_end })
+
+    vim.api.nvim_create_autocmd("ModeChanged", {
+        pattern = { "\22*:i*", "\19*:i*" },
+        callback = function()
+            in_block_insert = true
+        end,
+    })
+    vim.api.nvim_create_autocmd("ModeChanged", {
+        pattern = "*:n",
+        callback = function()
+            in_block_insert = false
+        end,
+    })
+    -- After the event, the mode is still the old one.
+    vim.api.nvim_create_autocmd({ "ModeChanged", "CmdlineLeave", "CompleteDone" }, {
+        callback = vim.schedule_wrap(apply_all_held),
+    })
 
     -- 'fileformat', 'endofline' and 'bomb' change the text without changing any line.
     vim.api.nvim_create_autocmd("OptionSet", {

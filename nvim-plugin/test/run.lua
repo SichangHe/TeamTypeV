@@ -178,6 +178,40 @@ do
     vim.fn.delete(path)
 end
 
+-- A selection that reaches an empty line, or is blockwise, is told without an error.
+do
+    local cursor = require("teamtypev.cursor")
+    local told, told_visual
+    _G.teamtypev_tell = function()
+        vim.api.nvim_exec_autocmds("CursorMoved", { group = "TeamtypevCursor", buffer = 0 })
+        told_visual = told
+    end
+    local function range(from_line, from, to_line, to)
+        return { start = { line = from_line, character = from }, ["end"] = { line = to_line, character = to } }
+    end
+    for _, c in ipairs({
+        { "a\n\nb\n", "gg0Vj", { range(0, 0, 1, 0) } },
+        { "a\n\nb\n", "ggj0Vk", { range(1, 0, 0, 0) } },
+        { "abc\ndef\n", "gg0<C-v>jl", { range(0, 0, 0, 2), range(1, 0, 1, 2) } },
+        { "abcdef\n\nx\n", "gg0lll<C-v>jj", nil },
+        { "\u{6f22}\u{5b57}\nab\n", "gg0<C-v>jl", nil },
+    }) do
+        local buf = new_buf(c[1])
+        cursor.track_cursor(buf, function(ranges)
+            told = ranges
+        end)
+        told, told_visual = nil, nil
+        local keys = vim.api.nvim_replace_termcodes(c[2] .. "<Cmd>lua teamtypev_tell()<CR><Esc>", true, false, true)
+        vim.v.errmsg = ""
+        vim.api.nvim_feedkeys(keys, "nx", false)
+        local what = ("selection %q of %q"):format(c[2], c[1])
+        check(vim.v.errmsg == "" and told_visual, what .. ": " .. vim.v.errmsg)
+        check(not c[3] or vim.deep_equal(told_visual, c[3]), what .. ": " .. vim.json.encode(told_visual))
+        cursor.untrack_cursor(buf)
+        vim.cmd("bwipeout!")
+    end
+end
+
 -- One edit of the daemon with thousands of parts, as when another re-indents a file.
 do
     local lines, delta = {}, {}
@@ -431,6 +465,57 @@ do
     end
     plugin.enable("random", false)
     vim.api.nvim_del_augroup_by_id(group)
+    vim.fn.delete(dir, "rf")
+    transport.connect = original
+end
+
+-- Of a file that is no longer shared, a text that the daemon has since written past is another's: somebody put
+-- it back, as by removing a line. After a patch, or a save, nothing older is to come again.
+do
+    local transport = require("teamtypev.connection")
+    local original, confirm = transport.connect, vim.fn.confirm
+    local handlers
+    local sent = {}
+    transport.connect = function(_, _, dispatchers)
+        handlers = dispatchers
+        local function record(_, method, params)
+            table.insert(sent, { method = method, params = params })
+        end
+        return { send_notification = record, send_request = record }
+    end
+    local plugin = require("teamtypev")
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir, "p")
+    vim.fn.writefile({ "one" }, dir .. "/file")
+    plugin.config("older", {
+        cmd = {},
+        root_dir = function(_, start)
+            start(dir)
+        end,
+    })
+    plugin.enable("older")
+    vim.cmd("silent! only! | silent edit " .. vim.fn.fnameescape(dir .. "/file"))
+    local buf = vim.api.nvim_get_current_buf()
+    local tab
+    for _, message in ipairs(sent) do
+        tab = message.method == "open" and message.params.tab or tab
+    end
+    handlers.notification("opened", { tab = tab })
+    vim.api.nvim_buf_set_lines(buf, 1, 1, true, { "typed" })
+    vim.wait(0)
+    handlers.notification("patch", { tab = tab, turn = 1, delta = { edit(0, 0, 0, 0, "theirs\n") } })
+    handlers.notification("stopped", { tab = tab, why = "a test" })
+    vim.fn.writefile({ "one", "typed" }, dir .. "/file")
+    local asked = false
+    vim.fn.confirm = function()
+        asked = true
+        return 2
+    end
+    pcall(vim.cmd, "silent write")
+    check(asked, "an older text on disk is overwritten without a question")
+    vim.fn.confirm = confirm
+    plugin.enable("older", false)
+    vim.cmd("bwipeout!")
     vim.fn.delete(dir, "rf")
     transport.connect = original
 end

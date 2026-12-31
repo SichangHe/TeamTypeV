@@ -382,6 +382,87 @@ def others_text_is_asked_about() -> None:
     check("second" not in folder.read("a.txt") and nvim.modified(file), folder.read("a.txt"))
 
 
+def a_line_of_another_waits_for_the_command() -> None:
+    """A command that remembers a line number changes the lines it was meant for, though another adds
+    a line above in its middle."""
+    text = "keep one\naaa two\naaa three\naaa four\nkeep five\n"
+    commands = [  # the keys before and after the other's line, and what they make of the text
+        ("block", "2G0<C-v>jjIZ", "<Esc>", "keep one\nZaaa two\nZaaa three\nZaaa four\nkeep five\n"),
+        ("confirm", ":%s/aaa/bbb/gc<CR>y", "yy", "keep one\nbbb two\nbbb three\nbbb four\nkeep five\n"),
+        ("operator", "3Gd", "d", "keep one\naaa two\naaa four\nkeep five\n"),
+        ("range", ":2,3", "d<CR>", "keep one\naaa four\nkeep five\n"),
+        ("completion", "Goaaa<C-x><C-l>", "<C-e><Esc>", text + "aaa\n"),
+        ("visual-block", "2G0<C-v>jj", "rZ", "keep one\nZaa two\nZaa three\nZaa four\nkeep five\n"),
+        ("visual-block-up", "4G0<C-v>kk", "d", "keep one\naa two\naa three\naa four\nkeep five\n"),
+        ("visual-lines", "2GVj", "d", "keep one\naaa four\nkeep five\n"),
+        ("select", "2Ggh", "Z<Esc>", "keep one\nZaa two\naaa three\naaa four\nkeep five\n"),
+    ]
+    folder, nvim, _ = shared("mid", {name: text for name, *_ in commands})
+    for name, before, after, made in commands:
+        file = folder.path / name
+        nvim.open(file)
+        nvim.keys("gg0")
+        nvim.keys(before)
+        time.sleep(0.5)
+        folder.outside(name, lambda old: "others\n" + old)
+        time.sleep(1.5)
+        nvim.keys(after)
+        until(f"{name}: both changes", lambda: folder.read(name) == "others\n" + made)
+        agrees(folder, nvim, name)
+
+
+def only_lines_below_a_selection_come_at_once() -> None:
+    """With the cursor at either end, what another adds below both ends is shown, what changes the lines
+    between them waits."""
+    for name, select in [("cursor-below", "2GVj"), ("cursor-above", "3GVk")]:
+        folder, nvim, file = shared(name, {"a.txt": "one\ntwo\nthree\nfour\n"})
+        nvim.keys(select)
+        time.sleep(0.5)
+        folder.outside("a.txt", lambda old: old + "below\n")
+        until(f"{name}: the line below", lambda: "below" in nvim.text(file))
+        folder.outside("a.txt", lambda old: old.replace("three", "between\nthree"))
+        time.sleep(1.5)
+        check("between" not in nvim.text(file), f"{name}: applied in the selection: {nvim.text(file)!r}")
+        nvim.keys("<Esc>")
+        until(f"{name}: the line between", lambda: "between" in nvim.text(file))
+        agrees(folder, nvim, "a.txt")
+
+
+def client_ended_while_a_patch_waits() -> None:
+    """The next client sends it: it is there once."""
+    folder, nvim, file = shared("held", {"a.txt": "alpha\n"})
+    pid = client_pid(nvim)
+    nvim.keys(":")
+    folder.outside("a.txt", lambda old: "others\n" + old)
+    time.sleep(1.5)
+    check("others" not in nvim.text(file), f"applied mid-command: {nvim.text(file)!r}")
+    os.kill(pid, signal.SIGKILL)
+    until("a new client", lambda: client_pid_or_none(nvim) not in [None, pid])
+    time.sleep(1.5)
+    nvim.keys("<Esc>")
+    until("the line", lambda: "others" in nvim.text(file))
+    time.sleep(1)
+    check(nvim.text(file) == folder.read("a.txt") == "others\nalpha\n", f"{nvim.text(file)!r}")
+
+
+def an_unused_menu_does_not_hide_others_text() -> None:
+    """A menu that opened while the user types, with nothing chosen, is closed after a while. What the
+    user typed just then comes after it, as typed."""
+    folder, nvim, file = shared("menu", {"a.txt": "alpha\n"})
+    _ = nvim.lua("vim.o.completeopt = 'menu,menuone,noselect' local feed = vim.api.nvim_feedkeys "
+                 "vim.api.nvim_feedkeys = function(keys, ...) feed('bb', 't', false) feed(keys, ...) end return ''")
+    nvim.keys("Goaa<Cmd>call complete(1, ['aaa', 'aab'])<CR>")
+    time.sleep(0.5)
+    folder.outside("a.txt", lambda old: "others\n" + old)
+    began = time.monotonic()
+    until("the line", lambda: "others" in nvim.text(file))
+    check(time.monotonic() - began < 4, "waited too long")
+    time.sleep(0.5)
+    nvim.keys("<Esc>")
+    until("both", lambda: folder.read("a.txt") == "others\nalpha\naabb\n")
+    agrees(folder, nvim, "a.txt")
+
+
 def typed_once(folder: Folder, nvim: Nvim) -> None:
     """In the file, in the buffer and in another editor, also once all has settled."""
     file = folder.path / "a.txt"
@@ -731,6 +812,10 @@ CASES: list[Callable[[], None]] = [
     cursor_rule,
     ignored_file_and_deleted_file,
     older_client,
+    a_line_of_another_waits_for_the_command,
+    only_lines_below_a_selection_come_at_once,
+    client_ended_while_a_patch_waits,
+    an_unused_menu_does_not_hide_others_text,
 ]
 
 WAITING: list[Callable[[], None]] = [

@@ -40,6 +40,21 @@ The plugin (`lua/teamtypev.lua`) keeps per buffer the tab, `turn`, `seen` and th
 - quitting: `close` each tab, then wait for an answer to a last request, so that all of it is in the pipe
     - `discard` only for a modified buffer that the user dropped, not at a signal (`v:dying`)
 
+## Patches that wait
+
+Neovim remembers line numbers during some commands, which a line added or removed above makes wrong, so that
+the command changes other text, for everyone. A patch then waits, which the session allows: an operator
+waiting for its motion, the command line, `:s///c`, a blockwise insert (the mode is plain `i`, so
+`ModeChanged` tells it), a completion menu, and a selection in visual or select mode.
+
+- a patch wholly below the cursor line is applied all the same during completion, and one wholly below both ends
+  of a selection while there is one
+- a menu that nothing is chosen from, as `'autocomplete'` opens at each word, is ended after 2 s with
+  `CTRL-X CTRL-Z`, which keeps the text: else others' text would be hidden for as long as one types
+- a report makes the waiting patches stale, and the daemon sends them again
+- limit: in insert mode, `CTRL-U` and `CTRL-W` stop where the insert began, by a line number that cannot be
+  moved. After others add a line above, they may delete past it, on the line one types in; `u` restores it
+
 ## Buffers that are not shared
 
 - shared only from `opened` on; until then, and after `stopped`, an ordinary file that Neovim writes
