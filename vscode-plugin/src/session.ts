@@ -22,6 +22,13 @@ export interface Delta {
     replacement: string
 }
 
+export interface Cursor {
+    userid: string
+    name?: string
+    uri: string
+    ranges: Delta["range"][]
+}
+
 interface Patch {
     tab: string
     turn: number
@@ -54,7 +61,7 @@ export interface Host {
     predicted(document: vscode.TextDocument, edits: vscode.TextEdit[]): string
     /** The editor changed the text: as the user's `local` change, or as others'. */
     changed(document: vscode.TextDocument, changes: Change[], after: string, isLocal: boolean): void
-    cursor(params: {userid: string; name?: string; uri: string; ranges: Delta["range"][]}): void
+    cursor(params: Cursor): void
     /** `true`: a daemon runs; `false`: none does, for long enough to say so. */
     status(up: boolean, directory: string): void
     /** The client has the journal of `tab`. */
@@ -81,6 +88,10 @@ export class Tab {
     /** Patches that wait for the document, or for a save to end its participants. */
     held: Patch[] = []
     holding: ReturnType<typeof setTimeout> | undefined
+    /** The daemon's latest patch until the document has it, or the one that comes in its stead. */
+    private awaited: Patch | undefined
+    /** Others' cursors that came behind it, by user: they are placed again once it is there. */
+    private cursorsBehind = new Map<string, Cursor>()
     /** What is under way in this tab: 1 thing at a time. */
     chain: Promise<unknown> = Promise.resolve()
     private applying: Applying | undefined
@@ -150,7 +161,13 @@ export class Tab {
         return {line: end.line, character: Array.from(before).length + (this.bom && end.line === 0 ? 1 : 0)}
     }
 
+    onCursor(cursor: Cursor) {
+        this.session.host.cursor(cursor)
+        if (this.awaited) this.cursorsBehind.set(cursor.userid, cursor)
+    }
+
     onPatch(patch: Patch) {
+        this.awaited = patch
         this.held.push(patch)
         if (!this.holding) this.release()
     }
@@ -192,7 +209,7 @@ export class Tab {
         try {
             const edits = this.session.host.toEdits(document, delta)
             predicted = this.session.host.predicted(document, edits)
-            if (predicted === document.getText()) return this.applied()
+            if (predicted === document.getText()) return this.applied(patch)
             const workspaceEdit = new vscode.WorkspaceEdit()
             workspaceEdit.set(document.uri, edits)
             this.applying = applying
@@ -205,7 +222,7 @@ export class Tab {
         }
         if (!this.session.has(this)) return
         if (worked) {
-            this.applied()
+            this.applied(patch)
             this.reported = version + 1
         }
         const [first, ...rest] = applying.events
@@ -229,9 +246,13 @@ export class Tab {
         this.report(true)
     }
 
-    private applied() {
+    private applied(patch: Patch) {
         this.seen += 1
         this.session.notify("applied", {tab: this.name, seen: this.seen})
+        if (patch !== this.awaited) return
+        this.awaited = undefined
+        for (const cursor of this.cursorsBehind.values()) this.session.host.cursor(cursor)
+        this.cursorsBehind.clear()
     }
 
     /** Has the file written with the tab's text. Throws why not. */
@@ -436,7 +457,10 @@ export class Session {
     }
 
     private received(method: string, params: any) {
-        if (method === "cursor") return this.host.cursor(params)
+        if (method === "cursor") {
+            const tab = [...this.tabs.values()].find((t) => t.uri === params.uri)
+            return tab ? tab.onCursor(params) : this.host.cursor(params)
+        }
         if (method === "connected") {
             clearTimeout(this.downMessage)
             if (params.why) vscode.window.showWarningMessage(`TeamTypeV: ${params.why}`)

@@ -10,7 +10,7 @@ const cp = require("node:child_process")
 const fs = require("node:fs")
 const os = require("node:os")
 const path = require("node:path")
-const {Host, Renderer, Uri, Position, Range, TextEdit, clientsOf} = require("./fake_vscode.cjs")
+const {Host, Renderer, Uri, Position, Range, Selection, TextEdit, clientsOf} = require("./fake_vscode.cjs")
 
 const bin = process.env.TEAMTYPEV_BIN
 if (!bin) {
@@ -263,7 +263,27 @@ const cases = {
         assert.ok(!mine.getText().includes("later"))
         await until("released", () => mine.getText().includes("later"), 6000)
     },
+    async "another's cursor is where it is also if it came before their text was in"() {
+        const {me, mine, other, theirs} = await two("cursor")
+        const typeWithCursor = async (text) => {
+            theirs.type(theirs.getText().length, text)
+            const end = theirs.positionAt(theirs.getText().length)
+            await sleep(100)
+            other.fire("selection", {textEditor: {document: theirs}, selections: [new Selection(end, end)]})
+        }
+        const placed = () => mine.getText() === theirs.getText() && mine.cursors?.[0] === mine.getText().length
+        // VS Code takes a while to apply their line: the cursor message comes meanwhile.
+        me.beforeApply = () => sleep(500)
+        await typeWithCursor("one\n")
+        await until("placed after a slow edit", placed, 5000)
+        // Their line waits for the save participants.
+        me.beforeApply = async () => {}
+        me.fire("willSave", {document: mine})
+        await typeWithCursor("two\n")
+        await until("placed after a save", placed, 8000)
+    },
     async "a reload brings unsaved text back once, with no copy"() {
+
         const {folder, me, mine, theirs} = await two("reload")
         folder.daemon.kill("SIGSTOP")
         mine.type(0, "unsaved\n")

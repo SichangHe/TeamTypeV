@@ -243,6 +243,15 @@ class Host {
                     dispose() {},
                 }),
                 createTextEditorDecorationType: () => ({}),
+                // Where VS Code would draw others' cursors, as offsets when they were placed.
+                get visibleTextEditors() {
+                    return renderer.documents.map((d) => ({
+                        document: d,
+                        setDecorations: (_, options) => {
+                            d.cursors = options.map((o) => d.offsetAt(o.range.start))
+                        },
+                    }))
+                },
                 onDidChangeTextEditorSelection: on("selection"),
                 onDidChangeActiveTextEditor: on("active"),
                 tabGroups: {
@@ -338,4 +347,4 @@ function clientsOf(parent, directory) {
         .map(Number)
 }
 
-module.exports = {Document, Host, Renderer, Uri, Position, Range, TextEdit, clientsOf}
+module.exports = {Document, Host, Renderer, Uri, Position, Range, Selection, TextEdit, clientsOf}
