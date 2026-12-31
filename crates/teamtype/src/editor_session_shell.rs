@@ -44,6 +44,9 @@ const RECONNECT_EVERY: Duration = Duration::from_millis(200);
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// For the daemon's answers once the editor is gone.
 const LAST_ANSWERS: Duration = Duration::from_secs(2);
+/// The same for an editor that brings texts back: its journals are kept, and its next client, which
+/// may be started at once, cannot take one that this client still holds.
+const LAST_ANSWERS_IF_KEPT: Duration = Duration::from_millis(300);
 /// The daemon forgets a session after 30 days without an edit of it.
 const STALE_AFTER: Duration = Duration::from_hours(29 * 24);
 
@@ -428,6 +431,8 @@ struct Shell {
     has_hello: bool,
     /// Tabs of ended editors that this plugin brings back: theirs to send.
     resuming: Vec<String>,
+    /// How long the daemon's answers are waited for once the editor is gone.
+    last_answers: Duration,
     /// Where the daemon's messages come in, and the daemon that runs here while it saves.
     events: mpsc::UnboundedSender<FromDaemon>,
     /// With what ends this program if that daemon does not end in time.
@@ -591,6 +596,9 @@ impl Shell {
         if let FromPlugin::Hello { resuming, .. } = &message {
             self.has_hello = true;
             self.resuming = resuming.clone().unwrap_or_default();
+            if resuming.is_some() {
+                self.last_answers = LAST_ANSWERS_IF_KEPT;
+            }
         }
         let journal = match &message {
             FromPlugin::Open {
@@ -677,6 +685,7 @@ async fn send_left(
         is_left: true,
         has_hello: true,
         resuming: vec![],
+        last_answers: LAST_ANSWERS,
         events: events.clone(),
         offline: None,
         retry_at: None,
@@ -729,6 +738,7 @@ pub async fn run(base_dir: &Path) -> Result<()> {
         is_left: false,
         has_hello: false,
         resuming: vec![],
+        last_answers: LAST_ANSWERS,
         events,
         offline: None,
         retry_at: None,
@@ -748,7 +758,7 @@ pub async fn run(base_dir: &Path) -> Result<()> {
                         left.extend(send_what_was_left(base_dir, &name, shell.to_plugin.as_ref(), &shell.resuming));
                     }
                 } else {
-                    deadline = Some(Instant::now() + LAST_ANSWERS);
+                    deadline = Some(Instant::now() + shell.last_answers);
                     shell.step(Event::EditorGone)?;
                 }
             }

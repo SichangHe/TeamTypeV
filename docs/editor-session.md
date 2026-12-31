@@ -44,9 +44,20 @@ VS Code, after a reload, a crash or a quit, shows an unsaved file again as it ba
 - it keeps each tab's name by file, as soon as the client has read its `open`; a new tab with the brought text is `open {tab: new, restored: old}`
 - the client first sends what the old journal has that the document lacks; the new tab waits behind it, then starts from the brought text, and gets the rest as patches. Nothing of the brought text is sent as typed: nothing doubles, and nothing that others deleted comes back by it
 - no copy only for the latest text, or an earlier one of which nothing was removed since (its characters are all still there, in order); else, so also for a text that the tab never had (a journal remembers 10 000, at most about 200 KiB), or without its journal (another running client holds it, or what was left went to the trash): a copy goes to `.teamtypev/trash` (`copied`), and the tab shows the shared text
+- a brought text equal to the client's latest: the new tab goes on with the old journal under its name; nothing to merge, nothing to wait for
 - equal texts, as after typing and removing: which one is meant does not matter, as none is sent. But the backup may be newer than the client's latest, with what was removed typed again and never heard of: so the copy for an earlier text that has what the latest lacks
 - not guessed: typing that the backup has and the client never heard of is only in the copy. It cannot be told from others' text that the client does not know the tab to have
 - its clients send what ended editors left only after `hello`, and not the tabs that they resume
+
+VS Code's plugin
+- after VS Code itself was killed, a document that it brought back is not said to be unsaved at first: a text that differs from the disk counts as brought back, and every open tab's name is in `resuming`
+- a new tab appears once it is `opened`, waiting at most 3 s, so that nothing is typed into a text that the daemon does not have
+- a file that was never `opened`, as without a daemon, it writes itself at a save, if the disk still has what the tab started from
+- an ending client gets 300 ms: the next window's client cannot take a journal that the old one holds. The client waits no longer either for a daemon's answers, as after the extension host was killed
+
+copies that the plugin cannot avoid, each said in a message that names the file
+- the extension host dies and its window lives: what is typed until it is back is in no journal. The plugin cannot prove that its document never closed (one that VS Code brought back and was typed into before the extension started looks the same), so the tab shows the shared text
+- another window of the folder may send what a dead window left before that window is back: its new tab then gets a copy that nothing needed
 
 ## Messages
 JSON-RPC with `Content-Length`, as before. Notifications, except `hello` and `save`.
@@ -108,7 +119,7 @@ The daemon's answer to that `open` crosses them and comes again, transformed, as
 | daemon | the client keeps taking changes; once every patch sent is applied or crossed, and the daemon is back: `applied(session)` = `n`, fold `log` up to change `n+1` into `base`, `open` `base` under a new session, send the rest |
 | client | the plugin resumes. The journal gives the editor's text as of the last change that was recorded; `seen` tells which recorded patches it applied after that; the difference to the plugin's text is exactly what was typed and lost; it is 1 change. Then as after a daemon's death |
 | both | the same; the new client waits for the daemon |
-| editor | the client sends what it has, waits 2 s for the answers, closes. Without a daemon it keeps the journal and ends, unless `discard` |
+| editor | the client sends what it has, waits 2 s for the answers (300 ms if the editor brings texts back), closes. Without a daemon it keeps the journal and ends, unless `discard` |
 | editor and client | what the client had not read is lost with the editor; what it recorded waits for a later client of the folder, which sees that `pid` is gone |
 
 - no journal although `turn` or `seen` is not 0, or counts that the journal cannot explain: `stopped`, never a guess
@@ -160,12 +171,12 @@ found by the simulation, not by reading
 2 editors, 1 peer and a program, 500 random steps with kills of each part, 20 000 seeds
 - never: lost text (a copy in the trash counts as kept), unequal texts, a buffer given up, a word there twice, one person's words at 1 place out of order
 - it cannot express an `open` that overtakes the daemon's reading of a changed file: its editors never write the file themselves, and its client opens with its own `base`, not the file's text. That fault is tested at the daemon only; the order check has seen nothing but what undo moves
-- 89 seeds (0.4%), and 98 with editors that bring texts back: a word torn that stays whole if the same actions, each on what its author saw then, are replayed in Automerge alone, with either side arriving first. A torn word that is torn there too is not counted
+- 89 seeds (0.4%), and 101 with editors that bring texts back: a word torn that stays whole if the same actions, each on what its author saw then, are replayed in Automerge alone, with either side arriving first. A torn word that is torn there too is not counted
   - cause: the editor protocol places by position, with no anchor. `ab⏎`: others add `z ` after the line break and then delete the break, while the editor types `c` at the start of line 2; result `abz c`, Automerge `abcz `
   - closing it needs anchors in the editor protocol, or the client working on the Automerge document
 - what an ended editor deleted may stay, as its text is then only a copy
 - each of the 2 tests (editors that bring texts back, or do not) runs 300 seeds, the second 3 more; any failure but a known torn word fails it
-- with editors that bring texts back: nothing doubled; none lost without a copy; a copy for 3193 of 5208 texts brought back, many more than in use, as the simulated backups are mostly old. A client that instead takes what differs for typed doubles text, loses it and brings deleted text back
+- with editors that bring texts back: nothing doubled; none lost without a copy; a copy for 3176 of 5202 texts brought back, many more than in use, as the simulated backups are mostly old. A client that instead takes what differs for typed doubles text, loses it and brings deleted text back
 - it fails on each broken rule tried: unnumbered edits, no version in `open` or in `applied`, `seen` ignored, any patch passed on, no empty edit, journal after sending, `open` with the editor's text, 1 change per report, no `kept_diff`, a patch over an unreported change; a unit test fails without the wait for patches
 
 ## Limits

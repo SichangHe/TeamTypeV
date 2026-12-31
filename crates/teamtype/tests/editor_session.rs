@@ -69,6 +69,13 @@ fn read_messages(stdout: ChildStdout) -> Receiver<Value> {
     messages
 }
 
+fn signal(program: &Running, signal: &str) {
+    let sent = Command::new("kill")
+        .args([signal, &program.0.id().to_string()])
+        .status();
+    assert!(sent.expect("kill").success());
+}
+
 struct Plugin {
     client: Running,
     messages: Receiver<Value>,
@@ -167,4 +174,30 @@ fn a_restored_text_is_neither_sent_again_nor_copied() {
     assert_eq!(std::fs::read_to_string(copy).expect("the copy"), "other\n");
     plugin.wait("patch");
     assert_eq!(read(), "one\ntwo\n");
+}
+
+/// The next window's client cannot take a journal that this one holds.
+#[test]
+fn a_restoring_editor_s_client_ends_at_once_though_the_daemon_hangs() {
+    let directory = tempfile::tempdir().expect("directory");
+    let base = directory.path().canonicalize().expect("canonical");
+    let file = base.join("f");
+    std::fs::create_dir(base.join(".teamtypev")).expect("made");
+    std::fs::write(&file, "one\n").expect("written");
+    let daemon = program(&base, &["share", "--no-join-code"]);
+    until("daemon", || base.join(".teamtypev/socket").exists());
+    let uri = format!("file://{}", file.display());
+    let mut plugin = Plugin::new(&base, Some(&[]));
+    plugin.send(&json!({"method": "open", "params": {"tab": "t", "uri": uri, "text": "one\n"}}));
+    plugin.wait("opened");
+    signal(&daemon, "-STOP");
+    plugin.send(&json!({"method": "change", "params": {"tab": "t", "text": "one\ntwo\n"}}));
+    let ended = Instant::now();
+    plugin.end();
+    assert!(
+        ended.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        ended.elapsed()
+    );
+    assert!(base.join(".teamtypev/tabs/t").exists());
 }

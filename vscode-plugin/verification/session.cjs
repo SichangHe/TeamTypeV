@@ -277,6 +277,25 @@ const cases = {
         assert.deepEqual(folder.copies(), [])
         silent(next)
     },
+    async "a text that VS Code brings back before it says it is unsaved is still merged"() {
+        const {folder, me, mine, theirs} = await two("brought")
+        folder.daemon.kill("SIGSTOP")
+        // The daemon gets 1 edit at a time: the 2nd waits in the journal.
+        mine.type(0, "first\n")
+        await sleep(100)
+        mine.type(0, "unsaved\n")
+        await sleep(300)
+        await me.stop()
+        await folder.down()
+        await folder.up()
+        theirs.type(theirs.getText().length, "meanwhile\n")
+        await until("theirs written", () => folder.read("a.txt").includes("meanwhile"))
+        mine.isDirty = false
+        const next = folder.person(me.renderer)
+        await agree("brought", folder, [mine, theirs], ["first", "unsaved", "meanwhile"])
+        assert.deepEqual(folder.copies(), [])
+        silent(next)
+    },
     async "a window closed and opened again gets what others typed meanwhile, with no copy"() {
         const {folder, me, mine, theirs} = await two("quit")
         mine.type(0, "unsaved\n")

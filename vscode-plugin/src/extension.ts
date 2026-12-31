@@ -364,13 +364,14 @@ function sessionFor(name: string, directory: string): Session {
     const key = `${name}\0${directory}`
     let session = sessions.get(key)
     if (!session) {
-        // Unsaved texts that VS Code brought back: their tabs' journals are not to be sent by themselves.
-        const restored = vscode.window.tabGroups.all
+        // The journals of open tabs are not to be sent by themselves: VS Code may have brought their
+        // unsaved texts back. After it was killed, it does not say at once which are unsaved.
+        const open = vscode.window.tabGroups.all
             .flatMap((group) => group.tabs)
-            .flatMap((tab) => (tab.isDirty && tab.input instanceof vscode.TabInputText ? [tab.input.uri] : []))
-        restored.push(...vscode.workspace.textDocuments.filter((doc) => doc.isDirty).map((doc) => doc.uri))
+            .flatMap((tab) => (tab.input instanceof vscode.TabInputText ? [tab.input.uri] : []))
+        open.push(...vscode.workspace.textDocuments.map((doc) => doc.uri))
         const kept = keptTabs()
-        const names = restored
+        const names = open
             .filter((uri) => uri.scheme === "teamtypev" && !path.relative(directory, uri.fsPath).startsWith(".."))
             .flatMap((uri) => kept[fileKey(uri.with({scheme: "file"}).toString())] ?? [])
         const command = resolveLocalCommand(configurations[name].cmd)
@@ -516,7 +517,11 @@ async function activateConfigForTextDocument(name: string, document: vscode.Text
 function joinSharedDocument(name: string, document: vscode.TextDocument, directory: string) {
     const uri = protocolUri(document)
     if (tabOf(document)) return
-    const restored = document.isDirty ? (keptTabs()[uri] ?? "none") : undefined
+    const kept = keptTabs()[uri]
+    // After VS Code was killed, a text that it brought back is not yet said to be unsaved.
+    const disk = diskText(document.uri.fsPath)?.replace(BOM, "")
+    const isBrought = document.isDirty || (kept !== undefined && disk !== document.getText())
+    const restored = isBrought ? (kept ?? "none") : undefined
     shareTab(name, directory, uri, document.getText(), restored).attach(document)
 }
 
