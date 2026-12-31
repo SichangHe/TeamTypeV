@@ -392,6 +392,10 @@ def a_line_of_another_waits_for_the_command() -> None:
         ("operator", "3Gd", "d", "keep one\naaa two\naaa four\nkeep five\n"),
         ("range", ":2,3", "d<CR>", "keep one\naaa four\nkeep five\n"),
         ("completion", "Goaaa<C-x><C-l>", "<C-e><Esc>", text + "aaa\n"),
+        ("visual-block", "2G0<C-v>jj", "rZ", "keep one\nZaa two\nZaa three\nZaa four\nkeep five\n"),
+        ("visual-block-up", "4G0<C-v>kk", "d", "keep one\naa two\naa three\naa four\nkeep five\n"),
+        ("visual-lines", "2GVj", "d", "keep one\naaa four\nkeep five\n"),
+        ("select", "2Ggh", "Z<Esc>", "keep one\nZaa two\naaa three\naaa four\nkeep five\n"),
     ]
     folder, nvim, _ = shared("mid", {name: text for name, *_ in commands})
     for name, before, after, made in commands:
@@ -405,6 +409,23 @@ def a_line_of_another_waits_for_the_command() -> None:
         nvim.keys(after)
         until(f"{name}: both changes", lambda: folder.read(name) == "others\n" + made)
         agrees(folder, nvim, name)
+
+
+def only_lines_below_a_selection_come_at_once() -> None:
+    """With the cursor at either end, what another adds below both ends is shown, what changes the lines
+    between them waits."""
+    for name, select in [("cursor-below", "2GVj"), ("cursor-above", "3GVk")]:
+        folder, nvim, file = shared(name, {"a.txt": "one\ntwo\nthree\nfour\n"})
+        nvim.keys(select)
+        time.sleep(0.5)
+        folder.outside("a.txt", lambda old: old + "below\n")
+        until(f"{name}: the line below", lambda: "below" in nvim.text(file))
+        folder.outside("a.txt", lambda old: old.replace("three", "between\nthree"))
+        time.sleep(1.5)
+        check("between" not in nvim.text(file), f"{name}: applied in the selection: {nvim.text(file)!r}")
+        nvim.keys("<Esc>")
+        until(f"{name}: the line between", lambda: "between" in nvim.text(file))
+        agrees(folder, nvim, "a.txt")
 
 
 def client_ended_while_a_patch_waits() -> None:
@@ -792,6 +813,7 @@ CASES: list[Callable[[], None]] = [
     ignored_file_and_deleted_file,
     older_client,
     a_line_of_another_waits_for_the_command,
+    only_lines_below_a_selection_come_at_once,
     client_ended_while_a_patch_waits,
     an_unused_menu_does_not_hide_others_text,
 ]

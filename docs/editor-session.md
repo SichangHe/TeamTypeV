@@ -162,4 +162,4 @@ found by the simulation, not by reading
 - an editor that stops reading grows the client's memory
 - once an editor wrote the file itself past a hung daemon, what that daemon had already received may be there twice when it goes on. An editor does so after `:w!`, or after `:w` of a file that is no longer shared as its client died more than 3 times in a minute: it merges its edits with a file that holds them. Telling it to drop them needs a way to reach it
 - without a daemon the files are written only at a save
-- others' text waits in a buffer for as long as such a command lasts, without a time limit: a minibuffer left open, or a `query-replace` not answered, in Emacs; a command line or an operator that waits, in Neovim
+- others' text waits in a buffer for as long as such a command lasts, without a time limit: a minibuffer left open, or a `query-replace` not answered, in Emacs; a command line, an operator that waits, or a selection in visual or select mode, except for changes wholly below it, in Neovim

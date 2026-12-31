@@ -598,9 +598,10 @@ local function is_completing()
     return vim.api.nvim_get_mode().mode:find("^[iR]v?[cx]") ~= nil
 end
 
--- Whether the patch changes nothing on the cursor line or above it.
+-- Whether the patch changes nothing on the cursor line or above it, nor, while text is selected, on the line
+-- where the selection starts or above it.
 local function is_below_cursor(patch)
-    local row = vim.api.nvim_win_get_cursor(0)[1]
+    local row = math.max(vim.api.nvim_win_get_cursor(0)[1], vim.fn.line("v"))
     for _, change in ipairs(patch.delta) do
         if change.range.start.line < row or change.range["end"].line < row then
             return false
@@ -621,7 +622,8 @@ local function must_wait(buf, patch)
         or mode:find("^no") ~= nil -- an operator waits for its motion
         or mode:find("^c") ~= nil -- the command line, which may name lines
         or mode == "r?" -- `:s///c` asks
-        or is_completing() and not is_below_cursor(patch)
+        -- A selection, visual or select, of characters, lines or a block.
+        or (is_completing() or mode:find("^[vVsS\22\19]") ~= nil) and not is_below_cursor(patch)
 end
 
 -- A menu in which nothing is chosen, as one that opened by itself while the user types.
