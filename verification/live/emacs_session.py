@@ -555,6 +555,45 @@ def ended_while_saving(who: str) -> None:
     typed_once(folder, emacs)
 
 
+def give_up(emacs: Emacs, file: Path) -> None:
+    """Kill the client until the plugin starts no more."""
+    # In 1 form: between 2, another client may take the place of the one asked about. One that is killed
+    # before it answered `hello` counts as one that does not start.
+    ready = ("(if (plist-get teamtypev--client :ready) "
+             "(process-id (jsonrpc--process (plist-get teamtypev--client :connection))) 0)")
+    pid = 0
+    for _ in range(4):
+        until("a new client", lambda: int(emacs.within(file, ready)) not in [0, pid])
+        pid = int(emacs.within(file, ready))
+        os.kill(pid, signal.SIGKILL)
+    until("given up", lambda: "keeps ending" in emacs.messages())
+
+
+def client_gives_up(daemon: str) -> None:
+    """A client that keeps ending: only the user's own typing reached the file, so nothing is asked, and no
+    later Emacs says that the file lacks what it has."""
+    name = f"gives-up-{daemon}"
+    folder, emacs, file = shared(name, {"a.txt": "alpha\n"})
+    emacs.type(file, "first\n")
+    until("first on disk", lambda: "first" in folder.read("a.txt"))
+    if daemon == "down":
+        folder.down()
+    emacs.type(file, "typed\n")
+    time.sleep(0.5)
+    give_up(emacs, file)
+    emacs.type(file, "late\n")
+    asked = save_answering(emacs, file, "nil")
+    check(asked == "nil" and not modified(emacs, file), f"asked: {asked}")
+    end(emacs.process)
+    if daemon == "down":
+        folder.up()
+    later = Emacs(f"{name}-later")
+    later.open(folder.path / "a.txt", shared=False)
+    time.sleep(4)
+    check("put into" not in later.messages(), later.messages())
+    once(folder.read("a.txt"), "alpha", "first", "typed", "late")
+
+
 def all_saved_while_the_daemon_hangs() -> None:
     """Saving several waits once, not for each, and the answer yes writes them."""
     names = ["a.txt", "b.txt", "c.txt"]
@@ -796,6 +835,7 @@ def run_cases(cases: list[Callable[[], None]], waiting: list[Callable[[], None]]
     return 1
 
 WAITING = [
+    *[lambda daemon=daemon: client_gives_up(daemon) for daemon in ["up", "down"]],
     saved_while_the_daemon_hangs, client_hangs, all_saved_while_the_daemon_hangs,
     *[lambda who=who: ended_while_saving(who) for who in ["daemon", "client"]],
     *[lambda how=how: asked_before_overwriting(how) for how in ["hung", "unreadable"]],

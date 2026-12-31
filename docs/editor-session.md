@@ -54,7 +54,7 @@ JSON-RPC with `Content-Length`, as before. Notifications, except `hello` and `sa
 | `opened {tab}` | the daemon shares it |
 | `patch {tab, turn, delta}`, `resend {tab}` | |
 | `stopped {tab, why}` | no longer shared: an ordinary buffer again; say why, try again at the next save |
-| `connected {up, why?}` | `why`: the daemon is too old; the tabs wait for the one that replaces it |
+| `connected {up, why?}` | not while a daemon that was found has yet to answer; `why`: the daemon is too old; the tabs wait for the one that replaces it |
 | `copied {uri, file}` | what an ended editor left was not put into the file; it is in `file` |
 | `cursor {…}` | as from the daemon |
 

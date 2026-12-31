@@ -289,6 +289,13 @@ def killed_daemon() -> None:
          *[f"away{i};" for i in range(6)])
 
 
+def client_pid_or_none(nvim: Nvim) -> int | None:
+    try:
+        return client_pid(nvim)
+    except AssertionError:
+        return None
+
+
 def client_pid(nvim: Nvim) -> int:
     """The program that the Neovim started."""
     for task in Path("/proc").glob("[0-9]*"):
@@ -312,6 +319,62 @@ def killed_client() -> None:
     nvim.until_shared(file)
     both_ways(folder, nvim, "a.txt", "1")
     once(folder.read("a.txt"), "alpha", *[f"w{i};" for i in range(3)], *[f"after{i};" for i in range(3)])
+    check("offline" not in nvim.messages(), f"said offline with a daemon there: {nvim.messages()}")
+
+
+def client_gives_up(daemon: str, command: str) -> None:
+    """A client that keeps ending: only the user's own typing reached the file, so nothing is asked, and no
+    later Neovim says that the file lacks what it has."""
+    name = f"gives-up-{daemon}"
+    folder, nvim, file = shared(name, {"a.txt": "alpha\n"})
+    nvim.type(file, "first")
+    until("first on disk", lambda: "first" in folder.read("a.txt"))
+    if daemon == "down":
+        folder.down()
+    nvim.type(file, "typed")
+    time.sleep(0.5)
+    pid = 0
+    for _ in range(4):
+        until("a new client", lambda: client_pid_or_none(nvim) not in [None, pid])
+        pid = client_pid(nvim)
+        os.kill(pid, signal.SIGKILL)
+    until("given up", lambda: "keeps ending" in nvim.messages())
+    check(nvim.lua("return require('teamtypev').status()") == "TeamTypeV: not shared",
+          nvim.lua("return require('teamtypev').status()"))
+    nvim.type(file, "late")
+    nvim.keys(f":{command}<CR>")
+    time.sleep(1)
+    asked = "changed on disk" in nvim.messages()
+    check(not asked, f"asked: {nvim.messages()}")
+    check(not nvim.modified(file), "not saved")
+    nvim.keys(":q<CR>")
+    until("the end", nvim.gone)
+    if daemon == "down":
+        folder.up()
+    later = Nvim(f"{name}-later")
+    later.open(folder.path / "a.txt", shared=False)
+    time.sleep(4)
+    check("put into" not in later.messages(), later.messages())
+    once(folder.read("a.txt"), "alpha", "first", "typed", "late")
+
+
+def others_text_is_asked_about() -> None:
+    """After a client gave up, what another program wrote is not overwritten unasked."""
+    folder, nvim, file = shared("others", {"a.txt": "alpha\n"})
+    pid = 0
+    for _ in range(4):
+        until("a new client", lambda: client_pid_or_none(nvim) not in [None, pid])
+        pid = client_pid(nvim)
+        os.kill(pid, signal.SIGKILL)
+    until("given up", lambda: "keeps ending" in nvim.messages())
+    folder.outside("a.txt", lambda text: text + "another's\n")
+    nvim.type(file, "typed")
+    nvim.keys(":write<CR>")
+    time.sleep(1)
+    nvim.keys("n")
+    time.sleep(0.5)
+    check("changed on disk" in nvim.messages(), f"not asked: {nvim.messages()}")
+    check("another's" in folder.read("a.txt") and nvim.modified(file), folder.read("a.txt"))
 
 
 def typed_once(folder: Folder, nvim: Nvim) -> None:
@@ -646,6 +709,9 @@ CASES: list[Callable[[], None]] = [
     saved_while_the_daemon_is_away,
     killed_daemon,
     killed_client,
+    *[lambda daemon=daemon, command=command: client_gives_up(daemon, command)
+      for daemon, command in [("up", "write"), ("down", "write!")]],
+    others_text_is_asked_about,
     no_usable_store,
     *[lambda how=how: left(how, "none") for how in ["kill", "term", "hup", "quit"]],
     lambda: left("term", "same"),

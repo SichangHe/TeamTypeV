@@ -33,11 +33,16 @@ local clients = {}
 
 -- The sessions by buffer: `client`, `id`, `path`, `uri`, `turn`, `seen`, `tick` (the `changedtick` that
 -- the client has the text of), `synced` (the daemon shares it; until then the buffer is an ordinary one),
--- `opened_with` (the text of `open`, until then) and `common` (the last text that the file is known to hold).
+-- `opened_with` (the text of `open`, until then), `common` (the last text that the file is known to hold) and
+-- `reported`, a set of the digests of the texts that the client was given: the daemon may have written any.
 local tabs = {}
 
--- Buffers that the client refused or stopped sharing, by buffer: `why`, `common` and `was_shared`.
+-- Buffers that the client refused or stopped sharing, by buffer: `why`, `common`, `reported` and `was_shared`.
 local unshared = {}
+
+-- The journals, by buffer, that a client which gave up left: once the buffer is saved, the file has their text,
+-- and a later client is not to report that it lacks it.
+local dead_journals = {}
 
 local write_guards = vim.api.nvim_create_augroup("TeamtypevWriteGuard", {})
 
@@ -65,6 +70,9 @@ function M.enable(name, enable)
 end
 
 function M.status()
+    if unshared[vim.api.nvim_get_current_buf()] then
+        return "TeamTypeV: not shared"
+    end
     if #clients == 0 then
         return ""
     end
@@ -115,6 +123,12 @@ local function disk_text(path)
     return text
 end
 
+-- Nil for a text that Vim cannot digest, one with NUL bytes.
+local function digest(text)
+    local ok, sum = pcall(vim.fn.sha256, text)
+    return ok and sum or nil
+end
+
 -- A client that ended takes nothing; the next one is told all.
 local function send(tab, method, params)
     local rpc = tab.client.rpc
@@ -124,7 +138,15 @@ local function send(tab, method, params)
     end
 end
 
+local function note_reported(tab, text)
+    local sum = digest(text)
+    if sum then
+        tab.reported[sum] = true
+    end
+end
+
 local function send_open(tab, text, resume)
+    note_reported(tab, text)
     send(tab, "open", { uri = tab.uri, text = text, resume = resume })
 end
 
@@ -155,7 +177,9 @@ local function report(tab, even_unchanged)
         return
     end
     tab.turn, tab.tick = tab.turn + 1, tick
-    send(tab, "change", { text = shared_text(tab.buf), point = point(tab.buf, tab.changed_at) })
+    local text = shared_text(tab.buf)
+    note_reported(tab, text)
+    send(tab, "change", { text = text, point = point(tab.buf, tab.changed_at) })
     tab.changed_at = nil
 end
 
@@ -204,7 +228,12 @@ local function stopped(tab, why)
     restore(tab)
     tabs[tab.buf] = nil
     cursor.untrack_cursor(tab.buf)
-    unshared[tab.buf] = { why = why, common = tab.common, was_shared = tab.synced or (before and before.was_shared) }
+    unshared[tab.buf] = {
+        why = why,
+        common = tab.common,
+        reported = tab.reported,
+        was_shared = tab.synced or (before and before.was_shared),
+    }
     if tab.synced then
         warn(
             ("%s is no longer shared: %s. :w writes it as an ordinary file and tries to share it again."):format(
@@ -244,6 +273,7 @@ local function open_tab(client, buf)
         turn = 0,
         seen = 0,
         n_failures = 0,
+        reported = vim.tbl_extend("force", {}, unshared[buf] and unshared[buf].reported or {}),
     }
     tabs[buf] = tab
     -- What was typed before is reported once the daemon has the file.
@@ -273,9 +303,16 @@ local function share_again(buf)
 end
 
 -- Whether writing the buffer over its file loses nothing of another's.
-local function file_is_known(buf, path, common)
+local function file_is_known(buf, path, common, reported)
     local disk = disk_text(path)
-    return disk == nil or disk == common or disk == shared_text(buf)
+    return disk == nil or disk == common or disk == shared_text(buf) or (reported or {})[digest(disk) or ""] == true
+end
+
+local function remove_dead_journals(buf)
+    for _, journal in ipairs(dead_journals[buf] or {}) do
+        os.remove(journal)
+    end
+    dead_journals[buf] = nil
 end
 
 local function not_saved(buf, why)
@@ -368,6 +405,7 @@ local function save(buf)
         end
         local saved, why, interrupted, is_kept = save_through_session(tab)
         if saved then
+            remove_dead_journals(buf)
             tab.common = shared_text(buf)
             local current = tab.tick == vim.api.nvim_buf_get_changedtick(buf)
             vim.bo[buf].modified = false
@@ -389,7 +427,8 @@ local function save(buf)
         tab, drop = nil, true
     end
     local common = tab and tab.common or gone and gone.common
-    if not forced and not file_is_known(buf, path, common) then
+    local reported = tab and tab.reported or gone and gone.reported
+    if not forced and not file_is_known(buf, path, common, reported) then
         local question = ("%s has changed on disk. Overwrite it?"):format(path)
         if vim.fn.confirm(question, "&Yes\n&No", 2) ~= 1 then
             return not_saved(buf, "the file has changed on disk (:w! overwrites it)")
@@ -402,6 +441,7 @@ local function save(buf)
     if gone then
         gone.common = shared_text(buf)
     end
+    remove_dead_journals(buf)
     vim.api.nvim_exec_autocmds("BufWritePost", { buffer = buf })
     if drop then
         open_buffer(buf)
@@ -650,6 +690,8 @@ local function client_ended(client)
     end
     if why or #open == 0 then
         for _, tab in ipairs(open) do
+            dead_journals[tab.buf] = dead_journals[tab.buf] or {}
+            table.insert(dead_journals[tab.buf], client.root_dir .. "/.teamtypev/tabs/" .. tab.id)
             stopped(tab, why)
         end
         remove_client(client)

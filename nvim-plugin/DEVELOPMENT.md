@@ -43,8 +43,10 @@ The plugin (`lua/teamtypev.lua`) keeps per buffer the tab, `turn`, `seen` and th
 - shared only from `opened` on; until then, and after `stopped`, an ordinary file that Neovim writes
     - saved before `opened`: close and open again, or the daemon would take the `open` for the older text
     - reloaded before `opened`: the same
-- `stopped`: `:w` writes it, asking first if the file holds neither the buffer's text nor the last one known to be
-  there, then tries to share it again
+- `stopped`: `:w` writes it, asking first if the file holds neither the buffer's text, nor the last one known to be
+  there, nor any that the client was given (the daemon may have written any of them), then tries to share it again
+    - it does not share it first, for the daemon to merge: `:w` is done when it returns, sharing is not
+    - a client that gave up leaves a journal: the next save removes it, as the file then has its text
 - not shared: an encoding other than UTF-8, `mac` line ends
 
 ## Writing and renaming

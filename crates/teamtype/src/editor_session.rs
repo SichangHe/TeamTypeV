@@ -846,10 +846,12 @@ impl Client {
                     self.actions
                         .push(response(&id, Ok(json!({"pid": std::process::id()}))));
                 }
-                self.actions.push(notification(
-                    "connected",
-                    &json!({"up": self.daemon == Daemon::Up}),
-                ));
+                // A daemon that has yet to answer `Hello` is not an absent one: its answer tells.
+                if self.daemon != Daemon::Greeting {
+                    let up = self.daemon == Daemon::Up;
+                    self.actions
+                        .push(notification("connected", &json!({"up": up})));
+                }
             }
             FromPlugin::Open {
                 tab,

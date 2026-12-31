@@ -47,6 +47,13 @@ There are GROWN more characters between them than at that report.")
 (defvar-local teamtypev--common nil
   "Hash of the shared text that the daemon last showed to have, so that the file held it then.")
 
+(defvar-local teamtypev--reported nil
+  "A set of the hashes of the texts that the client was given: the daemon may have written any.")
+
+(defvar-local teamtypev--dead-journals nil
+  "The journals that a client which gave up left of this buffer: once it is saved, the file has
+their text, and a later client is not to report that it lacks it.")
+
 (defvar-local teamtypev--turn 0
   "How many changes were reported.")
 
@@ -74,7 +81,7 @@ Nothing is reported before that, and a new client is given this text first.")
                     teamtypev--synced teamtypev--turn teamtypev--seen teamtypev--tick
                     teamtypev--opened-with teamtypev--failures teamtypev--ignore-changes
                     teamtypev--region teamtypev--hooked-tick teamtypev--whole
-                    teamtypev--common))
+                    teamtypev--common teamtypev--reported teamtypev--dead-journals))
   (put variable 'permanent-local t))
 
 ;;; Utility Functions
@@ -208,6 +215,8 @@ STARTS, if given, is `teamtypev--line-starts' of TEXT, to look up many positions
          ((> (length restarts) 3)
           (dolist (buffer buffers)
             (with-current-buffer buffer
+              (push (expand-file-name (concat ".teamtypev/tabs/" teamtypev--tab) root-dir)
+                    teamtypev--dead-journals)
               (teamtypev--stopped "`teamtypev client' keeps ending"))))
          (t
           (message "TeamTypeV: the client in %s ended; starting it again" root-dir)
@@ -256,7 +265,14 @@ STARTS, if given, is `teamtypev--line-starts' of TEXT, to look up many positions
   (or (not (file-exists-p buffer-file-name))
       (let ((disk (teamtypev--disk-text buffer-file-name)))
         (or (equal (secure-hash 'sha1 disk) teamtypev--common)
+            (and teamtypev--reported (gethash (secure-hash 'sha1 disk) teamtypev--reported))
             (equal disk (teamtypev--buffer-content))))))
+
+(defun teamtypev--note-reported (text)
+  "Note that the client was given TEXT."
+  (unless teamtypev--reported
+    (setq-local teamtypev--reported (make-hash-table :test #'equal)))
+  (puthash (secure-hash 'sha1 text) t teamtypev--reported))
 
 (defun teamtypev--protect-files ()
   "Keep Emacs from writing backup and auto-save files, or reverting, in a shared buffer."
@@ -296,6 +312,7 @@ With DISK, the text of the file, open with it and report the buffer's text as a 
   (setq-local teamtypev--whole (and disk t))
   (setq-local teamtypev--opened-with (or disk (teamtypev--buffer-content)))
   (setq-local teamtypev--common (secure-hash 'sha1 teamtypev--opened-with))
+  (teamtypev--note-reported teamtypev--opened-with)
   (setq-local teamtypev--hooked-tick (buffer-chars-modified-tick))
   (setq-local teamtypev--tick (and (not disk) (buffer-chars-modified-tick)))
   (teamtypev--track-changes)
@@ -366,6 +383,9 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
 
 (defun teamtypev--after-save ()
   "Try again to share a buffer that is not, now that its file holds its text."
+  (dolist (journal teamtypev--dead-journals)
+    (when (file-exists-p journal) (delete-file journal)))
+  (setq-local teamtypev--dead-journals nil)
   (cond
    ;; Accepted meanwhile, it would be taken for the older text of the file.
    ((and teamtypev--client (not teamtypev--synced))
@@ -420,6 +440,7 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
       (setq-local teamtypev--tick (buffer-chars-modified-tick))
       (setq-local teamtypev--region nil)
       (setq-local teamtypev--whole nil)
+      (teamtypev--note-reported (teamtypev--buffer-content))
       (teamtypev--send 'change `(:tab ,teamtypev--tab ,@part)))))
 
 (defun teamtypev--report-all ()
