@@ -25,7 +25,7 @@ Before a change, read [what every plugin got wrong at least once](../docs/past-p
 ## How to test
 
 - `npm run compile`, then `node verification/NAME.cjs` for each harness there
-    - `real-daemon.cjs` needs `TEAMTYPEV_BIN`, a built `teamtypev`
+    - `session.cjs` needs `TEAMTYPEV_BIN`, a built `teamtypev`: the built plugin with the real daemon and client, against `fake_vscode.cjs`
 - `vscode-live.cjs`: the built plugin in a real VS Code, with the real daemon and a second person
     - needs `TEAMTYPEV_BIN` and `VSCODE_BIN` (VS Code's main executable, not `bin/code`, which exits at once); runs headless without a display
     - needs the network: the two daemons find each other through Iroh's servers

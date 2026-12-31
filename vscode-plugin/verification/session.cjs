@@ -1,0 +1,539 @@
+// SPDX-FileCopyrightText: 2026 Sichang He
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// The built plugin (`npm run compile` first) with a real daemon and real `teamtypev client --session`,
+// against fake_vscode.cjs. 2 people: each a plugin of its own, on 1 daemon.
+// Needs TEAMTYPEV_BIN, else skips. ONLY=substring runs some cases; SEEDS (default 6) random ones.
+const assert = require("node:assert/strict")
+const cp = require("node:child_process")
+const fs = require("node:fs")
+const os = require("node:os")
+const path = require("node:path")
+const {Host, Renderer, Uri, Position, Range, TextEdit, clientsOf} = require("./fake_vscode.cjs")
+
+const bin = process.env.TEAMTYPEV_BIN
+if (!bin) {
+    console.log("session: skipped, set TEAMTYPEV_BIN")
+    process.exit(0)
+}
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ttv-vs-")))
+process.env.HOME = root
+// A write to a client that just ended: `vscode-jsonrpc` rejects a second promise that nothing holds, which
+// VS Code only logs.
+process.on("unhandledRejection", (error) => {
+    if (!["ERR_STREAM_DESTROYED", "ERR_STREAM_WRITE_AFTER_END", "EPIPE"].includes(error.code)) throw error
+})
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+async function until(what, check, ms = 20000) {
+    const end = Date.now() + ms
+    while (!check()) {
+        if (Date.now() > end) throw new Error(`no ${what}`)
+        await sleep(20)
+    }
+}
+
+const made = []
+
+/** A project with its daemon. */
+class Folder {
+    constructor(name, files = {"a.txt": "alpha\n"}) {
+        this.path = path.join(root, name)
+        fs.mkdirSync(path.join(this.path, ".teamtypev"), {recursive: true, mode: 0o700})
+        for (const [file, text] of Object.entries(files)) fs.writeFileSync(this.file(file), text)
+        this.hosts = []
+        made.push(this)
+    }
+    file(name = "a.txt") {
+        return path.join(this.path, name)
+    }
+    read(name) {
+        return fs.readFileSync(this.file(name), "utf8")
+    }
+    async up() {
+        const socket = path.join(this.path, ".teamtypev", "socket")
+        fs.rmSync(socket, {force: true})
+        this.daemon = cp.spawn(bin, ["share", "--no-join-code"], {cwd: this.path, stdio: "ignore"})
+        await until("daemon", () => fs.existsSync(socket))
+    }
+    async down() {
+        const exited = new Promise((resolve) => this.daemon.once("exit", resolve))
+        this.daemon.kill("SIGKILL")
+        await exited
+    }
+    person(renderer = new Renderer()) {
+        const host = new Host(renderer, this.path, [bin, "client"])
+        this.hosts.push(host)
+        return host
+    }
+    copies() {
+        const trash = path.join(this.path, ".teamtypev", "trash")
+        return fs.existsSync(trash)
+            ? fs.readdirSync(trash).map((f) => fs.readFileSync(path.join(trash, f), "utf8"))
+            : []
+    }
+    async end() {
+        for (const host of this.hosts) if (host.renderer.host === host) await host.stop()
+        if (this.daemon && this.daemon.exitCode === null && this.daemon.signalCode === null) await this.down()
+    }
+}
+
+/** 2 people who share `a.txt`. */
+async function two(name, files) {
+    const folder = new Folder(name, files)
+    await folder.up()
+    const [me, other] = [folder.person(), folder.person()]
+    const [mine, theirs] = [await me.share(folder.file()), await other.share(folder.file())]
+    return {folder, me, other, mine, theirs}
+}
+
+const count = (text, part) => text.split(part).length - 1
+async function agree(what, folder, documents, parts = []) {
+    const texts = () => [folder.read("a.txt"), ...documents.map((d) => d.getText())]
+    const same = () => texts().every((t) => t === texts()[0]) && parts.every((p) => count(texts()[0], p) === 1)
+    await until(what, same).catch((error) => {
+        const wrong = parts.filter((p) => count(texts()[0], p) !== 1).map((p) => `${p} ${count(texts()[0], p)}`)
+        const n = new Set(texts()).size
+        throw new Error(`${error.message}: ${n} texts; times there: ${wrong}; ${JSON.stringify(n > 1 ? texts() : "")}`)
+    })
+}
+const silent = (host) => assert.deepEqual([host.errors, host.warnings, host.infos], [[], [], []])
+
+const cases = {
+    async "typing and others' text, both ways, as 1 file"() {
+        const {folder, me, other, mine, theirs} = await two("both")
+        mine.type(0, "mine\n")
+        theirs.type(theirs.getText().length, "theirs\n")
+        await agree("both", folder, [mine, theirs], ["mine", "theirs"])
+        // The plugin saves nothing by itself: a save runs the save participants on text being typed.
+        assert.equal(mine.isDirty, true)
+        assert.ok(await mine.save())
+        assert.equal(mine.isDirty, false)
+        silent(me)
+        silent(other)
+    },
+    async "astral characters, CRLF, several cursors and a half of a surrogate pair"() {
+        const {folder, mine, theirs} = await two("crlf", {"a.txt": "a😀\r\nbb\r\n\r\ncc\r\n"})
+        mine.edit([1, 2, 3].map((line) => new TextEdit(new Range(line, 0, line, 0), "🐟;")))
+        theirs.type(1, "é")
+        await agree("crlf", folder, [mine, theirs], ["é"])
+        assert.equal(count(folder.read("a.txt"), "🐟;"), 3)
+        assert.equal(count(folder.read("a.txt"), "\n"), count(folder.read("a.txt"), "\r\n"))
+        mine.type(mine.getText().indexOf("😀"), "", 1)
+        await until("half", () => folder.read("a.txt").includes("\ufffd"))
+    },
+    async "a BOM stays in the file and out of the tab"() {
+        const {folder, mine, theirs} = await two("bom", {"a.txt": "\ufeffone\ntwo\n"})
+        assert.equal(mine.getText(), "one\ntwo\n")
+        mine.type(0, "X")
+        await until("typed", () => folder.read("a.txt") === "\ufeffXone\ntwo\n" && theirs.getText() === "Xone\ntwo\n")
+        theirs.type(0, "Y")
+        await until("patched", () => mine.getText() === "YXone\ntwo\n")
+        await until("file", () => folder.read("a.txt") === "\ufeffYXone\ntwo\n")
+        assert.ok(await mine.save())
+        assert.equal(folder.read("a.txt"), "\ufeffYXone\ntwo\n")
+    },
+    async "typing while others' text is applied: the edit is refused and comes again"() {
+        const {folder, me, mine, theirs} = await two("refused")
+        let n = 0
+        me.beforeApply = async () => {
+            if (n < 8) mine.type(0, `m${n++};`)
+        }
+        for (let i = 0; i < 8; i++) {
+            theirs.type(theirs.getText().length, `t${i};`)
+            await sleep(60)
+        }
+        const parts = [...Array(8).keys()].flatMap((i) => [`m${i};`, `t${i};`])
+        await agree("refused", folder, [mine, theirs], parts)
+        silent(me)
+    },
+    async "a local edit identical to the one being applied"() {
+        const {folder, me, mine, theirs} = await two("identical")
+        let done = false
+        me.beforeApply = async () => {
+            if (!done) mine.type(0, "x")
+            done = true
+        }
+        theirs.type(0, "x")
+        await until("both", () => count(folder.read("a.txt"), "x") === 2)
+        await agree("identical", folder, [mine, theirs])
+        assert.equal(count(mine.getText(), "x"), 2)
+    },
+    async "a change that VS Code never applies ends the sharing, and Save keeps what others wrote"() {
+        const {folder, me, mine, theirs} = await two("never")
+        me.vscode.workspace.applyEdit = async () => false
+        theirs.type(0, "theirs\n")
+        await until("stopped", () => me.warnings.some((w) => w.includes("cannot apply what others changed")), 30000)
+        mine.type(0, "mine\n")
+        assert.equal(await mine.save(), false)
+        assert.match(me.errors.join(), /changed on disk/)
+        assert.equal(folder.read("a.txt"), "theirs\nalpha\n")
+    },
+    async "the daemon is killed and started again while both type"() {
+        const {folder, me, mine, theirs} = await two("daemon")
+        const parts = []
+        for (let i = 0; i < 12; i++) {
+            mine.type(0, `m${i};`)
+            theirs.type(theirs.getText().length, `t${i};`)
+            parts.push(`m${i};`, `t${i};`)
+            if (i === 3) await folder.down()
+            if (i === 8) await folder.up()
+            await sleep(40)
+        }
+        await agree("daemon", folder, [mine, theirs], parts)
+        // A restart is no news.
+        silent(me)
+    },
+    async "the client is killed while both type: no message, and nothing doubled"() {
+        const {folder, me, mine, theirs} = await two("client")
+        const parts = []
+        for (let i = 0; i < 12; i++) {
+            mine.type(0, `m${i};`)
+            theirs.type(theirs.getText().length, `t${i};`)
+            parts.push(`m${i};`, `t${i};`)
+            if (i % 4 === 2) {
+                const clients = clientsOf(process.pid, folder.path)
+                process.kill(clients[0], "SIGKILL")
+            }
+            await sleep(150)
+        }
+        await agree("client", folder, [mine, theirs], parts)
+        await sleep(3500)
+        silent(me)
+        assert.deepEqual(folder.copies(), [])
+    },
+    async "no daemon is said once, only when it lasts, and not again for a restart"() {
+        const {folder, me} = await two("down")
+        await folder.down()
+        await sleep(1000)
+        silent(me)
+        await until("said", () => me.errors.length, 10000)
+        await sleep(1000)
+        assert.equal(me.errors.length, 1)
+        assert.match(me.errors[0], /not running/)
+        assert.match(me.status.at(-1), /not running/)
+        await folder.up()
+        await until("up", () => !me.status.at(-1).includes("not running"))
+    },
+    async "a save while the daemon hangs fails and says so, and the next one waits 1 s"() {
+        const {folder, me, mine} = await two("hung")
+        folder.daemon.kill("SIGSTOP")
+        mine.type(0, "typed\n")
+        let start = Date.now()
+        assert.equal(await mine.save(), false)
+        assert.ok(Date.now() - start < 20000)
+        assert.match(me.errors.join(), /not saved: the TeamTypeV daemon does not answer/)
+        assert.equal(mine.isDirty, true)
+        start = Date.now()
+        assert.equal(await mine.save(), false)
+        assert.ok(Date.now() - start < 3000, "the second save waited long")
+        folder.daemon.kill("SIGCONT")
+        await until("saved", () => folder.read("a.txt") === "typed\nalpha\n")
+        assert.ok(await mine.save())
+    },
+    async "a save whose client hangs replaces it"() {
+        const {folder, me, mine} = await two("hung-client")
+        const [pid] = clientsOf(process.pid, folder.path)
+        process.kill(pid, "SIGSTOP")
+        mine.type(0, "typed\n")
+        assert.ok(await mine.save(), me.errors.join())
+        assert.equal(folder.read("a.txt"), "typed\nalpha\n")
+        assert.ok(!clientsOf(process.pid, folder.path).includes(pid))
+    },
+    async "others' text waits while a save formats, and for not more than 5 s"() {
+        const {folder, me, mine, theirs} = await two("participants", {"a.txt": "alpha  \n"})
+        let format
+        me.participants = () => new Promise((resolve) => (format = resolve))
+        mine.type(0, "m\n")
+        await until("sent", () => theirs.getText().startsWith("m"))
+        const saved = mine.save()
+        theirs.type(0, "theirs\n")
+        await sleep(500)
+        assert.ok(!mine.getText().includes("theirs"), "applied while the formatter ran")
+        const spaces = mine.getText().indexOf("  \n")
+        mine.type(spaces, "", 2)
+        format()
+        assert.ok(await saved)
+        await agree("formatted", folder, [mine, theirs], ["theirs", "alpha\n"])
+        // A participant that cancels, or a person: `writeFile` never comes.
+        me.fire("willSave", {document: mine})
+        theirs.type(0, "later\n")
+        await sleep(1000)
+        assert.ok(!mine.getText().includes("later"))
+        await until("released", () => mine.getText().includes("later"), 6000)
+    },
+    async "a reload brings unsaved text back once, with no copy"() {
+        const {folder, me, mine, theirs} = await two("reload")
+        folder.daemon.kill("SIGSTOP")
+        mine.type(0, "unsaved\n")
+        await sleep(300)
+        await me.stop()
+        const next = folder.person(me.renderer)
+        folder.daemon.kill("SIGCONT")
+        await agree("reload", folder, [mine, theirs], ["unsaved"])
+        mine.type(0, "after\n")
+        await agree("after", folder, [mine, theirs], ["unsaved", "after"])
+        assert.deepEqual(folder.copies(), [])
+        silent(next)
+    },
+    async "a window closed and opened again gets what others typed meanwhile, with no copy"() {
+        const {folder, me, mine, theirs} = await two("quit")
+        mine.type(0, "unsaved\n")
+        await until("sent", () => theirs.getText().includes("unsaved"))
+        await me.stop()
+        theirs.type(theirs.getText().length, "meanwhile\n")
+        await sleep(300)
+        const next = folder.person(me.renderer)
+        await agree("quit", folder, [mine, theirs], ["unsaved", "meanwhile"])
+        assert.deepEqual(folder.copies(), [])
+        silent(next)
+    },
+    async "a restored text that nothing explains is kept as a copy and said"() {
+        const {folder, me, mine, theirs} = await two("copy")
+        await me.stop(false)
+        // Typed while no host was there to hear it.
+        mine.type(0, "lost?\n")
+        const next = folder.person(me.renderer)
+        await until("copied", () => next.warnings.length)
+        assert.match(next.warnings[0], /your version is in .*trash/i)
+        assert.deepEqual(folder.copies(), ["lost?\nalpha\n"])
+        await agree("shared text", folder, [mine, theirs])
+        assert.equal(mine.getText(), "alpha\n")
+    },
+    async "without a daemon a file opens, types, saves and closes"() {
+        const folder = new Folder("offline")
+        const me = folder.person()
+        const mine = await me.share(folder.file())
+        mine.type(0, "one\n")
+        assert.ok(await mine.save())
+        assert.equal(folder.read("a.txt"), "one\nalpha\n")
+        mine.type(0, "two\n")
+        assert.ok(await mine.save())
+        assert.equal(folder.read("a.txt"), "two\none\nalpha\n")
+        me.close(mine)
+        await folder.up()
+        const other = folder.person()
+        const theirs = await other.share(folder.file())
+        await sleep(1000)
+        assert.equal(theirs.getText(), "two\none\nalpha\n")
+    },
+    async "typed before a daemon ran, and saved after it came"() {
+        const folder = new Folder("late")
+        const me = folder.person()
+        const mine = await me.share(folder.file())
+        mine.type(0, "early\n")
+        await folder.up()
+        await sleep(2000)
+        mine.type(0, "late\n")
+        assert.ok(await mine.save(), me.errors.join())
+        await agree("late", folder, [mine], ["early", "late"])
+    },
+    async "a shared tab appears only once the daemon has it"() {
+        const folder = new Folder("appears")
+        await folder.up()
+        const me = folder.person()
+        folder.daemon.kill("SIGSTOP")
+        const shared = me.share(folder.file())
+        await sleep(1000)
+        assert.ok(!me.renderer.documents.some((d) => d.uri.scheme === "teamtypev"))
+        folder.daemon.kill("SIGCONT")
+        await shared
+    },
+    async "an ignored file is an ordinary one, and Save writes it"() {
+        const folder = new Folder("ignored", {"a.txt": "alpha\n", ".ignore": "a.txt\n"})
+        await folder.up()
+        const me = folder.person()
+        const mine = await me.share(folder.file())
+        await until("said", () => me.infos.length)
+        assert.match(me.infos[0], /is not shared/)
+        mine.type(0, "typed\n")
+        assert.ok(await mine.save(), me.errors.join())
+        assert.equal(folder.read("a.txt"), "typed\nalpha\n")
+    },
+    async "a renamed file gets a tab of its new name"() {
+        const {folder, me, mine} = await two("rename")
+        mine.type(0, "unsaved\n")
+        const [oldUri, newUri] = [Uri.file(folder.file()), Uri.file(folder.file("b.txt"))]
+        let waited
+        me.fire("willRename", {files: [{oldUri, newUri}], waitUntil: (promise) => (waited = promise)})
+        await waited
+        assert.equal(folder.read("a.txt"), "unsaved\nalpha\n")
+        fs.renameSync(oldUri.fsPath, newUri.fsPath)
+        me.fire("didRename", {files: [{oldUri, newUri}]})
+        await until("closed", () => !me.renderer.documents.includes(mine))
+        const renamed = () => me.renderer.documents.find((d) => d.uri.scheme === "teamtypev")
+        await until("new tab", () => renamed()?.fileName === newUri.fsPath)
+        assert.equal(renamed().getText(), "unsaved\nalpha\n")
+    },
+    async "a tab closed and opened again is told nothing of the old one"() {
+        const {folder, me, mine, theirs} = await two("reopen")
+        for (let i = 0; i < 5; i++) theirs.type(0, `t${i};`)
+        me.close(mine)
+        const again = await me.open(mine.uri)
+        theirs.type(0, "after;")
+        await agree("reopen", folder, [again, theirs], ["t0;", "t4;", "after;"])
+        silent(me)
+    },
+    async "a path with a symlink and characters that VS Code encodes"() {
+        const folder = new Folder("uri (1) [é]#%", {"a.txt": "alpha\n", "x y@'.txt": "b\n"})
+        const link = path.join(root, "link")
+        fs.symlinkSync(folder.path, link)
+        await folder.up()
+        const [me, other] = [folder.person(), folder.person()]
+        const mine = await me.share(path.join(link, "x y@'.txt"))
+        const theirs = await other.share(folder.file("x y@'.txt"))
+        mine.type(0, "mine\n")
+        theirs.type(theirs.getText().length, "theirs\n")
+        await until("same", () => mine.getText() === "mine\nb\ntheirs\n" && theirs.getText() === mine.getText()).catch(
+            () =>
+                assert.fail(
+                    JSON.stringify([
+                        mine.getText(),
+                        theirs.getText(),
+                        me.infos,
+                        me.warnings,
+                        me.errors,
+                        mine.uri.fsPath,
+                    ]),
+                ),
+        )
+    },
+    async "a write to the file by another program reaches both tabs"() {
+        const {folder, mine, theirs} = await two("outside")
+        mine.type(0, "mine\n")
+        await until("saved", () => folder.read("a.txt").startsWith("mine"))
+        fs.writeFileSync(folder.file(), folder.read("a.txt") + "outside\n")
+        await agree("outside", folder, [mine, theirs], ["mine", "outside"])
+    },
+    async "a program that cannot be run is said, and the file stays an ordinary one to write"() {
+        const folder = new Folder("missing")
+        const me = new Host(new Renderer(), folder.path, [path.join(root, "nothing"), "client"])
+        const mine = await me.share(folder.file())
+        await until("said", () => me.errors.some((e) => e.includes("could not run its program")))
+        mine.type(0, "typed\n")
+        assert.ok(await mine.save(), me.errors.join())
+        assert.equal(folder.read("a.txt"), "typed\nalpha\n")
+    },
+    async "a client that keeps ending ends the sharing with a message"() {
+        const {folder, me} = await two("dies")
+        const theirPid = Math.max(...clientsOf(process.pid, folder.path))
+        for (let i = 0; i < 4; i++) {
+            const mineAlone = () => clientsOf(process.pid, folder.path)
+            await until("2 clients", () => mineAlone().length === 2)
+            process.kill(
+                mineAlone().find((pid) => pid !== theirPid),
+                "SIGKILL",
+            )
+        }
+        await until("said", () => me.warnings.some((w) => w.includes("keeps ending")))
+    },
+    async "unsaved text of a native tab moves into the shared tab"() {
+        const folder = new Folder("native")
+        await folder.up()
+        const me = folder.person()
+        me.open = ((open) => async (uri) => {
+            const known = me.find(uri)
+            const document = await open.call(me, uri)
+            // Typed in the file's own tab while the plugin was not yet there.
+            if (!known && uri.scheme === "file") document.type(0, "unsaved\n")
+            return document
+        })(me.open)
+        const mine = await me.share(folder.file())
+        await until("moved", () => mine.getText() === "unsaved\nalpha\n")
+        await until("shared", () => folder.read("a.txt") === "unsaved\nalpha\n")
+    },
+    async "a native tab whose clean text is unknown is left as it is"() {
+        const folder = new Folder("unknown")
+        await folder.up()
+        const me = folder.person()
+        const dirty = new (require("./fake_vscode.cjs").Document)(
+            me.renderer,
+            Uri.file(folder.file()),
+            "typed\nalpha\n",
+        )
+        dirty.isDirty = true
+        me.renderer.documents.push(dirty)
+        me.fire("open", dirty)
+        await until("said", () => me.errors.some((e) => e.includes("original clean text is unknown")))
+        assert.ok(!me.renderer.documents.some((d) => d.uri.scheme === "teamtypev"))
+    },
+    async "undo takes back one's own text only"() {
+        const {folder, me, mine, theirs} = await two("undo")
+        await me.vscode.window.showTextDocument(mine)
+        mine.type(0, "mine\n")
+        theirs.type(theirs.getText().length, "theirs\n")
+        await agree("both", folder, [mine, theirs], ["mine", "theirs"])
+        await me.commands["teamtypev.undo"]()
+        await until("undone", () => folder.read("a.txt") === "alpha\ntheirs\n")
+        await me.commands["teamtypev.redo"]()
+        await until("redone", () => folder.read("a.txt") === "mine\nalpha\ntheirs\n")
+    },
+}
+
+/** Seeded edits of 2 people with deaths of the daemon and the client, saves and reloads. */
+async function random(seed) {
+    let state = seed
+    const roll = (n) => Math.floor((((state = (state * 48271) % 2147483647) - 1) / 2147483646) * n)
+    let {folder, me, mine, theirs} = await two(`random${seed}`, {"a.txt": "0\n1\n2\n3\n4\n5\n"})
+    const parts = []
+    let isUp = true
+    // More deaths of the client within a minute end the sharing.
+    let nKills = 0
+    for (let step = 0; step < 60; step++) {
+        const [who, document] = roll(2) ? ["m", mine] : ["t", theirs]
+        const what = roll(20)
+        // At the end of a line, so that no word is typed into another.
+        const lines = document.getText().split("\n")
+        const line = roll(lines.length - 1)
+        const at = lines.slice(0, line + 1).join("\n").length
+        const part = `${who}${step};`
+        document.type(at, part)
+        parts.push(part)
+        if (process.env.VERBOSE) console.log(step, part, what, isUp, mine.version)
+        if (what === 0) {
+            if (isUp) await folder.down()
+            else await folder.up()
+            isUp = !isUp
+        } else if (what === 1 && nKills < 3) {
+            const clients = clientsOf(process.pid, folder.path)
+            process.kill(clients[roll(clients.length)], "SIGKILL")
+            nKills += 1
+        } else if (what === 2 && isUp) await mine.save()
+        else if (what === 3) {
+            await sleep(200)
+            await me.stop()
+            me = folder.person(me.renderer)
+            await sleep(500)
+        }
+        await sleep(roll(60))
+    }
+    if (!isUp) await folder.up()
+    await agree(`seed ${seed}`, folder, [mine, theirs], parts).catch((error) => {
+        if (process.env.VERBOSE) console.log("copies", folder.copies(), me.warnings, me.errors, me.infos)
+        throw error
+    })
+    assert.deepEqual(folder.copies(), [])
+}
+
+async function main() {
+    const only = process.env.ONLY ?? ""
+    let nFailed = 0
+    const all = {...cases}
+    for (let seed = 1; seed <= Number(process.env.SEEDS ?? 6); seed++) all[`random seed ${seed}`] = () => random(seed)
+    for (const [name, run] of Object.entries(all)) {
+        if (!name.includes(only)) continue
+        try {
+            await run()
+            console.log(`ok    ${name}`)
+        } catch (error) {
+            nFailed += 1
+            console.log(`FAIL  ${name}: ${error.stack.split("\n").slice(0, 3).join(" | ").slice(0, 900)}`)
+        }
+        for (const folder of made.splice(0)) await folder.end().catch(() => {})
+    }
+    fs.rmSync(root, {recursive: true, force: true})
+    console.log(nFailed ? `session: ${nFailed} failed` : "session: all passed")
+    process.exit(nFailed ? 1 : 0)
+}
+main()

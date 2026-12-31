@@ -77,7 +77,8 @@ jobs:
         working-directory: vscode-plugin
         run: |
           npm ci
-          TEAMTYPEV_BIN="$GITHUB_WORKSPACE/target/debug/teamtypev" node verification/real-daemon.cjs
+          npm run compile
+          TEAMTYPEV_BIN="$GITHUB_WORKSPACE/target/debug/teamtypev" node verification/session.cjs
       - name: Test the installer with the real lazy.nvim
         if: ${{ !cancelled() }}
         run: |

@@ -341,7 +341,7 @@ const host: Host = {
             offerRestart(directory)
         }
     },
-    opened: (uri, name) => keepTab(uri, name),
+    keep: (uri, name) => keepTab(uri, name),
     stopped(tab, why) {
         const file = vscode.Uri.parse(tab.uri).fsPath
         for (const [key, session] of sessions) {

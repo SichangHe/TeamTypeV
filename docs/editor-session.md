@@ -39,8 +39,9 @@ Only the session: the daemon, or without one the client. A file that the editor 
 
 ## An editor that brings texts back
 VS Code, after a reload, a crash or a quit, shows an unsaved file again as it backed it up. It writes a backup 1 s after the last change, so none while somebody keeps typing: a backup is any age.
-- such a plugin always says `resuming`; its tabs' journals stay until it closes the tab, also after it has ended and all is sent; without anything to send, 29 days
-- it keeps each tab's name by file; a new tab with the brought text is `open {tab: new, restored: old}`, reported from `opened` on
+- such a plugin reports changes also before `opened`, so that what it brings back is in a journal; a daemon that never had the file gets them after `open`
+- it always says `resuming`; its tabs' journals stay until it closes the tab, also after it has ended and all is sent; without anything to send, 29 days
+- it keeps each tab's name by file, as soon as the client has read its `open`; a new tab with the brought text is `open {tab: new, restored: old}`
 - the client first sends what the old journal has that the document lacks; the new tab waits behind it, then starts from the brought text, and gets the rest as patches. Nothing of the brought text is sent as typed: nothing doubles, and nothing that others deleted comes back by it
 - no copy only for the latest text, or an earlier one of which nothing was removed since (its characters are all still there, in order); else, so also for a text that the tab never had (a journal remembers 10 000, at most about 200 KiB), or without its journal (another running client holds it, or what was left went to the trash): a copy goes to `.teamtypev/trash` (`copied`), and the tab shows the shared text
 - equal texts, as after typing and removing: which one is meant does not matter, as none is sent. But the backup may be newer than the client's latest, with what was removed typed again and never heard of: so the copy for an earlier text that has what the latest lacks

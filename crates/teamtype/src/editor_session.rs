@@ -922,7 +922,8 @@ impl Client {
     }
 
     fn add(&mut self, tab: Tab) {
-        if tab.journal.saved.opened {
+        // An editor that brings texts back reports before the daemon has the tab.
+        if tab.journal.saved.opened || tab.journal.saved.restores {
             self.actions.push(Action::Rewrite {
                 tab: tab.id.clone(),
                 record: Record::All(Box::new(tab.journal.saved.clone())),
@@ -1077,6 +1078,12 @@ impl Client {
         journal: Option<Journal>,
     ) {
         let journal = journal.filter(|journal| journal.saved.uri == uri);
+        let journal = match journal {
+            // The text is as recorded: the tab goes on under its new name, as after the client's
+            // death. So what the daemon lacks of it stays in 1 journal, however often this happens.
+            Some(journal) if journal.text == text => return self.go_on(id, old, journal),
+            journal => journal,
+        };
         if !(journal.as_ref()).is_some_and(|journal| journal.holds_all_of(&text)) {
             let (uri, text) = (uri.clone(), text.clone());
             self.actions.push(Action::Trash { uri, text });
@@ -1105,6 +1112,23 @@ impl Client {
         };
         let ahead = text.clone();
         self.add(Tab::new(id.to_string(), Journal { saved, text, ahead }));
+    }
+
+    fn go_on(&mut self, id: &str, old: &str, mut journal: Journal) {
+        // Those that the editor had not applied come again.
+        journal.drop_pending();
+        journal.saved.pid = self.editor.pid;
+        journal.saved.restores = self.editor.restores;
+        (journal.saved.turn, journal.saved.seen) = (0, 0);
+        journal.saved.closing = false;
+        let is_opened = journal.saved.opened;
+        self.add(Tab::new(id.to_string(), journal));
+        // Only once the new journal is written.
+        self.actions.push(Action::Forget { tab: old.into() });
+        if is_opened {
+            let params = json!({"tab": id});
+            self.actions.push(notification("opened", &params));
+        }
     }
 
     fn refuse(&mut self, tab: &str, why: &str) {
@@ -1528,8 +1552,7 @@ impl Client {
             });
         }
         // Unless the user closed it, the editor may yet bring the text back.
-        let is_kept =
-            tab.journal.saved.restores && tab.journal.saved.opened && tab.owner != Owner::Editor;
+        let is_kept = tab.journal.saved.restores && tab.owner != Owner::Editor;
         if !is_kept {
             self.actions.push(Action::Forget { tab: tab.id });
         }

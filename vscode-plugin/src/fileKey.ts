@@ -22,6 +22,13 @@ function realDirectory(directory: string): string {
     return real
 }
 
+/** As the `url` crate spells the absolute `file`: the client compares these as they are. */
+function daemonUri(file: string): string {
+    const encode = (char: string) =>
+        [...Buffer.from(char)].map((byte) => "%" + byte.toString(16).toUpperCase().padStart(2, "0")).join("")
+    return "file://" + file.replace(/[\x00-\x20"#<>?`{}%\x7f-\u{10ffff}]/gu, encode)
+}
+
 /**
  * The one spelling of a `file:` URI. VS Code percent-encodes characters such as `()[]@'` that the
  * daemon leaves as they are, and the daemon names files under the resolved shared directory, not
@@ -30,5 +37,5 @@ function realDirectory(directory: string): string {
  */
 export function fileKey(uri: string): string {
     const file = url.fileURLToPath(uri)
-    return url.pathToFileURL(path.join(realDirectory(path.dirname(file)), path.basename(file))).href
+    return daemonUri(path.join(realDirectory(path.dirname(file)), path.basename(file)))
 }

@@ -57,7 +57,8 @@ export interface Host {
     cursor(params: {userid: string; name?: string; uri: string; ranges: Delta["range"][]}): void
     /** `true`: a daemon runs; `false`: none does, for long enough to say so. */
     status(up: boolean, directory: string): void
-    opened(uri: string, tab: string): void
+    /** The client has the journal of `tab`. */
+    keep(uri: string, tab: string): void
     /** The tab is no longer shared, for `why`. */
     stopped(tab: Tab, why: string): void
 }
@@ -107,14 +108,15 @@ export class Tab {
     attach(document: vscode.TextDocument, version = document.version) {
         this.document = document
         this.reported = version
-        if (this.isShared && document.version !== version) this.report()
+        this.report()
         this.release()
     }
 
     /** Gives the client the text if it changed since the last report, or if `evenUnchanged`. */
     report(evenUnchanged = false, point?: Position) {
         const document = this.document
-        if (!document || !this.isShared || this.applying) return
+        // Also before the daemon shares it: the client's journal then has what a restart brings back.
+        if (!document || this.applying) return
         if (document.version === this.reported && !evenUnchanged) return
         // Those that wait were made before this: the daemon sends them again.
         this.turn += 1
@@ -340,7 +342,8 @@ export class Session {
     }
 
     private open(tab: Tab) {
-        if (!tab.isShared) {
+        // The client has nothing of it that a resume could be checked against.
+        if (!tab.isShared && tab.turn === 0) {
             const {name, uri, restored} = tab
             this.notify("open", {tab: name, uri, text: wellFormed(tab.openedWith), restored})
             return
@@ -357,6 +360,11 @@ export class Session {
         const tab = new Tab(this, name, uri, (bom ? BOM : "") + text, bom, restored)
         this.tabs.set(name, tab)
         this.open(tab)
+        // No tab has this name, so the answer only tells that the client has read `open`: from then on,
+        // it has the journal that a restart of VS Code is to name.
+        this.request("save", {tab: ""}, SAVE_WAIT_MS).then((answer) => {
+            if (answer !== "lost" && answer !== "no answer" && this.has(tab)) this.host.keep(uri, name)
+        })
         return tab
     }
 
@@ -377,7 +385,11 @@ export class Session {
     }
 
     notify(method: string, params: object) {
-        this.connection.sendNotification(method, params).catch(() => {})
+        if (this.isEnding) return
+        // It throws once the client's end was seen; the next client is told the text.
+        try {
+            this.connection.sendNotification(method, params).catch(() => {})
+        } catch {}
     }
 
     /** `saved`, the error that the client answers, or that it `lost` its connection, or gave `no answer`. */
@@ -389,6 +401,7 @@ export class Session {
                 resolve(answer)
             }
             const connection = this.connection
+            if (this.isEnding) return done("lost")
             const closed = connection.onClose(() => done("lost"))
             connection
                 .sendRequest(method, params)
@@ -438,9 +451,6 @@ export class Session {
         if (method === "opened") {
             tab.isShared = true
             tab.resolveOpened()
-            this.host.opened(tab.uri, tab.name)
-            // What was typed before.
-            tab.report()
         } else if (method === "patch") tab.onPatch(params)
         else if (method === "resend") tab.report(true)
         else if (method === "stopped") this.stop(tab, params.why)
@@ -468,6 +478,8 @@ export class Session {
         for (const tab of this.tabs.values()) clearTimeout(tab.holding)
         if (child.exitCode !== null || child.signalCode !== null) return
         const exited = new Promise((resolve) => child.once("exit", resolve))
+        // Writes go in turn: once this one is through, all before it are. No tab has this name.
+        await this.connection.sendNotification("cursor", {tab: "", ranges: []}).catch(() => {})
         child.stdin!.end()
         const timer = setTimeout(() => child.kill("SIGKILL"), END_WAIT_MS)
         await exited
