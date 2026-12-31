@@ -32,30 +32,51 @@ suite("Starting TeamTypeV", () => {
         fs.mkdirSync(path.join(root, ".teamtypev"))
         await vscode.extensions.getExtension("SichangHe.teamtypev")!.activate()
 
-        // No TeamTypeV runs yet: the plugin's connection attempt for this file ends.
-        await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(early))
-        await sleep(3000)
-        assert.equal(vscode.window.activeTextEditor?.document.uri.scheme, "file")
-
-        const log = fs.openSync(path.join(root, ".teamtypev", "start.log"), "w")
-        const daemon = cp.spawn(bin, ["share", "--no-join-code"], {cwd: root, stdio: ["ignore", log, log]})
-        fs.closeSync(log)
-        try {
-            const deadline = Date.now() + 30000
-            const waitFor = async (what: string, check: () => boolean) => {
-                while (!check()) {
-                    assert.ok(Date.now() < deadline, `Timed out waiting for: ${what}`)
-                    await sleep(100)
-                }
+        // Choosing "Start in Terminal" in the offer: the command is run here, as the terminal of a test lacks PATH.
+        const {showErrorMessage, createTerminal} = vscode.window
+        const offers: string[] = []
+        let daemon: cp.ChildProcess | undefined
+        const window = vscode.window as any
+        window.showErrorMessage = async (message: string, ...choices: string[]) => {
+            offers.push(message)
+            return choices.find((choice) => choice === "Start in Terminal")
+        }
+        window.createTerminal = ({cwd}: {cwd: string}) => ({
+            show: () => {},
+            sendText: (command: string) => {
+                assert.match(command, /teamtypev share$/)
+                const log = fs.openSync(path.join(cwd, ".teamtypev", "start.log"), "w")
+                daemon = cp.spawn(bin, ["share", "--no-join-code"], {cwd, stdio: ["ignore", log, log]})
+                fs.closeSync(log)
+            },
+        })
+        const deadline = Date.now() + 30000
+        const waitFor = async (what: string, check: () => boolean) => {
+            while (!check()) {
+                assert.ok(Date.now() < deadline, `Timed out waiting for: ${what}`)
+                await sleep(100)
             }
-            await waitFor("the daemon's socket", () => fs.existsSync(path.join(root, ".teamtypev", "socket")))
+        }
+        const isSharedTabOf = (file: string) => {
+            const uri = vscode.window.activeTextEditor?.document.uri
+            return uri?.scheme === "teamtypev" && uri.fsPath === file
+        }
+        try {
+            // No TeamTypeV runs yet: the file opens all the same, and the offer to start it comes.
+            await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(early))
+            await waitFor("the tab of the earlier file", () => isSharedTabOf(early))
+            const editor = vscode.window.activeTextEditor!
+            assert.ok(await editor.edit((edit) => edit.insert(new vscode.Position(0, 0), "typed\n")))
+            await waitFor("the offer to start TeamTypeV", () => daemon !== undefined)
+            assert.deepEqual(offers.length, 1, offers.join())
+            // The open tab is shared: the daemon writes what was typed there, without a save.
+            await waitFor("the earlier tab's text", () => fs.readFileSync(early, "utf8") === "typed\nearly\n")
             await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(late))
-            await waitFor("the shared tab of the later file", () => {
-                const uri = vscode.window.activeTextEditor?.document.uri
-                return uri?.scheme === "teamtypev" && uri.fsPath === late
-            })
+            await waitFor("the shared tab of the later file", () => isSharedTabOf(late))
         } finally {
-            daemon.kill()
+            Object.assign(window, {showErrorMessage, createTerminal})
+            daemon?.kill()
+            await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor")
             await vscode.commands.executeCommand("workbench.action.closeAllEditors")
         }
     })
