@@ -161,6 +161,18 @@ function M.set_cursor(uri, user_id, name, ranges)
     end
 end
 
+-- The range of a selection between 2 places, each a row from 1 and a byte from 0, as positions in characters.
+-- A byte after the line, as after an empty one, is its end. (`vim.lsp.util.make_given_range_params` throws
+-- there since Neovim 0.12.)
+local function selection_range(bufnr, start, finish)
+    local function position(row, byte)
+        local line = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, true)[1]
+        return { line = row - 1, character = vim.fn.strchars(line:sub(1, math.max(0, math.min(byte, #line)))) }
+    end
+    local past_end = vim.o.selection == "exclusive" and 0 or 1
+    return { start = position(start[1], start[2]), ["end"] = position(finish[1], finish[2] + past_end) }
+end
+
 local tracked = vim.api.nvim_create_augroup("TeamtypevCursor", {})
 
 function M.untrack_cursor(bufnr)
@@ -213,13 +225,7 @@ function M.track_cursor(bufnr, callback)
                 end
 
                 if vim.fn.mode() == "v" or vim.fn.mode() == "V" then
-                    local range = vim.lsp.util.make_given_range_params(
-                        { start_row, start_col },
-                        { end_row, end_col },
-                        bufnr,
-                        offset_encoding
-                    ).range
-                    ranges = { range }
+                    ranges = { selection_range(bufnr, { start_row, start_col }, { end_row, end_col }) }
                 elseif vim.fn.mode() == "" then
                     -- We are in blockwise visual mode. Calculate the individual pieces.
 
@@ -248,18 +254,12 @@ function M.track_cursor(bufnr, callback)
                     local larger_row = math.max(start_row, end_row)
 
                     for row = smaller_row, larger_row do
-                        local bytes_start = vim.fn.virtcol2col(bufnr, row, smaller_cell + 1) - 1
-                        local bytes_end = vim.fn.virtcol2col(bufnr, row, larger_cell + 1) - 1
+                        local bytes_start = vim.fn.virtcol2col(0, row, smaller_cell + 1) - 1
+                        local bytes_end = vim.fn.virtcol2col(0, row, larger_cell + 1) - 1
 
                         if bytes_start ~= -1 then
                             -- The line is not empty, add a range.
-                            local range = vim.lsp.util.make_given_range_params(
-                                { row, bytes_start },
-                                { row, bytes_end },
-                                bufnr,
-                                offset_encoding
-                            ).range
-                            table.insert(ranges, range)
+                            table.insert(ranges, selection_range(bufnr, { row, bytes_start }, { row, bytes_end }))
                         end
                     end
                 end

@@ -178,6 +178,40 @@ do
     vim.fn.delete(path)
 end
 
+-- A selection that reaches an empty line, or is blockwise, is told without an error.
+do
+    local cursor = require("teamtypev.cursor")
+    local told, told_visual
+    _G.teamtypev_tell = function()
+        vim.api.nvim_exec_autocmds("CursorMoved", { group = "TeamtypevCursor", buffer = 0 })
+        told_visual = told
+    end
+    local function range(from_line, from, to_line, to)
+        return { start = { line = from_line, character = from }, ["end"] = { line = to_line, character = to } }
+    end
+    for _, c in ipairs({
+        { "a\n\nb\n", "gg0Vj", { range(0, 0, 1, 0) } },
+        { "a\n\nb\n", "ggj0Vk", { range(1, 0, 0, 0) } },
+        { "abc\ndef\n", "gg0<C-v>jl", { range(0, 0, 0, 2), range(1, 0, 1, 2) } },
+        { "abcdef\n\nx\n", "gg0lll<C-v>jj", nil },
+        { "\u{6f22}\u{5b57}\nab\n", "gg0<C-v>jl", nil },
+    }) do
+        local buf = new_buf(c[1])
+        cursor.track_cursor(buf, function(ranges)
+            told = ranges
+        end)
+        told, told_visual = nil, nil
+        local keys = vim.api.nvim_replace_termcodes(c[2] .. "<Cmd>lua teamtypev_tell()<CR><Esc>", true, false, true)
+        vim.v.errmsg = ""
+        vim.api.nvim_feedkeys(keys, "nx", false)
+        local what = ("selection %q of %q"):format(c[2], c[1])
+        check(vim.v.errmsg == "" and told_visual, what .. ": " .. vim.v.errmsg)
+        check(not c[3] or vim.deep_equal(told_visual, c[3]), what .. ": " .. vim.json.encode(told_visual))
+        cursor.untrack_cursor(buf)
+        vim.cmd("bwipeout!")
+    end
+end
+
 -- One edit of the daemon with thousands of parts, as when another re-indents a file.
 do
     local lines, delta = {}, {}
