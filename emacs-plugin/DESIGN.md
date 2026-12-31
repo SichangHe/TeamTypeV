@@ -30,8 +30,10 @@ Before a change, read [what every plugin got wrong at least once](../docs/past-p
 - Only the session writes a shared file ([who writes](../docs/editor-session.md#who-writes-a-shared-file))
     - a save that fails asks whether to write it anyway; no leaves the buffer modified
     - a write-protected file is saved as Emacs saves any: it asks, then writes
-    - a buffer that stopped being shared counts every text that the client was given as known to its file, as
-      the daemon may have written any of them
+    - a buffer that stopped being shared counts as known to its file what the daemon may still have had to
+      write: the last 3 texts that the client was given, or the newest alone if the file held it then
+    - once a patch's text is in the buffer, what fails after it (cursors, undo history) is only logged, and
+      `applied` is said: else the text would count as typed
     - the save of a buffer whose client gave up removes the journal that it left, as the file then has its text
 - Undo takes back the user's own changes only.
     - Edits from others are applied outside `buffer-undo-list`, and the recorded positions move with them.

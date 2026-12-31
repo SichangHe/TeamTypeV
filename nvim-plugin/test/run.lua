@@ -240,6 +240,201 @@ do
     transport.connect = original
 end
 
+-- The whole patch handler, at random: whatever the text, the cursors, the mode, the windows and the
+-- autocommands of other plugins are, a patch leaves the text it describes, is answered by 1 `applied` and is
+-- not reported as typing.
+do
+    local transport = require("teamtypev.connection")
+    local original = transport.connect
+    local handlers
+    local sent = {}
+    transport.connect = function(_, _, dispatchers)
+        handlers = dispatchers
+        local function record(_, method, params)
+            table.insert(sent, { method = method, params = params })
+        end
+        return { send_notification = record, send_request = record }
+    end
+    local plugin = require("teamtypev")
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir, "p")
+    plugin.config("random", {
+        cmd = {},
+        root_dir = function(_, start)
+            start(dir)
+        end,
+    })
+    plugin.enable("random")
+
+    local atoms = { "a", "é", " ", "\n", "\n" }
+    local function random_text(max)
+        local parts = {}
+        for _ = 1, math.random(0, max) do
+            parts[#parts + 1] = atoms[math.random(#atoms)]
+        end
+        return table.concat(parts)
+    end
+    local function position(text, offset)
+        local lines = vim.split(sub_chars(text, 0, offset), "\n", { plain = true })
+        return { line = #lines - 1, character = chars(lines[#lines]) }
+    end
+    local function line_starts(text)
+        local starts = { 0 }
+        for i = 0, chars(text) - 1 do
+            if sub_chars(text, i, i + 1) == "\n" then
+                starts[#starts + 1] = i + 1
+            end
+        end
+        return starts
+    end
+    -- A replacement of [from, to) by `new`: of any characters, of whole lines, or of everything.
+    local function random_replacement(text)
+        local size, kind = chars(text), math.random(5)
+        if kind == 1 then
+            return 0, size, math.random(2) == 1 and "" or random_text(6)
+        elseif kind <= 3 then
+            local starts = line_starts(text)
+            local from = starts[math.random(#starts)]
+            local to = kind == 2 and from or starts[math.random(#starts)]
+            local new = random_text(3)
+            return math.min(from, to), math.max(from, to), new == "" and "" or new .. "\n"
+        end
+        local from = math.random(0, size)
+        return from, math.random(from, math.min(size, from + 3)), random_text(3)
+    end
+    local function place_cursors(buf)
+        for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+            local row = math.random(vim.api.nvim_buf_line_count(buf))
+            local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, true)[1]
+            local column = math.random(2) == 1 and 0 or math.random(0, #line)
+            vim.api.nvim_win_set_cursor(win, { row, column })
+        end
+    end
+    local group = vim.api.nvim_create_augroup("OtherPlugin", {})
+    -- What others' plugins might do when an option is set, as applying a patch does.
+    local others = {
+        function() end,
+        function()
+            vim.api.nvim_create_autocmd("OptionSet", {
+                group = group,
+                pattern = "endofline,modifiable,readonly",
+                command = "call NoSuchFunction()",
+            })
+        end,
+        function(buf)
+            vim.api.nvim_create_autocmd("OptionSet", {
+                group = group,
+                pattern = "endofline",
+                callback = function()
+                    vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { "other" })
+                end,
+            })
+        end,
+    }
+
+    math.randomseed(11)
+    local function case(number)
+        vim.cmd("silent! only!")
+        local content = math.random(4) == 1 and "" or random_text(8)
+        local path = dir .. "/" .. number
+        local file = assert(io.open(path, "wb"))
+        file:write(content)
+        file:close()
+        sent = {}
+        vim.cmd("silent edit! " .. vim.fn.fnameescape(path))
+        local buf = vim.api.nvim_get_current_buf()
+        local tab
+        for _, message in ipairs(sent) do
+            tab = message.method == "open" and message.params.tab or tab
+        end
+        handlers.notification("opened", { tab = tab })
+        if math.random(2) == 1 then
+            vim.cmd("vsplit")
+        end
+        local inserting = math.random(2) == 1
+        local turn, seen, trace = 0, 0, { ("%q"):format(content) }
+        local function steps()
+            for _ = 1, 6 do
+                if math.random(3) == 1 then
+                    local text = logical(buf)
+                    local at = position(text, math.random(0, chars(text)))
+                    local line = vim.api.nvim_buf_get_lines(buf, at.line, at.line + 1, false)[1]
+                    if line then
+                        local column = vim.fn.byteidx(line, at.character)
+                        vim.api.nvim_buf_set_text(buf, at.line, column, at.line, column, { "t" })
+                        vim.wait(0)
+                        turn = turn + 1
+                        trace[#trace + 1] = "typed " .. vim.inspect(at)
+                    end
+                end
+                place_cursors(buf)
+                local text = logical(buf)
+                local from, to, new = random_replacement(text)
+                local expected = sub_chars(text, 0, from) .. new .. sub_chars(text, to, chars(text))
+                local delta = {
+                    edit(0, 0, 0, 0, new),
+                    edit(0, 0, 0, 0, ""),
+                }
+                delta[1].range = { start = position(text, from), ["end"] = position(text, from) }
+                delta[2].range = { start = position(text, from), ["end"] = position(text, to) }
+                local other = math.random(#others)
+                trace[#trace + 1] = ("%d..%d -> %q, other %d"):format(from, to, new, other)
+                others[other](buf)
+                sent = {}
+                local ok, err = pcall(handlers.notification, "patch", { tab = tab, turn = turn, delta = delta })
+                vim.wait(0)
+                vim.api.nvim_clear_autocmds({ group = group })
+                seen = seen + 1
+                local methods = vim.tbl_map(function(message)
+                    return message.method
+                end, sent)
+                if not ok or logical(buf) ~= expected or not vim.deep_equal(methods, { "applied" }) then
+                    return ("expected %q got %q, sent %s, error %s"):format(
+                        expected,
+                        logical(buf),
+                        table.concat(methods, " "),
+                        ok and "none" or tostring(err)
+                    )
+                elseif sent[1].params.seen ~= seen then
+                    return "seen " .. sent[1].params.seen
+                end
+            end
+        end
+        local wrong
+        if inserting then
+            _G.teamtypev_case = function()
+                assert(vim.api.nvim_get_mode().mode == "i")
+                local _, result = pcall(steps)
+                wrong = result
+            end
+            local keys = vim.api.nvim_replace_termcodes("i<Cmd>lua teamtypev_case()<CR><Esc>", true, false, true)
+            vim.api.nvim_feedkeys(keys, "nx", false)
+        else
+            wrong = steps()
+        end
+        if wrong then
+            return ("case %d%s: %s: %s"):format(
+                number,
+                inserting and ", insert mode" or "",
+                table.concat(trace, "; "),
+                wrong
+            )
+        end
+        vim.cmd("silent! only! | bwipeout!")
+    end
+    for number = 1, 400 do
+        local ok, wrong = pcall(case, number)
+        if not ok or wrong then
+            check(false, "random patch: " .. tostring(wrong))
+            break
+        end
+    end
+    plugin.enable("random", false)
+    vim.api.nvim_del_augroup_by_id(group)
+    vim.fn.delete(dir, "rf")
+    transport.connect = original
+end
+
 if failures > 0 then
     print(failures .. " check(s) failed")
     vim.cmd("cquit 1")

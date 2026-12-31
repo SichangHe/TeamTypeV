@@ -104,6 +104,36 @@
     (teamtypev--report-all)
     (should (= (length teamtypev-test--sent) 1))))
 
+;; An older text that the client was given is on disk only if somebody put it there.
+(ert-deftest teamtypev-only-what-may-still-be-written-is-overwritten-unasked ()
+  (let ((file (make-temp-file "teamtypev-test")))
+    (unwind-protect
+        (cl-flet ((known (disk) (write-region disk nil file nil 'silent) (teamtypev--file-is-known)))
+          (teamtypev-test--with-buffer "e"
+            (setq-local buffer-file-name file)
+            (mapc #'teamtypev--note-reported '("a" "b" "c" "d" "e"))
+            (should (known "c"))         ; the daemon may still be at it
+            (should-not (known "b"))
+            (write-region "e" nil file nil 'silent)
+            (cl-letf (((symbol-function 'display-warning) #'ignore)
+                      ((symbol-function 'message) #'ignore))
+              (teamtypev--stopped "a test"))
+            (should-not (known "d"))))  ; the newest was written
+      (delete-file file))))
+
+;; Else the daemon would take the text of the patch for typed, and it would be there twice.
+(ert-deftest teamtypev-what-fails-after-a-patch-leaves-it-applied ()
+  (dolist (fails '(teamtypev--move-cursor teamtypev--rebase-history teamtypev--end-stale-undo))
+    (teamtypev-test--with-buffer "a\n\n"
+      (buffer-enable-undo)
+      (goto-char 3)
+      (push '(1 . 2) buffer-undo-list)
+      (cl-letf (((symbol-function fails) (lambda (&rest _) (error "Fails")))
+                ((symbol-function 'message) #'ignore))
+        (teamtypev-test--patch-one 0 1 0 1 0 "X\n"))
+      (should (equal (buffer-string) "a\nX\n\n"))
+      (should (equal (teamtypev-test--methods) '(applied))))))
+
 ;; When others' inserted text ends with a newline and lands exactly at a cursor in column 0,
 ;; the cursor goes after it: it stays with its own line.
 (ert-deftest teamtypev-a-line-of-others-at-a-resting-cursor-goes-before-it ()
@@ -262,7 +292,9 @@
   (let ((atoms ["a" "é" "\r" "\n" "\r\n" "\r\n" "\ufeff"]))
     (dotimes (case 1500)
       (teamtypev-test--with-buffer (nth (random 4) '("" "x\ny" "xx\n\n" "x\n"))
-        (setq-local buffer-file-coding-system (if (zerop (random 2)) 'utf-8-dos 'utf-8-with-signature-dos))
+        (setq-local buffer-file-coding-system (nth (random 3) '(utf-8-unix utf-8-dos utf-8-with-signature-dos)))
+        (goto-char (1+ (random (1+ (buffer-size)))))
+        (set-marker (mark-marker) (1+ (random (1+ (buffer-size)))))
         (let* ((text (teamtypev--buffer-content))
                (from (random (1+ (length text))))
                (to (+ from (random (1+ (- (length text) from)))))

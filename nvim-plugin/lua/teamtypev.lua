@@ -22,6 +22,7 @@ local PROBE_WAIT_MS = 2000
 local RESTART_WAIT_MS = 5000
 local QUIT_WAIT_MS = 2000
 local BOM = "\239\187\191"
+local N_REPORTED_KEPT = 3
 
 -- Registry of possible configurations.
 local configurations = {}
@@ -34,7 +35,7 @@ local clients = {}
 -- The sessions by buffer: `client`, `id`, `path`, `uri`, `turn`, `seen`, `tick` (the `changedtick` that
 -- the client has the text of), `synced` (the daemon shares it; until then the buffer is an ordinary one),
 -- `opened_with` (the text of `open`, until then), `common` (the last text that the file is known to hold) and
--- `reported`, a set of the digests of the texts that the client was given: the daemon may have written any.
+-- `reported`, the last texts that the client was given: the daemon may have written any of them.
 local tabs = {}
 
 -- Buffers that the client refused or stopped sharing, by buffer: `why`, `common`, `reported` and `was_shared`.
@@ -123,12 +124,6 @@ local function disk_text(path)
     return text
 end
 
--- Nil for a text that Vim cannot digest, one with NUL bytes.
-local function digest(text)
-    local ok, sum = pcall(vim.fn.sha256, text)
-    return ok and sum or nil
-end
-
 -- A client that ended takes nothing; the next one is told all.
 local function send(tab, method, params)
     local rpc = tab.client.rpc
@@ -138,10 +133,14 @@ local function send(tab, method, params)
     end
 end
 
+-- Keeps the last few texts that the client was given: it may not have had the daemon write them yet. An
+-- older one on disk was put there by somebody, such as who removed a line or restored a version.
 local function note_reported(tab, text)
-    local sum = digest(text)
-    if sum then
-        tab.reported[sum] = true
+    if tab.reported[#tab.reported] ~= text then
+        table.insert(tab.reported, text)
+        if #tab.reported > N_REPORTED_KEPT then
+            table.remove(tab.reported, 1)
+        end
     end
 end
 
@@ -169,7 +168,7 @@ end
 
 -- Gives the client the text if the buffer changed since the last report, or if `even_unchanged`.
 local function report(tab, even_unchanged)
-    if tab.applying or tabs[tab.buf] ~= tab or tab.opened_with or not vim.api.nvim_buf_is_loaded(tab.buf) then
+    if tabs[tab.buf] ~= tab or tab.opened_with or not vim.api.nvim_buf_is_loaded(tab.buf) then
         return
     end
     local tick = vim.api.nvim_buf_get_changedtick(tab.buf)
@@ -228,6 +227,11 @@ local function stopped(tab, why)
     restore(tab)
     tabs[tab.buf] = nil
     cursor.untrack_cursor(tab.buf)
+    -- A file that holds the newest text given will not get an older one written over it.
+    local newest = tab.reported[#tab.reported]
+    if disk_text(tab.path) == newest then
+        tab.common, tab.reported = newest, { newest }
+    end
     unshared[tab.buf] = {
         why = why,
         common = tab.common,
@@ -273,7 +277,7 @@ local function open_tab(client, buf)
         turn = 0,
         seen = 0,
         n_failures = 0,
-        reported = vim.tbl_extend("force", {}, unshared[buf] and unshared[buf].reported or {}),
+        reported = vim.list_extend({}, unshared[buf] and unshared[buf].reported or {}),
     }
     tabs[buf] = tab
     -- What was typed before is reported once the daemon has the file.
@@ -305,7 +309,7 @@ end
 -- Whether writing the buffer over its file loses nothing of another's.
 local function file_is_known(buf, path, common, reported)
     local disk = disk_text(path)
-    return disk == nil or disk == common or disk == shared_text(buf) or (reported or {})[digest(disk) or ""] == true
+    return disk == nil or disk == common or disk == shared_text(buf) or vim.tbl_contains(reported or {}, disk)
 end
 
 local function remove_dead_journals(buf)
@@ -523,25 +527,46 @@ local function apply_patch(tab, patch)
         end
     end
     local modified, fileformat = vim.bo[buf].modified, vim.bo[buf].fileformat
-    -- Setting the line end options fires `OptionSet`, whose report must not come before `applied`.
-    tab.applying = true
-    local cursors = cursors_to_keep(buf, patch.delta)
+    local marked, cursors = pcall(cursors_to_keep, buf, patch.delta)
+    if not marked then
+        debug("could not mark cursors: " .. cursors)
+        cursors = {}
+    end
+    -- No autocommand of another plugin may change the text in the middle of a patch, or keep it from being
+    -- finished. Restoring 'eventignore' fires `OptionSet`, which may fail after the value is set.
+    local ignored = vim.o.eventignore
+    vim.o.eventignore = "all"
     local applied, reason = changetracker.apply_delta(buf, patch.delta)
-    tab.applying = false
+    if applied then
+        -- The daemon writes what others typed: it is nothing of this user's to save. (Before the tick is
+        -- taken, as this changes it.)
+        vim.bo[buf].modified = modified
+    end
+    pcall(function()
+        vim.o.eventignore = ignored
+    end)
+    if applied then
+        tab.n_failures, tab.seen = 0, tab.seen + 1
+        tab.tick = vim.api.nvim_buf_get_changedtick(buf)
+        tab.common = shared_text(buf)
+        -- Said before anything else is done: whatever fails then, the daemon must not take the patch for typing.
+        send(tab, "applied", { seen = tab.seen })
+    end
     for win, mark in pairs(cursors) do
-        local at = vim.api.nvim_buf_get_extmark_by_id(buf, cursor_marks, mark, {})
-        if applied and at[1] then
-            vim.api.nvim_win_set_cursor(win, { at[1] + 1, at[2] })
+        local moved, why = pcall(function()
+            local at = vim.api.nvim_buf_get_extmark_by_id(buf, cursor_marks, mark, {})
+            if applied and at[1] then
+                -- The mark may be after the last line, where no cursor can be.
+                local row = math.min(at[1] + 1, vim.api.nvim_buf_line_count(buf))
+                vim.api.nvim_win_set_cursor(win, { row, at[2] })
+            end
+        end)
+        if not moved then
+            debug("could not move a cursor: " .. why)
         end
     end
     vim.api.nvim_buf_clear_namespace(buf, cursor_marks, 0, -1)
     if applied then
-        -- The daemon writes what others typed: it is nothing of this user's to save.
-        vim.bo[buf].modified = modified
-        tab.n_failures, tab.seen = 0, tab.seen + 1
-        tab.tick = vim.api.nvim_buf_get_changedtick(buf)
-        tab.common = shared_text(buf)
-        send(tab, "applied", { seen = tab.seen })
         if vim.bo[buf].fileformat ~= fileformat then
             report(tab, true)
         end

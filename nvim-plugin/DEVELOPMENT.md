@@ -31,6 +31,8 @@ The plugin (`lua/teamtypev.lua`) keeps per buffer the tab, `turn`, `seen` and th
 
 - a change is reported as the whole text with where the new text ends, once per command (`vim.schedule` after `on_bytes`)
 - a patch applies only if nothing is unreported; the buffer keeps its `modified` state, as the daemon writes the file
+    - no autocommand fires while it applies, and `applied` is said before cursors move: once the text is in
+      the buffer, a failure must not turn it into typing, which the daemon would add again
 - a line that others put exactly at a cursor in column 0 goes before it, in every window: Neovim does so itself,
   except for the current window in insert mode, where an extmark does
 - a patch that does not apply is asked for again, 5 times, each later than the one before
@@ -44,7 +46,9 @@ The plugin (`lua/teamtypev.lua`) keeps per buffer the tab, `turn`, `seen` and th
     - saved before `opened`: close and open again, or the daemon would take the `open` for the older text
     - reloaded before `opened`: the same
 - `stopped`: `:w` writes it, asking first if the file holds neither the buffer's text, nor the last one known to be
-  there, nor any that the client was given (the daemon may have written any of them), then tries to share it again
+  there, nor one that the daemon may still have had to write, then tries to share it again
+    - those are the last 3 that the client was given, or the newest alone if the file held it when sharing stopped
+    - a rare needless question is better than overwriting what somebody put there, as by removing a line
     - it does not share it first, for the daemon to merge: `:w` is done when it returns, sharing is not
     - a client that gave up leaves a journal: the next save removes it, as the file then has its text
 - not shared: an encoding other than UTF-8, `mac` line ends

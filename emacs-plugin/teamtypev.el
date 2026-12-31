@@ -47,8 +47,11 @@ There are GROWN more characters between them than at that report.")
 (defvar-local teamtypev--common nil
   "Hash of the shared text that the daemon last showed to have, so that the file held it then.")
 
+(defconst teamtypev--n-reported-kept 3
+  "How many of the texts that the client was given may still be written to the file.")
+
 (defvar-local teamtypev--reported nil
-  "A set of the hashes of the texts that the client was given: the daemon may have written any.")
+  "The last texts that the client was given, newest first: the daemon may have written any of them.")
 
 (defvar-local teamtypev--dead-journals nil
   "The journals that a client which gave up left of this buffer: once it is saved, the file has
@@ -265,14 +268,15 @@ STARTS, if given, is `teamtypev--line-starts' of TEXT, to look up many positions
   (or (not (file-exists-p buffer-file-name))
       (let ((disk (teamtypev--disk-text buffer-file-name)))
         (or (equal (secure-hash 'sha1 disk) teamtypev--common)
-            (and teamtypev--reported (gethash (secure-hash 'sha1 disk) teamtypev--reported))
+            (member disk teamtypev--reported)
             (equal disk (teamtypev--buffer-content))))))
 
 (defun teamtypev--note-reported (text)
-  "Note that the client was given TEXT."
-  (unless teamtypev--reported
-    (setq-local teamtypev--reported (make-hash-table :test #'equal)))
-  (puthash (secure-hash 'sha1 text) t teamtypev--reported))
+  "Note that the client was given TEXT.
+Only the last few are kept, which the daemon may not have written yet.  An older one on disk was
+put there by somebody, such as who removed a line or restored a version."
+  (unless (equal text (car teamtypev--reported))
+    (setq-local teamtypev--reported (seq-take (cons text teamtypev--reported) teamtypev--n-reported-kept))))
 
 (defun teamtypev--protect-files ()
   "Keep Emacs from writing backup and auto-save files, or reverting, in a shared buffer."
@@ -362,7 +366,13 @@ DROP: Emacs writes the file itself, so what the daemon has not answered is not t
 (defun teamtypev--stopped (why)
   "Stop sharing the current buffer because of WHY.
 It stays an ordinary buffer, which Emacs saves: it asks first if the file changed meanwhile."
-  (let ((was-shared teamtypev--synced))
+  (let ((was-shared teamtypev--synced)
+        (newest (car teamtypev--reported)))
+    ;; A file that holds the newest text given will not get an older one written over it.
+    (when (and newest (file-exists-p buffer-file-name)
+               (equal (teamtypev--disk-text buffer-file-name) newest))
+      (setq-local teamtypev--common (secure-hash 'sha1 newest))
+      (setq-local teamtypev--reported (list newest)))
     (teamtypev--send 'close `(:tab ,teamtypev--tab :discard :json-false))
     (setq-local teamtypev--client nil)
     (setq-local teamtypev--synced nil)
@@ -915,15 +925,25 @@ The edits refer to the text before any of them, so they are applied from the end
                             (push (list (car change) (cadr change) (length (caddr change)))
                                   applied)))))
                       (when (consp buffer-undo-list)
-                        (if reshown
-                            (progn (teamtypev--forget-history buffer-undo-list)
-                                   (setq buffer-undo-list nil))
-                          ;; Pushed from the last change to the first, so sorted.
-                          (teamtypev--rebase-history applied))
-                        (teamtypev--end-stale-undo))))
-                  (mapc #'teamtypev--move-cursor passed)
+                        (condition-case err
+                            (progn
+                              (if reshown
+                                  (progn (teamtypev--forget-history buffer-undo-list)
+                                         (setq buffer-undo-list nil))
+                                ;; Pushed from the last change to the first, so sorted.
+                                (teamtypev--rebase-history applied))
+                              (teamtypev--end-stale-undo))
+                          ;; A history that does not fit the text would damage it.
+                          (error (setq buffer-undo-list nil)
+                                 (message "TeamTypeV: the undo history is dropped: %S" err))))))
+                  (dolist (cursor passed)
+                    (condition-case err
+                        (teamtypev--move-cursor cursor)
+                      (error (message "TeamTypeV: could not move a cursor: %S" err))))
                   new)
-              (error nil)))))
+              ;; Once the buffer has the text, it must be said to be applied, or it would count as
+              ;; typed.
+              (error (and (equal (teamtypev--buffer-content) new) new))))))
     (setq-local teamtypev--ignore-changes nil)))
 
 ;;; Cursors

@@ -361,20 +361,25 @@ def client_gives_up(daemon: str, command: str) -> None:
 def others_text_is_asked_about() -> None:
     """After a client gave up, what another program wrote is not overwritten unasked."""
     folder, nvim, file = shared("others", {"a.txt": "alpha\n"})
+    nvim.keys("ggOfirst<Esc>")
+    time.sleep(1)
+    nvim.keys("ggOsecond<Esc>")
+    time.sleep(1)
     pid = 0
     for _ in range(4):
         until("a new client", lambda: client_pid_or_none(nvim) not in [None, pid])
         pid = client_pid(nvim)
         os.kill(pid, signal.SIGKILL)
     until("given up", lambda: "keeps ending" in nvim.messages())
-    folder.outside("a.txt", lambda text: text + "another's\n")
+    # Another removes a line again: the file then holds what was typed before the newest text.
+    folder.outside("a.txt", lambda text: text.replace("second\n", ""))
     nvim.type(file, "typed")
     nvim.keys(":write<CR>")
     time.sleep(1)
     nvim.keys("n")
     time.sleep(0.5)
     check("changed on disk" in nvim.messages(), f"not asked: {nvim.messages()}")
-    check("another's" in folder.read("a.txt") and nvim.modified(file), folder.read("a.txt"))
+    check("second" not in folder.read("a.txt") and nvim.modified(file), folder.read("a.txt"))
 
 
 def typed_once(folder: Folder, nvim: Nvim) -> None:
