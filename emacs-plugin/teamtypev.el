@@ -466,8 +466,8 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
   (when (and teamtypev--client (not teamtypev--opened-with)
              (or even-unchanged (not (eql teamtypev--tick (buffer-chars-modified-tick)))))
     (setq-local teamtypev--turn (1+ teamtypev--turn))
-      ;; Those that wait were made before this: the daemon sends them again.
-      (setq-local teamtypev--held nil)
+    ;; Those that wait were made before this: the daemon sends them again.
+    (setq-local teamtypev--held nil)
     (let ((part (teamtypev--changed-part)))
       (setq-local teamtypev--tick (buffer-chars-modified-tick))
       (setq-local teamtypev--region nil)
