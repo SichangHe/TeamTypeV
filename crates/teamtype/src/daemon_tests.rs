@@ -790,6 +790,28 @@ async fn a_file_deleted_under_open_editors_comes_back_only_by_their_doing() {
     }
 }
 
+/// The save that first notices the deletion says what happened.
+#[tokio::test]
+async fn a_save_of_a_file_just_deleted_says_so() {
+    let dir = setup_filesystem_for_testing();
+    let mut actor = started(&dir);
+    let (uri, mut reader) = open_test_editor(&mut actor, &RelativePath::new("file1"));
+    received(&mut actor, &mut reader);
+    std::fs::remove_file(dir.path().join("file1")).unwrap();
+    request(
+        &mut actor,
+        1,
+        1,
+        EditorProtocolMessageFromEditor::Save { uri },
+    );
+    actor.settle();
+    let messages = received(&mut actor, &mut reader);
+    assert!(
+        format!("{messages:?}").contains("was deleted"),
+        "{messages:?}"
+    );
+}
+
 /// An editor asks a daemon that was started anew which of its edits arrived: the store knows.
 #[tokio::test]
 async fn an_editor_learns_after_a_restart_which_edits_arrived() {

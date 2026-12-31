@@ -777,11 +777,14 @@ impl DocumentActor {
                     match self.files.is_settled(&path) {
                         Ok(false) if !is_late => return Some(Request::Save(editor_id, id, path)),
                         Ok(false) => Err("Another program writes this file all the time".into()),
-                        Ok(true) if self.shared_text(&path).is_none() => Err(
-                            "The shared file is no longer UTF-8 text; reopen it before saving"
-                                .into(),
-                        ),
-                        Ok(true) => Ok(()),
+                        Ok(true) => match self.current_file_content(&path) {
+                            Some(document::Content::String(_)) => Ok(()),
+                            Some(document::Content::Bytes(_)) => Err(
+                                "The shared file is no longer UTF-8 text; reopen it before saving"
+                                    .into(),
+                            ),
+                            None => Err("The shared file was deleted".into()),
+                        },
                         Err(error) => Err(format!("Could not save shared file: {error:#}")),
                     }
                 };
