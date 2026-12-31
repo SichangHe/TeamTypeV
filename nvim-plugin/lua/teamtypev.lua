@@ -233,7 +233,7 @@ local function stopped(tab, why)
     cursor.untrack_cursor(tab.buf)
     -- A file that holds the newest text given will not get an older one written over it.
     local newest = tab.reported[#tab.reported]
-    if disk_text(tab.path) == newest then
+    if newest and disk_text(tab.path) == newest then
         tab.common, tab.reported = newest, { newest }
     end
     unshared[tab.buf] = {
@@ -416,7 +416,7 @@ local function save(buf)
         local saved, why, interrupted, is_kept = save_through_session(tab)
         if saved then
             remove_dead_journals(buf)
-            tab.common = shared_text(buf)
+            tab.common, tab.reported = shared_text(buf), {}
             local current = tab.tick == vim.api.nvim_buf_get_changedtick(buf)
             vim.bo[buf].modified = false
             if current then
@@ -449,7 +449,7 @@ local function save(buf)
         return not_saved(buf, err)
     end
     if gone then
-        gone.common = shared_text(buf)
+        gone.common, gone.reported = shared_text(buf), {}
     end
     remove_dead_journals(buf)
     vim.api.nvim_exec_autocmds("BufWritePost", { buffer = buf })
@@ -554,7 +554,8 @@ local function apply_patch(tab, patch)
     if applied then
         tab.n_failures, tab.seen = 0, tab.seen + 1
         tab.tick = vim.api.nvim_buf_get_changedtick(buf)
-        tab.common = shared_text(buf)
+        -- The daemon saved all it was given before it made the patch: nothing older comes again.
+        tab.common, tab.reported = shared_text(buf), {}
         -- Said before anything else is done: whatever fails then, the daemon must not take the patch for typing.
         send(tab, "applied", { seen = tab.seen })
     end

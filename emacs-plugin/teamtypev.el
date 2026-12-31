@@ -396,6 +396,10 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
   (dolist (journal teamtypev--dead-journals)
     (when (file-exists-p journal) (delete-file journal)))
   (setq-local teamtypev--dead-journals nil)
+  ;; Emacs wrote the file: nothing older that a client was given is to come again.
+  (when teamtypev--unshared-because
+    (setq-local teamtypev--common (secure-hash 'sha1 (teamtypev--buffer-content)))
+    (setq-local teamtypev--reported nil))
   (cond
    ;; Accepted meanwhile, it would be taken for the older text of the file.
    ((and teamtypev--client (not teamtypev--synced))
@@ -589,6 +593,7 @@ and the user says to write it anyway.  Only then does Emacs write what TeamTypeV
        nil)
       (_
        (setq-local teamtypev--common (secure-hash 'sha1 (teamtypev--buffer-content)))
+       (setq-local teamtypev--reported nil)
        (set-visited-file-modtime)
        ;; `basic-save-buffer' gives the buffer this coding system, here that of the answer,
        ;; and so would drop its CRLF line ends.
@@ -675,6 +680,7 @@ and the user says to write it anyway.  Only then does Emacs write what TeamTypeV
           (setq-local teamtypev--tick (buffer-chars-modified-tick))
           (setq-local teamtypev--hooked-tick teamtypev--tick)
           (setq-local teamtypev--common (secure-hash 'sha1 (teamtypev--buffer-content)))
+          (setq-local teamtypev--reported nil)
           (teamtypev--send 'applied `(:tab ,teamtypev--tab :seen ,teamtypev--seen))
           ;; If something else changed the buffer while applying (hooks), tell the client.
           (unless (equal new (teamtypev--buffer-content))

@@ -469,6 +469,57 @@ do
     transport.connect = original
 end
 
+-- Of a file that is no longer shared, a text that the daemon has since written past is another's: somebody put
+-- it back, as by removing a line. After a patch, or a save, nothing older is to come again.
+do
+    local transport = require("teamtypev.connection")
+    local original, confirm = transport.connect, vim.fn.confirm
+    local handlers
+    local sent = {}
+    transport.connect = function(_, _, dispatchers)
+        handlers = dispatchers
+        local function record(_, method, params)
+            table.insert(sent, { method = method, params = params })
+        end
+        return { send_notification = record, send_request = record }
+    end
+    local plugin = require("teamtypev")
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir, "p")
+    vim.fn.writefile({ "one" }, dir .. "/file")
+    plugin.config("older", {
+        cmd = {},
+        root_dir = function(_, start)
+            start(dir)
+        end,
+    })
+    plugin.enable("older")
+    vim.cmd("silent! only! | silent edit " .. vim.fn.fnameescape(dir .. "/file"))
+    local buf = vim.api.nvim_get_current_buf()
+    local tab
+    for _, message in ipairs(sent) do
+        tab = message.method == "open" and message.params.tab or tab
+    end
+    handlers.notification("opened", { tab = tab })
+    vim.api.nvim_buf_set_lines(buf, 1, 1, true, { "typed" })
+    vim.wait(0)
+    handlers.notification("patch", { tab = tab, turn = 1, delta = { edit(0, 0, 0, 0, "theirs\n") } })
+    handlers.notification("stopped", { tab = tab, why = "a test" })
+    vim.fn.writefile({ "one", "typed" }, dir .. "/file")
+    local asked = false
+    vim.fn.confirm = function()
+        asked = true
+        return 2
+    end
+    pcall(vim.cmd, "silent write")
+    check(asked, "an older text on disk is overwritten without a question")
+    vim.fn.confirm = confirm
+    plugin.enable("older", false)
+    vim.cmd("bwipeout!")
+    vim.fn.delete(dir, "rf")
+    transport.connect = original
+end
+
 if failures > 0 then
     print(failures .. " check(s) failed")
     vim.cmd("cquit 1")

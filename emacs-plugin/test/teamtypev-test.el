@@ -121,6 +121,18 @@
             (should-not (known "d"))))  ; the newest was written
       (delete-file file))))
 
+;; A patch comes only once the daemon has saved all it was given before.
+(ert-deftest teamtypev-after-a-patch-no-older-text-is-overwritten-unasked ()
+  (let ((file (make-temp-file "teamtypev-test")))
+    (unwind-protect
+        (teamtypev-test--with-buffer "a\n"
+          (setq-local buffer-file-name file)
+          (teamtypev--note-reported "typed\n")
+          (teamtypev-test--patch-one 0 0 0 0 0 "X")
+          (write-region "typed\n" nil file nil 'silent)
+          (should-not (teamtypev--file-is-known)))
+      (delete-file file))))
+
 ;; Else the daemon would take the text of the patch for typed, and it would be there twice.
 (ert-deftest teamtypev-what-fails-after-a-patch-leaves-it-applied ()
   (dolist (fails '(teamtypev--move-cursor teamtypev--rebase-history teamtypev--end-stale-undo))
