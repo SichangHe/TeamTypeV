@@ -4,8 +4,7 @@
 
 //! Who touched the files that this program wrote: Linux tells at once of each file that is opened,
 //! changed or closed (`inotify`), whoever does it, this program included. So one that nobody opened
-//! has what was written, unread, and nobody can write to one that all who opened it closed again, once
-//! it is out of its place.
+//! has what was written, unread. Who has one open now it does not tell: messages come late or not at all.
 //!
 //! Only on file systems of this computer: another one's programs open files unseen.
 
@@ -23,16 +22,6 @@ mod linux {
 
     use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 
-    /// ext2 to ext4, Btrfs, XFS, F2FS, ZFS, bcachefs, tmpfs.
-    const LOCAL: [u64; 7] = [
-        0xEF53,
-        0x9123_683E,
-        0x5846_5342,
-        0xF2F5_2010,
-        0x2FC1_2FC1,
-        0xCA45_1A4E,
-        0x0102_1994,
-    ];
     /// The watcher of the shared directory needs watches too, and a user has not many.
     const MAX_FILES: usize = 100;
 
@@ -41,7 +30,6 @@ mod linux {
         watch: i32,
         /// Until it is opened or changed.
         content: Option<Vec<u8>>,
-        n_open: i64,
     }
 
     /// The files that this program wrote last.
@@ -53,24 +41,16 @@ mod linux {
     }
 
     impl Written {
-        /// `staged` has the content, nobody knows its name yet, and it goes to `place`.
-        pub fn add(&mut self, id: u64, staged: &Path, place: &Path, content: &[u8]) {
-            let is_local = rustix::fs::statfs(staged)
-                .is_ok_and(|system| LOCAL.contains(&u64::try_from(system.f_type).unwrap_or(0)));
-            if is_local {
+        /// `staged` has the content, and nobody knows its name yet.
+        pub fn add(&mut self, id: u64, staged: &Path, content: &[u8]) {
+            if crate::sandbox::is_on_local_disk(staged) {
                 self.update();
-                // Then it counts as open.
-                let _ = self.watch(id, staged, place, content);
+                // Then it counts as read.
+                let _ = self.watch(id, staged, content);
             }
         }
 
-        fn watch(
-            &mut self,
-            id: u64,
-            staged: &Path,
-            place: &Path,
-            content: &[u8],
-        ) -> rustix::io::Result<()> {
+        fn watch(&mut self, id: u64, staged: &Path, content: &[u8]) -> rustix::io::Result<()> {
             if self.events.is_none() {
                 self.events = Some(inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)?);
             }
@@ -85,17 +65,10 @@ mod linux {
             {
                 let _ = inotify::remove_watch(events, file.watch);
             }
-            let flags = WatchFlags::OPEN | WatchFlags::CLOSE_WRITE | WatchFlags::CLOSE_NOWRITE;
-            // Linux makes the same event twice in a row into 1, so 2 programs that open the file would
-            // look like 1. With its directory watched too, each time gives 2 different ones.
-            for directory in [staged, place].map(Path::parent).into_iter().flatten() {
-                inotify::add_watch(events, directory, flags)?;
-            }
-            let flags = flags | WatchFlags::MODIFY | WatchFlags::DONT_FOLLOW;
+            let flags = WatchFlags::OPEN | WatchFlags::MODIFY | WatchFlags::DONT_FOLLOW;
             let file = File {
                 watch: inotify::add_watch(events, staged, flags)?,
                 content: Some(content.to_vec()),
-                n_open: 0,
             };
             self.files.insert(id, file);
             Ok(())
@@ -107,13 +80,8 @@ mod linux {
             self.files.get(&id)?.content.as_ref()
         }
 
-        /// Whether surely nobody has it open. As of the last `update`.
-        pub fn is_closed(&self, id: u64) -> bool {
-            self.files.get(&id).is_some_and(|file| file.n_open <= 0)
-        }
-
         /// Takes in what Linux tells, and frees what is not needed any more.
-        pub fn update(&mut self) {
+        fn update(&mut self) {
             let Some(events) = &self.events else {
                 return;
             };
@@ -126,7 +94,7 @@ mod linux {
                         let mut files = self.files.iter_mut();
                         let found = files.find(|(_, file)| file.watch == event.wd());
                         let Some((&id, file)) = found else {
-                            // Of a directory.
+                            // Not watched any more.
                             continue;
                         };
                         let what = event.events();
@@ -136,12 +104,6 @@ mod linux {
                             continue;
                         }
                         file.content = None;
-                        if what.contains(ReadFlags::OPEN) {
-                            file.n_open += 1;
-                        } else if what.intersects(ReadFlags::CLOSE_WRITE | ReadFlags::CLOSE_NOWRITE)
-                        {
-                            file.n_open -= 1;
-                        }
                     }
                     Err(rustix::io::Errno::INTR) => {}
                     Err(rustix::io::Errno::AGAIN) => return,
@@ -160,27 +122,17 @@ mod linux {
         use super::*;
 
         #[test]
-        fn who_has_a_file_open() {
+        fn a_file_that_nobody_opened() {
             let dir = tempfile::tempdir().expect("a directory");
-            let (staged, place) = (dir.path().join("staged/1"), dir.path().join("file"));
-            fs::create_dir(dir.path().join("staged")).expect("made");
+            let (staged, place) = (dir.path().join("staged"), dir.path().join("file"));
             fs::write(&staged, "text").expect("written");
             let mut written = Written::default();
-            written.add(1, &staged, &place, b"text");
+            written.add(1, &staged, b"text");
             fs::rename(&staged, &place).expect("moved");
             assert_eq!(written.content(1), Some(&b"text".to_vec()));
-            assert!(written.is_closed(1));
-            let open = || fs::File::open(&place).expect("there");
-            let mut handles = vec![open(), open(), open()];
-            let last = handles.pop();
-            drop(handles);
-            written.update();
-            assert!(!written.is_closed(1), "1 of 3 is left");
-            fs::rename(&place, &staged).expect("moved");
-            drop(last);
+            assert_eq!(written.content(2), None, "not known");
+            fs::File::open(&place).expect("there");
             assert_eq!(written.content(1), None);
-            assert!(written.is_closed(1));
-            assert!(!written.is_closed(2), "not known");
         }
     }
 }
@@ -199,16 +151,10 @@ mod others {
         reason = "the same as on Linux"
     )]
     impl Written {
-        pub const fn add(&mut self, _: u64, _: &Path, _: &Path, _: &[u8]) {}
+        pub const fn add(&mut self, _: u64, _: &Path, _: &[u8]) {}
 
         pub const fn content(&mut self, _: u64) -> Option<&Vec<u8>> {
             None
         }
-
-        pub const fn is_closed(&self, _: u64) -> bool {
-            false
-        }
-
-        pub const fn update(&mut self) {}
     }
 }

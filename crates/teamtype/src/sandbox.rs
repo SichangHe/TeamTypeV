@@ -460,12 +460,6 @@ fn unread(dir: &OwnedFd, name: &OsStr, written: &mut Written) -> Option<(Look, T
     Some((Look::File { id, bytes }, times(&stat)))
 }
 
-/// The identity of this staged file, as `Look` has it.
-pub fn identity_of_staged(base_dir: &Path, name: u64) -> Option<u64> {
-    let dir = open_staged_dir(base_dir).ok()?;
-    identity(&dir, OsStr::new(&staged_name(name))).ok()
-}
-
 /// `Place::changed_ns` and `Place::written_ns`.
 type Times = (i128, i128);
 
@@ -709,11 +703,54 @@ pub fn stamp_of_staged(base_dir: &Path, name: u64) -> Option<Stamp> {
     ))
 }
 
+/// Whether nobody has this staged file open to write. `None`: the system does not tell.
+pub fn is_staged_closed(base_dir: &Path, name: u64) -> Option<bool> {
+    #[cfg(test)]
+    if matches!(fault::told_open(), fault::Open::CannotTell) {
+        return None;
+    }
+    let dir = open_staged_dir(base_dir).ok()?;
+    // Not blocked by a pipe that someone put there.
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = rustix::fs::openat(&dir, staged_name(name), flags, Mode::empty()).ok()?;
+    let file = File::from(file);
+    (file.metadata().ok()?.is_file() && is_on_local_disk(&file_path(base_dir, name)))
+        .then(|| teamtypev_file_lease::nobody_writes(&file))
+        .flatten()
+}
+
+/// Whether no other computer can change this file unseen by this one.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn is_on_local_disk(file: &Path) -> bool {
+    /// ext2 to ext4, Btrfs, XFS, F2FS, ZFS, bcachefs, tmpfs.
+    const LOCAL: [u64; 7] = [
+        0xEF53,
+        0x9123_683E,
+        0x5846_5342,
+        0xF2F5_2010,
+        0x2FC1_2FC1,
+        0xCA45_1A4E,
+        0x0102_1994,
+    ];
+    rustix::fs::statfs(file)
+        .is_ok_and(|system| LOCAL.contains(&u64::try_from(system.f_type).unwrap_or(0)))
+}
+
+/// Not known.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const fn is_on_local_disk(_: &Path) -> bool {
+    false
+}
+
+fn file_path(base_dir: &Path, name: u64) -> PathBuf {
+    base_dir.join(STAGED_DIR).join(staged_name(name))
+}
+
 /// Which of these staged files a program of this user has open to write; not told of files that are
 /// only mapped into memory. `None`: the system does not tell. Asks for the open files of every
 /// process: about 10 ms on Linux, more elsewhere.
 pub fn staged_open_to_write(base_dir: &Path, names: &[u64]) -> Option<Vec<u64>> {
-    let file = |name: &u64| base_dir.join(STAGED_DIR).join(staged_name(*name));
+    let file = |name: &u64| file_path(base_dir, *name);
     let ids: Vec<_> = names
         .iter()
         .filter_map(|name| {

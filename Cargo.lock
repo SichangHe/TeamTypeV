@@ -4625,6 +4625,7 @@ dependencies = [
  "serde",
  "serde_json",
  "similar",
+ "teamtypev-file-lease",
  "tempfile",
  "time",
  "tokio",
@@ -4638,6 +4639,14 @@ dependencies = [
  "verus_builtin_macros",
  "vstd",
  "web-time",
+]
+
+[[package]]
+name = "teamtypev-file-lease"
+version = "0.9.2"
+dependencies = [
+ "libc",
+ "tempfile",
 ]
 
 [[package]]

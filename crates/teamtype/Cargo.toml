@@ -78,6 +78,7 @@ async-trait.workspace = true
 constant_time_eq = "0.4"
 blake3 = "1"
 docstr.workspace = true
+teamtypev-file-lease.workspace = true
 futures.workspace = true
 ignore = "0.4"
 nix = { version = "0.29", features = ["signal", "process", "poll", "term", "fs", "resource"] }
