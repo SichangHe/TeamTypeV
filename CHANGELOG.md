@@ -8,6 +8,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 # Unreleased
 
+- Text that another program goes on writing to a file which it opened before TeamTypeV wrote it is no longer lost, on Linux. It was if others read the file at the same moment.
 - Emacs asks before a save overwrites what it does not know, and keeps unsaved typing when a signal ends it.
 - Emacs no longer creates a file again that was deleted while the daemon was away.
 - Emacs can always save. Without a daemon the client saves by the daemon's rules; ignored and refused files are ordinary files. A failure to share says why and heals by itself.

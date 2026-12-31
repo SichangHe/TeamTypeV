@@ -78,11 +78,12 @@ states
 - shared file: `Clean(base)`, or `Intent(base, new, name, identity)` while it may be exchanged
 - displaced file: `base`; watched like a shared one, for 2 minutes, and as long as a program has it open to write
   - so late writes through a handle are merged
-  - after 50 ms one that the daemon wrote and surely nobody has open: Linux tells of all who open and close it (`inotify`, `written.rs`)
+  - goes after 50 ms if surely nobody has it open to write: Linux gives a read lease only then (`crates/file-lease`)
+    - not by counting who opens and closes it (`inotify`): 2 programs that open it at once look like 1, though both closes are told, and a close comes late while a program lists open files; so a file went that a program still wrote to, in 8 of 120 simulated runs beside a program that reads the files
     - so nearly none reach the disk while someone types; Linux may write a file there within seconds
-    - not told: a file that others wrote, the daemon's before the last 100, network disks, macOS
+    - not told: a file of another user, macOS, and file systems not known to be of this computer only, such as network disks and containers' `overlay`
   - more than 16 MB or 1000 of them: the oldest go after 5 s, if nobody has them open
-  - who has it open: `/proc` on Linux (10 ms), `lsof` on macOS (seconds); asked only when one is about to go, on a thread of its own, every 10 s at most for the same one, and for at most 1/50 of the time; the next look takes the answer
+  - who has it open, where no lease tells: `/proc` on Linux (10 ms), `lsof` on macOS (seconds); asked only when one is about to go, on a thread of its own, every 10 s at most for the same one, and for at most 1/50 of the time; the next look takes the answer
   - it does not tell: none go until there are too many; then the oldest that are older than 2 minutes, and a program that still writes to one of these loses that. Cost: up to 16 MB or 1000 files, looked at 5 times per s
 
 look at the shared file (`Clean`)
@@ -171,7 +172,7 @@ limits
   - a file deleted just before may be back
   - a new file that somebody deletes after the restart, before the daemon runs, comes back; the user is told
   - the disk was pulled or its image restored, while the computer went on: not noticed
-- a late write by a program of another user, or through memory-mapped files, or on macOS, after 2 minutes: lost; at once if 2 programs opened the file in the same microsecond, which Linux may tell once
+- where no lease tells who writes: a late write by a program of another user, or through memory-mapped files, after 2 minutes is lost
 - 2 people type the same at the same place at the same moment: it is there once
 - both sides have the same change, and one typed on in its last line: that line is there twice (losing `- a` because of `- apple` would be worse)
 - after a kill, the editor wrote the file itself: text typed here is there twice if the editor also changed something before or inside it, and so is a peer's text right after it that the editor already had

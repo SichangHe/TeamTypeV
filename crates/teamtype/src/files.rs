@@ -55,7 +55,7 @@ pub const QUIET_WITHOUT_TEXT: Duration = Duration::from_secs(2);
 const MAX_BUSY: Duration = Duration::from_secs(2);
 /// A file that was taken out of its place is kept for so long, and longer while a program has it open.
 const KEEP: Duration = Duration::from_secs(120);
-/// The same for one that surely nobody has open (`Written`): more than a program takes from finding a file
+/// The same for one that surely nobody has open to write (`is_staged_closed`): more than a program takes from finding a file
 /// by its name to having it open. Linux may write any file to the disk itself within a few seconds; one
 /// that is gone by then costs nothing, which counts while someone types.
 const KEEP_CLOSED: Duration = Duration::from_millis(50);
@@ -213,8 +213,10 @@ struct Watching {
     /// When it had this stamp, it was its base.
     stamp: Option<Stamp>,
     since: Instant,
-    /// See `Staged::id`.
-    id: Option<u64>,
+    /// Not earlier the system is asked again whether surely nobody writes to it.
+    lease_after: Instant,
+    /// Somebody had it open to write when the system was last asked for a lease.
+    is_held: bool,
     /// It was never in the place of a shared file: nobody has a reason to have it open.
     is_unused: bool,
     /// Not earlier it is asked whether the file is open.
@@ -229,7 +231,8 @@ impl Watching {
             is_waiting: true,
             stamp: None,
             since: now,
-            id: None,
+            lease_after: now,
+            is_held: false,
             is_unused: false,
             ask_after: now,
         }
@@ -1333,16 +1336,18 @@ impl Files {
     fn may_go(&mut self) -> HashSet<u64> {
         let now = self.now;
         let mut leaving = HashSet::new();
-        self.written.update();
         for (&name, watching) in &mut self.displaced {
-            if now.duration_since(watching.since) < KEEP_CLOSED {
+            let age = now.duration_since(watching.since);
+            if age < KEEP_CLOSED || now < watching.lease_after {
                 continue;
             }
-            if watching.id.is_none() {
-                watching.id = sandbox::identity_of_staged(&self.base_dir, name);
-            }
-            if watching.id.is_some_and(|id| self.written.is_closed(id)) {
+            let is_closed = sandbox::is_staged_closed(&self.base_dir, name);
+            watching.is_held = is_closed == Some(false);
+            if is_closed == Some(true) {
                 leaving.insert(name);
+            } else {
+                // Many can be open for long.
+                watching.lease_after = now + (age / 8).min(ASK_AGAIN);
             }
         }
         let size = |watching: &Watching| {
@@ -1365,7 +1370,9 @@ impl Files {
                 KEEP
             };
             let age = now.duration_since(watching.since);
-            if age >= keep && watching.ask_after <= now && !leaving.contains(name) {
+            // `/proc` does not tell of mapped files and other users.
+            let may_ask = !watching.is_held && watching.ask_after <= now;
+            if age >= keep && may_ask && !leaving.contains(name) {
                 has_unused |= watching.is_unused;
                 due.push((*name, is_full && is_too_many && age >= KEEP));
             }
@@ -1594,7 +1601,7 @@ impl Files {
                             let id = sandbox::stage(&self.base_dir, name, bytes, &place)?;
                             let dir = self.base_dir.join(sandbox::STAGED_DIR);
                             let staged = dir.join(sandbox::staged_name(name));
-                            self.written.add(id, &staged, &place, bytes);
+                            self.written.add(id, &staged, bytes);
                             id
                         }
                         None => id,
@@ -3351,19 +3358,13 @@ mod tests {
         assert!(folder.staged().len() <= MAX_DISPLACED);
     }
 
-    /// What we wrote and nobody has open goes at once, also where the system does not tell who has files
-    /// open; what somebody opened stays.
+    /// What nobody has open to write goes at once; what somebody has open stays, also when the list of
+    /// open files lacks it.
     #[test]
     #[cfg(target_os = "linux")]
     fn files_that_nobody_has_open_go_at_once() {
         let mut folder = Folder::with("0\n");
-        fault::tell_open(fault::Open::CannotTell);
-        folder.shares("1\n0\n");
-        folder.reconcile(false).expect("works");
-        folder.now += 2 * KEEP;
-        folder.settle();
-        // The one that the user wrote.
-        assert_eq!(folder.staged().len(), 1);
+        fault::tell_open(fault::Open::Inodes(vec![]));
         for n in 0..5 {
             folder.shares(&format!("{n}\n1\n0\n"));
             folder.reconcile(false).expect("works");
@@ -3372,7 +3373,7 @@ mod tests {
                 folder.now += wait;
                 folder.reconcile(false).expect("works");
             }
-            assert_eq!(folder.staged().len(), 1, "write {n}");
+            assert_eq!(folder.staged().len(), 0, "write {n}");
         }
         let mut handle = File::options()
             .append(true)
@@ -3382,10 +3383,14 @@ mod tests {
         folder.reconcile(false).expect("works");
         folder.now += 2 * KEEP;
         folder.settle();
-        assert_eq!(folder.staged().len(), 2);
+        assert_eq!(folder.staged().len(), 1);
         handle.write_all(b"late\n").expect("written");
         folder.settle();
         folder.assert_has("5\n1\n0\nlate\n", "nothing is lost");
+        drop(handle);
+        folder.now += 2 * KEEP;
+        folder.settle();
+        assert_eq!(folder.staged().len(), 0);
     }
 
     /// Whenever the late write comes, also right before the deletion, it is merged.

@@ -58,7 +58,7 @@ jobs:
       - name: Compile e2e fuzzer
         run: cargo test --locked --no-default-features --no-run --test fuzzer
       - name: Run default unit tests
-        run: cargo test --locked --no-default-features -p teamtypev
+        run: cargo test --locked --no-default-features -p teamtypev -p teamtypev-file-lease
       - name: Run the tests that stress the disk
         run: cargo test --locked --no-default-features -p teamtypev --lib swapped_for_symlink -- --ignored
       - name: Run CLI tests
