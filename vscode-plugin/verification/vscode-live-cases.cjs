@@ -255,7 +255,9 @@ const between = {
             const lines = require("node:readline").createInterface({input: client})
             lines.on("line", (line) => {
                 const {method, id, params} = JSON.parse(line)
-                if (method === "daemonWriter") client.write(JSON.stringify({jsonrpc: "2.0", id, result: "success"}) + "\n")
+                // What the client asks before `open`.
+                const result = {daemonWriter: {namedEdits: 1}, applied: {n: null}}[method]
+                if (result) client.write(JSON.stringify({jsonrpc: "2.0", id, result}) + "\n")
                 if (method === "open" && path.basename(vscode.Uri.parse(params.uri).path) === FILE) opening = client
             })
         })

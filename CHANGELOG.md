@@ -20,6 +20,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 - `applied` can also say which version of the document the editor's text came from, and a named `open` may name it, so that the daemon merges what was typed instead of comparing 2 texts. Older plugins work as before.
 - Emacs: a line that others add where your cursor rests at the start of a line now goes before the cursor, so that what you type next does not join it.
 - The Neovim plugin uses `teamtypev client --session`; update TeamTypeV together with the plugin. As in any buffer, a shared one is now `modified` after typing until `:w`, which saves through the session, also without a daemon. `u` still takes back others' text typed since.
+- The VS Code extension uses `teamtypev client --session`; update TeamTypeV together with the extension. Unsaved tabs that VS Code brings back after a reload, a crash or a quit are merged, no longer doubled; what cannot be merged safely goes to `.teamtypev/trash`, and a message names the file. Save works without a daemon.
 - A file changed while the daemon was down is merged word by word, so that text which others delete meanwhile does not tear the new words apart.
 
 # 0.9.2 (2026-07-08)

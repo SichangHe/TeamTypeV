@@ -47,7 +47,7 @@ Then open a text file. The extension replaces the ordinary tab with a shared tab
 
 ## Saving and closing
 
-TeamTypeV writes the file for you; Save only makes it do so now. A shared tab keeps the dot for unsaved changes, and VS Code asks when you close it. Either answer is safe: **Don't Save** takes nobody's text back. (The extension does not save by itself, because saving can trim or format text that people are still typing.)
+TeamTypeV writes the file for you; Save only makes it do so now, also while TeamTypeV is not running. A shared tab keeps the dot for unsaved changes, and VS Code asks when you close it. Either answer is safe: **Don't Save** takes nobody's text back. (The extension does not save by itself, because saving can trim or format text that people are still typing.)
 
 ## Undo
 
@@ -58,7 +58,9 @@ TeamTypeV writes the file for you; Save only makes it do so now. A shared tab ke
 ## When something goes wrong
 
 - **The file was already open** before TeamTypeV started: close it and open it again.
-- **The status bar says "TeamTypeV: not running":** click it to start TeamTypeV again. The shared tabs reconnect by themselves within 30 seconds, and what you and others typed meanwhile is merged. If TeamTypeV crashed just as it took in an edit of yours, that text can appear twice.
+- **The status bar says "TeamTypeV: not running":** click it to start TeamTypeV again. The shared tabs reconnect by themselves, and what you and others typed meanwhile is merged.
+- **A save fails as the TeamTypeV daemon does not answer:** what you typed is kept; save again later, or restart TeamTypeV.
+- **A tab "now shows the shared text" and names a copy:** the tab had text of yours that could not be merged safely, mostly what was typed while TeamTypeV, VS Code or its extensions were restarting. Copy what is missing from the file that the message opens, in `.teamtypev/trash`.
 - **You are asked to close the tab and reopen the file:** TeamTypeV could not share it again by itself.
 - **There are no TeamTypeV commands in the Command Palette:** the folder may be in Restricted Mode. Run **Workspaces: Manage Workspace Trust** and trust it, if you do.
 - **The extension could not run the program:** it looks in your `PATH` and then in `~/.local/bin`. For another place, set `cmd` below to the full path followed by `"client"`.

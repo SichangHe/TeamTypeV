@@ -491,7 +491,7 @@ export class Session {
 async function showCopied(uri: string, file: string) {
     const open = "Open Copy"
     const choice = await vscode.window.showWarningMessage(
-        `TeamTypeV: ${vscode.Uri.parse(uri).fsPath} now shows the shared text. It did not have some text of yours, such as what was typed while TeamTypeV or VS Code was not running, and it cannot be merged safely. Your version is in ${file}: copy what is missing from there.`,
+        `TeamTypeV: ${vscode.Uri.parse(uri).fsPath} now shows the shared text. It did not have some text of yours, such as what was typed while TeamTypeV, VS Code or its extensions were restarting or not running, and it cannot be merged safely. Your version is in ${file}: copy what is missing from there.`,
         open,
     )
     if (choice === open) await vscode.window.showTextDocument(vscode.Uri.file(file), {preview: false})

@@ -13,7 +13,7 @@ checks that do not run by themselves
 
 what no test sees
 - undo in Neovim (`u`) and VS Code (Ctrl+Z) takes back others' text; the guide warns
-- VS Code: renaming a shared tab has no test
+- VS Code: the client of the window before a reload still held a tab's journal, so the new one made a copy; only measured in a real window
 
 a new client: each plugin once got these wrong; test each as the user sees it
 - undo, CRLF, emoji (the protocol counts Unicode characters), `( ) [ ] @ + = , & ! '` in paths, a symlinked folder
