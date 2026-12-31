@@ -301,7 +301,8 @@
         (set-visited-file-modtime)
         (setq-local buffer-file-coding-system 'utf-8-dos)
         (let (saved)
-          (cl-letf (((symbol-function 'jsonrpc-request)
+          (cl-letf (((symbol-function 'jsonrpc--process) #'ignore)
+                    ((symbol-function 'jsonrpc-request)
                      (lambda (_conn method _params &rest _)
                        (when (eq method 'save)
                          ;; As the real request leaves it, having read the answer.
