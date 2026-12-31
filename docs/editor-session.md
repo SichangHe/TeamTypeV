@@ -158,5 +158,5 @@ found by the simulation, not by reading
 - the client still handles the whole text per change: its time per key grows with the file (20 keys in 1 MB reach the disk in 0.2 s, release build)
 - a daemon that forgot a session while it had an unanswered edit: that edit may be there twice
 - an editor that stops reading grows the client's memory
-- after `:w!` past a hung daemon, what that daemon had already received may be there twice once it goes on: it merges its edits with a file that holds them. Telling it to drop them needs a way to reach it
+- once an editor wrote the file itself past a hung daemon, what that daemon had already received may be there twice when it goes on. An editor does so after `:w!`, or after `:w` of a file that is no longer shared as its client died more than 3 times in a minute: it merges its edits with a file that holds them. Telling it to drop them needs a way to reach it
 - without a daemon the files are written only at a save
