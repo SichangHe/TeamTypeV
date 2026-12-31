@@ -14,6 +14,7 @@ We're happy you want to contribute to TeamTypeV!
 ## Finding your way
 
 - `crates/teamtype`: the `teamtypev` program, that is the daemon and the command line
+- `crates/file-lease`: whether a program has a file open to write; the only unsafe code
 - `nvim-plugin`, `vscode-plugin`, `emacs-plugin`: the editor plugins
 - `book`: the user documentation; `crates/teamtype/src/guide` holds the pages that `teamtypev guide` prints
 - `docs`: [how the program is built and why](docs/README.md)

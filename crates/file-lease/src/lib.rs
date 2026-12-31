@@ -13,7 +13,7 @@ use std::fs::File;
 ///
 /// `None`: the system does not tell, such as for a file of another user. Only for files on disks of this
 /// computer: others write to a network disk unseen. `file` must be open to read only.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[must_use]
 pub fn nobody_writes(file: &File) -> Option<bool> {
     use std::io::{Error, ErrorKind};
@@ -46,7 +46,7 @@ pub fn nobody_writes(file: &File) -> Option<bool> {
 }
 
 /// The system does not tell.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 #[must_use]
 pub const fn nobody_writes(_: &File) -> Option<bool> {
     None

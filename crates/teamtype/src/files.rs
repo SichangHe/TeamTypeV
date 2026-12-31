@@ -1347,7 +1347,7 @@ impl Files {
                 leaving.insert(name);
             } else {
                 // Many can be open for long.
-                watching.lease_after = now + age / 8;
+                watching.lease_after = now + (age / 8).min(ASK_AGAIN);
             }
         }
         let size = |watching: &Watching| {
