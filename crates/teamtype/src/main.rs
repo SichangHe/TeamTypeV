@@ -177,15 +177,24 @@ async fn main() -> Result<()> {
                 });
             agent_edit::prepare_snapshot(&directory, &agent, &file)?;
             let timer = teamtypev::perf::timer("agent_edit.run");
-            let content = agent_edit::run(&directory, &file, &old?, &new?).await?;
+            let (content, record) =
+                agent_edit::run(&directory, &agent, &file, &old?, &new?).await?;
             timer.done(&[]);
             teamtypev::perf::flush();
             if let Err(error) =
                 agent_edit::save_snapshot(&directory, &agent, &file, content.as_bytes())
             {
-                eprintln!("Agent edit succeeded, but saving its snapshot failed: {error}");
+                agent_edit::tell(&format!(
+                    "Agent edit succeeded, but saving its snapshot failed: {error}"
+                ));
             }
-            return Ok(());
+            // Last: until here, the same command run again is told that the edit is in.
+            if let Some(record) = record {
+                record.remove();
+            }
+            // At once: killed while the program winds down, after its record is gone, it would
+            // seem interrupted and be run again.
+            exit(0);
         }
         Commands::History { action } => {
             return history_command(&directory, action).await;

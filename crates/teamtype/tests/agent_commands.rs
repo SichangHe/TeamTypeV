@@ -780,6 +780,18 @@ fn fake_daemon_with_other_text(
             (count != 0)
                 .then(|| serde_json::from_str::<serde_json::Value>(&line).expect("agent JSON"))
         };
+        assert_eq!(read().expect("question")["method"], "daemonWriter");
+        // Another's cursor, which a daemon tells a new editor before it answers.
+        writeln!(
+            socket,
+            r#"{{"jsonrpc":"2.0","method":"cursor","params":{{}}}}"#
+        )
+        .expect("cursor");
+        writeln!(
+            socket,
+            r#"{{"jsonrpc":"2.0","id":0,"result":{{"namedEdits":1}}}}"#
+        )
+        .expect("answer");
         let open = read().expect("open request");
         assert_eq!(open["method"], "open");
         assert_eq!(open["params"]["content"], "disk content\n");
@@ -1434,4 +1446,464 @@ async fn history_lists_shows_and_restores_an_emptied_file() {
         after.lines().count() > count,
         "restoring adds a version: {after}"
     );
+}
+
+struct Daemon(std::process::Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Daemon {
+    fn share(directory: &Path) -> Self {
+        let child = Command::new(env!("CARGO_BIN_EXE_teamtypev"))
+            .arg("--directory")
+            .arg(directory)
+            .current_dir(directory)
+            .args(["share", "--no-join-code"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("daemon");
+        let mut daemon = Self(child);
+        wait_until_listening(&mut daemon.0, &directory.join(".teamtypev/socket"));
+        daemon
+    }
+
+    fn signal(&self, signal: nix::sys::signal::Signal) {
+        let pid = nix::unistd::Pid::from_raw(self.0.id().try_into().expect("process id"));
+        nix::sys::signal::kill(pid, signal).expect("signal the daemon");
+    }
+}
+
+/// A shared directory whose file holds `mark`, with its daemon.
+fn shared_mark() -> (tempfile::TempDir, Daemon) {
+    let dir = tempfile::tempdir().expect("project");
+    std::fs::create_dir(dir.path().join(".teamtypev")).expect("metadata");
+    std::fs::write(dir.path().join("note.txt"), "one mark two\n").expect("file");
+    let daemon = Daemon::share(dir.path());
+    (dir, daemon)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HeldAt {
+    /// The edit, before the daemon gets it.
+    Sending,
+    /// The daemon's answer that it has the edit.
+    Applied,
+    /// A rerun's question whether the daemon has the edit of an earlier run.
+    Asking,
+}
+
+/// Stands between the next command and the daemon until the message of `HeldAt`, and holds that.
+struct Held {
+    reached: std::sync::mpsc::Receiver<()>,
+    /// Whether to pass the held message on, or to cut the connection.
+    go: std::sync::mpsc::Sender<bool>,
+}
+
+impl Held {
+    fn new(directory: &Path, at: HeldAt) -> Self {
+        use std::os::unix::net::UnixStream;
+        let socket = directory.join(".teamtypev/socket");
+        let real = directory.join(".teamtypev/real");
+        std::fs::rename(&socket, &real).expect("move the daemon's socket");
+        let listener = UnixListener::bind(&socket).expect("proxy socket");
+        let (reach, reached) = std::sync::mpsc::channel();
+        let (go, going) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (agent, _) = listener.accept().expect("the command");
+            let daemon = UnixStream::connect(&real).expect("the daemon");
+            // Later connections, also to a daemon that starts anew, do not come here.
+            std::fs::rename(&real, &socket).expect("put the socket back");
+            let relay =
+                |from: &UnixStream,
+                 mut to: &UnixStream,
+                 held: Option<(&str, &std::sync::mpsc::Receiver<bool>)>| {
+                    for line in BufReader::new(from).lines().map_while(Result::ok) {
+                        if let Some((mark, going)) = held
+                            && line.contains(mark)
+                        {
+                            reach.send(()).expect("test");
+                            if !going.recv().unwrap_or(false) {
+                                break;
+                            }
+                        }
+                        if writeln!(to, "{line}").is_err() {
+                            break;
+                        }
+                    }
+                    let _ = from.shutdown(std::net::Shutdown::Both);
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                };
+            let (up, down) = match at {
+                HeldAt::Sending => (Some((r#""method":"edit""#, &going)), None),
+                HeldAt::Applied => (None, Some(r#""id":3"#)),
+                HeldAt::Asking => (Some((r#""method":"applied""#, &going)), None),
+            };
+            std::thread::scope(|scope| {
+                if let Some(mark) = down {
+                    scope.spawn(|| relay(&agent, &daemon, None));
+                    relay(&daemon, &agent, Some((mark, &going)));
+                } else {
+                    std::thread::scope(|inner| {
+                        inner.spawn(|| {
+                            for line in BufReader::new(&daemon).lines().map_while(Result::ok) {
+                                if writeln!(&agent, "{line}").is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        relay(&agent, &daemon, up);
+                    });
+                }
+            });
+        });
+        Self { reached, go }
+    }
+
+    fn wait(&self) {
+        self.reached
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the message to hold");
+    }
+}
+
+fn edit_args<'a>(old: &'a str, new: &'a str) -> [&'a str; 7] {
+    [
+        "agent-edit",
+        "--file",
+        "note.txt",
+        "--old",
+        old,
+        "--new",
+        new,
+    ]
+}
+
+fn spawn_edit(directory: &Path, new: &str) -> std::process::Child {
+    spawn(directory, &edit_args("mark", new))
+}
+
+fn spawn(directory: &Path, args: &[&str]) -> std::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_teamtypev"))
+        .arg("--directory")
+        .arg(directory)
+        .current_dir(directory)
+        .env_remove("TEAMTYPEV_AGENT")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("teamtypev")
+}
+
+/// Whether it succeeded, and what it said.
+fn finish(edit: std::process::Child) -> (bool, String) {
+    let output = edit.wait_with_output().expect("agent-edit ends");
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    (output.status.success(), said)
+}
+
+fn edit_mark(directory: &Path, new: &str) -> (bool, String) {
+    finish(spawn_edit(directory, new))
+}
+
+fn note(directory: &Path) -> String {
+    std::fs::read_to_string(directory.join("note.txt")).expect("note")
+}
+
+fn wait_for_note(directory: &Path, text: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while note(directory) != text {
+        assert!(Instant::now() < deadline, "the file: {:?}", note(directory));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Runs an edit that is killed once the daemon has it, before it can tell.
+fn interrupted_edit(directory: &Path, new: &str) {
+    interrupted(directory, &edit_args("mark", new));
+}
+
+fn interrupted(directory: &Path, args: &[&str]) {
+    let held = Held::new(directory, HeldAt::Applied);
+    let mut edit = spawn(directory, args);
+    held.wait();
+    edit.kill().expect("kill the edit");
+    let _ = edit.wait();
+    held.go.send(false).expect("proxy");
+}
+
+const ALREADY: &str = "had already made this edit";
+
+// 🧑 "success means that the edit is in the shared text, once; failure means that it is not"
+#[test]
+fn a_daemon_killed_during_an_edit_leaves_a_true_answer() {
+    for (at, is_in) in [(HeldAt::Applied, true), (HeldAt::Sending, false)] {
+        let (dir, daemon) = shared_mark();
+        let held = Held::new(dir.path(), at);
+        let edit = spawn_edit(dir.path(), "mark+X");
+        held.wait();
+        drop(daemon);
+        held.go.send(false).expect("proxy");
+        let (succeeded, said) = finish(edit);
+        assert_eq!(succeeded, is_in, "{at:?}: {said}");
+        assert!(is_in || said.contains("Nothing was changed"), "{said}");
+        let _daemon = Daemon::share(dir.path());
+        let text = if is_in {
+            "one mark+X two\n"
+        } else {
+            "one mark two\n"
+        };
+        wait_for_note(dir.path(), text);
+    }
+}
+
+// 🧑 "a killed agent-edit, and the same command run again by its caller do not double or lose text"
+#[test]
+fn the_rerun_of_an_interrupted_edit_does_not_make_it_again() {
+    // In the second case, the text to replace is gone once the edit is in.
+    for new in ["mark+X", "done"] {
+        let (dir, _daemon) = shared_mark();
+        interrupted_edit(dir.path(), new);
+        let text = format!("one {new} two\n");
+        wait_for_note(dir.path(), &text);
+        let (succeeded, said) = edit_mark(dir.path(), new);
+        assert!(succeeded && said.contains(ALREADY), "{said}");
+        assert_eq!(note(dir.path()), text);
+        // The record is used up: the next one is a new edit.
+        let (succeeded, said) = edit_mark(dir.path(), new);
+        assert!(!said.contains(ALREADY), "{said}");
+        assert_eq!(succeeded, new == "mark+X", "{said}");
+    }
+}
+
+#[test]
+fn a_caller_that_gives_up_on_a_hung_daemon_can_run_the_edit_again() {
+    use nix::sys::signal::Signal::{SIGCONT, SIGSTOP};
+    let (dir, daemon) = shared_mark();
+    let held = Held::new(dir.path(), HeldAt::Sending);
+    let mut edit = spawn_edit(dir.path(), "mark+X");
+    held.wait();
+    daemon.signal(SIGSTOP);
+    held.go.send(true).expect("proxy");
+    std::thread::sleep(Duration::from_millis(200));
+    edit.kill().expect("give up");
+    let _ = edit.wait();
+    daemon.signal(SIGCONT);
+    wait_for_note(dir.path(), "one mark+X two\n");
+    let (succeeded, said) = edit_mark(dir.path(), "mark+X");
+    assert!(succeeded && said.contains(ALREADY), "{said}");
+    assert_eq!(note(dir.path()), "one mark+X two\n");
+}
+
+#[test]
+fn the_same_edit_run_twice_at_once_is_made_twice() {
+    let (dir, _daemon) = shared_mark();
+    let held = Held::new(dir.path(), HeldAt::Sending);
+    let first = spawn_edit(dir.path(), "mark+X");
+    held.wait();
+    let (succeeded, said) = edit_mark(dir.path(), "mark+X");
+    assert!(succeeded && !said.contains(ALREADY), "{said}");
+    held.go.send(true).expect("proxy");
+    let (succeeded, said) = finish(first);
+    assert!(succeeded, "{said}");
+    wait_for_note(dir.path(), "one mark+X+X two\n");
+}
+
+#[test]
+fn an_old_record_answers_nothing_and_is_removed() {
+    let (dir, _daemon) = shared_mark();
+    interrupted_edit(dir.path(), "mark+X");
+    wait_for_note(dir.path(), "one mark+X two\n");
+    let records = dir.path().join(".teamtypev/agent-edits");
+    let two_hours_ago = std::time::SystemTime::now() - Duration::from_hours(2);
+    for record in std::fs::read_dir(&records).expect("records") {
+        std::fs::File::open(record.expect("record").path())
+            .and_then(|file| file.set_modified(two_hours_ago))
+            .expect("age the record");
+    }
+    let (succeeded, said) = edit_mark(dir.path(), "mark+X");
+    assert!(succeeded && !said.contains(ALREADY), "{said}");
+    wait_for_note(dir.path(), "one mark+X+X two\n");
+    assert_eq!(std::fs::read_dir(&records).expect("records").count(), 0);
+}
+
+#[test]
+fn an_edit_whose_outcome_cannot_be_read_says_so_and_a_rerun_decides() {
+    let (dir, daemon) = shared_mark();
+    let held = Held::new(dir.path(), HeldAt::Applied);
+    let edit = spawn_edit(dir.path(), "mark+X");
+    held.wait();
+    drop(daemon);
+    // Another holds the store, and there is no daemon: nothing tells.
+    let store = dir.path().join(teamtypev::sandbox::STORE_DIR);
+    let lock = teamtypev::store::lock(dir.path(), &store).expect("lock");
+    held.go.send(false).expect("proxy");
+    let (succeeded, said) = finish(edit);
+    assert!(!succeeded && said.contains("not known"), "{said}");
+    drop(lock);
+    let _daemon = Daemon::share(dir.path());
+    let (succeeded, said) = edit_mark(dir.path(), "mark+X");
+    assert!(succeeded && said.contains(ALREADY), "{said}");
+    wait_for_note(dir.path(), "one mark+X two\n");
+}
+
+#[test]
+fn an_older_daemon_is_refused_with_nothing_changed() {
+    let dir = tempfile::tempdir().expect("project");
+    std::fs::create_dir(dir.path().join(".teamtypev")).expect("metadata");
+    std::fs::write(dir.path().join("note.txt"), "one mark two\n").expect("file");
+    let listener = UnixListener::bind(dir.path().join(".teamtypev/socket")).expect("socket");
+    let old_daemon = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("the command");
+        let mut methods = vec![];
+        for line in BufReader::new(socket.try_clone().expect("socket")).lines() {
+            let message: serde_json::Value =
+                serde_json::from_str(&line.expect("line")).expect("JSON");
+            methods.push(message["method"].clone());
+            let id = &message["id"];
+            writeln!(
+                socket,
+                r#"{{"jsonrpc":"2.0","id":{id},"result":"success"}}"#
+            )
+            .expect("answer");
+        }
+        methods
+    });
+    let (succeeded, said) = edit_mark(dir.path(), "mark+X");
+    assert!(!succeeded && said.contains("too old"), "{said}");
+    assert_eq!(old_daemon.join().expect("old daemon"), ["daemonWriter"]);
+}
+
+/// The first rerun takes the record; the second finds it locked, and counts as a new request, as
+/// 2 runs of a command at the same time do.
+#[test]
+fn of_two_reruns_at_once_one_answers_for_the_interrupted_run() {
+    let (dir, _daemon) = shared_mark();
+    interrupted_edit(dir.path(), "mark+X");
+    wait_for_note(dir.path(), "one mark+X two\n");
+    let held = Held::new(dir.path(), HeldAt::Asking);
+    let first = spawn_edit(dir.path(), "mark+X");
+    held.wait();
+    let (succeeded, said) = edit_mark(dir.path(), "mark+X");
+    assert!(succeeded && !said.contains(ALREADY), "{said}");
+    held.go.send(true).expect("proxy");
+    let (succeeded, said) = finish(first);
+    assert!(succeeded && said.contains(ALREADY), "{said}");
+    wait_for_note(dir.path(), "one mark+X+X two\n");
+}
+
+#[test]
+fn a_rerun_that_the_daemon_has_forgotten_about_applies_nothing() {
+    let (dir, daemon) = shared_mark();
+    interrupted_edit(dir.path(), "mark+X");
+    wait_for_note(dir.path(), "one mark+X two\n");
+    drop(daemon);
+    // A fresh start: the daemon that reads the file anew knows of no session.
+    teamtypev::store::remove(dir.path()).expect("remove the store");
+    let _daemon = Daemon::share(dir.path());
+    let (succeeded, said) = edit_mark(dir.path(), "mark+X");
+    assert!(!succeeded && said.contains("not known"), "{said}");
+    assert_eq!(note(dir.path()), "one mark+X two\n");
+}
+
+#[test]
+fn an_edit_that_cannot_be_recorded_changes_nothing() {
+    let (dir, _daemon) = shared_mark();
+    successful(agent(dir.path(), &["agent-read", "--file", "note.txt"]));
+    let metadata = dir.path().join(".teamtypev");
+    let set_mode = |mode| {
+        std::fs::set_permissions(&metadata, std::fs::Permissions::from_mode(mode))
+            .expect("permissions");
+    };
+    set_mode(0o500);
+    let (succeeded, said) = edit_mark(dir.path(), "mark+X");
+    set_mode(0o700);
+    assert!(!succeeded && said.contains("could not record"), "{said}");
+    assert_eq!(note(dir.path()), "one mark two\n");
+}
+
+#[test]
+fn the_rerun_of_an_interrupted_restore_changes_nothing_more() {
+    let (dir, _daemon) = shared_mark();
+    let (succeeded, said) = edit_mark(dir.path(), "done");
+    assert!(succeeded, "{said}");
+    let list = successful(agent(dir.path(), &["history", "list", "note.txt"]));
+    let before = (list.lines().count() - 1).to_string();
+    let restore = ["history", "restore", "note.txt", "--yes", "--at", &before];
+    let held = Held::new(dir.path(), HeldAt::Applied);
+    let mut child = spawn(dir.path(), &restore);
+    held.wait();
+    child.kill().expect("kill the restore");
+    let _ = child.wait();
+    held.go.send(false).expect("proxy");
+    wait_for_note(dir.path(), "one mark two\n");
+    let said = successful(agent(dir.path(), &restore));
+    assert!(said.contains("already holds that text"), "{said}");
+    assert_eq!(note(dir.path()), "one mark two\n");
+}
+
+#[test]
+fn a_rerun_while_the_daemon_hangs_says_that_it_does_not_know() {
+    use nix::sys::signal::Signal::{SIGCONT, SIGSTOP};
+    let (dir, daemon) = shared_mark();
+    interrupted_edit(dir.path(), "mark+X");
+    wait_for_note(dir.path(), "one mark+X two\n");
+    daemon.signal(SIGSTOP);
+    let (succeeded, said) = edit_mark(dir.path(), "mark+X");
+    daemon.signal(SIGCONT);
+    assert!(
+        !succeeded && said.contains("not known") && !said.contains("No edit was sent"),
+        "{said}"
+    );
+    let (succeeded, said) = edit_mark(dir.path(), "mark+X");
+    assert!(succeeded && said.contains(ALREADY), "{said}");
+    assert_eq!(note(dir.path()), "one mark+X two\n");
+}
+
+#[test]
+fn a_success_is_one_though_nobody_reads_standard_error() {
+    let (dir, _daemon) = shared_mark();
+    interrupted_edit(dir.path(), "mark+X");
+    wait_for_note(dir.path(), "one mark+X two\n");
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let status = Command::new(env!("CARGO_BIN_EXE_teamtypev"))
+        .arg("--directory")
+        .arg(dir.path())
+        .current_dir(dir.path())
+        .env_remove("TEAMTYPEV_AGENT")
+        .args(edit_args("mark", "mark+X"))
+        .stderr(writer)
+        .status()
+        .expect("rerun");
+    assert!(status.success(), "{status}");
+    assert_eq!(note(dir.path()), "one mark+X two\n");
+}
+
+#[test]
+fn a_rerun_of_an_edit_that_was_undone_says_so_and_the_next_makes_it() {
+    let file = "one mark two\n";
+    // An insertion, and a deletion, whose `new` is empty.
+    for (old, new, undo) in [
+        ("mark", "mark+X", ("mark+X", "mark")),
+        ("mark ", "", ("one two", file.trim_end())),
+    ] {
+        let (dir, _daemon) = shared_mark();
+        let args = edit_args(old, new);
+        let edited = file.replace(old, new);
+        interrupted(dir.path(), &args);
+        wait_for_note(dir.path(), &edited);
+        successful(agent(dir.path(), &edit_args(undo.0, undo.1)));
+        let (succeeded, said) = finish(spawn(dir.path(), &args));
+        assert!(!succeeded && said.contains("changed or undone"), "{said}");
+        assert_eq!(note(dir.path()), file);
+        successful(agent(dir.path(), &args));
+        wait_for_note(dir.path(), &edited);
+    }
 }

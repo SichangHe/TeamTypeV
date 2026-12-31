@@ -8,6 +8,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 # Unreleased
 
+- `teamtypev agent-edit` says truly whether its edit is in, also when the daemon or itself is killed, and the same command run again within an hour after such an interruption does not make the edit twice. It needs a daemon of this version.
 - Text that another program goes on writing to a file which it opened before TeamTypeV wrote it is no longer lost, on Linux. It was if others read the file at the same moment.
 - Emacs asks before a save overwrites what it does not know, and keeps unsaved typing when a signal ends it.
 - Emacs no longer creates a file again that was deleted while the daemon was away.
