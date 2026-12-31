@@ -48,6 +48,8 @@ const NEEDS_DAEMON: &str =
     "Agent edit needs a running daemon (`teamtypev share` or `teamtypev join`)";
 const TOO_OLD: &str = "Agent edit rejected: the TeamTypeV daemon is too old for it. Nothing was changed. Update TeamTypeV and start the daemon again";
 
+const FORGOTTEN: &str = "the daemon no longer remembers it. Nothing was applied now. Look at the file, and run the command again if the edit is missing";
+
 type Daemon = (
     FramedRead<OwnedReadHalf, LinesCodec>,
     FramedWrite<OwnedWriteHalf, LinesCodec>,
@@ -195,17 +197,28 @@ async fn run_replacing(
             .with_context(|| format!("Could not read {}", path.display()))
     };
     for (record, session, is_done) in key.map_or_else(Vec::new, |key| interrupted(directory, key)) {
-        let is_in = is_done
-            || tokio::time::timeout(TIMEOUT, is_applied(directory, &uri, &session))
+        let is_in = if is_done {
+            Some(true)
+        } else {
+            tokio::time::timeout(TIMEOUT, is_applied(directory, &uri, &session))
                 .await
-                .context(NO_EDIT_SENT)??;
-        if is_in {
-            eprintln!(
-                "An earlier, interrupted run of this command had already made this edit. Nothing was applied now."
-            );
-            return Ok((read()?, Some(record)));
+                .context(NO_EDIT_SENT)??
+        };
+        match is_in {
+            Some(true) => {
+                eprintln!(
+                    "An earlier, interrupted run of this command had already made this edit. Nothing was applied now."
+                );
+                return Ok((read()?, Some(record)));
+            }
+            Some(false) => record.remove(),
+            None => {
+                record.remove();
+                bail!(
+                    "It is not known whether an earlier, interrupted run of this command made the edit: {FORGOTTEN}"
+                );
+            }
         }
-        record.remove();
     }
     let expected = read()?;
     let replacement = replace_in(&expected, old, new)?;
@@ -238,13 +251,18 @@ async fn run_replacing(
                         "{error:#}. It is not known whether the edit is in. Run the same command again once a daemon runs: it will not be applied twice"
                     )
                 })?;
-            if is_in {
+            if is_in == Some(true) {
                 return Ok((replacement, record));
             }
             if let Some(record) = record {
                 record.remove();
             }
-            Err(error.context("Agent edit failed: the daemon did not take it. Nothing was changed"))
+            Err(error.context(match is_in {
+                Some(_) => {
+                    "Agent edit failed: the daemon did not take it. Nothing was changed".to_owned()
+                }
+                None => format!("It is not known whether the edit is in: {FORGOTTEN}"),
+            }))
         }
         (Err(error), Delivery::Unsent | Delivery::Rejected) => {
             if let Some(record) = record {
@@ -290,7 +308,10 @@ async fn ensure_names_edits(daemon: &mut Daemon) -> Result<()> {
 
 /// Whether the edit of `session` is in the shared text. The answer is final: a daemon that was asked
 /// takes nothing more of the session, and one that ended cannot. Without a daemon its store tells.
-async fn is_applied(directory: &Path, uri: &str, session: &str) -> Result<bool> {
+///
+/// `None`: the session is forgotten. It was saved before the edit was sent, so the daemon had it, and
+/// dropped it for newer ones (`MAX_SESSIONS` in `named_edits`), for its age, or with its store.
+async fn is_applied(directory: &Path, uri: &str, session: &str) -> Result<Option<bool>> {
     let ask = async |mut daemon: Daemon| {
         ensure_names_edits(&mut daemon).await?;
         let question = EditorProtocolMessageFromEditor::Applied {
@@ -304,14 +325,14 @@ async fn is_applied(directory: &Path, uri: &str, session: &str) -> Result<bool> 
             answer.get("result").is_some(),
             "Daemon did not tell: {answer}"
         );
-        Ok(answer["result"]["n"] == 1)
+        Ok(answer["result"]["n"].as_u64().map(|n| n == 1))
     };
     let deadline = Instant::now() + GONE_WAIT;
     loop {
         let answer = match (UnixJSONRPCForwarder {}).connect_stream(directory).await {
             Ok(daemon) => ask(daemon).await,
             Err(_) => Store::open(directory)
-                .map(|(_, saved)| saved.applied.get(session).is_some_and(|it| it.n == 1)),
+                .map(|(_, saved)| saved.applied.get(session).map(|it| it.n == 1)),
         };
         match answer {
             Err(error) if error.to_string() != TOO_OLD && Instant::now() < deadline => {
@@ -354,27 +375,44 @@ impl Record {
     }
 }
 
-/// The records that interrupted runs of the command `key` left, each with its session and whether
-/// the daemon had confirmed it; locked, so that no other run takes them. Removes all that are old.
-fn interrupted(directory: &Path, key: &str) -> Vec<(Record, String, bool)> {
+/// The files that a run of the command `key` may lock, each with whether it is old: its own records,
+/// and whatever is old. Another command's run must never find its record locked by a look at it,
+/// nor may a record be locked that is just being made.
+fn to_lock(directory: &Path, key: &str) -> impl Iterator<Item = (PathBuf, bool)> {
     let entries = std::fs::read_dir(records_dir(directory))
         .into_iter()
         .flatten();
-    let unlocked = entries.filter_map(|entry| {
-        let path = entry.ok()?.path();
-        let file = File::open(&path).ok()?;
-        file.try_lock().ok()?;
-        let age = file.metadata().ok()?.modified().ok()?.elapsed();
-        Some((Record { path, file }, age.unwrap_or_default()))
-    });
+    entries.filter_map(move |entry| {
+        let entry = entry.ok()?;
+        let age = entry.metadata().ok()?.modified().ok()?.elapsed();
+        let is_old = age.is_ok_and(|age| age > RECORD_LIFE);
+        let name = entry.file_name();
+        let is_own = name.to_str().is_some_and(|name| {
+            name.strip_prefix(key)
+                .is_some_and(|rest| rest.starts_with('.'))
+        });
+        (is_old || is_own).then(|| (entry.path(), is_old))
+    })
+}
+
+/// The records that interrupted runs of the command `key` left, each with its session and whether
+/// the daemon had confirmed it; locked, so that no other run takes them. Removes all that are old.
+/// A run of the same command that holds one counts as running, also if it only looks.
+fn interrupted(directory: &Path, key: &str) -> Vec<(Record, String, bool)> {
     let mut found = vec![];
-    for (mut record, age) in unlocked {
-        if age > RECORD_LIFE {
+    for (path, is_old) in to_lock(directory, key) {
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        if file.try_lock().is_err() {
+            continue;
+        }
+        let mut record = Record { path, file };
+        if is_old {
             record.remove();
             continue;
         }
-        let name = record.path.file_name().and_then(|name| name.to_str());
-        let Some(session) = name.and_then(|name| name.strip_prefix(key)?.strip_prefix('.')) else {
+        let Some(session) = record.path.extension().and_then(|it| it.to_str()) else {
             continue;
         };
         let session = session.to_owned();
@@ -804,6 +842,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(snapshot_path(dir.path(), "ann", Path::new("f.txt")).is_err());
         assert!(!dir.path().join(".teamtypev").exists());
+    }
+
+    #[test]
+    fn a_run_locks_no_fresh_record_of_another_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = records_dir(dir.path());
+        std::fs::create_dir_all(&records).unwrap();
+        for name in ["a.1", "b.2", "bb.3", ".tmpX", "a.old"] {
+            File::create(records.join(name)).unwrap();
+        }
+        let long_ago = std::time::SystemTime::now() - 2 * RECORD_LIFE;
+        File::options()
+            .write(true)
+            .open(records.join("a.old"))
+            .and_then(|file| file.set_modified(long_ago))
+            .unwrap();
+        let mut locked: Vec<_> = to_lock(dir.path(), "b").collect();
+        locked.sort();
+        assert_eq!(
+            locked,
+            [(records.join("a.old"), true), (records.join("b.2"), false)]
+        );
     }
 
     #[test]
