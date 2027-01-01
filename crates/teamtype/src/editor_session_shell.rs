@@ -237,8 +237,14 @@ fn run_a_daemon(base_dir: &Path) -> Result<(Daemon, DocumentActorHandle)> {
         base_dir: base_dir.to_path_buf(),
         ..AppConfig::default()
     };
-    fs::write(store.join(SAVING_FILE), "")?;
-    let daemon = DocumentActorHandle::new(&config, false, true)?;
+    let (marker, own) = (store.join(SAVING_FILE), std::process::id().to_string());
+    fs::write(&marker, &own)?;
+    let daemon = DocumentActorHandle::new(&config, false, true).inspect_err(|_| {
+        // The lock went to another: whoever waits for it must not take that one for a save.
+        if fs::read_to_string(&marker).is_ok_and(|writer| writer == own) {
+            let _ = fs::remove_file(&marker);
+        }
+    })?;
     Ok((connect_to(&daemon)?, daemon))
 }
 

@@ -396,3 +396,57 @@ fn a_save_may_be_run_again_after_any_kill() {
         }
     }
 }
+
+/// A `save` that has not opened its session when a later one asks about it may not do so any more,
+/// whether the later one ran its own daemon or the daemon started anew after it.
+#[test]
+fn a_stalled_save_types_nothing_after_a_later_one() {
+    for restarts in [false, true] {
+        let directory = tempfile::tempdir().expect("directory");
+        let base = directory.path().canonicalize().expect("canonical");
+        let file = base.join("f");
+        std::fs::create_dir(base.join(".teamtypev")).expect("made");
+        std::fs::write(&file, "one\n").expect("written");
+        let socket = base.join(".teamtypev/socket");
+        let share = || {
+            let mut daemon = program(&base, &["share", "--no-join-code"]);
+            let mut log = daemon.0.stdout.take().expect("piped");
+            std::thread::spawn(move || std::io::copy(&mut log, &mut std::io::sink()));
+            until("daemon", || UnixStream::connect(&socket).is_ok());
+            daemon
+        };
+        let stop = |mut daemon: Running| {
+            signal(&daemon, "-INT");
+            until("end of the daemon", || {
+                daemon.0.try_wait().expect("waited").is_some()
+            });
+        };
+        let save = |input: &Value| {
+            let mut save = program(&base, &["save", file.to_str().expect("UTF-8")]);
+            let body = input.to_string();
+            let mut stdin = save.0.stdin.take().expect("piped");
+            write!(stdin, "Content-Length: {}\r\n\r\n", body.len()).expect("sent");
+            let (start, last) = body.split_at(body.len() - 1);
+            write!(stdin, "{start}").expect("sent");
+            (save, stdin, last.to_owned())
+        };
+        let end = |(mut save, mut stdin, last): (Running, std::process::ChildStdin, String)| {
+            write!(stdin, "{last}").expect("sent");
+            save.0.wait().expect("waited").success()
+        };
+        let daemon = share();
+        stop(daemon);
+        let first =
+            save(&json!({"base": "one\n", "text": "one\nabc\n", "session": "first", "sent": []}));
+        let sent = json!([{"session": "first", "n": 1, "text": "one\nabc\n"}]);
+        let second = save(
+            &json!({"base": "one\n", "text": "one\nabc\n", "session": "second", "sent": sent}),
+        );
+        assert!(end(second), "the later save");
+        let daemon = restarts.then(share);
+        assert!(!end(first), "the stalled save, restarts: {restarts}");
+        let read = std::fs::read_to_string(&file).expect("read");
+        assert_eq!(read, "one\nabc\n", "restarts: {restarts}");
+        drop(daemon);
+    }
+}
