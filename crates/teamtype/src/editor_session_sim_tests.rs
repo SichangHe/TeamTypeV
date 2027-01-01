@@ -23,6 +23,7 @@
 //!
 //! `SIM_SEEDS=from..to` runs other seeds; a failure names its seed.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
@@ -222,11 +223,21 @@ struct World {
 
 const TRACE: bool = false;
 
+thread_local! {
+    /// What this thread's run traces, while a test asks for it.
+    static RECORDED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
 macro_rules! trace {
     ($($t:tt)*) => {
         if TRACE {
             eprintln!($($t)*);
         }
+        RECORDED.with_borrow_mut(|recorded| {
+            if let Some(recorded) = recorded {
+                recorded.push(format!($($t)*));
+            }
+        });
     };
 }
 
@@ -1873,7 +1884,10 @@ fn run(
         .or_else(|_| tempfile::tempdir())
         .expect("directory");
     let base = dir.path().canonicalize().expect("canonical");
+    trace!("{}", base.display());
     let played = std::panic::catch_unwind(move || {
+        // A change's hash covers its time, and the hashes order the heads.
+        crate::document::test_clock::fix(1_700_000_000);
         let mut world = World::new(seed, base);
         world.restores = restores;
         world.ends_in_patch = ends_in_patch;
@@ -2045,6 +2059,54 @@ fn a_tab_stopped_with_unsent_typing_gets_a_copy() {
     );
 }
 
+/// The simulation has no 2 saves of a tab wait for a daemon at once.
+#[test]
+fn saves_that_waited_for_a_daemon_are_answered_in_their_order() {
+    let mut client = Client::new("c".into());
+    let plugin = |id, message| Event::Plugin {
+        id,
+        message,
+        journal: None,
+    };
+    let answer = |id| Event::Answer {
+        id,
+        result: Ok(json!({"namedEdits": 1})),
+    };
+    let open = FromPlugin::Open {
+        tab: "t".into(),
+        uri: "file:///f".into(),
+        text: String::new(),
+        resume: None,
+        restored: None,
+    };
+    client.step(plugin(None, open));
+    client.step(Event::Connected);
+    client.step(answer(1));
+    client.step(answer(2));
+    let n_saves = 8;
+    for n in 0..n_saves {
+        let save = FromPlugin::Save {
+            tab: "t".into(),
+            text: None,
+        };
+        client.step(plugin(Some(json!(n)), save));
+    }
+    // The daemon ends before it answers them; the next one is asked again.
+    client.step(Event::Disconnected);
+    let mut actions = VecDeque::from(client.step(Event::Connected));
+    let mut answered = vec![];
+    while let Some(action) = actions.pop_front() {
+        match action {
+            Action::Daemon { id: Some(id), .. } => actions.extend(client.step(answer(id))),
+            Action::Plugin(message) if message["result"].is_object() => {
+                answered.push(message["id"].as_u64().expect("the id of a save"));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(answered, (0..n_saves).collect::<Vec<_>>());
+}
+
 /// The daemon that the client ran for a save is stopping: the next save must not go to it.
 #[test]
 fn a_save_after_an_offline_save_runs_a_daemon_again() {
@@ -2105,4 +2167,44 @@ fn applied(n: u64) -> Applied {
     let version = Some(crate::editor_protocol::Version::default());
     let at = 0;
     Applied { n, at, version }
+}
+
+/// A failure that a seed finds can be run again, and counts before and after a change compare.
+#[test]
+fn a_seed_fixes_its_whole_run() {
+    let trace_of = |seed, restores: bool| {
+        RECORDED.set(Some(vec![]));
+        let mut tally = (0, 0);
+        let result = run(seed, N_STEPS, restores.then_some(&mut tally), 0.0);
+        let mut trace = RECORDED.take().expect("recorded");
+        // Each run has a directory of its own.
+        let dir = trace.remove(0);
+        for line in &mut trace {
+            *line = line.replace(&dir, "DIR");
+        }
+        trace.push(format!("{result:?} {tally:?}"));
+        trace
+    };
+    let first: Vec<_> = (0..8)
+        .flat_map(|seed| [(seed, false), (seed, true)])
+        .map(|(seed, restores)| (seed, restores, trace_of(seed, restores)))
+        .collect();
+    // The changes of the second runs are made at another time.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let mut differing = vec![];
+    for (seed, restores, first) in first {
+        let second = trace_of(seed, restores);
+        let n = first
+            .iter()
+            .zip(&second)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if n < first.len() || n < second.len() {
+            let cut =
+                |it: Option<&String>| it.map(|line| line.chars().take(600).collect::<String>());
+            let at = (cut(first.get(n)), cut(second.get(n)));
+            differing.push((seed, restores, n, at));
+        }
+    }
+    assert!(differing.is_empty(), "{:#?}", differing.first());
 }
