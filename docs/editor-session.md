@@ -154,7 +154,7 @@ Stdin, with its length: `{base, text, session, sent}`; `sent` is a list of `{ses
 - 1 `save` per file at a time: start the next only after the process of the previous one has ended, so that their outcomes come in order
 - `sent`, oldest first: the edits of the editor's own session that have no answer (`text`: the editor's after edit `n`), then `{session, n: 1, text}` of each run since that did not exit with 0. The editor adds a run's entry before it starts it, if it keeps this beyond its own end
 - as long as `sent` is not empty, run `save` even if the text is `base` again
-- until a run exits with 0, the editor does not write the file itself
+- until a run exits with 0, the editor does not write the file itself. Except in a folder without `.teamtypev/doc/store` and without a daemon, as one that was never shared: no run can have stored anything there, and each fails. The Obsidian plugin looks for that path, so tell its owner before it changes
 - reload the file into the editor only while `sent` is empty and the editor's text is `base`, else typing that is not saved yet is replaced, or others' text comes twice; `base` is then what it loaded
 - an editor that connects again instead asks `applied` for each session of `sent`, takes the last text that was applied as `base`, and stores `base` and `sent = []` before `open`, which makes the daemon forget what it asked about
 
