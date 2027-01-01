@@ -516,7 +516,8 @@ def an_editor_without_a_session_saves() -> None:
     time.sleep(1)
     folder.down()
     editor.close()
-    saving = {"base": "alpha\n", "text": "alpha\nword\nmore\n", "session": "s", "sent": {"1": "alpha\nword\n"}}
+    saving = {"base": "alpha\n", "text": "alpha\nword\nmore\n", "session": "run 1",
+              "sent": [{"session": "s", "n": 1, "text": "alpha\nword\n"}]}
     check(save_command(folder, saving, cut=5) != 0, "cut-off input was taken")
     check(folder.read("a.txt") == "alpha\nword\n", f"cut-off input changed the file: {folder.read('a.txt')!r}")
     holder = hold_the_store(folder)
@@ -526,7 +527,9 @@ def an_editor_without_a_session_saves() -> None:
     folder.up()
     folder.outside("a.txt", lambda text: "first\n" + text)
     time.sleep(1.5)
-    saving = {"base": "alpha\nword\nmore\n", "text": "alpha\nword\nmore\nlast\n"}
+    # As if the editor had not learned that the first run succeeded.
+    saving["sent"].append({"session": "run 1", "n": 1, "text": saving["text"]})
+    saving |= {"text": "alpha\nword\nmore\nlast\n", "session": "run 2"}
     check(save_command(folder, saving) == 0, "not saved with a daemon")
     until("both", lambda: folder.read("a.txt") == "first\nalpha\nword\nmore\nlast\n")
 
