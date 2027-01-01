@@ -6,7 +6,7 @@
 //! plugin on stdin, keeps a connection to the daemon and 1 journal per tab, and performs the
 //! core's actions in their order.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -239,13 +239,18 @@ fn run_a_daemon(base_dir: &Path) -> Result<(Daemon, DocumentActorHandle)> {
     };
     fs::write(store.join(SAVING_FILE), "")?;
     let daemon = DocumentActorHandle::new(&config, false, true)?;
+    Ok((connect_to(&daemon)?, daemon))
+}
+
+/// A connection to the daemon in this process.
+fn connect_to(daemon: &DocumentActorHandle) -> Result<Daemon> {
     let (ours, theirs) = UnixStream::pair()?;
     let id = daemon.next_connection_id();
     tokio::spawn(handle_editor_connection(theirs, daemon.clone(), id));
     let (lines, socket) = ours.into_split();
     let lines = FramedRead::new(lines, LinesCodec::new());
     let socket = FramedWrite::new(socket, LinesCodec::new());
-    Ok(((lines, socket), daemon))
+    Ok((lines, socket))
 }
 
 async fn stop_the_daemon(base_dir: PathBuf, daemon: DocumentActorHandle) {
@@ -255,18 +260,29 @@ async fn stop_the_daemon(base_dir: PathBuf, daemon: DocumentActorHandle) {
     let _ = fs::remove_file(base_dir.join(sandbox::STORE_DIR).join(SAVING_FILE));
 }
 
-/// What an editor without a session says on the standard input of `teamtypev save`.
+/// What an editor without a session says on the standard input of `teamtypev save`. It may be
+/// said again after any failure or kill, with the same text or a newer one: docs/editor-session.md.
 #[derive(Deserialize)]
 struct Saving {
     /// The text that the editor and the daemon last had in common.
     base: String,
     /// The editor's text now. The file gets it, merged with what others did since `base`.
     text: String,
-    /// The session of the editor's named edits, if the daemon did not answer all of them.
-    session: Option<String>,
-    /// The editor's text after each edit of that session that has no answer, by its number.
+    /// A new name for the edit that this run makes.
+    session: String,
+    /// The edits sent since `base` that may or may not have arrived, in the order they were sent:
+    /// those of the editor's own session, and 1 for each `save` that did not succeed.
     #[serde(default)]
-    sent: BTreeMap<u64, String>,
+    sent: Vec<Sent>,
+}
+
+#[derive(Deserialize)]
+struct Sent {
+    session: String,
+    /// The edit's number in its session; 1 for a `save`.
+    n: u64,
+    /// The editor's text after the edit.
+    text: String,
 }
 
 /// Saves what an editor without a session has, through the daemon, or one run for this alone.
@@ -284,12 +300,17 @@ pub async fn save(base_dir: &Path, file: &Path) -> Result<()> {
         .to_file_uri()
         .to_string();
     let give_up = Instant::now() + BUSY_LIMIT;
-    let (daemon, offline) = loop {
-        if let Ok(daemon) = (UnixJSONRPCForwarder {}).connect_stream(base_dir).await {
-            break (daemon, None);
+    // 2 connections, as the `open` of one forgets the sessions that the same one asked about, and
+    // a `save` that fails later must still learn of them.
+    let (asking, editing, offline) = loop {
+        let forwarder = UnixJSONRPCForwarder {};
+        if let Ok(asking) = forwarder.connect_stream(base_dir).await
+            && let Ok(editing) = forwarder.connect_stream(base_dir).await
+        {
+            break (asking, editing, None);
         }
         match run_a_daemon(base_dir) {
-            Ok((daemon, offline)) => break (daemon, Some(offline)),
+            Ok((asking, offline)) => break (asking, connect_to(&offline)?, Some(offline)),
             Err(error) if error.is::<Busy>() && Instant::now() < give_up => {
                 sleep(RECONNECT_EVERY).await;
             }
@@ -299,16 +320,23 @@ pub async fn save(base_dir: &Path, file: &Path) -> Result<()> {
             Err(error) => return Err(error),
         }
     };
-    save_through(daemon, uri, saving).await?;
+    save_through(asking, editing, uri, saving).await?;
     if let Some(daemon) = offline {
         stop_the_daemon(base_dir.to_path_buf(), daemon).await;
     }
     Ok(())
 }
 
-async fn save_through((mut lines, mut socket): Daemon, uri: String, saving: Saving) -> Result<()> {
+/// Sends no `close`: that would forget this run's session, and the editor may not learn that the
+/// run succeeded. The end of the connection closes the file.
+async fn save_through(
+    mut asking: Daemon,
+    mut editing: Daemon,
+    uri: String,
+    saving: Saving,
+) -> Result<()> {
     let mut n_requests = 0;
-    let mut ask = async |payload: ToDaemon| -> Result<Value> {
+    let mut ask = async |(lines, socket): &mut Daemon, payload: ToDaemon| -> Result<Value> {
         n_requests += 1;
         let id = n_requests;
         let mut value = serde_json::to_value(IncomingMessage::Request {
@@ -327,43 +355,49 @@ async fn save_through((mut lines, mut socket): Daemon, uri: String, saving: Savi
         }
     };
     let mut base = saving.base;
-    if let Some(session) = saving.session {
-        let uri = uri.clone();
-        let applied = ask(ToDaemon::Applied {
-            uri,
-            session,
-            version: false,
-        });
+    let mut applied = HashMap::new();
+    for sent in saving.sent {
+        // Asked about each session, which then takes no more edits: what is still on its way
+        // cannot arrive behind this run.
+        if !applied.contains_key(&sent.session) {
+            let question = ToDaemon::Applied {
+                uri: uri.clone(),
+                session: sent.session.clone(),
+                version: false,
+            };
+            let n = ask(&mut asking, question).await?["n"].as_u64();
+            applied.insert(sent.session.clone(), n);
+        }
         // Edits that the daemon got are part of the document: sent again, they would double.
-        if let Some(n) = applied.await?["n"].as_u64()
-            && let Some((_, text)) = saving.sent.into_iter().take_while(|(i, _)| *i <= n).last()
-        {
-            base = text;
+        if applied[&sent.session].is_some_and(|n| sent.n <= n) {
+            base = sent.text;
         }
     }
-    ask(ToDaemon::Open {
-        uri: uri.clone(),
-        content: base.clone(),
-        saves_file: false,
-        daemon_writes: true,
-        session: None,
-        version: None,
-    })
+    ask(
+        &mut editing,
+        ToDaemon::Open {
+            uri: uri.clone(),
+            content: base.clone(),
+            saves_file: false,
+            daemon_writes: true,
+            session: Some(saving.session.clone()),
+            version: None,
+        },
+    )
     .await?;
     if saving.text != base {
         let delta = Splice::between(&base, &saving.text, None).to_editor_delta(&base);
         let delta = delta.map_err(|_| anyhow::anyhow!("the texts cannot be compared"))?;
-        ask(ToDaemon::Edit {
+        let edit = ToDaemon::Edit {
             uri: uri.clone(),
             revision: 0,
             delta,
-            session: None,
-            n: None,
-        })
-        .await?;
+            session: Some(saving.session),
+            n: Some(1),
+        };
+        ask(&mut editing, edit).await?;
     }
-    ask(ToDaemon::Save { uri: uri.clone() }).await?;
-    ask(ToDaemon::Close { uri }).await?;
+    ask(&mut editing, ToDaemon::Save { uri }).await?;
     Ok(())
 }
 

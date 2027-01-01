@@ -144,7 +144,18 @@ The client takes the store's lock, runs the daemon's document actor in its own p
 - a save whose daemon goes away is asked of the next one, or made without one
 - while a daemon that was found has not answered `hello`, the save waits for it: it holds the lock
 - no save holds the lock longer than 25 s: the program ends, whatever blocks it
-- `teamtypev save FILE` does the same for an editor without a session: `{base, text, session?, sent?}` on stdin, with its length
+- `teamtypev save FILE` does the same for an editor without a session ([below](#teamtypev-save))
+
+### `teamtypev save`
+Stdin, with its length: `{base, text, session, sent}`; `sent` is a list of `{session, n, text}`. What the editor gets: however often a run fails or is killed, it may run `save` again, with the same text or a newer one, and each typed character is in the file once.
+- `base`: the text last in common with TeamTypeV. Unchanged until a run exits with 0; then it is that run's `text`, and `sent` is empty
+- `session`: a new random name in each run, for the 1 edit of that run. A name cannot be used again
+- `sent`, oldest first: the edits of the editor's own session that have no answer (`text`: the editor's after edit `n`), then `{session, n: 1, text}` of each run since that did not exit with 0. The editor adds a run's entry before it starts it, if it keeps this beyond its own end
+- as long as `sent` is not empty, run `save` even if the text is `base` again
+- until a run exits with 0, the editor does not write the file itself
+- an editor that connects again instead asks `applied` for each session of `sent`, and takes the last text that was applied as `base`, before it opens the file
+
+How: the run asks `applied` for each session of `sent`, which also bars what is still on its way, and starts from the last text that was applied. It asks on a connection of its own, and sends no `close`, as both would make the daemon forget what the next run must learn. Limit: sessions are forgotten after 30 days (or 10 000 of them); a run after that may double what an earlier one brought.
 
 ## Other cases
 - refused edit: ask `applied`, fold, `open` again, send the difference from `base` to the editor's text as 1 change; refused again: `stopped`

@@ -195,9 +195,12 @@ A file or image missing here? The sharer's ignore rules decide what is shared. R
     /// Save an editor's text into a shared file, merged with what others did.
     ///
     /// For editor plugins that lost their connection. Standard input holds one message with a
-    /// `Content-Length` header, as `client` takes them: `{"base": .., "text": ..}`, `base` being
-    /// the text last in common with TeamTypeV, `text` the editor's now. If edits named with a
-    /// session were not answered, add `"session"` and `"sent": {"<n>": <text after edit n>}`.
+    /// `Content-Length` header, as `client` takes them:
+    /// `{"base": .., "text": .., "session": .., "sent": [{"session": .., "n": .., "text": ..}]}`.
+    /// `base` is the text last in common with TeamTypeV, `text` the editor's now, `session` a new
+    /// random name for each run. `sent` lists, oldest first, the edits of the editor's own session
+    /// that were not answered, then `{"session": .., "n": 1, "text": ..}` of each `save` since that
+    /// did not succeed. Keep `base` until one succeeds.
     /// Input that is cut off changes nothing. Ends by itself. Without a running `share` or `join`
     /// it loads the saved history itself, which takes as long and as much memory as their start.
     Save {

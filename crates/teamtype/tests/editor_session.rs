@@ -8,9 +8,13 @@
 #![expect(clippy::disallowed_methods, reason = "a test starts programs itself")]
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -230,4 +234,165 @@ fn what_was_typed_without_a_daemon_stays_in_the_tab_that_the_editor_brings_back(
         "{:?}",
         plugin.seen
     );
+}
+
+/// The daemon's socket, through the test: it passes on so many more lines, then holds what comes.
+#[derive(Clone, Default)]
+struct Wire {
+    lines_left: Arc<Mutex<usize>>,
+    /// What was held on its way to the daemon, and on which connection.
+    held: Arc<Mutex<Vec<(UnixStream, String)>>>,
+    is_held: Arc<AtomicBool>,
+    open: Arc<Mutex<Vec<UnixStream>>>,
+}
+
+impl Wire {
+    fn pass_on(&self, from: UnixStream, mut to: UnixStream, to_daemon: bool) {
+        let wire = self.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(from).lines() {
+                let Ok(line) = line else { break };
+                let mut left = wire.lines_left.lock().expect("lines");
+                let is_passed = *left > 0;
+                *left = left.saturating_sub(1);
+                drop(left);
+                if !is_passed {
+                    if to_daemon {
+                        let to = to.try_clone().expect("socket");
+                        wire.held.lock().expect("held").push((to, line));
+                    }
+                    wire.is_held.store(true, Ordering::SeqCst);
+                } else if writeln!(to, "{line}").is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn listen(&self, socket: &Path) {
+        let daemon = socket.with_extension("daemon");
+        std::fs::rename(socket, &daemon).expect("moved");
+        let listener = UnixListener::bind(socket).expect("bound");
+        let wire = self.clone();
+        std::thread::spawn(move || {
+            for program in listener.incoming() {
+                let program = program.expect("accepted");
+                let daemon = UnixStream::connect(&daemon).expect("daemon");
+                let clone = |stream: &UnixStream| stream.try_clone().expect("socket");
+                let both = [clone(&program), clone(&daemon)];
+                wire.open.lock().expect("open").extend(both);
+                wire.pass_on(clone(&program), clone(&daemon), true);
+                wire.pass_on(daemon, program, false);
+            }
+        });
+    }
+
+    /// Ends the connections, which otherwise use up the open files.
+    fn close(&self) {
+        for stream in self.open.lock().expect("open").drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// Runs `save`, which is killed once the wire holds after `n_lines` lines; whether it succeeded.
+fn save_killed_after(base: &Path, file: &Path, wire: &Wire, n_lines: usize, input: &Value) -> bool {
+    *wire.lines_left.lock().expect("lines") = n_lines;
+    wire.is_held.store(false, Ordering::SeqCst);
+    let mut save = program(base, &["save", file.to_str().expect("UTF-8")]);
+    let body = input.to_string();
+    let mut stdin = save.0.stdin.take().expect("piped");
+    write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).expect("sent");
+    let mut status = None;
+    until("end of save", || {
+        status = save.0.try_wait().expect("waited");
+        status.is_some() || wire.is_held.load(Ordering::SeqCst)
+    });
+    let succeeded = status.is_some_and(|status| status.success());
+    assert!(succeeded || wire.is_held.load(Ordering::SeqCst), "failed");
+    succeeded
+}
+
+/// Killed at every step, twice in a row, then run to its end, with the same text or newer ones:
+/// each typed character is in the file once, and what a killed run still had on its way changes
+/// nothing when it arrives at last.
+#[test]
+fn a_save_may_be_run_again_after_any_kill() {
+    let directory = tempfile::tempdir().expect("directory");
+    let base = directory.path().canonicalize().expect("canonical");
+    std::fs::create_dir(base.join(".teamtypev")).expect("made");
+    let socket = base.join(".teamtypev/socket");
+    let mut daemon = program(&base, &["share", "--no-join-code"]);
+    // It logs each case, and would stop at a full pipe.
+    let mut log = daemon.0.stdout.take().expect("piped");
+    std::thread::spawn(move || std::io::copy(&mut log, &mut std::io::sink()));
+    until("daemon", || socket.exists());
+    let wire = Wire::default();
+    wire.listen(&socket);
+    let mut n_cases = 0;
+    for changes in [false, true] {
+        let texts = if changes {
+            ["one\nabc\n", "one\nabcd\n", "one\nabcde\n"]
+        } else {
+            ["one\nabc\n"; 3]
+        };
+        for (first, second) in (0..).flat_map(|first| (0..14).map(move |second| (first, second))) {
+            n_cases += 1;
+            let file = base.join(format!("f{n_cases}"));
+            std::fs::write(&file, "one\n").expect("written");
+            let uri = format!("file://{}", file.display());
+            let read = || std::fs::read_to_string(&file).expect("read");
+
+            // The editor's connection, of which edit 1 arrived unanswered, and edit 2 not yet.
+            let name = |what: &str| format!("{what}{n_cases}");
+            let mut live = UnixStream::connect(socket.with_extension("daemon")).expect("daemon");
+            live.set_read_timeout(Some(Duration::from_secs(20)))
+                .expect("set");
+            let mut answers = BufReader::new(live.try_clone().expect("socket")).lines();
+            let open = json!({"jsonrpc": "2.0", "id": 1, "method": "open", "params": {"uri": uri,
+                "content": "one\n", "daemonWrites": true, "session": name("live")}});
+            let edit = |n: u64, at: usize, typed: &str| {
+                let place = json!({"line": 1, "character": at});
+                json!({"jsonrpc": "2.0", "id": n + 1, "method": "edit", "params": {"uri": uri,
+                    "revision": 0, "session": name("live"), "n": n, "delta": [
+                        {"range": {"start": place, "end": place}, "replacement": typed}]}})
+            };
+            for message in [open, edit(1, 0, "a")] {
+                writeln!(live, "{message}").expect("sent");
+                while !(answers.next().expect("open").expect("read"))
+                    .contains(&format!("\"id\":{}", message["id"]))
+                {}
+            }
+            until("the first edit", || read() == "one\na");
+
+            let mut sent = vec![
+                json!({"session": name("live"), "n": 1, "text": "one\na"}),
+                json!({"session": name("live"), "n": 2, "text": "one\nab"}),
+            ];
+            let mut done = None;
+            for (run, (n_lines, text)) in [first, second, usize::MAX].iter().zip(texts).enumerate()
+            {
+                let session = name(&format!("run{run}-"));
+                let input = json!({"base": "one\n", "text": text, "session": session,
+                    "sent": sent});
+                if save_killed_after(&base, &file, &wire, *n_lines, &input) {
+                    done = Some((run, text));
+                    break;
+                }
+                sent.push(json!({"session": session, "n": 1, "text": text}));
+            }
+            let (run, text) = done.expect("the last run is not killed");
+            // Only now arrives what was on its way.
+            let _ = writeln!(live, "{}", edit(2, 1, "b"));
+            for (mut to, line) in wire.held.lock().expect("held").drain(..) {
+                let _ = writeln!(to, "{line}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(read(), text, "killed after {first} and {second} lines");
+            wire.close();
+            if run == 0 {
+                break;
+            }
+        }
+    }
 }
