@@ -929,6 +929,12 @@ impl Client {
     }
 
     /// What was typed and has no answer, by the journals of the tabs.
+    /// Whether patches of the daemon wait for the editor.
+    #[cfg(test)]
+    pub(crate) fn is_composing(&self) -> bool {
+        self.tabs.iter().any(|tab| tab.waiting.is_some())
+    }
+
     #[cfg(test)]
     pub(crate) fn typed_of(journal: &Journal) -> String {
         let typed = journal.saved.log.iter().filter_map(|entry| match entry {

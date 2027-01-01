@@ -213,6 +213,8 @@ struct World {
     locks: BTreeMap<String, usize>,
     /// The steps in which editor 0 does nothing, as one that is suspended, while the peer types.
     silent: Range<usize>,
+    /// Client 0 ends, and one goes on from its journals, after every step in which patches wait.
+    restarts_composing: bool,
     /// For how many steps a daemon that starts or ends still has the store.
     n_locked_steps: usize,
     chars: BTreeMap<char, Fate>,
@@ -305,6 +307,7 @@ impl World {
             journals: BTreeMap::new(),
             locks: BTreeMap::new(),
             silent: 0..0,
+            restarts_composing: false,
             n_locked_steps: 0,
             chars: BTreeMap::new(),
             words: vec![],
@@ -313,7 +316,7 @@ impl World {
                 .take(N_EDITORS + 1)
                 .collect(),
             finished: BTreeSet::new(),
-            next_char: u32::from('一'),
+            next_char: u32::from('🀀'),
             n_connections: 0,
             n_tabs: 0,
             n_clients: 0,
@@ -1732,10 +1735,23 @@ impl World {
         }
     }
 
+    fn restart_if_composing(&mut self) {
+        let is_composing = |p: &Process| p.client.is_composing();
+        if self.restarts_composing && self.processes[0].as_ref().is_some_and(is_composing) {
+            self.kill_client(0);
+            if self.editors[0].is_alive {
+                self.resume(0);
+            }
+        }
+    }
+
     /// What the peer typed reaches the client of the silent editor, which gets at most 1 patch.
     fn type_while_silent(&mut self) {
         if self.daemon.is_up && self.rng.random_bool(0.3) {
-            self.type_at_peer();
+            // At times in several places: then the daemon's patch is of several too.
+            for _ in 0..self.rng.random_range(1..4) {
+                self.type_at_peer();
+            }
             self.sync_peer_fully_and_tell_editors();
         }
         while self.processes[0]
@@ -1934,6 +1950,7 @@ fn run(
     tally: Option<&mut (usize, usize)>,
     ends_in_patch: f64,
     silent: Range<usize>,
+    restarts_composing: bool,
 ) -> Result<(), String> {
     let restores = tally.is_some();
     let dir = tempfile::tempdir_in("/dev/shm")
@@ -1948,11 +1965,13 @@ fn run(
         world.restores = restores;
         world.ends_in_patch = ends_in_patch;
         world.silent = silent;
+        world.restarts_composing = restarts_composing;
         for i in 0..N_EDITORS {
             world.start_editor(i);
         }
         for _ in 0..n_steps {
             world.step();
+            world.restart_if_composing();
         }
         world.rest();
         let judged = world.judge();
@@ -1996,7 +2015,14 @@ fn check(restores: bool) {
         &ALSO
     };
     for seed in seeds.unwrap_or(0..300).chain(also.iter().copied()) {
-        if let Err(why) = run(seed, N_STEPS, restores.then_some(&mut tally), 0.0, 0..0) {
+        if let Err(why) = run(
+            seed,
+            N_STEPS,
+            restores.then_some(&mut tally),
+            0.0,
+            0..0,
+            false,
+        ) {
             let kind = ["doubled", "returned", "torn"]
                 .into_iter()
                 .find(|kind| why.contains(kind));
@@ -2020,7 +2046,7 @@ fn check(restores: bool) {
 #[test]
 fn an_editor_that_ends_while_a_patch_is_unanswered_doubles_nothing() {
     let failed: Vec<(u64, String)> = (0..100)
-        .filter_map(|seed| Some((seed, run(seed, N_STEPS, None, 0.05, 0..0).err()?)))
+        .filter_map(|seed| Some((seed, run(seed, N_STEPS, None, 0.05, 0..0, false).err()?)))
         .collect();
     assert!(failed.is_empty(), "{failed:?}");
 }
@@ -2028,10 +2054,32 @@ fn an_editor_that_ends_while_a_patch_is_unanswered_doubles_nothing() {
 #[test]
 fn an_editor_that_is_silent_for_very_long_gets_what_it_missed_as_1_patch() {
     let (torn, failed): (Vec<_>, Vec<_>) = (0..100)
-        .filter_map(|seed| Some((seed, run(seed, 3 * N_STEPS, None, 0.0, 100..1200).err()?)))
+        .filter_map(|seed| {
+            Some((
+                seed,
+                run(seed, 3 * N_STEPS, None, 0.0, 100..1200, false).err()?,
+            ))
+        })
         .partition(|(_, why)| why.contains(" torn in "));
     assert!(failed.is_empty(), "{failed:?}");
     assert!(torn.len() <= MAX_TORN_AFTER_SILENCE, "{torn:?}");
+}
+
+#[test]
+fn a_client_that_ends_whenever_patches_wait_goes_on_from_its_journal() {
+    let (torn, failed): (Vec<_>, Vec<_>) = (0..600)
+        .filter_map(|seed| {
+            let (n_steps, silent) = if seed < 500 {
+                (N_STEPS, 0..0)
+            } else {
+                (3 * N_STEPS, 100..1200)
+            };
+            Some((seed, run(seed, n_steps, None, 0.0, silent, true).err()?))
+        })
+        .partition(|(_, why)| why.contains(" torn in "));
+    assert!(failed.is_empty(), "{failed:?}");
+    // A known limit of the protocol (`docs/editor-session.md`).
+    assert!(torn.len() <= 5, "{torn:?}");
 }
 
 /// The simulation rarely has a connection end while a patch is on its way to the editor.
@@ -2241,7 +2289,14 @@ fn a_seed_fixes_its_whole_run() {
     let trace_of = |seed, restores: bool| {
         RECORDED.set(Some(vec![]));
         let mut tally = (0, 0);
-        let result = run(seed, N_STEPS, restores.then_some(&mut tally), 0.0, 0..0);
+        let result = run(
+            seed,
+            N_STEPS,
+            restores.then_some(&mut tally),
+            0.0,
+            0..0,
+            false,
+        );
         let mut trace = RECORDED.take().expect("recorded");
         // Each run has a directory of its own.
         let dir = trace.remove(0);
