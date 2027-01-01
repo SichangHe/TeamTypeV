@@ -633,7 +633,7 @@ async function processUserOpen(document: vscode.TextDocument) {
     if (document.uri.scheme !== "file" && document.uri.scheme !== "teamtypev") {
         return
     }
-    if (document.uri.scheme === "file" && renaming.has(document.uri.fsPath)) return
+    if (document.uri.scheme === "file" && (await isBeingRenamed(document.uri.fsPath))) return
 
     for (let name of Object.keys(configurations)) {
         let configuration = configurations[name]
@@ -806,15 +806,30 @@ function showCursorNotification() {
     vscode.window.showInformationMessage(getCursorInfo(), {modal: true})
 }
 
+/** One shared file under a rename by VS Code. */
+interface Rename {
+    old: vscode.Uri
+    target: vscode.Uri
+    /** The plugin closed its tab. */
+    isClosed: boolean
+    /** Closing it is over, whatever came of it. */
+    isHandled: boolean
+    isRenamed: boolean
+    /** VS Code did not say in time that it renamed: taken as failed until it does. */
+    isOverdue: boolean
+    /** What the tab had, if it stays open. */
+    keptText?: string
+    timer?: ReturnType<typeof setTimeout>
+    reopening?: Promise<void>
+}
+const renames = new Set<Rename>()
 /**
- * The new paths of shared tabs under a rename, until each is opened here. VS Code opens `file:`
- * tabs of some of them itself, which are not to be shared by the way that takes the focus.
+ * How long after the plugin is done a rename counts as failed: VS Code says nothing of one that
+ * fails. A slower one is still put right when VS Code says that it happened.
  */
-const renaming = new Set<string>()
-/** The new names of what a rename under way has closed. */
-let renamed: vscode.Uri[] = []
-/** How many renames VS Code has carried out. */
-let nRenames = 0
+const RENAME_WAIT_MS = 5000
+/** VS Code opens the plain tabs of renamed files just before it says that it renamed. */
+const DID_RENAME_WAIT_MS = 1000
 
 /** The tabs on screen of shared documents. */
 function sharedViews(): {view: vscode.Tab; uri: vscode.Uri}[] {
@@ -832,51 +847,128 @@ function sharedViews(): {view: vscode.Tab; uri: vscode.Uri}[] {
  * opened after. One whose text the renamed file may lack stays open and shared, and the user is told.
  */
 async function closeRenamed(event: vscode.FileWillRenameEvent) {
-    renamed = []
-    const nBefore = nRenames
     const uris = new Map(sharedViews().map(({uri}) => [uri.toString(), uri]))
     await Promise.all(
         [...uris.values()].map(async (uri) => {
-            for (const {oldUri, newUri} of event.files) {
-                const inside = path.relative(oldUri.fsPath, uri.fsPath)
-                if (inside.startsWith("..")) continue
-                const target = inside ? vscode.Uri.joinPath(newUri, inside) : newUri
-                renaming.add(target.fsPath)
-                return closeForRename(uri, target, nBefore)
+            for (const file of event.files) {
+                const target = renamedPath(file, uri.fsPath)
+                if (target === undefined) continue
+                for (const earlier of renames) if (earlier.old.fsPath === uri.fsPath) forgetRename(earlier)
+                const rename: Rename = {
+                    old: vscode.Uri.file(uri.fsPath),
+                    target: vscode.Uri.file(target),
+                    isClosed: false,
+                    isHandled: false,
+                    isRenamed: false,
+                    isOverdue: false,
+                }
+                renames.add(rename)
+                return closeForRename(uri, rename)
             }
         }),
     )
 }
 
-async function closeForRename(uri: vscode.Uri, newUri: vscode.Uri, nBefore: number) {
+/** Where the rename puts `file`, if it does. */
+function renamedPath({oldUri, newUri}: {oldUri: vscode.Uri; newUri: vscode.Uri}, file: string): string | undefined {
+    const inside = path.relative(oldUri.fsPath, file)
+    return inside.startsWith("..") ? undefined : path.join(newUri.fsPath, inside)
+}
+
+async function closeForRename(uri: vscode.Uri, rename: Rename) {
+    try {
+        await closeShared(uri, rename)
+    } finally {
+        rename.isHandled = true
+        // VS Code no longer waits for this once it has renamed.
+        if (rename.isRenamed) await finishRename(rename)
+        else rename.timer = setTimeout(() => noticeOverdueRename(rename), RENAME_WAIT_MS)
+    }
+}
+
+async function closeShared(uri: vscode.Uri, rename: Rename) {
     const document = await vscode.workspace.openTextDocument(uri)
     const tab = tabOf(document)
-    // Nothing of others between the save and the close, or closing asks.
-    await tab?.freeze()
-    const wasUnsaved = document.isDirty
-    // The new name gets the file as it is on disk.
-    if (wasUnsaved) await document.save()
-    // VS Code waits only so long: the file may have moved while the save was under way.
-    const isLate = wasUnsaved && nRenames !== nBefore
-    const views = () => sharedViews().flatMap((v) => (v.uri.toString() === uri.toString() ? [v.view] : []))
-    // Not reverted, and it leaves the session only once closed: closing asks if something was typed.
-    const isClosed = !document.isDirty && !isLate && (await vscode.window.tabGroups.close(views()))
-    if (!isClosed) {
-        tab?.thaw()
-        const [old, now] = [uri.fsPath, newUri.fsPath]
-        vscode.window.showWarningMessage(
-            isLate && !document.isDirty
-                ? `TeamTypeV: ${old} stays open: it was saved only after VS Code had renamed it, so that save wrote ${old} again, and ${now} lacks your last changes. Copy them over, then delete ${old}.`
-                : `TeamTypeV: ${old} stays open under its old name: its text was not saved, so ${now} lacks it. Copy it over. ${old} is written again when the daemon takes that text, or when you save this tab.`,
-        )
-    } else if (tab && tabs.get(tab.uri) === tab) {
-        tab.session.close(tab)
-        tabs.delete(tab.uri)
-        keepTab(tab.uri, undefined)
+    let isClosed = false
+    try {
+        // Nothing of others between the save and the close, or closing asks.
+        await tab?.freeze()
+        const wasUnsaved = document.isDirty
+        // The new name gets the file as it is on disk. After the rename, a save writes the old one.
+        if (wasUnsaved && !rename.isRenamed) await document.save()
+        // VS Code waits only so long: the file may have moved while the save was under way.
+        const isLate = wasUnsaved && rename.isRenamed
+        const views = sharedViews().flatMap((v) => (v.uri.toString() === uri.toString() ? [v.view] : []))
+        // Not reverted, and it leaves the session only once closed: closing asks if something was typed.
+        isClosed = !document.isDirty && !isLate && (await vscode.window.tabGroups.close(views))
+        if (isClosed && tab && tabs.get(tab.uri) === tab) {
+            tab.session.close(tab)
+            tabs.delete(tab.uri)
+            keepTab(tab.uri, undefined)
+        }
+    } finally {
+        rename.isClosed = isClosed
+        if (!isClosed) {
+            rename.keptText = (tab?.bom ? BOM : "") + document.getText()
+            tab?.thaw()
+        }
     }
-    // VS Code no longer waits for this once it has renamed.
-    if (nRenames === nBefore) renamed.push(newUri)
-    else await openRenamedTab(newUri)
+}
+
+/** VS Code renamed: says what became of the old file, and shares the new one. */
+async function finishRename(rename: Rename) {
+    const [old, now] = [rename.old.fsPath, rename.target.fsPath]
+    // The tab of the old name that was opened again, as the rename seemed to have failed.
+    if (rename.reopening) {
+        await rename.reopening
+        await closeShared(rename.old.with({scheme: "teamtypev"}), rename)
+    }
+    renames.delete(rename)
+    if (!rename.isClosed) {
+        const has = diskText(now) === rename.keptText
+        vscode.window.showWarningMessage(
+            `TeamTypeV: ${old} stays open under its old name. ` +
+                (has ? `${now} has its text. ` : `${now} differs from it: copy over what it lacks. `) +
+                (fs.existsSync(old)
+                    ? `${old} was written again: delete it once you need it no more.`
+                    : `${old} is written again when you save this tab, or when the daemon takes what it has not yet.`),
+        )
+    } else if (fs.existsSync(old)) {
+        // As by "Save" in a dialog that closing showed, answered after the rename.
+        vscode.window.showWarningMessage(
+            `TeamTypeV: ${old} was written again after VS Code renamed it, so ${now} may lack your last changes. Copy them over, then delete ${old}.`,
+        )
+    }
+    await openRenamedTab(rename.target)
+}
+
+/** No word of the rename: a tab that was closed for it is opened again. */
+function noticeOverdueRename(rename: Rename) {
+    rename.isOverdue = true
+    if (!rename.isClosed) return
+    if (fs.existsSync(rename.old.fsPath)) rename.reopening = openRenamedTab(rename.old)
+    else if (fs.existsSync(rename.target.fsPath)) {
+        renames.delete(rename)
+        openRenamedTab(rename.target)
+    }
+}
+
+function forgetRename(rename: Rename) {
+    clearTimeout(rename.timer)
+    renames.delete(rename)
+}
+
+/** Whether VS Code opens `file` as part of a rename, which shares it here once it is done. */
+async function isBeingRenamed(file: string): Promise<boolean> {
+    const rename = [...renames].find((rename) => rename.target.fsPath === file)
+    if (!rename) return false
+    if (!rename.isOverdue) return true
+    // Taken as failed: a file of this name is the user's, unless the old one has just gone.
+    if (fs.existsSync(rename.old.fsPath)) return false
+    await new Promise((resolve) => setTimeout(resolve, DID_RENAME_WAIT_MS))
+    if (!renames.has(rename) || rename.isRenamed) return true
+    forgetRename(rename)
+    return false
 }
 
 /** Opens the new name as a shared tab, with no step through a `file:` one, which would need the focus. */
@@ -888,7 +980,6 @@ async function openRenamedTab(file: vscode.Uri) {
     await vscode.window.showTextDocument(document, {preview: false})
     // VS Code may still hold the document of an earlier time, and then does not say that it opens.
     await processUserOpen(document)
-    renaming.delete(file.fsPath)
     if (isInside) {
         const views = vscode.window.tabGroups.all.flatMap((group) => group.tabs)
         await vscode.window.tabGroups.close(
@@ -903,9 +994,15 @@ async function openRenamedTab(file: vscode.Uri) {
     if (!isInside) vscode.window.showInformationMessage(`TeamTypeV: ${file.fsPath} is outside the project: not shared`)
 }
 
-async function openRenamed() {
-    nRenames++
-    for (const uri of renamed.splice(0)) await openRenamedTab(uri)
+async function openRenamed({files}: vscode.FileRenameEvent) {
+    const done = [...renames].filter((rename) =>
+        files.some((file) => renamedPath(file, rename.old.fsPath) === rename.target.fsPath),
+    )
+    for (const rename of done) {
+        rename.isRenamed = true
+        clearTimeout(rename.timer)
+    }
+    for (const rename of done) if (rename.isHandled) await finishRename(rename)
 }
 
 export function activate(context: vscode.ExtensionContext) {

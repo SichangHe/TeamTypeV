@@ -595,10 +595,81 @@ const cases = {
         me.vscode.window.tabGroups.close = async () => false
         await rename(me, folder)
         assert.ok(me.renderer.documents.includes(mine))
-        assert.match(me.warnings.join(), /stays open/)
+        assert.match(me.warnings.join(), /stays open.*b\.txt has its text/)
         mine.type(0, "later\n")
         assert.ok(await mine.save(), me.errors.join())
         assert.equal(folder.read("a.txt"), "later\nalpha\n")
+    },
+    async "a rename that fails leaves a shared tab, and its target is an ordinary new file"() {
+        const {folder, me, mine, theirs} = await two("rename-failed")
+        mine.type(0, "mine\n")
+        // VS Code says nothing of a rename that fails.
+        let waited
+        const files = [{oldUri: Uri.file(folder.file()), newUri: Uri.file(folder.file("b.txt"))}]
+        me.fire("willRename", {files, waitUntil: (promise) => (waited = promise)})
+        await waited
+        assert.ok(!me.renderer.documents.includes(mine))
+        const again = () => sharedTab(me, folder.file())
+        await until("open again", again, 10000)
+        await sleep(500)
+        again().type(0, "after;")
+        await until("sent", () => theirs.getText() === "after;mine\nalpha\n")
+        fs.writeFileSync(folder.file("b.txt"), "new\n")
+        const later = await me.share(folder.file("b.txt"))
+        later.type(0, "typed;")
+        await until("shared", () => folder.read("b.txt") === "typed;new\n")
+    },
+    async "a rename slower than the wait for it ends with the new tab alone"() {
+        const {folder, me, mine, theirs} = await two("rename-slow")
+        mine.type(0, "mine\n")
+        const [oldUri, newUri] = [Uri.file(folder.file()), Uri.file(folder.file("b.txt"))]
+        let waited
+        me.fire("willRename", {files: [{oldUri, newUri}], waitUntil: (promise) => (waited = promise)})
+        await waited
+        await until("open again", () => sharedTab(me, folder.file()), 10000)
+        await sleep(500)
+        fs.renameSync(oldUri.fsPath, newUri.fsPath)
+        await me.open(newUri)
+        me.fire("didRename", {files: [{oldUri, newUri}]})
+        await until("new tab", () => sharedTab(me, folder.file("b.txt")))
+        await sleep(2000)
+        assert.equal(sharedTab(me, folder.file()), undefined)
+        assert.ok(!fs.existsSync(oldUri.fsPath), "the old file is back")
+        assert.deepEqual([me.errors, me.warnings], [[], []])
+        sharedTab(me, folder.file("b.txt")).type(0, "after;")
+        await until("shared", () => folder.read("b.txt") === "after;mine\nalpha\n")
+    },
+    async "a save in the dialog of a close, answered after the rename, is told"() {
+        const {folder, me, mine} = await two("rename-late-save")
+        const [oldUri, newUri] = [Uri.file(folder.file()), Uri.file(folder.file("b.txt"))]
+        me.beforeClose = async () => {
+            me.beforeClose = async () => {}
+            mine.type(0, "late;")
+            fs.renameSync(oldUri.fsPath, newUri.fsPath)
+            me.fire("didRename", {files: [{oldUri, newUri}]})
+            assert.ok(await mine.save(), me.errors.join())
+        }
+        let waited
+        me.fire("willRename", {files: [{oldUri, newUri}], waitUntil: (promise) => (waited = promise)})
+        await waited
+        assert.match(me.warnings.join(), /a\.txt was written again/)
+        assert.equal(folder.read("a.txt"), "late;alpha\n")
+    },
+    async "a close that throws leaves others' text coming in"() {
+        const {folder, me, mine, theirs} = await two("rename-throws")
+        me.vscode.window.tabGroups.close = async () => {
+            throw new Error("closing failed")
+        }
+        await assert.rejects(rename(me, folder), /closing failed/)
+        theirs.type(0, "theirs;")
+        await until("applied", () => mine.getText().startsWith("theirs;"))
+    },
+    async "a save of another text than the client has is tried again"() {
+        const {folder, me, mine} = await two("differ")
+        // No change event: the client does not have this.
+        Object.assign(mine, {text: "unreported\nalpha\n", isDirty: true})
+        assert.ok(await mine.save(), me.errors.join())
+        assert.equal(folder.read("a.txt"), "unreported\nalpha\n")
     },
     async "every shared file of a renamed folder is shared again"() {
         const names = [0, 1, 2, 3].map((i) => `d/f${i}`)

@@ -289,7 +289,7 @@ export class Tab {
                 hasRestarted = true
                 await this.session.restart(connection)
             } else if (answer !== "lost") {
-                if (!answer.includes("another text") || ++nDifferences > 3) throw new Error(answer)
+                if (!answer.includes("the texts differ") || ++nDifferences > 3) throw new Error(answer)
                 this.report(true)
             } else {
                 if (hasRestarted) throw new Error("`teamtypev client` ended")
