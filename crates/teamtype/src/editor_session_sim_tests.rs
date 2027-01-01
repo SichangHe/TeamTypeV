@@ -945,15 +945,25 @@ impl World {
         }
     }
 
-    /// A text that is to be sent is in 1 journal, as a kill can come after any action.
-    fn assert_typed_once(&self) {
-        let mut typed = BTreeSet::new();
-        for (tab, records) in &self.journals {
+    /// A journal is not made with text that another one is to send, as a kill can come right
+    /// after. Only as it is made: later an editor may type what another deleted, before the
+    /// journal of the one who typed it first is gone.
+    fn assert_not_typed_elsewhere(&self, made: &str) {
+        let typed = |records: &Vec<Record>| -> BTreeSet<char> {
             let journal = Journal::read(records.clone()).expect("a journal that can be read");
-            let own: BTreeSet<char> = Client::typed_of(&journal).chars().collect();
-            for c in own.into_iter().filter(|c| self.chars.contains_key(c)) {
-                assert!(typed.insert(c), "doubled: {c:?} is to be sent by {tab} too");
-            }
+            let typed = Client::typed_of(&journal);
+            typed
+                .chars()
+                .filter(|c| self.chars.contains_key(c))
+                .collect()
+        };
+        let own = typed(&self.journals[made]);
+        for (tab, records) in self.journals.iter().filter(|(tab, _)| *tab != made) {
+            let twice = own.intersection(&typed(records)).next().copied();
+            assert_eq!(
+                twice, None,
+                "doubled: {made} is made with what {tab} is to send"
+            );
         }
     }
 
@@ -973,8 +983,10 @@ impl World {
                 self.log.push(format!("opened {tab}"));
                 let number = self.processes[i].as_ref().expect("alive").number;
                 self.locks.insert(tab.clone(), number);
-                self.journals.insert(tab, vec![round_trip(&record)]);
-                self.assert_typed_once();
+                let records = vec![round_trip(&record)];
+                if self.journals.insert(tab.clone(), records).is_none() {
+                    self.assert_not_typed_elsewhere(&tab);
+                }
             }
             Action::Forget { tab } => {
                 self.forgot.insert(
