@@ -34,6 +34,8 @@ Before a change, read [what every plugin got wrong at least once](../docs/past-p
       write: the last 3 texts that the client was given, or the newest alone if the file held it then
     - once a patch's text is in the buffer, what fails after it (cursors, undo history) is only logged, and
       `applied` is said: else the text would count as typed
+    - while a patch's text may be in the buffer unanswered, nothing is reported, as by `kill-emacs`, and
+      leaving the apply by any way answers it
     - the save of a buffer whose client gave up removes the journal that it left, as the file then has its text
 - A buffer's patches wait while `perform-replace` runs in it, or a minibuffer that was opened from it is
   active: both read positions as numbers and then wait for the user (`query-replace` its matches, a command

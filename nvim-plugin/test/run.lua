@@ -520,6 +520,77 @@ do
     transport.connect = original
 end
 
+-- A patch whose text is in the buffer is answered, and not reported as typed, also when applying it ends in an
+-- error.
+do
+    local transport = require("teamtypev.connection")
+    local original, apply = transport.connect, changetracker.apply_delta
+    local handlers, connection
+    local sent = {}
+    transport.connect = function(_, _, dispatchers)
+        handlers = dispatchers
+        local function record(_, method, params)
+            table.insert(sent, { method = method, params = params })
+        end
+        connection = { send_notification = record, send_request = record }
+        return connection
+    end
+    local plugin = require("teamtypev")
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir, "p")
+    vim.fn.writefile({ "one" }, dir .. "/file")
+    plugin.config("cut", {
+        cmd = {},
+        root_dir = function(_, start)
+            start(dir)
+        end,
+    })
+    plugin.enable("cut")
+    vim.cmd("silent edit " .. vim.fn.fnameescape(dir .. "/file"))
+    local tab
+    for _, message in ipairs(sent) do
+        tab = message.method == "open" and message.params.tab or tab
+    end
+    handlers.notification("opened", { tab = tab })
+    sent = {}
+    changetracker.apply_delta = function(buf, delta)
+        local applied = apply(buf, delta)
+        assert(applied)
+        error("fails")
+    end
+    pcall(handlers.notification, "patch", { tab = tab, turn = 0, delta = { edit(0, 0, 0, 0, "theirs\n") } })
+    changetracker.apply_delta = apply
+    vim.wait(50)
+    local methods = vim.tbl_map(function(message)
+        return message.method
+    end, sent)
+    methods = vim.tbl_filter(function(method)
+        return method ~= "cursor"
+    end, methods)
+    check(vim.deep_equal(methods, { "applied" }), "an error during a patch: " .. vim.inspect(methods))
+    -- An error in answering a patch does not stop the user's typing from being sent.
+    local is_failing = true
+    local function fail_once(_, method, params)
+        if is_failing and method == "applied" then
+            is_failing = false
+            error("fails")
+        end
+        table.insert(sent, { method = method, params = params })
+    end
+    connection.send_notification, connection.send_request = fail_once, fail_once
+    sent = {}
+    pcall(handlers.notification, "patch", { tab = tab, turn = 0, delta = { edit(0, 0, 0, 0, "more\n") } })
+    check(not is_failing, "the answer to the second patch fails")
+    vim.api.nvim_buf_set_lines(0, 0, 0, false, { "typed" })
+    vim.wait(200)
+    local is_sent = vim.inspect(sent):find("typed", 1, true) ~= nil
+    check(is_sent, "typing is sent after an error in answering a patch: " .. vim.inspect(sent))
+    plugin.enable("cut", false)
+    vim.cmd("silent! bwipeout!")
+    vim.fn.delete(dir, "rf")
+    transport.connect = original
+end
+
 if failures > 0 then
     print(failures .. " check(s) failed")
     vim.cmd("cquit 1")

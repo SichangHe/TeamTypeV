@@ -168,6 +168,8 @@ fn is_end(c: char) -> bool {
 }
 
 struct World {
+    /// How likely an editor ends once a patch is in its text, before it says `applied`.
+    ends_in_patch: f64,
     /// Texts that a client kept as copies, as it could not send them.
     copies: Vec<String>,
     /// What one person typed on at one place, word after word, by the last of its characters.
@@ -235,6 +237,7 @@ impl World {
         doc.set_actor_from_hex("aa");
         doc.set_file(Content::String(String::new()), &path());
         let mut world = Self {
+            ends_in_patch: 0.0,
             rng: StdRng::seed_from_u64(seed),
             copies: vec![],
             sentences: vec![],
@@ -828,6 +831,18 @@ impl World {
                     self.apply(i, &params["delta"]);
                     let buffer = self.editors[i].buffer.clone();
                     self.editors[i].told = self.editors[i].told.as_ref().map(|_| buffer);
+                    if self.ends_in_patch > 0.0 && self.rng.random_bool(self.ends_in_patch) {
+                        // It reports nothing of the buffer: the text of a patch that is not
+                        // answered would count as typed.
+                        let close = FromPlugin::Close {
+                            tab: self.editors[i].tab.clone(),
+                            discard: false,
+                            drop: false,
+                        };
+                        self.send(i, None, close, vec![]);
+                        self.kill_editor(i);
+                        return;
+                    }
                     let editor = &mut self.editors[i];
                     editor.seen += 1;
                     let applied = FromPlugin::Applied {
@@ -1705,13 +1720,14 @@ fn is_torn(word: &[char], text: &[char]) -> bool {
     at.windows(2).any(|pair| pair[1] != pair[0] + 1)
 }
 
-fn run(seed: u64, n_steps: usize) -> Result<(), String> {
+fn run(seed: u64, n_steps: usize, ends_in_patch: f64) -> Result<(), String> {
     let dir = tempfile::tempdir_in("/dev/shm")
         .or_else(|_| tempfile::tempdir())
         .expect("directory");
     let base = dir.path().canonicalize().expect("canonical");
     let played = std::panic::catch_unwind(move || {
         let mut world = World::new(seed, base);
+        world.ends_in_patch = ends_in_patch;
         for i in 0..N_EDITORS {
             world.start_editor(i);
         }
@@ -1739,7 +1755,7 @@ fn every_typed_character_survives_deaths_and_delays_exactly_once() {
     let mut kinds: BTreeMap<&str, Vec<(u64, String)>> = BTreeMap::new();
     let also = if seeds.is_some() { &[][..] } else { &ALSO };
     for seed in seeds.unwrap_or(0..300).chain(also.iter().copied()) {
-        if let Err(why) = run(seed, N_STEPS) {
+        if let Err(why) = run(seed, N_STEPS, 0.0) {
             let kind = ["doubled", "returned", "torn"]
                 .into_iter()
                 .find(|kind| why.contains(kind));
@@ -1752,6 +1768,14 @@ fn every_typed_character_survives_deaths_and_delays_exactly_once() {
         eprintln!("{kind}: {seeds:?}");
     }
     assert!(kinds.is_empty(), "{kinds:?}");
+}
+
+#[test]
+fn an_editor_that_ends_while_a_patch_is_unanswered_doubles_nothing() {
+    let failed: Vec<(u64, String)> = (0..100)
+        .filter_map(|seed| Some((seed, run(seed, N_STEPS, 0.05).err()?)))
+        .collect();
+    assert!(failed.is_empty(), "{failed:?}");
 }
 
 /// The simulation rarely has a connection end while a patch is on its way to the editor.

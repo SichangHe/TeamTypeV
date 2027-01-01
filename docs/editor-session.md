@@ -21,6 +21,7 @@ Step 4 of the [robustness plan](robustness.md): `teamtypev client --session` kee
 - a buffer is shared only from `opened` on: until then, and for a file that is ignored or refused, the editor treats it as its own, and no journal holds its text
 - report each change as the changed region `{from, n, text, length}` in characters, `length` of the whole text after it, or as the whole text when unsure; a region that does not fit is answered with `resend`
 - apply a patch iff its `turn` is yours and nothing is unreported, then say `applied`; else report what is unreported, and drop it
+- the text of a patch that is not yet answered is never reported as the user's own: the client has no `applied` for it, so it would count as typed and stand twice. An editor that quits, or leaves the apply by an error, between the two reports nothing of the buffer, or says `applied` first
 - a patch may wait, in its order, while a command of the user is under way that another's line would upset: it counts as not applied until then. A report or a new client drops those that wait, and they come again
   - a patch that fails to apply: report the text, also if unchanged; the patch comes again
 - client gone: start a new one and `open` each buffer with `resume`, its `turn`, `seen` and present text; ignore all that still comes from the old one
@@ -153,6 +154,7 @@ found by the simulation, not by reading
   - closing it needs anchors in the editor protocol, or the client working on the Automerge document
 - what an ended editor deleted may stay, as its text is then only a copy
 - the test runs 300 seeds and 3 more; any failure fails it
+- in 100 more seeds an editor also ends, now and then, once a patch is in its text and before `applied`; one that reports then doubles that text
 - it fails on each broken rule tried: unnumbered edits, no version in `open` or in `applied`, `seen` ignored, any patch passed on, no empty edit, journal after sending, `open` with the editor's text, 1 change per report, no `kept_diff`, a patch over an unreported change; a unit test fails without the wait for patches
 
 ## Limits

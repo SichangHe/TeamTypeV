@@ -621,6 +621,25 @@ def left(how: str, other: str) -> None:
     check("IMPORTANT" not in folder.journals(), "the journal stays")
 
 
+def cut_during_a_patch(how: str) -> None:
+    """Applying another's patch ends in an error, or Neovim quits, once its text is in the buffer."""
+    folder, victim, file = shared(f"patch-{how}", {"a.txt": "seed\n"})
+    other = Nvim(f"patch-{how}-b")
+    other.open(file)
+    cut = {"error": "error('fails')", "quit": "vim.cmd('qa!')"}[how]
+    _ = victim.lua(f"""local c = require('teamtypev.changetracker') local apply = c.apply_delta
+        c.apply_delta = function(...) c.apply_delta = apply assert(apply(...)) {cut} end return ''""")
+    _ = other.lua("vim.api.nvim_buf_set_lines(0, -1, -1, true, {'theirs'}) return ''")
+    if how == "quit":
+        _ = victim.process.wait(20)
+    # Whatever the cut editor reported is through once something typed after it is on disk.
+    time.sleep(1)
+    _ = other.lua("vim.api.nvim_buf_set_lines(0, -1, -1, true, {'after'}) return ''")
+    until("typed after", lambda: "after" in folder.read("a.txt"))
+    time.sleep(1)
+    once(folder.read("a.txt"), "theirs")
+
+
 def two_neovims() -> None:
     folder, first, file = shared("two", {"a.txt": "one\ntwo\n"})
     second = Nvim("two-b")
@@ -784,6 +803,7 @@ def older_client() -> None:
 
 
 CASES: list[Callable[[], None]] = [
+    *[lambda how=how: cut_during_a_patch(how) for how in ["error", "quit"]],
     write,
     *[lambda command=command: write_and_quit(command) for command in ["wq", "x", "wqa", "xa"]],
     write_autocommands,
