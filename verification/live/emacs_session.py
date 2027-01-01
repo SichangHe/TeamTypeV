@@ -751,7 +751,7 @@ def a_save_that_cannot_be_stored_ends() -> None:
     folder.up()
     time.sleep(1)
     folder.down()
-    message = json.dumps({"base": "one\n", "text": "one\n" + "B" * 200_000 + "\n"}).encode()
+    message = json.dumps({"base": "one\n", "text": "one\n" + "B" * 200_000 + "\n", "session": "run"}).encode()
     command = ["bash", "-c", 'trap "" XFSZ; ulimit -f 64; exec teamtypev save --directory "$0" "$0/a.txt"',
                str(folder.path)]
     done = subprocess.run(command, input=b"Content-Length: %d\r\n\r\n%s" % (len(message), message),
