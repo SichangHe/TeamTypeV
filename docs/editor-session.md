@@ -108,7 +108,11 @@ The client: a new session name for each `open` it sends the daemon, edits 1, 2, 
 per tab
 - `base`: the editor's text as of the last edit that the daemon has answered
 - `log`: what happened in the editor after `base`, in order: typed changes and applied patches
-- patches sent to the plugin and not yet applied or crossed
+- patches sent to the plugin and not yet applied or crossed; at most 1 while the editor does not answer
+- what the daemon sends meanwhile, composed into 1 patch, and the cursors of others in that file. It is sent, and journaled, once the editor has applied the first, and dropped if the editor reports a change instead, as the daemon then sends it again. So an editor that was stopped gets what it missed as 1 patch, and what the client keeps for it does not grow with the number of edits
+  - the composed patch counts as that many patches of the daemon: an edit names its revision by this count, and the journal records it
+  - the daemon still queues every patch that no edit of the editor has named
+  - measured with 1 MB of text and 50 000 missed edits on 19 000 lines: the editor had the present text after 0.3 s (Neovim), 6 s (Emacs), 1.5 s (VS Code), not 460, 1090 and 150 s. While it sends the composed patch the client needs about 5 KB per separate place changed (120 MB there)
 - `session`, `turn`, `seen`
 - a journal file `.teamtypev/tabs/<tab>`, appended **before** anything it describes leaves the client
   - not synced to disk: it has to outlive the process, not the computer
@@ -186,6 +190,7 @@ found by the simulation, not by reading
   - cause: the editor protocol places by position, with no anchor. `ab⏎`: others add `z ` after the line break and then delete the break, while the editor types `c` at the start of line 2; result `abz c`, Automerge `abcz `
   - closing it needs anchors in the editor protocol, or the client working on the Automerge document
 - what an ended editor deleted may stay, as its text is then only a copy
+- 1 editor silent for 1100 steps while the others go on never has 2 patches waiting; 100 seeds, 3 of which end with a known torn word, about as many as with a patch per edit
 - each of the 2 tests (editors that bring texts back, or do not) runs 300 seeds, the second 3 more; any failure but a known torn word fails it
 - with editors that bring texts back: nothing doubled; none lost without a copy; a copy for 3179 of 5202 texts brought back (20 000 seeds), many more than in use, as the simulated backups are mostly old. A client that instead takes what differs for typed doubles text, loses it and brings deleted text back
 - in 100 more seeds an editor also ends, now and then, once a patch is in its text and before `applied`; one that reports then doubles that text

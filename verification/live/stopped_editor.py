@@ -3,7 +3,8 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The sharer's Neovim is stopped (SIGSTOP) while another person pastes a lot and deletes it again. Everybody else must go on, and
-Neovim must have everything once it runs again. Run by `whole_product.py`.
+Neovim must have everything once it runs again.
+What it missed while stopped, it gets joined, not as one change after another. Run by `whole_product.py`.
 """
 
 import asyncio
@@ -19,6 +20,10 @@ N_PASTED_LINES = 100
 """Together 1.2 MB on the way to an editor, where the pasted character takes 6 bytes (`\\u0001`); the socket and the pipe hold about
 0.5 MB. In the document it is 0.2 MB: more is slow to delete there (`docs/past-problems`), and GitHub ran out of time."""
 LIMIT_S = 30
+N_MISSED = 100
+"""Edits of 1 character each, made side by side while Neovim is stopped."""
+MAX_CHANGES = 20
+"""How often the text of Neovim may change to get them: 1 patch was on the way, and the rest is joined."""
 
 
 async def play(world: Chaos) -> None:
@@ -53,6 +58,32 @@ async def play(world: Chaos) -> None:
 
     neovim.send_signal(signal.SIGCONT)
     await settle(world, None, "Neovim runs again after others wrote while it was stopped")
+    await miss_many(world)
+
+
+async def miss_many(world: Chaos) -> None:
+    neovim = world.editors["a"]
+    tick = f"""return vim.api.nvim_buf_get_changedtick(vim.fn.bufnr("{NAME}"))"""
+    before = await world.lua("a", tick)
+    assert before is not None
+    neovim.send_signal(signal.SIGSTOP)
+    done = await world.lua("b", f"""local b = vim.fn.bufnr("{NAME}")
+        for i = 0, {N_MISSED - 1} do vim.api.nvim_buf_set_text(b, 0, i, 0, i, {{ "z" }}) vim.wait(20) end
+        return "ok" """.replace("\n", " "))
+    assert done is not None
+    async with asyncio.timeout(LIMIT_S):
+        while "z" * N_MISSED not in world.text("a", NAME):
+            await asyncio.sleep(0.1)
+    await asyncio.sleep(1)
+    neovim.send_signal(signal.SIGCONT)
+    text = f"""return table.concat(vim.api.nvim_buf_get_lines(vim.fn.bufnr("{NAME}"), 0, -1, true), "|") """
+    async with asyncio.timeout(LIMIT_S):
+        while await world.lua("a", text) != await world.lua("b", text):
+            await asyncio.sleep(0.1)
+    after = await world.lua("a", tick)
+    assert after is not None
+    n_changes = int(after) - int(before)
+    assert n_changes <= MAX_CHANGES, f"a's text changed {n_changes} times to get what it missed"
 
 
 async def main() -> None:

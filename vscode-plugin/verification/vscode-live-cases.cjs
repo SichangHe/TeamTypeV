@@ -3,6 +3,7 @@
 const assert = require("node:assert/strict")
 const fs = require("node:fs")
 const path = require("node:path")
+const {spawn} = require("node:child_process")
 const vscode = require("vscode")
 
 const root = process.env.TTV_ROOT
@@ -181,6 +182,38 @@ const cases = {
             assert.ok(editor)
             await inSync(FILE, "reopened")
             assert.equal(shared(FILE).getText().split("theirs-while-closed").length, 2, "their line once")
+        },
+        "an editor that was stopped gets what it missed joined, not as one change after another": async () => {
+            await open("link", FILE)
+            let nChanges = 0
+            const watching = vscode.workspace.onDidChangeTextDocument(
+                (event) => event.document === shared(FILE) && event.contentChanges.length && nChanges++,
+            )
+            // Another process stops this one, types 100 times as a 2nd editor of the daemon, and lets it go on.
+            const script = `import json, os, signal, socket, sys, time
+def send(**message):
+    other.sendall((json.dumps({"jsonrpc": "2.0", **message}) + "\\n").encode())
+    if "id" in message:
+        assert any(json.loads(line).get("id") == message["id"] for line in answers)
+os.kill(int(sys.argv[1]), signal.SIGSTOP)
+try:
+    other = socket.socket(socket.AF_UNIX)
+    other.connect(".teamtypev/socket")
+    answers, uri = other.makefile("r"), "file://" + os.path.realpath(sys.argv[2])
+    send(id=1, method="open", params={"uri": uri, "content": open(sys.argv[2]).read(), "daemonWrites": True})
+    place = {"line": 0, "character": 0}
+    delta = [{"range": {"start": place, "end": place}, "replacement": "x"}]
+    for i in range(99):
+        send(method="edit", params={"uri": uri, "revision": 0, "delta": delta})
+    send(id=2, method="edit", params={"uri": uri, "revision": 0, "delta": delta})
+    time.sleep(1)
+finally:
+    os.kill(int(sys.argv[1]), signal.SIGCONT)`
+            const typist = spawn("python3", ["-c", script, String(process.pid), FILE], {cwd: path.join(root, "a")})
+            assert.equal(await new Promise((resolve) => typist.on("exit", resolve)), 0)
+            await until("what was missed", () => shared(FILE).getText().startsWith("x".repeat(100)), 20000)
+            watching.dispose()
+            assert.ok(nChanges <= 10, `the text changed ${nChanges} times`)
         },
     },
     reloaded: {
