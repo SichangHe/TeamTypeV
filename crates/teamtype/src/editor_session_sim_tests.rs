@@ -1084,13 +1084,24 @@ impl World {
         if i >= N_EDITORS {
             return;
         }
-        let Some((id, message, letters)) = self.editors[i].out.pop_front() else {
+        let Some((id, mut message, letters)) = self.editors[i].out.pop_front() else {
             // The end of stdin, after all else.
             if !self.editors[i].is_alive {
                 self.client_step(i, Event::EditorGone, dies_after);
             }
             return;
         };
+        if let FromPlugin::Open {
+            tab,
+            restored: Some(old),
+            ..
+        } = &mut message
+            && self.journals.contains_key(tab)
+            && !self.locks.contains_key(tab)
+            && !self.journals.contains_key(old)
+        {
+            old.clone_from(tab);
+        }
         let wanted = match &message {
             FromPlugin::Open {
                 restored: Some(tab),

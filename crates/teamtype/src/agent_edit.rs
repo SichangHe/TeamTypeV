@@ -23,6 +23,7 @@ use anyhow::{Context, Result, bail};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
 use teamtypev::editor_protocol::{EditorProtocolMessageFromEditor, IncomingMessage};
+use teamtypev::editor_session_shell::locked_at;
 use teamtypev::jsonrpc_forwarder::{JSONRPCForwarder, UnixJSONRPCForwarder};
 use teamtypev::path::AbsolutePath;
 use teamtypev::store::Store;
@@ -455,12 +456,11 @@ fn to_lock(directory: &Path, key: &str) -> impl Iterator<Item = (PathBuf, bool)>
 fn interrupted(directory: &Path, key: &str) -> Vec<(Record, String, bool)> {
     let mut found = vec![];
     for (path, is_old) in to_lock(directory, key) {
-        let Ok(file) = File::open(&path) else {
+        // The run that held it may have removed it between the 2.
+        let file = File::open(&path).ok();
+        let Some(file) = file.and_then(|file| locked_at(file, &path)) else {
             continue;
         };
-        if file.try_lock().is_err() {
-            continue;
-        }
         let mut record = Record { path, file };
         if is_old {
             record.remove();
@@ -830,6 +830,32 @@ pub fn diff(directory: &Path, agent: &str, file: Option<&Path>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run that takes a removed record would answer from an edit that another one dealt with.
+    #[test]
+    fn a_record_is_taken_by_1_run_and_not_after_it_is_removed() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let directory = tempfile::tempdir().expect("a directory");
+        let directory = directory.path().canonicalize().expect("canonical");
+        for _ in 0..2_000 {
+            drop(Record::create(&directory, "key", "session").expect("a record"));
+            let n_takes = AtomicU32::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    scope.spawn(|| {
+                        let path = records_dir(&directory).join("key.session");
+                        while path.exists() {
+                            for (record, ..) in interrupted(&directory, "key") {
+                                n_takes.fetch_add(1, Ordering::SeqCst);
+                                record.remove();
+                            }
+                        }
+                    });
+                }
+            });
+            assert_eq!(n_takes.into_inner(), 1);
+        }
+    }
 
     #[tokio::test]
     async fn agent_edit_deadline_preserves_submitted_request() -> Result<()> {

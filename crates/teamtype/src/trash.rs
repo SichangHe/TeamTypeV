@@ -116,6 +116,20 @@ pub fn keep_whole(
     Ok(file)
 }
 
+/// An entry of `path` that has exactly `text`.
+pub fn find(base_dir: &Path, path: &RelativePath, text: &str) -> Option<PathBuf> {
+    // Without the time and the number before the name.
+    let slug = entry_name(0, 0, path).splitn(3, '-').nth(2)?.to_owned();
+    let mut entries = std::fs::read_dir(folder(base_dir)).ok()?;
+    entries.find_map(|entry| {
+        let entry = entry.ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        let is_of_path = name.splitn(3, '-').nth(2) == Some(&slug);
+        let file = entry.path();
+        (is_of_path && std::fs::read_to_string(&file).is_ok_and(|it| it == text)).then_some(file)
+    })
+}
+
 /// Deletes the oldest entries beyond the bounds.
 pub fn prune(base_dir: &Path) {
     let mut entries: Vec<(String, u64)> = std::fs::read_dir(folder(base_dir))
