@@ -171,7 +171,8 @@ end
 
 -- Gives the client the text if the buffer changed since the last report, or if `even_unchanged`.
 local function report(tab, even_unchanged)
-    if tabs[tab.buf] ~= tab or tab.opened_with or not vim.api.nvim_buf_is_loaded(tab.buf) then
+    -- While a patch is in the buffer and unanswered, its text would count as typed.
+    if tabs[tab.buf] ~= tab or tab.opened_with or tab.landing or not vim.api.nvim_buf_is_loaded(tab.buf) then
         return
     end
     local tick = vim.api.nvim_buf_get_changedtick(tab.buf)
@@ -542,7 +543,13 @@ local function apply_patch(tab, patch)
     -- finished. Restoring 'eventignore' fires `OptionSet`, which may fail after the value is set.
     local ignored = vim.o.eventignore
     vim.o.eventignore = "all"
-    local applied, reason = changetracker.apply_delta(buf, patch.delta)
+    local before = shared_text(buf)
+    tab.landing = true
+    local ran, applied, reason = pcall(changetracker.apply_delta, buf, patch.delta)
+    if not ran then
+        -- A failure puts the old text back: another text means that the patch is in.
+        applied, reason = shared_text(buf) ~= before, applied
+    end
     if applied then
         -- The daemon writes what others typed: it is nothing of this user's to save. (Before the tick is
         -- taken, as this changes it.)
@@ -559,6 +566,7 @@ local function apply_patch(tab, patch)
         -- Said before anything else is done: whatever fails then, the daemon must not take the patch for typing.
         send(tab, "applied", { seen = tab.seen })
     end
+    tab.landing = false
     for win, mark in pairs(cursors) do
         local moved, why = pcall(function()
             local at = vim.api.nvim_buf_get_extmark_by_id(buf, cursor_marks, mark, {})

@@ -520,6 +520,59 @@ do
     transport.connect = original
 end
 
+-- A patch whose text is in the buffer is answered, and not reported as typed, also when applying it ends in an
+-- error.
+do
+    local transport = require("teamtypev.connection")
+    local original, apply = transport.connect, changetracker.apply_delta
+    local handlers
+    local sent = {}
+    transport.connect = function(_, _, dispatchers)
+        handlers = dispatchers
+        local function record(_, method, params)
+            table.insert(sent, { method = method, params = params })
+        end
+        return { send_notification = record, send_request = record }
+    end
+    local plugin = require("teamtypev")
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir, "p")
+    vim.fn.writefile({ "one" }, dir .. "/file")
+    plugin.config("cut", {
+        cmd = {},
+        root_dir = function(_, start)
+            start(dir)
+        end,
+    })
+    plugin.enable("cut")
+    vim.cmd("silent edit " .. vim.fn.fnameescape(dir .. "/file"))
+    local tab
+    for _, message in ipairs(sent) do
+        tab = message.method == "open" and message.params.tab or tab
+    end
+    handlers.notification("opened", { tab = tab })
+    sent = {}
+    changetracker.apply_delta = function(buf, delta)
+        local applied = apply(buf, delta)
+        assert(applied)
+        error("fails")
+    end
+    pcall(handlers.notification, "patch", { tab = tab, turn = 0, delta = { edit(0, 0, 0, 0, "theirs\n") } })
+    changetracker.apply_delta = apply
+    vim.wait(50)
+    local methods = vim.tbl_map(function(message)
+        return message.method
+    end, sent)
+    methods = vim.tbl_filter(function(method)
+        return method ~= "cursor"
+    end, methods)
+    check(vim.deep_equal(methods, { "applied" }), "an error during a patch: " .. vim.inspect(methods))
+    plugin.enable("cut", false)
+    vim.cmd("silent! bwipeout!")
+    vim.fn.delete(dir, "rf")
+    transport.connect = original
+end
+
 if failures > 0 then
     print(failures .. " check(s) failed")
     vim.cmd("cquit 1")
