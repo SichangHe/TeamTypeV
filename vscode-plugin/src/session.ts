@@ -88,6 +88,8 @@ export class Tab {
     /** Patches that wait for the document, or for a save to end its participants. */
     held: Patch[] = []
     holding: ReturnType<typeof setTimeout> | undefined
+    /** Others' text waits until `thaw`, so that nothing makes the document unsaved. */
+    private isFrozen = false
     /** The daemon's latest patch until the document has it, or the one that comes in its stead. */
     private awaited: Patch | undefined
     /** Others' cursors that came behind it, by user: they are placed again once it is there. */
@@ -178,10 +180,21 @@ export class Tab {
         this.holding = setTimeout(() => this.release(), HOLD_MS)
     }
 
+    /** Holds others' text until `thaw`. Resolves once the text already on its way is in. */
+    async freeze() {
+        this.isFrozen = true
+        await this.chain
+    }
+
+    thaw() {
+        this.isFrozen = false
+        this.release()
+    }
+
     release() {
         clearTimeout(this.holding)
         this.holding = undefined
-        if (!this.document) return
+        if (!this.document || this.isFrozen) return
         for (const patch of this.held.splice(0)) this.then(() => this.apply(patch))
     }
 

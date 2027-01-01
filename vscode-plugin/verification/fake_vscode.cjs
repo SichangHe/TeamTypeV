@@ -170,6 +170,8 @@ class Host {
     status = []
     /** A save waits for this, as for a formatter. */
     participants = async () => {}
+    /** What happens while VS Code is about to close tabs. */
+    beforeClose = async () => {}
     /** Before an edit of the plugin is applied: what is typed meanwhile makes it refused. */
     beforeApply = async () => {}
 
@@ -203,6 +205,8 @@ class Host {
             commands: {
                 registerCommand: (name, run) => ((host.commands ??= {})[name] = run),
                 executeCommand: async (name) => {
+                    // A command takes a round trip to the window.
+                    await new Promise((resolve) => setTimeout(resolve, 20))
                     if (name === "workbench.action.revertAndCloseActiveEditor") host.close(host.activeDocument)
                 },
             },
@@ -269,6 +273,9 @@ class Host {
                         return [{tabs}]
                     },
                     close: async (tabs) => {
+                        await host.beforeClose()
+                        // VS Code asks about unsaved text, and here the person cancels.
+                        if ([tabs].flat().some((tab) => tab.document.isDirty)) return false
                         for (const tab of [tabs].flat()) host.close(tab.document)
                         return true
                     },

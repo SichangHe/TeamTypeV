@@ -573,6 +573,90 @@ const cases = {
         await folder.up()
         await until("shared", () => folder.read("a.txt") === "typed\nalpha\n")
     },
+    async "others' text that comes between the save and the close of a rename"() {
+        const {folder, me, mine, theirs} = await two("rename-others")
+        mine.type(0, "mine\n")
+        await until("sent", () => theirs.getText().startsWith("mine"))
+        // One of theirs is on its way into the tab when the rename starts, and one comes after the save.
+        me.beforeApply = () => sleep(600)
+        theirs.type(0, "early\n")
+        await sleep(200)
+        me.beforeClose = async () => {
+            theirs.type(0, "theirs\n")
+            await sleep(900)
+        }
+        await rename(me, folder)
+        assert.ok(!me.renderer.documents.includes(mine), "not closed")
+        assert.deepEqual(me.warnings, [])
+        await until("shared", () => sharedTab(me, folder.file("b.txt"))?.getText().includes("mine"))
+    },
+    async "a close that the person cancels leaves the tab shared"() {
+        const {folder, me, mine} = await two("rename-cancel")
+        me.vscode.window.tabGroups.close = async () => false
+        await rename(me, folder)
+        assert.ok(me.renderer.documents.includes(mine))
+        assert.match(me.warnings.join(), /stays open/)
+        mine.type(0, "later\n")
+        assert.ok(await mine.save(), me.errors.join())
+        assert.equal(folder.read("a.txt"), "later\nalpha\n")
+    },
+    async "every shared file of a renamed folder is shared again"() {
+        const names = [0, 1, 2, 3].map((i) => `d/f${i}`)
+        const folder = new Folder("dir-rename", {"a.txt": "alpha\n"})
+        fs.mkdirSync(folder.file("d"))
+        for (const name of names) fs.writeFileSync(folder.file(name), "base\n")
+        await folder.up()
+        const me = folder.person()
+        const documents = []
+        for (const name of names) documents.push(await me.share(folder.file(name)))
+        documents.forEach((document, i) => document.type(0, `m${i};`))
+        assert.ok(await documents[3].save())
+        await rename(me, folder, undefined, ["d", "e"])
+        const renamed = (i) => sharedTab(me, folder.file(`e/f${i}`))
+        await until("all", () => names.every((_, i) => renamed(i)?.getText() === `m${i};base\n`))
+        await sleep(500)
+        assert.deepEqual(
+            me.renderer.documents.filter((d) => d.uri.scheme === "file" && d.fileName.includes("/e/")).length,
+            0,
+        )
+        assert.deepEqual(me.errors, [])
+        assert.deepEqual(me.warnings, [])
+        const other = folder.person()
+        for (let i = 0; i < 4; i++) {
+            renamed(i).type(0, "after;")
+            const theirs = await other.share(folder.file(`e/f${i}`))
+            await until(`shared e/f${i}`, () => theirs.getText() === `after;m${i};base\n`)
+        }
+    },
+    async "a clean tab in a rename that VS Code no longer waits for is closed without a word"() {
+        const {folder, me, mine} = await two("late-clean", {"a.txt": "alpha\n", "c.txt": "c\n"})
+        const clean = await me.share(folder.file("c.txt"))
+        folder.daemon.kill("SIGSTOP")
+        mine.type(0, "typed\n")
+        const files = [
+            [folder.file(), folder.file("b.txt")],
+            [folder.file("c.txt"), folder.file("d.txt")],
+        ].map(([from, to]) => ({oldUri: Uri.file(from), newUri: Uri.file(to)}))
+        let waited
+        me.fire("willRename", {files, waitUntil: (promise) => (waited = promise)})
+        for (const {oldUri, newUri} of files) fs.renameSync(oldUri.fsPath, newUri.fsPath)
+        me.fire("didRename", {files})
+        await waited
+        folder.daemon.kill("SIGCONT")
+        assert.ok(!me.renderer.documents.includes(clean), "the clean one stays")
+        assert.ok(me.renderer.documents.includes(mine), "the unsaved one is closed")
+        assert.doesNotMatch(me.warnings.join(), /c\.txt/)
+        await until("opened", () => sharedTab(me, folder.file("d.txt")))
+    },
+    async "a clean native tab is closed without the command that takes the editor in front"() {
+        const {folder, me, mine} = await two("native", {"a.txt": "alpha\n", "c.txt": "c\n"})
+        // The person is in another tab by the time the command runs.
+        me.vscode.commands.executeCommand = async (name) => {
+            if (name === "workbench.action.revertAndCloseActiveEditor") me.close(mine)
+        }
+        await me.share(folder.file("c.txt"))
+        assert.ok(me.renderer.documents.includes(mine))
+    },
     async "a shared tab appears only once the daemon has it"() {
         const folder = new Folder("appears")
         await folder.up()
@@ -761,17 +845,23 @@ async function random(seed) {
 }
 
 /** VS Code renames a.txt to b.txt; with `meanwhile`, it does so before the plugin is done. */
-async function rename(host, folder, meanwhile) {
-    const [oldUri, newUri] = [Uri.file(folder.file()), Uri.file(folder.file("b.txt"))]
+async function rename(host, folder, meanwhile, names = ["a.txt", "b.txt"]) {
+    const [oldUri, newUri] = names.map((name) => Uri.file(folder.file(name)))
     let waited
     host.fire("willRename", {files: [{oldUri, newUri}], waitUntil: (promise) => (waited = promise)})
     if (!meanwhile) await waited
     fs.renameSync(oldUri.fsPath, newUri.fsPath)
+    // VS Code opens plain tabs of some renamed files itself, before it says that it renamed.
+    if (fs.statSync(newUri.fsPath).isDirectory()) {
+        for (const name of fs.readdirSync(newUri.fsPath)) await host.open(Uri.file(path.join(newUri.fsPath, name)))
+    }
     host.fire("didRename", {files: [{oldUri, newUri}]})
     meanwhile?.()
     await waited
     await sleep(500)
 }
+const sharedTab = (host, file) =>
+    host.renderer.documents.find((d) => d.uri.scheme === "teamtypev" && d.fileName === file)
 function assertKept(host, document, text) {
     assert.ok(host.renderer.documents.includes(document), "closed")
     assert.equal(document.getText(), text)
