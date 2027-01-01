@@ -525,14 +525,15 @@ end
 do
     local transport = require("teamtypev.connection")
     local original, apply = transport.connect, changetracker.apply_delta
-    local handlers
+    local handlers, connection
     local sent = {}
     transport.connect = function(_, _, dispatchers)
         handlers = dispatchers
         local function record(_, method, params)
             table.insert(sent, { method = method, params = params })
         end
-        return { send_notification = record, send_request = record }
+        connection = { send_notification = record, send_request = record }
+        return connection
     end
     local plugin = require("teamtypev")
     local dir = vim.fn.tempname()
@@ -567,6 +568,25 @@ do
         return method ~= "cursor"
     end, methods)
     check(vim.deep_equal(methods, { "applied" }), "an error during a patch: " .. vim.inspect(methods))
+    -- An error in answering a patch does not stop the user's typing from being sent.
+    local is_failing = true
+    local function fail_once(_, method, params)
+        if is_failing and method == "applied" then
+            is_failing = false
+            error("fails")
+        end
+        table.insert(sent, { method = method, params = params })
+    end
+    connection.send_notification, connection.send_request = fail_once, fail_once
+    sent = {}
+    pcall(handlers.notification, "patch", { tab = tab, turn = 0, delta = { edit(0, 0, 0, 0, "more\n") } })
+    check(not is_failing, "the answer to the second patch fails")
+    vim.api.nvim_buf_set_lines(0, 0, 0, false, { "typed" })
+    vim.wait(200)
+    local is_sent = vim.iter(sent):any(function(message)
+        return vim.inspect(message.params):find("typed", 1, true) ~= nil
+    end)
+    check(is_sent, "typing is sent after an error in answering a patch: " .. vim.inspect(sent))
     plugin.enable("cut", false)
     vim.cmd("silent! bwipeout!")
     vim.fn.delete(dir, "rf")

@@ -563,10 +563,13 @@ local function apply_patch(tab, patch)
         tab.tick = vim.api.nvim_buf_get_changedtick(buf)
         -- The daemon saved all it was given before it made the patch: nothing older comes again.
         tab.common, tab.reported = shared_text(buf), {}
+    end
+    -- Before `applied` is sent: an error there must not stop the reports for good. The tick is that of the patch.
+    tab.landing = false
+    if applied then
         -- Said before anything else is done: whatever fails then, the daemon must not take the patch for typing.
         send(tab, "applied", { seen = tab.seen })
     end
-    tab.landing = false
     for win, mark in pairs(cursors) do
         local moved, why = pcall(function()
             local at = vim.api.nvim_buf_get_extmark_by_id(buf, cursor_marks, mark, {})
