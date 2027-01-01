@@ -225,7 +225,14 @@ suite("Extension Test Suite", () => {
         this.timeout(30000)
         if (nEmacsStarts) await stopEmacs().catch(() => undefined)
         await Promise.all(children.map(stopChild))
-        if (!process.env.TEAMTYPEV_KEEP_TEST_WORK) fs.rmSync(root, {recursive: true, force: true})
+        // A failure may be rare: the logs, journals and files of a failed run stay.
+        if (hasFailed) console.log(`kept ${root}`)
+        else if (!process.env.TEAMTYPEV_KEEP_TEST_WORK) fs.rmSync(root, {recursive: true, force: true})
+    })
+
+    let hasFailed = false
+    teardown(function () {
+        hasFailed ||= this.currentTest?.state === "failed"
     })
 
     test("edits sync between VS Code and a second daemon", async function () {

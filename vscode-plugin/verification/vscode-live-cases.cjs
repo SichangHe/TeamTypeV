@@ -10,10 +10,10 @@ const FILE = "file.txt"
 const ODD = "odd (1) [x]@+=,&!'.txt"
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-async function until(what, check, timeoutMs = 8000) {
+async function until(what, check, timeoutMs = 8000, tell = () => "") {
     const deadline = Date.now() + timeoutMs
     while (!(await check())) {
-        if (Date.now() > deadline) throw new Error(`Timed out: ${what}`)
+        if (Date.now() > deadline) throw new Error(`Timed out: ${what}${tell()}`)
         await sleep(100)
     }
 }
@@ -31,13 +31,16 @@ async function open(directory, name) {
     return vscode.window.showTextDocument(shared(name), {preview: false})
 }
 
+/** Both texts, on 1 line, as the results file keeps only the first of an error. */
+const both = (name) => ` ${JSON.stringify({here: shared(name)?.getText(), theirs: theirs(name)})}`
+
 /** Both directions work: what the second person writes arrives, and what is typed here reaches them. */
 async function inSync(name, tag) {
     theyAdd(name, `theirs-${tag}`)
     await until(`their line arrives (${tag})`, () => shared(name)?.getText().includes(`theirs-${tag}`))
     const editor = await vscode.window.showTextDocument(shared(name), {preview: false})
     assert.ok(await editor.edit((edit) => edit.insert(new vscode.Position(0, 0), `mine-${tag}\n`)))
-    await until(`both have the same text (${tag})`, () => theirs(name) === shared(name).getText())
+    await until(`both have the same text (${tag})`, () => theirs(name) === shared(name).getText(), undefined, () => both(name))
 }
 
 const sharer = () => Number(fs.readFileSync(path.join(root, "sharer.pid"), "utf8"))
@@ -59,7 +62,7 @@ async function stillThere(line) {
     process.kill(sharer(), "SIGKILL")
     startSharer()
     const once = () => shared(FILE).getText().split(line).length === 2 && theirs(FILE) === shared(FILE).getText()
-    await until("both have the line once", once, 120000)
+    await until("both have the line once", once, 120000, () => both(FILE))
     await inSync(FILE, `after-${line}`)
 }
 

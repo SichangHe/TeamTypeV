@@ -106,6 +106,7 @@ main()
     })
     .finally(() => {
         daemons.forEach((child) => child.kill())
-        if (process.env.TTV_KEEP) console.log(`kept ${root}`)
+        // A failure may be rare: the logs, journals and files of a failed run stay.
+        if (process.env.TTV_KEEP || process.exitCode) console.log(`kept ${root}`)
         else setTimeout(() => fs.rmSync(root, {recursive: true, force: true}), 1000)
     })
