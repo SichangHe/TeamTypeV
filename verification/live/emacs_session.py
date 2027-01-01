@@ -345,6 +345,27 @@ def two_emacs() -> None:
     once(folder.read("a.txt"), "first", "second", "while")
 
 
+def ended_during_a_patch(how: str) -> None:
+    """Emacs ends while the text of another's patch is in the buffer and `applied` is not said."""
+    folder, victim, file = shared(f"patch-{how}", {"a.txt": "seed\n"})
+    other = Emacs(f"patch-{how}-b")
+    other.open(file)
+    held = "(kill-emacs)" if how == "kill" else '(progn (write-region "" nil (concat (buffer-file-name) ".held")) (sleep-for 5))'
+    _ = victim(f"""(progn (advice-add 'teamtypev--apply-delta :filter-return
+        (lambda (new) (when (string-match-p "theirs" (or new "")) {held}) new)) t)""")
+    other.type(file, "theirs\\n")
+    if how != "kill":
+        until("the patch in the buffer", lambda: Path(f"{file}.held").exists())
+        victim.process.send_signal(signal.SIGTERM)
+    _ = victim.process.wait(20)
+    # Whatever the ended editor reported is through once something typed after it is on disk.
+    other.type(file, "after ")
+    until("typed after", lambda: "after " in folder.read("a.txt"))
+    time.sleep(1)
+    once(folder.read("a.txt"), "theirs")
+    once(other.text(file), "theirs")
+
+
 def crlf_and_no_utf_8() -> None:
     folder, emacs, file = shared("crlf", {"a.txt": "one\r\ntwo\r\n"})
     both = folder.path / "a.txt"
@@ -880,6 +901,7 @@ CASES = [
     changed_without_a_hook,
     *[lambda how=how: ended_by_a_signal(how) for how in [signal.SIGTERM, signal.SIGHUP]],
     a_save_that_cannot_be_stored_ends, patch_behind_the_answer_to_a_save,
+    *[lambda how=how: ended_during_a_patch(how) for how in ["kill", "term"]],
 ]
 
 
