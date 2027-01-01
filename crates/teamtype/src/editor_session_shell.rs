@@ -60,13 +60,27 @@ const STALE_NEW_AFTER: Duration = Duration::from_secs(60);
 /// - only the holder writes: it appends, or replaces the file
 /// - replace: write and lock the new file, rename it over the path, only then unlock the old one
 /// - remove: unlink, only then unlock
-/// - hand on: to close the file, unchanged, for whoever takes it next
+/// - hand on: to unlock and close the file, unchanged, for whoever takes it next
 /// - move: a holder that hands its text to another tab renames the file, and keeps the lock
 /// - a text that is to be sent is in 1 journal, also after a kill at any point
 /// - remove only once the daemon answered the text, a copy of it is written, or the user gave it up
 struct Journals {
     directory: PathBuf,
     open: HashMap<String, File>,
+}
+
+/// Unlocks a journal that stays for another to take. Closing it is not enough: a child that this
+/// process is just starting holds the open file, and so the lock, until it runs its program.
+fn let_go(file: &File) {
+    if let Err(error) = file.unlock() {
+        warn!("Could not unlock a journal: {error}");
+    }
+}
+
+impl Drop for Journals {
+    fn drop(&mut self) {
+        self.open.values().for_each(let_go);
+    }
 }
 
 /// A tab's name becomes a file name.
@@ -146,7 +160,9 @@ impl Journals {
     }
 
     fn release(&mut self, tab: &str) {
-        self.open.remove(tab);
+        if let Some(file) = self.open.remove(tab) {
+            let_go(&file);
+        }
     }
 
     /// Forgets what an ended editor left of a tab, if no client holds it and all of it was sent: `true` then.
@@ -1117,6 +1133,29 @@ mod tests {
             "text": "typed\none\n", "restored": "old"}});
         for message in [hello, open] {
             shell.plugin(&message.to_string()).expect("read");
+        }
+    }
+
+    /// A child that this process starts holds its open files, and so their locks, until it runs
+    /// its program. A duplicate of the file holds them in the same way.
+    #[test]
+    fn a_journal_that_was_let_go_is_free_though_a_child_still_has_it_open() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let base_dir = directory.path().canonicalize().expect("canonical");
+        drop(shell_with_a_left_journal(&base_dir));
+        for is_released in [true, false] {
+            let mut holder = Journals::new(&base_dir);
+            holder.take("old").expect("the journal");
+            let _childs = holder.open["old"].try_clone().expect("a duplicate");
+            if is_released {
+                holder.release("old");
+            } else {
+                drop(holder);
+            }
+            assert!(
+                Journals::new(&base_dir).take("old").is_some(),
+                "{is_released}"
+            );
         }
     }
 
