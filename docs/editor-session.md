@@ -54,7 +54,8 @@ VS Code's plugin
 - `resuming` names every kept tab of the folder: after it was killed, VS Code shows some only later. A tab that 2 activations in a row do not show is kept no longer, and a later client sends what it left
 - a tab shared anew without a brought text has its old journal forgotten
 - "Don't Save" has VS Code read the file again. With a daemon it gets the tab's own text: nothing is taken back. Without one it gets the disk's: the plugin closes the tab with `discard` and shares it anew. A reload, a quit that keeps backups and a change of language mode read nothing, and discard nothing
-- a rename by VS Code saves and closes the shared tabs before the files move, and opens the new names after: VS Code opens a new document before it says that the rename happened
+- a rename by VS Code saves and closes the shared tabs before the files move, and opens the new names after: VS Code opens a new document before it says that the rename happened. A tab whose text is not saved by then (refused, daemon hung, or VS Code no longer waited) stays open at the old name, with a warning; nothing is reverted
+- a revert without a daemon throws the client's record away (`close {drop}`): the reverted text may hold what another program wrote, which the daemon would else get a second time
 - a new tab appears once it is `opened`, waiting at most 3 s, so that nothing is typed into a text that the daemon does not have
 - a file that was never `opened`, as without a daemon, it writes itself at a save, if the disk still has what the tab started from
 - an ending client gets 300 ms: the next window's client cannot take a journal that the old one holds. The client waits no longer either for a daemon's answers, as after the extension host was killed

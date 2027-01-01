@@ -302,8 +302,11 @@ async function prepareNativeHandoff(original: vscode.TextDocument) {
 }
 
 async function closeNativeDocument(original: vscode.TextDocument) {
-    await vscode.window.showTextDocument(original, {preview: false})
-    await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor")
+    // Reverted only if it must be, as the command takes whichever editor is in front by then.
+    if (original.isDirty) {
+        await vscode.window.showTextDocument(original, {preview: false})
+        await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor")
+    }
     const tabs = vscode.window.tabGroups.all
         .flatMap((group) => group.tabs)
         .filter(
@@ -485,10 +488,10 @@ class SharedFileSystem implements vscode.FileSystemProvider {
             throw refuse("the file has changed on disk. Copy your text, then close this tab and reopen the file")
         }
         const again = tab ? sessionOf(tab) : unshared.get(key)
+        fs.writeFileSync(uri.fsPath, text)
         // What the client has of this tab is in the file from now on.
         tab?.session.close(tab, true)
         tabs.delete(key)
-        fs.writeFileSync(uri.fsPath, text)
         commonTexts.set(key, text)
         if (again) shareTab(again.name, again.directory, key, document.getText()).attach(document)
     }
@@ -662,9 +665,11 @@ function processUserClose(document: vscode.TextDocument) {
 // as the _state_ of the document might change (like isDirty).
 function processUserEdit(event: vscode.TextDocumentChangeEvent) {
     rememberNativeChange(event)
-    const tab = tabOf(event.document)
-    if (tab && dropReverted(tab, event.document)) return
+    const held = tabOf(event.document)
+    if (held) dropReverted(held, event.document)
     if (event.contentChanges.length === 0) return
+    // The tab shared anew, if the old one was dropped.
+    const tab = tabOf(event.document)
     if (tab) return tab.onChange(event)
     if (event.document.uri.scheme !== "teamtypev") return
     host.changed(event.document, changesOfEvent(event), event.document.getText(), true)
@@ -674,13 +679,12 @@ function processUserEdit(event: vscode.TextDocumentChangeEvent) {
  * A text that was typed and is now that of the file again, without a daemon: what the client has of
  * it is thrown away, so that no daemon gets it later.
  */
-function dropReverted(tab: Tab, document: vscode.TextDocument): boolean {
-    if (document.isDirty || tab.session.isUp || tab.turn === 0) return false
-    if (diskText(document.uri.fsPath) !== (tab.bom ? BOM : "") + document.getText()) return false
+function dropReverted(tab: Tab, document: vscode.TextDocument) {
+    if (document.isDirty || tab.session.isUp || tab.turn === 0) return
+    if (diskText(document.uri.fsPath) !== (tab.bom ? BOM : "") + document.getText()) return
     const again = sessionOf(tab)!
     tab.session.close(tab, true)
     shareTab(again.name, again.directory, tab.uri, document.getText()).attach(document)
-    return true
 }
 
 function changesOfEvent(event: vscode.TextDocumentChangeEvent): Change[] {
@@ -803,24 +807,39 @@ function showCursorNotification() {
 
 /** What the tabs that a rename under way has closed are to be opened as. */
 let renamed: vscode.Uri[] = []
+/** How many renames VS Code has carried out. */
+let nRenames = 0
 
 /**
  * A shared tab is of 1 path: it is saved and closed before its file is renamed, and opened anew
- * after. Not after, as VS Code then already opens the new file, whose sharing needs the focus.
+ * after. Not after, as VS Code then already opens the new file, whose sharing needs the focus. One
+ * whose text is not in the file by then stays open, with its journal.
  */
 async function closeRenamed(event: vscode.FileWillRenameEvent) {
     renamed = []
-    const shared = vscode.window.tabGroups.all
-        .flatMap((group) => group.tabs)
-        .flatMap((tab) => (tab.input instanceof vscode.TabInputText ? [tab.input.uri] : []))
-        .filter((uri) => uri.scheme === "teamtypev")
-    for (const uri of shared) {
+    const nBefore = nRenames
+    const views = () =>
+        vscode.window.tabGroups.all
+            .flatMap((group) => group.tabs)
+            .flatMap((view) =>
+                view.input instanceof vscode.TabInputText && view.input.uri.scheme === "teamtypev"
+                    ? [{view, uri: view.input.uri}]
+                    : [],
+            )
+    for (const uri of new Map(views().map(({uri}) => [uri.toString(), uri])).values()) {
         for (const {oldUri, newUri} of event.files) {
             const inside = path.relative(oldUri.fsPath, uri.fsPath)
             if (inside.startsWith("..")) continue
             const document = await vscode.workspace.openTextDocument(uri)
             // The new name gets the file as it is on disk.
             if (document.isDirty) await document.save()
+            // VS Code waits only so long: the file may have moved while the save was under way.
+            if (document.isDirty || nRenames !== nBefore) {
+                vscode.window.showWarningMessage(
+                    `TeamTypeV: ${uri.fsPath} stays open: its text was not saved before the rename. Copy what the renamed file lacks from this tab.`,
+                )
+                break
+            }
             const tab = tabOf(document)
             if (tab) {
                 // No more of others' text for it, which would make closing it ask.
@@ -828,8 +847,10 @@ async function closeRenamed(event: vscode.FileWillRenameEvent) {
                 tabs.delete(tab.uri)
                 keepTab(tab.uri, undefined)
             }
-            await vscode.window.showTextDocument(document, {preview: false})
-            await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor")
+            // Not reverted: what is typed meanwhile makes VS Code ask.
+            await vscode.window.tabGroups.close(
+                views().flatMap((other) => (other.uri.toString() === uri.toString() ? [other.view] : [])),
+            )
             renamed.push(inside ? vscode.Uri.joinPath(newUri, inside) : newUri)
             break
         }
@@ -837,6 +858,7 @@ async function closeRenamed(event: vscode.FileWillRenameEvent) {
 }
 
 async function openRenamed() {
+    nRenames++
     for (const uri of renamed.splice(0)) await vscode.window.showTextDocument(uri, {preview: false})
 }
 

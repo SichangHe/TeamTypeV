@@ -504,6 +504,75 @@ const cases = {
         assert.deepEqual(folder.copies(), [])
         assert.deepEqual(next.warnings, [])
     },
+    async "a rename whose save is refused leaves the tab open with its text"() {
+        const folder = new Folder("refused-rename")
+        const me = folder.person()
+        const mine = await me.share(folder.file())
+        mine.type(0, "typed\n")
+        await sleep(300)
+        fs.writeFileSync(folder.file(), "outside\n")
+        await rename(me, folder)
+        assertKept(me, mine, "typed\nalpha\n")
+    },
+    async "a rename while the daemon hangs leaves the tab open with its text"() {
+        const {folder, me, mine} = await two("hung-rename")
+        folder.daemon.kill("SIGSTOP")
+        mine.type(0, "typed\n")
+        await rename(me, folder)
+        folder.daemon.kill("SIGCONT")
+        assertKept(me, mine, "typed\nalpha\n")
+    },
+    async "a save that outlasts the rename leaves the tab open"() {
+        const {folder, me, mine} = await two("slow-rename")
+        folder.daemon.kill("SIGSTOP")
+        mine.type(0, "typed\n")
+        // VS Code no longer waits: the file moves, and the save succeeds after.
+        await rename(me, folder, () => folder.daemon.kill("SIGCONT"))
+        assertKept(me, mine, "typed\nalpha\n")
+    },
+    async "a revert without a daemon can be undone after more typing"() {
+        const folder = new Folder("revert-undo")
+        const me = folder.person()
+        const mine = await me.share(folder.file())
+        mine.type(0, "a long line of typing\n")
+        await sleep(300)
+        me.discard(mine)
+        await sleep(300)
+        mine.type(0, "new;")
+        await sleep(300)
+        await me.vscode.window.showTextDocument(mine)
+        await me.commands["teamtypev.undo"]()
+        assert.equal(mine.getText(), "alpha\n")
+    },
+    async "a revert after another program wrote the file adds nothing to it"() {
+        const folder = new Folder("revert-outside")
+        const me = folder.person()
+        await folder.up()
+        me.close(await me.share(folder.file()))
+        await sleep(500)
+        await folder.down()
+        const mine = await me.share(folder.file())
+        mine.type(0, "typed\n")
+        await sleep(300)
+        fs.writeFileSync(folder.file(), "alpha\noutside\n")
+        me.discard(mine)
+        await sleep(300)
+        await folder.up()
+        await sleep(2500)
+        assert.deepEqual([folder.read("a.txt"), mine.getText()], ["alpha\noutside\n", "alpha\noutside\n"])
+    },
+    async "a save that cannot write the file keeps the journal"() {
+        const folder = new Folder("unwritable")
+        const me = folder.person()
+        const mine = await me.share(folder.file())
+        mine.type(0, "typed\n")
+        await sleep(300)
+        fs.chmodSync(folder.file(), 0o444)
+        assert.equal(await mine.save(), false)
+        fs.chmodSync(folder.file(), 0o644)
+        await folder.up()
+        await until("shared", () => folder.read("a.txt") === "typed\nalpha\n")
+    },
     async "a shared tab appears only once the daemon has it"() {
         const folder = new Folder("appears")
         await folder.up()
@@ -689,6 +758,24 @@ async function random(seed) {
         throw error
     })
     assert.deepEqual(folder.copies(), [])
+}
+
+/** VS Code renames a.txt to b.txt; with `meanwhile`, it does so before the plugin is done. */
+async function rename(host, folder, meanwhile) {
+    const [oldUri, newUri] = [Uri.file(folder.file()), Uri.file(folder.file("b.txt"))]
+    let waited
+    host.fire("willRename", {files: [{oldUri, newUri}], waitUntil: (promise) => (waited = promise)})
+    if (!meanwhile) await waited
+    fs.renameSync(oldUri.fsPath, newUri.fsPath)
+    host.fire("didRename", {files: [{oldUri, newUri}]})
+    meanwhile?.()
+    await waited
+    await sleep(500)
+}
+function assertKept(host, document, text) {
+    assert.ok(host.renderer.documents.includes(document), "closed")
+    assert.equal(document.getText(), text)
+    assert.match(host.warnings.join(), /stays open/)
 }
 
 async function main() {
