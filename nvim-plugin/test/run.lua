@@ -268,6 +268,13 @@ do
     -- Made before the daemon had that change: it sends the patch again.
     handlers.notification("patch", { tab = tab, turn = 0, delta = { edit(0, 0, 0, 0, "!") } })
     check(logical(buf) == "typed one\n", "patch of an earlier turn applied: " .. logical(buf))
+    -- Another's cursor in a line that only the patch still to come brings is drawn once that is in.
+    local at = { line = 1, character = 1 }
+    local uri = vim.uri_from_bufnr(buf)
+    handlers.notification("cursor", { uri = uri, userid = "eve", ranges = { { start = at, ["end"] = at } } })
+    handlers.notification("patch", { tab = tab, turn = 1, delta = { edit(1, 0, 1, 0, "more\n") } })
+    local marks = vim.api.nvim_buf_get_extmarks(buf, vim.api.nvim_create_namespace("TeamTypeV"), 0, -1, {})
+    check(marks[1] and marks[1][2] == 1 and marks[1][3] == 1, "cursor behind a patch: " .. vim.inspect(marks))
     plugin.enable("late", false)
     vim.cmd("bwipeout!")
     vim.fn.delete(dir, "rf")
