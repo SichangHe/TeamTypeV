@@ -1028,6 +1028,10 @@ impl World {
                     connection.up.push_back((id, message));
                 }
             }
+            Action::Patch(message) => {
+                let message = serde_json::from_str(&message).expect("JSON");
+                self.perform(i, Action::Plugin(message));
+            }
             Action::Plugin(message) => {
                 if i < N_EDITORS && self.editors[i].is_alive {
                     self.editors[i].inbox.push_back(message);
@@ -2328,4 +2332,191 @@ fn a_seed_fixes_its_whole_run() {
         }
     }
     assert!(differing.is_empty(), "{:#?}", differing.first());
+}
+
+/// A client with 1 shared tab `t` of `file:///f`, driven by hand.
+struct Driven(Client);
+
+impl Driven {
+    fn new(text: &str) -> Self {
+        let mut driven = Self(Client::new("c".into()));
+        driven.plugin(FromPlugin::Open {
+            tab: "t".into(),
+            uri: "file:///f".into(),
+            text: text.into(),
+            resume: None,
+            restored: None,
+        });
+        driven.0.step(Event::Connected);
+        driven.answer(1, json!({"namedEdits": 1}));
+        driven.answer(2, json!({}));
+        driven
+    }
+
+    fn plugin(&mut self, message: FromPlugin) -> Vec<Action> {
+        self.0.step(Event::Plugin {
+            id: None,
+            message,
+            journal: None,
+        })
+    }
+
+    fn answer(&mut self, id: u64, result: Value) -> Vec<Action> {
+        self.0.step(Event::Answer {
+            id,
+            result: Ok(result),
+        })
+    }
+
+    /// Another's `insert` at the start of `line`, made after `revision` edits of the client.
+    fn patch(&mut self, revision: u64, line: usize, insert: &str) -> Vec<Action> {
+        let at = json!({"line": line, "character": 0});
+        let delta = json!([{"range": {"start": at, "end": at}, "replacement": insert}]);
+        self.0.step(Event::Patch {
+            uri: "file:///f".into(),
+            revision,
+            delta: serde_json::from_value(delta).expect("a delta"),
+        })
+    }
+
+    fn applied(&mut self, seen: u64) -> Vec<Action> {
+        self.plugin(FromPlugin::Applied {
+            tab: "t".into(),
+            seen,
+        })
+    }
+
+    fn change(&mut self, text: &str) -> Vec<Action> {
+        self.plugin(FromPlugin::Change {
+            tab: "t".into(),
+            text: Some(text.into()),
+            region: None,
+            point: None,
+        })
+    }
+
+    fn cursor(&mut self, uri: &str) -> Vec<Action> {
+        self.0
+            .step(Event::Cursor(json!({"userid": "u", "uri": uri})))
+    }
+}
+
+fn n_patches(actions: &[Action]) -> usize {
+    let patches = actions.iter().filter(|a| matches!(a, Action::Patch(_)));
+    patches.count()
+}
+
+fn cursors_of(actions: &[Action]) -> Vec<&str> {
+    let uri = |action| match action {
+        &Action::Plugin(ref message) if message["method"] == "cursor" => {
+            message["params"]["uri"].as_str()
+        }
+        _ => None,
+    };
+    actions.iter().filter_map(uri).collect()
+}
+
+/// The revision and the delta of each edit sent to the daemon.
+fn edits_of(actions: &[Action]) -> Vec<(usize, Value)> {
+    let edit = |action| match action {
+        &Action::Daemon {
+            message:
+                ToDaemon::Edit {
+                    revision,
+                    ref delta,
+                    ..
+                },
+            ..
+        } => Some((revision, serde_json::to_value(delta).expect("JSON"))),
+        _ => None,
+    };
+    actions.iter().filter_map(edit).collect()
+}
+
+#[test]
+fn joined_patches_count_as_the_daemons_in_the_next_edit_and_open() {
+    let mut driven = Driven::new("");
+    for insert in ["x", "y", "z"] {
+        driven.patch(0, 0, insert);
+    }
+    assert_eq!(n_patches(&driven.applied(1)), 1);
+    driven.applied(2);
+    let edits = edits_of(&driven.change("zyxq"));
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].0, 3, "3 patches of the daemon are in the text");
+
+    let mut driven = Driven::new("");
+    for insert in ["x", "y", "z"] {
+        driven.patch(0, 0, insert);
+    }
+    driven.applied(1);
+    driven.applied(2);
+    driven.0.step(Event::Disconnected);
+    driven.0.step(Event::Connected);
+    let asked = driven.answer(3, json!({"namedEdits": 1}));
+    let id = asked.iter().find_map(|action| match *action {
+        Action::Daemon {
+            id,
+            message: ToDaemon::Applied { .. },
+        } => id,
+        _ => None,
+    });
+    let ahead = vec![json!([]); 3];
+    let answer = json!({"n": 0, "version": {"heads": [], "ahead": ahead}});
+    let opened = driven.answer(id.expect("asked"), answer);
+    let version = opened.iter().find_map(|action| match action {
+        Action::Daemon {
+            message: ToDaemon::Open { version, .. },
+            ..
+        } => version.as_ref(),
+        _ => None,
+    });
+    let n_ahead = version.expect("named").ahead.len();
+    assert_eq!(n_ahead, 0, "all that the daemon sent is in the text");
+}
+
+#[test]
+fn what_waited_before_a_change_is_nothing_after_it() {
+    let mut driven = Driven::new("one\n");
+    driven.patch(0, 0, "aaaa\n");
+    driven.patch(0, 0, "bbbb\n");
+    driven.change("one\nq\n");
+    assert_eq!(n_patches(&driven.applied(0)), 0, "crossed by the change");
+
+    let mut driven = Driven::new("one\n");
+    driven.patch(0, 0, "aaaa\n");
+    driven.patch(0, 0, "bbbb\n");
+    driven.change("one\nq\n");
+    // Where it goes is told by the text after the change, not by what waited.
+    assert_eq!(n_patches(&driven.patch(1, 1, "z")), 1);
+    driven.applied(1);
+    let edits = edits_of(&driven.change("one\nzq\n!"));
+    let end = json!({"line": 2, "character": 0});
+    let typed = json!([{"range": {"start": end, "end": end}, "replacement": "!"}]);
+    assert_eq!(
+        edits,
+        [(1, typed)],
+        "the daemon sends the 2 crossed ones anew"
+    );
+}
+
+#[test]
+fn a_cursor_waits_for_the_text_it_is_in_unless_its_person_has_moved_on() {
+    for is_typed in [false, true] {
+        let mut driven = Driven::new("");
+        driven.patch(0, 0, "x");
+        assert!(cursors_of(&driven.cursor("file:///f")).is_empty(), "held");
+        let after = if is_typed {
+            driven.change("q")
+        } else {
+            driven.applied(1)
+        };
+        assert_eq!(cursors_of(&after), ["file:///f"]);
+    }
+    let mut driven = Driven::new("");
+    driven.patch(0, 0, "x");
+    driven.cursor("file:///f");
+    assert_eq!(cursors_of(&driven.cursor("file:///g")), ["file:///g"]);
+    let after = driven.applied(1);
+    assert!(cursors_of(&after).is_empty(), "the person is in g");
 }

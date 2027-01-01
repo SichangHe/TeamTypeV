@@ -67,6 +67,8 @@ const STALE_NEW_AFTER: Duration = Duration::from_secs(60);
 struct Journals {
     directory: PathBuf,
     open: HashMap<String, File>,
+    /// Hears of a journal that cannot be read.
+    to_plugin: Option<mpsc::UnboundedSender<String>>,
 }
 
 /// Unlocks a journal that stays for another to take. Closing it is not enough: a child that this
@@ -109,6 +111,15 @@ pub fn locked_at(file: File, path: &Path) -> Option<File> {
     ((ours.dev(), ours.ino()) == (there.dev(), there.ino())).then_some(file)
 }
 
+/// The file that a journal is of, as far as its first record can be read.
+fn uri_in_journal(text: &[u8]) -> Option<String> {
+    let mut lines = text.split(|b| *b == b'\n');
+    lines.find_map(|line| {
+        let record: Value = serde_json::from_slice(line).ok()?;
+        Some(record["All"]["uri"].as_str()?.to_string())
+    })
+}
+
 fn write_record(file: &mut File, record: &Record) -> Result<()> {
     let mut line = serde_json::to_vec(record)?;
     line.push(b'\n');
@@ -117,16 +128,18 @@ fn write_record(file: &mut File, record: &Record) -> Result<()> {
     Ok(())
 }
 
-/// The records up to a torn last one, which nothing that left the client depends on.
-fn read_journal(file: &mut File) -> Option<Journal> {
-    let mut text = vec![];
-    file.read_to_end(&mut text).ok()?;
-    let lines = text.split_inclusive(|b| *b == b'\n');
-    let records = lines.map_while(|line| {
-        let line = line.strip_suffix(b"\n")?;
-        serde_json::from_slice::<Record>(line).ok()
-    });
-    Journal::read(records).ok()
+/// The first line of a journal. Another number: records of another form.
+const FORMAT_LINE: &[u8] = b"{\"format\":1}\n";
+
+/// What the journal's whole lines say, and their length in bytes. A last line without its end is
+/// what a kill leaves, and nothing that left the client depends on it. `None`: this program cannot
+/// read one of the others, so what follows it would be lost unsaid.
+fn read_journal(text: &[u8]) -> Option<(Journal, usize)> {
+    let n_bytes = text.iter().rposition(|b| *b == b'\n')? + 1;
+    let records = text[..n_bytes].strip_prefix(FORMAT_LINE)?;
+    let lines = records.split_inclusive(|b| *b == b'\n');
+    let records: Result<Vec<Record>, _> = lines.map(serde_json::from_slice).collect();
+    Some((Journal::read(records.ok()?).ok()?, n_bytes))
 }
 
 impl Journals {
@@ -134,6 +147,7 @@ impl Journals {
         Self {
             directory: base_dir.join(CONFIG_DIR).join("tabs"),
             open: HashMap::new(),
+            to_plugin: None,
         }
     }
 
@@ -150,9 +164,51 @@ impl Journals {
             .ok()?;
         let mut file = locked_at(file, &path)?;
         let changed = file.metadata().and_then(|m| m.modified()).ok()?;
-        let journal = read_journal(&mut file)?;
+        let mut text = vec![];
+        file.read_to_end(&mut text).ok()?;
+        let Some((journal, n_bytes)) = read_journal(&text) else {
+            self.set_aside(tab, &text);
+            return None;
+        };
+        // What is appended must not go on a torn line.
+        if n_bytes < text.len() {
+            file.set_len(n_bytes.try_into().ok()?).ok()?;
+        }
         self.open.insert(tab.to_string(), file);
         Some((journal, changed))
+    }
+
+    /// Moves a journal that cannot be read, whose lock the caller has, to the trash, and says so.
+    /// Where no copy can be written, it stays.
+    fn set_aside(&self, tab: &str, text: &[u8]) {
+        let Some(base_dir) = self.directory.parent().and_then(Path::parent) else {
+            return;
+        };
+        let uri = uri_in_journal(text);
+        let file = (uri.clone())
+            .and_then(|uri| FileUri::try_from(uri).ok())
+            .and_then(|uri| {
+                let file = uri.to_absolute_path();
+                crate::path::RelativePath::try_from_absolute(base_dir, &file).ok()
+            });
+        let name = file.unwrap_or_else(|| crate::path::RelativePath::new(tab));
+        let n = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let n = n.map_or(0, |n| u64::try_from(n.as_millis()).unwrap_or(0));
+        match trash::keep_whole(base_dir, &name, text, n) {
+            Ok(kept) => {
+                warn!(
+                    "A journal that cannot be read is now {}: it may hold text that was never shared",
+                    kept.display()
+                );
+                let _ = fs::remove_file(self.directory.join(tab));
+                if let Some(to_plugin) = &self.to_plugin {
+                    let params = json!({"file": kept, "unreadable": true});
+                    let copied = json!({"jsonrpc": "2.0", "method": "copied", "params": params});
+                    let _ = to_plugin.send(copied.to_string());
+                }
+            }
+            Err(error) => warn!("The journal {tab} cannot be read, nor copied: {error:#}"),
+        }
     }
 
     fn has(&self, tab: &str) -> bool {
@@ -225,6 +281,7 @@ impl Journals {
             .mode(0o600)
             .open(&new)?;
         let mut file = locked(file).context("Another client writes this journal")?;
+        file.write_all(FORMAT_LINE)?;
         write_record(&mut file, record)?;
         fs::rename(new, path)?;
         // Only now: this drops the lock on the file before, which guards the path until here.
@@ -606,6 +663,11 @@ impl Shell {
                     let _ = to_plugin.send(message.to_string());
                 }
             }
+            Action::Patch(message) => {
+                if let Some(to_plugin) = self.to_plugin.as_ref().filter(|_| !self.is_left) {
+                    let _ = to_plugin.send(message);
+                }
+            }
             Action::RetryLater => self.retry_at = Some(Instant::now() + RETRY_AFTER),
             Action::Trash { uri, text, tab } => {
                 if !self.trash(&uri, &text) {
@@ -787,6 +849,7 @@ fn send_what_was_left(
             continue;
         }
         let mut journals = Journals::new(base_dir);
+        journals.to_plugin = copies.cloned();
         let Some((journal, changed)) = journals.take(&tab) else {
             continue;
         };
@@ -880,9 +943,11 @@ pub async fn run(base_dir: &Path) -> Result<()> {
     let mut stdin = FramedRead::new(tokio::io::stdin(), ContentLengthCodec);
     let (events, mut from_daemon) = mpsc::unbounded_channel();
     let connection = tokio::spawn(keep_connected(base_dir.to_path_buf(), events.clone()));
+    let mut journals = Journals::new(base_dir);
+    journals.to_plugin = Some(to_plugin.clone());
     let mut shell = Shell {
         client: Client::new(name.clone()),
-        journals: Journals::new(base_dir),
+        journals,
         base_dir: base_dir.to_path_buf(),
         to_daemon: None,
         to_plugin: Some(to_plugin),
@@ -943,6 +1008,43 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Nothing after a line that cannot be read is dropped unsaid: the whole journal is kept.
+    #[test]
+    fn a_journal_that_cannot_be_read_goes_to_the_trash_and_a_torn_line_is_cut_off() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let base_dir = directory.path().canonicalize().expect("canonical");
+        let (to_plugin, mut told) = mpsc::unbounded_channel();
+        let mut journals = Journals::new(&base_dir);
+        journals.to_plugin = Some(to_plugin);
+        fs::create_dir_all(&journals.directory).expect("made");
+        let all = serde_json::to_string(&Record::All(Box::default())).expect("a record");
+        let format = std::str::from_utf8(FORMAT_LINE).expect("text");
+        // Of a build before the format was named, of a newer one, and damaged.
+        let unreadable = [
+            format!("{all}\n\"Opened\"\n"),
+            format!("{{\"format\":2}}\n{all}\n"),
+            format!("{format}{all}\n{{\"Forwarded\":[]}}\n\"Opened\"\n"),
+            format!("{format}{all}\n\0\0\0\n\"Opened\"\n"),
+        ];
+        for text in &unreadable {
+            fs::write(journals.directory.join("tab"), text).expect("written");
+            assert!(journals.take("tab").is_none(), "{text}");
+            assert!(!journals.has("tab"), "{text}");
+            let message: Value =
+                serde_json::from_str(&told.try_recv().expect("told")).expect("JSON");
+            let kept = message["params"]["file"].as_str().expect("a file");
+            assert_eq!(fs::read_to_string(kept).expect("a copy"), *text);
+        }
+        let whole = format!("{format}{all}\n\"Opened\"\n");
+        fs::write(journals.directory.join("tab"), format!("{whole}\"Clos")).expect("written");
+        assert!(journals.take("tab").is_some());
+        journals.append("tab", &Record::Closing).expect("appended");
+        journals.release("tab");
+        let text = fs::read_to_string(journals.directory.join("tab")).expect("there");
+        assert_eq!(text, format!("{whole}\"Closing\"\n"));
+        assert!(told.try_recv().is_err(), "nothing else is said");
+    }
 
     /// 2 clients that each took it would each send what an editor left, and it would stand twice.
     #[test]

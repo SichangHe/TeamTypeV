@@ -774,6 +774,12 @@ local function on_notification(client, method, params)
                 end
             end
         end
+    elseif method == "copied" and params.unreadable then
+        warn(
+            "The client could not read what it had kept of a shared file, which may hold text that was never shared: "
+                .. "it is in "
+                .. params.file
+        )
     elseif method == "copied" then
         local file = vim.uri_to_fname(params.uri)
         warn(

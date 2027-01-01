@@ -86,8 +86,8 @@ JSON-RPC with `Content-Length`, as before. Notifications, except `hello` and `sa
 | `patch {tab, turn, delta}`, `resend {tab}` | |
 | `stopped {tab, why}` | no longer shared: an ordinary buffer again; say why, try again at the next save |
 | `connected {up, why?}` | not while a daemon that was found has yet to answer; `why`: the daemon is too old; the tabs wait for the one that replaces it |
-| `copied {uri, file}` | what an ended editor left was not put into the file; it is in `file` |
-| `cursor {…}` | as from the daemon |
+| `copied {uri, file}` or `{file, unreadable}` | what an ended editor left was not put into the file; it is in `file`. `unreadable`: a journal that the client could not read is now `file` |
+| `cursor {…}` | as from the daemon; held while a patch is on its way in its tab, and only the newest of each person |
 
 versions
 - old plugin, new client: without `--session` it passes bytes on; new plugin, old client: it refuses `--session`, and the plugin says to update TeamTypeV
@@ -112,11 +112,12 @@ per tab
 - what the daemon sends meanwhile, composed into 1 patch, and the cursors of others in that file. It is sent, and journaled, once the editor has applied the first, and dropped if the editor reports a change instead, as the daemon then sends it again. So an editor that was stopped gets what it missed as 1 patch, and what the client keeps for it does not grow with the number of edits
   - the composed patch counts as that many patches of the daemon: an edit names its revision by this count, and the journal records it
   - the daemon still queues every patch that no edit of the editor has named
-  - measured with 1 MB of text and 50 000 missed edits on 19 000 lines: the editor had the present text after 0.3 s (Neovim), 6 s (Emacs), 1.5 s (VS Code), not 460, 1090 and 150 s. While it sends the composed patch the client needs about 5 KB per separate place changed (120 MB there)
+  - measured with 1 MB of text and 50 000 missed edits on 19 000 lines: the editor had the present text after 0.3 s (Neovim), 6 s (Emacs), 1.5 s (VS Code), not 460, 1090 and 150 s
 - `session`, `turn`, `seen`
 - a journal file `.teamtypev/tabs/<tab>`, appended **before** anything it describes leaves the client
   - not synced to disk: it has to outlive the process, not the computer
-  - a torn last record is dropped: nothing that depends on it has left
+  - a torn last line is cut off: nothing that depends on it has left
+  - the first line is the format, `{"format":1}`. A journal of another format, or with a whole line that cannot be read or does not fit, is moved to `.teamtypev/trash` as it is, and the plugin is told where: nothing after such a line is ever dropped unsaid
   - rewritten as 1 record once it has grown past the text
 - a next file `<tab>.new` that a client killed in a rewrite left goes after 60 s
 - who may hold, write, replace and remove it, and in which order with its lock: the doc comment of `Journals` in `editor_session_shell.rs`, to be followed by every change there

@@ -735,6 +735,8 @@ pub enum Action {
         text: String,
         tab: String,
     },
+    /// The `patch` notification for the plugin, as it is sent.
+    Patch(String),
     Exit,
 }
 
@@ -861,6 +863,22 @@ pub struct Client {
     is_busy: bool,
     is_editor_gone: bool,
     actions: Vec<Action>,
+}
+
+/// Written as it is, not by way of a [`Value`]: a joined patch has tens of thousands of places, and
+/// each would be a tree of maps, about 5 KB.
+#[derive(Serialize)]
+struct PatchMessage<'a> {
+    jsonrpc: &'a str,
+    method: &'a str,
+    params: PatchParams<'a>,
+}
+
+#[derive(Serialize)]
+struct PatchParams<'a> {
+    tab: &'a str,
+    turn: u64,
+    delta: &'a EditorTextDelta,
 }
 
 fn notification(method: &str, params: &Value) -> Action {
@@ -1455,8 +1473,17 @@ impl Client {
         let turn = self.tabs[i].journal.saved.turn;
         let id = self.tabs[i].id.clone();
         if self.record(i, Record::Forwarded(patch, n)) {
-            let params = json!({"tab": id, "turn": turn, "delta": delta});
-            self.actions.push(notification("patch", &params));
+            let message = PatchMessage {
+                jsonrpc: "2.0",
+                method: "patch",
+                params: PatchParams {
+                    tab: &id,
+                    turn,
+                    delta,
+                },
+            };
+            let message = serde_json::to_string(&message).expect("strings and numbers");
+            self.actions.push(Action::Patch(message));
         }
     }
 
@@ -1504,12 +1531,17 @@ impl Client {
         }
     }
 
+    /// A cursor in a tab with a patch on its way is held until the plugin has the text it is in.
     fn cursor(&mut self, params: Value) {
+        let person = params["userid"].to_string();
+        // The one held before is where this person was, in this file or another.
+        for tab in &mut self.tabs {
+            tab.cursors.remove(&person);
+        }
         let uri = params["uri"].as_str();
         if let Some(i) = uri.and_then(|uri| self.tab_of(uri))
             && !self.tabs[i].journal.saved.pending.is_empty()
         {
-            let person = params["userid"].to_string();
             self.tabs[i].cursors.insert(person, params);
         } else {
             self.actions.push(notification("cursor", &params));

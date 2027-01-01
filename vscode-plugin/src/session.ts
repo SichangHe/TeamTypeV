@@ -491,7 +491,7 @@ export class Session {
             else this.downMessage = setTimeout(() => this.host.status(false, this.directory), DOWN_MESSAGE_MS)
             return
         }
-        if (method === "copied") return showCopied(params.uri, params.file)
+        if (method === "copied") return showCopied(params.file, params.unreadable ? undefined : params.uri)
         const tab = this.tabs.get(params.tab)
         if (!tab) return
         if (method === "opened") {
@@ -534,10 +534,13 @@ export class Session {
     }
 }
 
-async function showCopied(uri: string, file: string) {
+/** No `uri`: the copy is of what the client had kept, and could not read. */
+async function showCopied(file: string, uri?: string) {
     const open = "Open Copy"
     const choice = await vscode.window.showWarningMessage(
-        `TeamTypeV: ${vscode.Uri.parse(uri).fsPath} now shows the shared text. It did not have some text of yours, such as what was typed while TeamTypeV, VS Code or its extensions were restarting or not running, and it cannot be merged safely. Your version is in ${file}: copy what is missing from there.`,
+        uri === undefined
+            ? `TeamTypeV: the client could not read what it had kept of a shared file, which may hold text that was never shared: it is in ${file}.`
+            : `TeamTypeV: ${vscode.Uri.parse(uri).fsPath} now shows the shared text. It did not have some text of yours, such as what was typed while TeamTypeV, VS Code or its extensions were restarting or not running, and it cannot be merged safely. Your version is in ${file}: copy what is missing from there.`,
         open,
     )
     if (choice === open) await vscode.window.showTextDocument(vscode.Uri.file(file), {preview: false})

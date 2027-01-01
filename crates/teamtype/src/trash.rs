@@ -97,18 +97,18 @@ pub fn keep(base_dir: &Path, path: &RelativePath, text: &str, sequence: u64) {
     }
 }
 
-/// The same, whatever the length of the text. Returns the file that has it.
+/// The same, whatever the length, also of what is no text. Returns the file that has it.
 pub fn keep_whole(
     base_dir: &Path,
     path: &RelativePath,
-    text: &str,
+    text: &(impl AsRef<[u8]> + ?Sized),
     sequence: u64,
 ) -> anyhow::Result<PathBuf> {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     let file = folder(base_dir).join(entry_name(now_ms, sequence, path));
-    sandbox::write_file(base_dir, &file, text.as_bytes()).inspect_err(|_| {
+    sandbox::write_file(base_dir, &file, text.as_ref()).inspect_err(|_| {
         // A part of the text would pass for the copy.
         let _ = sandbox::remove_file(base_dir, &file);
     })?;
