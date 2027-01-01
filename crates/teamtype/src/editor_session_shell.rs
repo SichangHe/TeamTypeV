@@ -112,6 +112,20 @@ impl Journals {
         self.open.remove(tab);
     }
 
+    /// Forgets what an ended editor left of a tab, if no client holds it and all of it was sent: `true` then.
+    fn forget_sent(&mut self, tab: &str) -> bool {
+        let Some((journal, _)) = self.take(tab) else {
+            return false;
+        };
+        let is_sent = journal.is_all_sent();
+        if is_sent {
+            self.forget(tab);
+        } else {
+            self.release(tab);
+        }
+        is_sent
+    }
+
     /// The tabs that have a journal.
     fn all(&self) -> Vec<String> {
         let entries = fs::read_dir(&self.directory).into_iter().flatten();
@@ -577,8 +591,10 @@ impl Shell {
         }
     }
 
-    /// A message of the plugin.
-    fn plugin(&mut self, message: &str) -> Result<()> {
+    /// A message of the plugin. `true`: there is now more of what ended editors left to send.
+    fn plugin(&mut self, message: &str) -> Result<bool> {
+        let had_hello = self.has_hello;
+        let mut has_unsent = false;
         let mut value: Value = serde_json::from_str(message)?;
         let id = value.get_mut("id").map(Value::take);
         let message: FromPlugin = match serde_json::from_value(value) {
@@ -590,7 +606,7 @@ impl Shell {
                     let answer = json!({"jsonrpc": "2.0", "id": id, "error": error});
                     let _ = to_plugin.send(answer.to_string());
                 }
-                return Ok(());
+                return Ok(false);
             }
         };
         if let FromPlugin::Hello { resuming, .. } = &message {
@@ -599,6 +615,15 @@ impl Shell {
             if resuming.is_some() {
                 self.last_answers = LAST_ANSWERS_IF_KEPT;
             }
+        }
+        // A tab of this client is held, so this finds nothing of it.
+        if let FromPlugin::Close {
+            tab, drop: true, ..
+        } = &message
+            && !self.journals.forget_sent(tab)
+        {
+            self.resuming.retain(|name| name != tab);
+            has_unsent = true;
         }
         let journal = match &message {
             FromPlugin::Open {
@@ -619,7 +644,8 @@ impl Shell {
             id,
             message,
             journal,
-        })
+        })?;
+        Ok(!had_hello && self.has_hello || has_unsent)
     }
 }
 
@@ -631,7 +657,7 @@ fn send_what_was_left(
     resuming: &[String],
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut tasks = vec![];
-    for (i, tab) in Journals::new(base_dir).all().into_iter().enumerate() {
+    for tab in Journals::new(base_dir).all() {
         if resuming.contains(&tab) {
             continue;
         }
@@ -651,7 +677,7 @@ fn send_what_was_left(
             }
             continue;
         }
-        let name = format!("{name}-left{i}");
+        let name = format!("{name}-left-{tab}");
         let base_dir = base_dir.to_path_buf();
         let copies = copies.cloned();
         tasks.push(tokio::spawn(async move {
@@ -752,9 +778,7 @@ pub async fn run(base_dir: &Path) -> Result<()> {
         tokio::select! {
             message = stdin.next(), if has_tried && deadline.is_none() => {
                 if let Some(Ok(message)) = message {
-                    let had_hello = shell.has_hello;
-                    shell.plugin(&message)?;
-                    if !had_hello && shell.has_hello && shell.to_daemon.is_some() {
+                    if shell.plugin(&message)? && shell.to_daemon.is_some() {
                         left.extend(send_what_was_left(base_dir, &name, shell.to_plugin.as_ref(), &shell.resuming));
                     }
                 } else {

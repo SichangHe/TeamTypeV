@@ -5,6 +5,7 @@
 // What the plugin uses of VS Code, for the tests: the built plugin (out/) is loaded against it and
 // talks to a real `teamtypev`. `Renderer` is what outlives the extension host: the documents and
 // their unsaved texts, the tabs, and the workspace state. `Host` is 1 extension host.
+const cp = require("node:child_process")
 const fs = require("node:fs")
 const path = require("node:path")
 const url = require("node:url")
@@ -201,7 +202,9 @@ class Host {
             },
             commands: {
                 registerCommand: (name, run) => ((host.commands ??= {})[name] = run),
-                executeCommand: async () => {},
+                executeCommand: async (name) => {
+                    if (name === "workbench.action.revertAndCloseActiveEditor") host.close(host.activeDocument)
+                },
             },
             workspace: {
                 get textDocuments() {
@@ -211,6 +214,8 @@ class Host {
                 registerFileSystemProvider: (_, provider) => (host.provider = provider),
                 openTextDocument: (uri) => host.open(uri),
                 applyEdit: async ({edits}) => {
+                    // As VS Code, which refuses an edit that changes nothing.
+                    if (edits.every((edit) => edit.edits.length === 0)) return false
                     const versions = edits.map(({uri}) => host.find(uri).version)
                     await host.beforeApply()
                     await new Promise((resolve) => setImmediate(resolve))
@@ -273,7 +278,11 @@ class Host {
         const out = path.join(__dirname, "..", "out")
         for (const file of Object.keys(require.cache)) if (file.startsWith(out)) delete require.cache[file]
         const load = Module._load
-        Module._load = (request, ...rest) => (request === "vscode" ? vscode : load(request, ...rest))
+        // A killed host starts no client anew: its plugin gets a program that ends at once.
+        const spawn = (program, args, options) =>
+            host.isKilled ? cp.spawn("true", [], options) : cp.spawn(program, args, options)
+        const stubs = {vscode, child_process: {...cp, spawn}}
+        Module._load = (request, ...rest) => stubs[request] ?? load(request, ...rest)
         try {
             this.plugin = require(path.join(out, "extension.js"))
         } finally {
@@ -304,8 +313,31 @@ class Host {
     }
 
     close(document) {
-        this.renderer.documents.splice(this.renderer.documents.indexOf(document), 1)
+        const index = this.renderer.documents.indexOf(document)
+        if (index < 0) return
+        this.renderer.documents.splice(index, 1)
+        document.isClosed = true
         this.fire("close", document)
+    }
+
+    /** "Don't Save": VS Code reads the document again and marks it clean. It closes it only minutes later. */
+    discard(document) {
+        const length = document.text.length
+        const text = new TextDecoder().decode(this.provider.readFile(document.uri))
+        const contentChanges = text === document.text ? [] : [{rangeOffset: 0, rangeLength: length, text}]
+        document.version += contentChanges.length
+        Object.assign(document, {text, isDirty: false})
+        this.fire("change", {document, contentChanges})
+    }
+
+    /** Another language mode: VS Code closes the document and opens one anew, unsaved text and all. */
+    changeLanguage(document) {
+        this.close(document)
+        const next = new Document(this.renderer, document.uri, document.text)
+        next.isDirty = document.isDirty
+        this.renderer.documents.push(next)
+        this.fire("open", next)
+        return next
     }
 
     /** What a person does to open a file: the shared tab of it, once the plugin made one. */
@@ -324,7 +356,10 @@ class Host {
     async stop(orderly = true) {
         this.renderer.host = undefined
         if (orderly) await this.plugin.deactivate()
-        else for (const pid of clientsOf(process.pid, this.directory)) process.kill(pid, "SIGKILL")
+        else {
+            this.isKilled = true
+            for (const pid of clientsOf(process.pid, this.directory)) process.kill(pid, "SIGKILL")
+        }
     }
 }
 

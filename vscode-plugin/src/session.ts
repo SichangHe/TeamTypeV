@@ -209,6 +209,7 @@ export class Tab {
         try {
             const edits = this.session.host.toEdits(document, delta)
             predicted = this.session.host.predicted(document, edits)
+            // VS Code refuses an edit that changes nothing.
             if (predicted === document.getText()) return this.applied(patch)
             const workspaceEdit = new vscode.WorkspaceEdit()
             workspaceEdit.set(document.uri, edits)
@@ -387,6 +388,11 @@ export class Session {
             if (answer !== "lost" && answer !== "no answer" && this.has(tab)) this.host.keep(uri, name)
         })
         return tab
+    }
+
+    /** No text brought back needs what `tab`, of an ended editor, left: it goes if all of it was sent. */
+    forget(tab: string) {
+        this.notify("close", {tab, drop: true})
     }
 
     /** Waits until the daemon shares `tab`, if one runs. */

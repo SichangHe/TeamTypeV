@@ -46,6 +46,8 @@ let pendingStep: {document: vscode.TextDocument; kind: "undo" | "redo"; content:
 /** The names of the tabs by URI, which outlive the window: VS Code brings unsaved texts back. */
 let workspaceState: vscode.Memento
 const KEPT_TABS = "tabs"
+/** For each kept tab, the activations in a row that ended before VS Code showed it. */
+const AWAITED_TABS = "awaited"
 
 function keptTabs(): {[uri: string]: string} {
     return workspaceState.get<{[uri: string]: string}>(KEPT_TABS, {})
@@ -56,6 +58,24 @@ function keepTab(uri: string, name: string | undefined) {
     if (name === undefined) delete kept[uri]
     else kept[uri] = name
     workspaceState.update(KEPT_TABS, kept)
+}
+
+/** Forgets kept tabs that 2 activations did not show: what their journals still hold is then sent. */
+function awaitKeptTabs() {
+    const awaited = workspaceState.get<{[uri: string]: number}>(AWAITED_TABS, {})
+    const counts: {[uri: string]: number} = {}
+    for (const uri of Object.keys(keptTabs())) {
+        if (awaited[uri] >= 2) keepTab(uri, undefined)
+        else counts[uri] = (awaited[uri] ?? 0) + 1
+    }
+    workspaceState.update(AWAITED_TABS, counts)
+}
+
+/** VS Code shows the tab of `uri`, so it is awaited no longer. */
+function shown(uri: string) {
+    const awaited = {...workspaceState.get<{[uri: string]: number}>(AWAITED_TABS, {})}
+    delete awaited[uri]
+    workspaceState.update(AWAITED_TABS, awaited)
 }
 
 function findMarkerDirectory(dir: string, marker: string) {
@@ -364,18 +384,13 @@ function sessionFor(name: string, directory: string): Session {
     const key = `${name}\0${directory}`
     let session = sessions.get(key)
     if (!session) {
-        // The journals of open tabs are not to be sent by themselves: VS Code may have brought their
-        // unsaved texts back. After it was killed, it does not say at once which are unsaved.
-        const open = vscode.window.tabGroups.all
-            .flatMap((group) => group.tabs)
-            .flatMap((tab) => (tab.input instanceof vscode.TabInputText ? [tab.input.uri] : []))
-        open.push(...vscode.workspace.textDocuments.map((doc) => doc.uri))
-        const kept = keptTabs()
-        const names = open
-            .filter((uri) => uri.scheme === "teamtypev" && !path.relative(directory, uri.fsPath).startsWith(".."))
-            .flatMap((uri) => kept[fileKey(uri.with({scheme: "file"}).toString())] ?? [])
+        // The journals of kept tabs are not to be sent by themselves: VS Code may bring their unsaved
+        // texts back. After it was killed, it shows some of these tabs only later.
+        const names = Object.entries(keptTabs()).flatMap(([uri, kept]) =>
+            path.relative(directory, vscode.Uri.parse(uri).fsPath).startsWith("..") ? [] : [kept],
+        )
         const command = resolveLocalCommand(configurations[name].cmd)
-        session = new Session(command, directory, host, [...new Set(names)])
+        session = new Session(command, directory, host, names)
         sessions.set(key, session)
     }
     return session
@@ -387,7 +402,10 @@ function shareTab(name: string, directory: string, uri: string, text: string, re
     const disk = diskText(file)
     if (disk !== undefined) commonTexts.set(uri, disk)
     unshared.delete(uri)
+    shown(uri)
+    const kept = keptTabs()[uri]
     const tab = sessionFor(name, directory).share(uri, text, disk?.startsWith(BOM) ?? false, restored)
+    if (restored === undefined && kept !== undefined) tab.session.forget(kept)
     tabs.set(uri, tab)
     return tab
 }
@@ -424,7 +442,7 @@ function rememberNativeChange(event: vscode.TextDocumentChangeEvent) {
 
 // The plugin never saves a shared document by itself: a save runs the save participants (trimming
 // whitespace, formatting) on text people are still typing. The daemon writes the file, and closing
-// without saving takes nothing back, as `readFile` gives the tab its own text.
+// without saving takes nothing back from a daemon, as `readFile` then gives the tab its own text.
 // 🧑 "their save just tells teamtype to write"
 class SharedFileSystem implements vscode.FileSystemProvider {
     readonly onDidChangeFile = new vscode.EventEmitter<vscode.FileChangeEvent[]>().event
@@ -436,10 +454,12 @@ class SharedFileSystem implements vscode.FileSystemProvider {
     }
     readFile(uri: vscode.Uri): Uint8Array {
         const document = vscode.workspace.textDocuments.find((doc) => doc.uri.toString() === uri.toString())
-        return (
-            sharedContents.get(uri.toString()) ??
-            (document ? Buffer.from(document.getText(), "utf8") : withoutBom(fs.readFileSync(uri.fsPath)))
-        )
+        const shared = sharedContents.get(uri.toString())
+        if (shared) return shared
+        // VS Code reads an open document again to revert it, as at "Don't Save". With a daemon, which
+        // has its text, it stays; without one, what is not thrown away is what the file has.
+        const keeps = document && (tabs.get(protocolUri(document))?.session.isUp || !fs.existsSync(uri.fsPath))
+        return keeps ? Buffer.from(document.getText(), "utf8") : withoutBom(fs.readFileSync(uri.fsPath))
     }
     async writeFile(uri: vscode.Uri): Promise<void> {
         const document = vscode.workspace.textDocuments.find((doc) => doc.uri.toString() === uri.toString())
@@ -517,6 +537,8 @@ async function activateConfigForTextDocument(name: string, document: vscode.Text
 function joinSharedDocument(name: string, document: vscode.TextDocument, directory: string) {
     const uri = protocolUri(document)
     if (tabOf(document)) return
+    const held = tabs.get(uri)
+    if (held?.document?.isClosed) return held.attach(document, -1)
     const kept = keptTabs()[uri]
     // After VS Code was killed, a text that it brought back is not yet said to be unsaved.
     const disk = diskText(document.uri.fsPath)?.replace(BOM, "")
@@ -627,7 +649,10 @@ function processUserClose(document: vscode.TextDocument) {
     const uri = protocolUri(document)
     unshared.delete(uri)
     // A tab without unsaved text comes back from its file.
-    if (!document.isDirty) keepTab(uri, undefined)
+    // Closed with unsaved text, as to change its language: it is opened again at once, and nothing
+    // of it was thrown away, which "Don't Save" does first.
+    if (document.isDirty) return
+    keepTab(uri, undefined)
     if (!tab) return
     tab.session.close(tab)
     tabs.delete(uri)
@@ -637,11 +662,25 @@ function processUserClose(document: vscode.TextDocument) {
 // as the _state_ of the document might change (like isDirty).
 function processUserEdit(event: vscode.TextDocumentChangeEvent) {
     rememberNativeChange(event)
-    if (event.contentChanges.length === 0) return
     const tab = tabOf(event.document)
+    if (tab && dropReverted(tab, event.document)) return
+    if (event.contentChanges.length === 0) return
     if (tab) return tab.onChange(event)
     if (event.document.uri.scheme !== "teamtypev") return
     host.changed(event.document, changesOfEvent(event), event.document.getText(), true)
+}
+
+/**
+ * A text that was typed and is now that of the file again, without a daemon: what the client has of
+ * it is thrown away, so that no daemon gets it later.
+ */
+function dropReverted(tab: Tab, document: vscode.TextDocument): boolean {
+    if (document.isDirty || tab.session.isUp || tab.turn === 0) return false
+    if (diskText(document.uri.fsPath) !== (tab.bom ? BOM : "") + document.getText()) return false
+    const again = sessionOf(tab)!
+    tab.session.close(tab, true)
+    shareTab(again.name, again.directory, tab.uri, document.getText()).attach(document)
+    return true
 }
 
 function changesOfEvent(event: vscode.TextDocumentChangeEvent): Change[] {
@@ -762,31 +801,50 @@ function showCursorNotification() {
     vscode.window.showInformationMessage(getCursorInfo(), {modal: true})
 }
 
-/** A shared tab is of 1 path: a renamed file gets a tab of its new one. */
-function renameTabs(event: vscode.FileRenameEvent) {
-    for (const {oldUri, newUri} of event.files) {
-        const old = vscode.window.tabGroups.all
-            .flatMap((group) => group.tabs)
-            .filter((tab) => {
-                const input = tab.input
-                return input instanceof vscode.TabInputText && input.uri.scheme === "teamtypev"
-            })
-            .filter((tab) => {
-                const inside = path.relative(oldUri.fsPath, (tab.input as vscode.TabInputText).uri.fsPath)
-                return !inside.startsWith("..")
-            })
-        for (const tab of old) {
-            const inside = path.relative(oldUri.fsPath, (tab.input as vscode.TabInputText).uri.fsPath)
-            const renamed = inside ? vscode.Uri.joinPath(newUri, inside) : newUri
-            vscode.window.tabGroups.close(tab).then(() => vscode.window.showTextDocument(renamed, {preview: false}))
+/** What the tabs that a rename under way has closed are to be opened as. */
+let renamed: vscode.Uri[] = []
+
+/**
+ * A shared tab is of 1 path: it is saved and closed before its file is renamed, and opened anew
+ * after. Not after, as VS Code then already opens the new file, whose sharing needs the focus.
+ */
+async function closeRenamed(event: vscode.FileWillRenameEvent) {
+    renamed = []
+    const shared = vscode.window.tabGroups.all
+        .flatMap((group) => group.tabs)
+        .flatMap((tab) => (tab.input instanceof vscode.TabInputText ? [tab.input.uri] : []))
+        .filter((uri) => uri.scheme === "teamtypev")
+    for (const uri of shared) {
+        for (const {oldUri, newUri} of event.files) {
+            const inside = path.relative(oldUri.fsPath, uri.fsPath)
+            if (inside.startsWith("..")) continue
+            const document = await vscode.workspace.openTextDocument(uri)
+            // The new name gets the file as it is on disk.
+            if (document.isDirty) await document.save()
+            const tab = tabOf(document)
+            if (tab) {
+                // No more of others' text for it, which would make closing it ask.
+                tab.session.close(tab)
+                tabs.delete(tab.uri)
+                keepTab(tab.uri, undefined)
+            }
+            await vscode.window.showTextDocument(document, {preview: false})
+            await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor")
+            renamed.push(inside ? vscode.Uri.joinPath(newUri, inside) : newUri)
+            break
         }
     }
+}
+
+async function openRenamed() {
+    for (const uri of renamed.splice(0)) await vscode.window.showTextDocument(uri, {preview: false})
 }
 
 export function activate(context: vscode.ExtensionContext) {
     // 🧑 "Treat us as a separate project."
     configurations = vscode.workspace.getConfiguration("teamtypev").get<{[key: string]: Configuration}>("configs", {})
     workspaceState = context.workspaceState
+    awaitKeptTabs()
 
     context.subscriptions.push(
         vscode.workspace.registerFileSystemProvider("teamtypev", new SharedFileSystem(), {isCaseSensitive: true}),
@@ -797,14 +855,8 @@ export function activate(context: vscode.ExtensionContext) {
         }),
         vscode.workspace.onDidCloseTextDocument(processUserClose),
         vscode.workspace.onWillSaveTextDocument((event) => tabOf(event.document)?.hold()),
-        vscode.workspace.onWillRenameFiles((event) => {
-            // The new name gets the file as it is on disk.
-            const isRenamed = (file: string) =>
-                event.files.some(({oldUri}) => !path.relative(oldUri.fsPath, file).startsWith(".."))
-            const dirty = vscode.workspace.textDocuments.filter((doc) => doc.isDirty && tabOf(doc))
-            event.waitUntil(Promise.all(dirty.filter((doc) => isRenamed(doc.uri.fsPath)).map((doc) => doc.save())))
-        }),
-        vscode.workspace.onDidRenameFiles(renameTabs),
+        vscode.workspace.onWillRenameFiles((event) => event.waitUntil(closeRenamed(event))),
+        vscode.workspace.onDidRenameFiles(openRenamed),
         vscode.window.onDidChangeTextEditorSelection(processSelection),
         vscode.window.onDidChangeActiveTextEditor(drawCursors),
         vscode.commands.registerCommand("teamtypev.showCursors", showCursorNotification),

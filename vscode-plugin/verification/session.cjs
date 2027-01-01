@@ -162,7 +162,12 @@ const cases = {
     },
     async "a change that VS Code never applies ends the sharing, and Save keeps what others wrote"() {
         const {folder, me, mine, theirs} = await two("never")
-        me.vscode.workspace.applyEdit = async () => false
+        // VS Code refuses, or throws.
+        let n = 0
+        me.vscode.workspace.applyEdit = async () => {
+            if (n++ % 2) throw new Error("no edit")
+            return false
+        }
         theirs.type(0, "theirs\n")
         await until("stopped", () => me.warnings.some((w) => w.includes("cannot apply what others changed")), 30000)
         mine.type(0, "mine\n")
@@ -183,6 +188,20 @@ const cases = {
         }
         await agree("daemon", folder, [mine, theirs], parts)
         // A restart is no news.
+        silent(me)
+    },
+    async "what both type alike while the daemon is down is there from each, and what both had once"() {
+        const {folder, me, mine, theirs} = await two("alike")
+        mine.type(0, "had;")
+        await until("shared", () => theirs.getText().includes("had;"))
+        await folder.down()
+        mine.type(0, "same;")
+        theirs.type(0, "same;")
+        await sleep(300)
+        await folder.up()
+        await until("both", () => count(folder.read("a.txt"), "same;") === 2)
+        await agree("alike", folder, [mine, theirs], ["had;"])
+        assert.equal(count(mine.getText(), "same;"), 2)
         silent(me)
     },
     async "the client is killed while both type: no message, and nothing doubled"() {
@@ -261,7 +280,15 @@ const cases = {
         theirs.type(0, "later\n")
         await sleep(1000)
         assert.ok(!mine.getText().includes("later"))
+        // What is typed meanwhile makes the held text stale: its positions are not those of the tab now.
+        theirs.type(theirs.getText().length, "last\n")
+        // Nothing of the plugin runs meanwhile, so it types before it reads what the client has sent.
+        await new Promise((resolve) => setImmediate(resolve))
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000)
+        me.fire("willSave", {document: mine})
+        mine.type(0, "during\n")
         await until("released", () => mine.getText().includes("later"), 6000)
+        await agree("stale", folder, [mine, theirs], ["during", "later\n", "last\n", "theirs\n", "alpha\n"])
     },
     async "another's cursor is where it is also if it came before their text was in"() {
         const {me, mine, other, theirs} = await two("cursor")
@@ -296,6 +323,61 @@ const cases = {
         await agree("after", folder, [mine, theirs], ["unsaved", "after"])
         assert.deepEqual(folder.copies(), [])
         silent(next)
+    },
+    async "a reload leaves no journal that no unsaved text needs"() {
+        const {folder, me} = await two("journals")
+        const journals = () => fs.readdirSync(path.join(folder.path, ".teamtypev/tabs")).length
+        const before = journals()
+        for (let i = 0, host = me; i < 3; i++) {
+            await host.stop()
+            host = folder.person(me.renderer)
+            await sleep(1000)
+        }
+        assert.equal(journals(), before)
+    },
+    async "what VS Code had not backed up when it was killed still arrives, or is kept and said"() {
+        const folder = new Folder("unbacked")
+        await folder.up()
+        const me = folder.person()
+        const pid = Object.getOwnPropertyDescriptor(process, "pid")
+        Object.defineProperty(process, "pid", {...pid, value: 2 ** 30})
+        const mine = await me.share(folder.file())
+        Object.defineProperty(process, "pid", pid)
+        await folder.down()
+        mine.type(0, "typed\n")
+        await sleep(300)
+        await me.stop(false)
+        me.renderer.documents = []
+        const next = folder.person(me.renderer)
+        await next.share(folder.file())
+        await folder.up()
+        const isThere = () => folder.read("a.txt").includes("typed")
+        await until("there", () => isThere() || folder.copies().some((copy) => copy.includes("typed")))
+    },
+    async "after VS Code was killed, a tab that it shows only later is still merged"() {
+        const folder = new Folder("later", {"a.txt": "alpha\n", "b.txt": "beta\n"})
+        await folder.up()
+        const me = folder.person()
+        // The journals name an editor that no longer runs.
+        const pid = Object.getOwnPropertyDescriptor(process, "pid")
+        Object.defineProperty(process, "pid", {...pid, value: 2 ** 30})
+        const [first, second] = [await me.share(folder.file()), await me.share(folder.file("b.txt"))]
+        Object.defineProperty(process, "pid", pid)
+        folder.daemon.kill("SIGSTOP")
+        first.type(0, "one\n")
+        second.type(0, "two\n")
+        await sleep(300)
+        await me.stop(false)
+        me.renderer.documents = me.renderer.documents.filter((d) => d !== second)
+        const next = folder.person(me.renderer)
+        await sleep(1000)
+        me.renderer.documents.push(second)
+        next.fire("open", second)
+        folder.daemon.kill("SIGCONT")
+        await until("both", () => folder.read("b.txt") === "two\nbeta\n" && second.getText() === "two\nbeta\n")
+        await agree("later", folder, [first], ["one"])
+        await sleep(1000)
+        assert.deepEqual([folder.copies(), next.warnings], [[], []])
     },
     async "a text that VS Code brings back before it says it is unsaved is still merged"() {
         const {folder, me, mine, theirs} = await two("brought")
@@ -367,6 +449,60 @@ const cases = {
         mine.type(0, "late\n")
         assert.ok(await mine.save(), me.errors.join())
         await agree("late", folder, [mine], ["early", "late"])
+    },
+    async "Don't Save without a daemon throws the text away, opened without one"() {
+        const folder = new Folder("discard")
+        const me = folder.person()
+        const mine = await me.share(folder.file())
+        mine.type(0, "thrown\n")
+        await sleep(300)
+        me.discard(mine)
+        await folder.up()
+        await sleep(2000)
+        assert.equal(folder.read("a.txt"), "alpha\n")
+        assert.deepEqual(folder.copies(), [])
+    },
+    async "Don't Save without a daemon throws the text away, after the daemon was killed"() {
+        const {folder, me, other, mine, theirs} = await two("discard-killed")
+        other.close(theirs)
+        await folder.down()
+        mine.type(0, "thrown\n")
+        await sleep(300)
+        me.discard(mine)
+        await folder.up()
+        await sleep(2000)
+        assert.equal(folder.read("a.txt"), "alpha\n")
+        const again = await me.share(folder.file())
+        assert.equal(again.getText(), "alpha\n")
+        assert.deepEqual(folder.copies(), [])
+    },
+    async "a change of language mode without a daemon keeps the text"() {
+        const folder = new Folder("language")
+        const me = folder.person()
+        const mine = await me.share(folder.file())
+        mine.type(0, "kept\n")
+        await sleep(300)
+        const next = me.changeLanguage(mine)
+        next.type(0, "more\n")
+        await sleep(300)
+        await folder.up()
+        await agree("language", folder, [next], ["kept", "more"])
+        assert.deepEqual(folder.copies(), [])
+        silent(me)
+    },
+    async "typed without a daemon stays in the tab through a reload"() {
+        const folder = new Folder("offline-reload")
+        const me = folder.person()
+        const mine = await me.share(folder.file())
+        mine.type(0, "one\n")
+        await sleep(300)
+        await me.stop()
+        const next = folder.person(me.renderer)
+        await sleep(1000)
+        await folder.up()
+        await agree("offline reload", folder, [mine], ["one", "alpha"])
+        assert.deepEqual(folder.copies(), [])
+        assert.deepEqual(next.warnings, [])
     },
     async "a shared tab appears only once the daemon has it"() {
         const folder = new Folder("appears")

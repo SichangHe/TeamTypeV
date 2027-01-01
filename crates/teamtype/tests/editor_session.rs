@@ -201,3 +201,33 @@ fn a_restoring_editor_s_client_ends_at_once_though_the_daemon_hangs() {
     );
     assert!(base.join(".teamtypev/tabs/t").exists());
 }
+
+#[test]
+fn what_was_typed_without_a_daemon_stays_in_the_tab_that_the_editor_brings_back() {
+    let directory = tempfile::tempdir().expect("directory");
+    let base = directory.path().canonicalize().expect("canonical");
+    let file = base.join("f");
+    std::fs::create_dir(base.join(".teamtypev")).expect("made");
+    std::fs::write(&file, "one\n").expect("written");
+    let uri = format!("file://{}", file.display());
+    let mut plugin = Plugin::new(&base, Some(&[]));
+    plugin.send(&json!({"method": "open", "params": {"tab": "t", "uri": uri, "text": "one\n"}}));
+    plugin.send(&json!({"method": "change", "params": {"tab": "t", "text": "two\none\n"}}));
+    plugin.wait("connected");
+    std::thread::sleep(Duration::from_millis(500));
+    plugin.end();
+    let mut plugin = Plugin::new(&base, Some(&["t"]));
+    plugin.send(&json!({"method": "open",
+        "params": {"tab": "new", "uri": uri, "text": "two\none\n", "restored": "t"}}));
+    std::thread::sleep(Duration::from_secs(1));
+    let _daemon = program(&base, &["share", "--no-join-code"]);
+    plugin.wait("opened");
+    until("the text in the file", || {
+        std::fs::read_to_string(&file).is_ok_and(|text| text == "two\none\n")
+    });
+    assert!(
+        plugin.seen.iter().all(|m| m["method"] != "copied"),
+        "{:?}",
+        plugin.seen
+    );
+}

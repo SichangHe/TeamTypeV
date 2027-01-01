@@ -242,6 +242,13 @@ pub struct Saved {
     past: VecDeque<u64>,
 }
 
+impl Saved {
+    /// An editor that brings texts back reports before the daemon has the tab.
+    fn is_journaled(&self) -> bool {
+        self.opened || self.restores
+    }
+}
+
 /// Tells texts apart. Another build may compute another one: then a copy is made where none was
 /// needed.
 fn digest(text: &str) -> u64 {
@@ -886,16 +893,16 @@ impl Client {
             _ => 32,
         };
         let tab = &mut self.tabs[i];
-        let was_opened = tab.journal.saved.opened;
+        let was_journaled = tab.journal.saved.is_journaled();
         if tab.journal.apply(&record).is_err() {
             self.stop(i, "what the editor and the client know do not fit");
             return false;
         }
         // Until the daemon accepts the file, nothing of it is kept: it may be one it ignores.
-        if !tab.journal.saved.opened {
+        if !tab.journal.saved.is_journaled() {
             return true;
         }
-        if !was_opened {
+        if !was_journaled {
             let record = Record::All(Box::new(tab.journal.saved.clone()));
             self.actions.push(Action::Rewrite {
                 tab: tab.id.clone(),
@@ -922,8 +929,7 @@ impl Client {
     }
 
     fn add(&mut self, tab: Tab) {
-        // An editor that brings texts back reports before the daemon has the tab.
-        if tab.journal.saved.opened || tab.journal.saved.restores {
+        if tab.journal.saved.is_journaled() {
             self.actions.push(Action::Rewrite {
                 tab: tab.id.clone(),
                 record: Record::All(Box::new(tab.journal.saved.clone())),

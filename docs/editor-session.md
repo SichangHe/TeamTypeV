@@ -40,7 +40,7 @@ Only the session: the daemon, or without one the client. A file that the editor 
 ## An editor that brings texts back
 VS Code, after a reload, a crash or a quit, shows an unsaved file again as it backed it up. It writes a backup 1 s after the last change, so none while somebody keeps typing: a backup is any age.
 - such a plugin reports changes also before `opened`, so that what it brings back is in a journal; a daemon that never had the file gets them after `open`
-- it always says `resuming`; its tabs' journals stay until it closes the tab, also after it has ended and all is sent; without anything to send, 29 days
+- it always says `resuming`; its tabs' journals stay until it closes the tab, also after it has ended and all is sent; without anything to send, 29 days. A `close {drop}` of a tab that the client does not hold says that nothing brings its text back: its journal is forgotten at once if all of it was sent, else it is sent now, as what an ended editor left (VS Code may not have backed up the last keys before it was killed)
 - it keeps each tab's name by file, as soon as the client has read its `open`; a new tab with the brought text is `open {tab: new, restored: old}`
 - the client first sends what the old journal has that the document lacks; the new tab waits behind it, then starts from the brought text, and gets the rest as patches. Nothing of the brought text is sent as typed: nothing doubles, and nothing that others deleted comes back by it
 - no copy only for the latest text, or an earlier one of which nothing was removed since (its characters are all still there, in order); else, so also for a text that the tab never had (a journal remembers 10 000, at most about 200 KiB), or without its journal (another running client holds it, or what was left went to the trash): a copy goes to `.teamtypev/trash` (`copied`), and the tab shows the shared text
@@ -50,13 +50,17 @@ VS Code, after a reload, a crash or a quit, shows an unsaved file again as it ba
 - its clients send what ended editors left only after `hello`, and not the tabs that they resume
 
 VS Code's plugin
-- after VS Code itself was killed, a document that it brought back is not said to be unsaved at first: a text that differs from the disk counts as brought back, and every open tab's name is in `resuming`
+- after VS Code itself was killed, a document that it brought back is not said to be unsaved at first: a text that differs from the disk counts as brought back
+- `resuming` names every kept tab of the folder: after it was killed, VS Code shows some only later. A tab that 2 activations in a row do not show is kept no longer, and a later client sends what it left
+- a tab shared anew without a brought text has its old journal forgotten
+- "Don't Save" has VS Code read the file again. With a daemon it gets the tab's own text: nothing is taken back. Without one it gets the disk's: the plugin closes the tab with `discard` and shares it anew. A reload, a quit that keeps backups and a change of language mode read nothing, and discard nothing
+- a rename by VS Code saves and closes the shared tabs before the files move, and opens the new names after: VS Code opens a new document before it says that the rename happened
 - a new tab appears once it is `opened`, waiting at most 3 s, so that nothing is typed into a text that the daemon does not have
 - a file that was never `opened`, as without a daemon, it writes itself at a save, if the disk still has what the tab started from
 - an ending client gets 300 ms: the next window's client cannot take a journal that the old one holds. The client waits no longer either for a daemon's answers, as after the extension host was killed
 
 copies that the plugin cannot avoid, each said in a message that names the file
-- the extension host dies and its window lives: what is typed until it is back is in no journal. The plugin cannot prove that its document never closed (one that VS Code brought back and was typed into before the extension started looks the same), so the tab shows the shared text
+- the extension host dies and its window lives: keys typed until it is back are in no journal, and go to a copy. The plugin cannot prove that its document never closed (one that VS Code brought back and was typed into before the extension started looks the same), so the tab shows the shared text
 - another window of the folder may send what a dead window left before that window is back: its new tab then gets a copy that nothing needed
 
 ## Messages
@@ -171,12 +175,12 @@ found by the simulation, not by reading
 2 editors, 1 peer and a program, 500 random steps with kills of each part, 20 000 seeds
 - never: lost text (a copy in the trash counts as kept), unequal texts, a buffer given up, a word there twice, one person's words at 1 place out of order
 - it cannot express an `open` that overtakes the daemon's reading of a changed file: its editors never write the file themselves, and its client opens with its own `base`, not the file's text. That fault is tested at the daemon only; the order check has seen nothing but what undo moves
-- 89 seeds (0.4%), and 101 with editors that bring texts back: a word torn that stays whole if the same actions, each on what its author saw then, are replayed in Automerge alone, with either side arriving first. A torn word that is torn there too is not counted
+- 88 seeds (0.4%), and 99 with editors that bring texts back: a word torn that stays whole if the same actions, each on what its author saw then, are replayed in Automerge alone, with either side arriving first. A torn word that is torn there too is not counted
   - cause: the editor protocol places by position, with no anchor. `ab⏎`: others add `z ` after the line break and then delete the break, while the editor types `c` at the start of line 2; result `abz c`, Automerge `abcz `
   - closing it needs anchors in the editor protocol, or the client working on the Automerge document
 - what an ended editor deleted may stay, as its text is then only a copy
 - each of the 2 tests (editors that bring texts back, or do not) runs 300 seeds, the second 3 more; any failure but a known torn word fails it
-- with editors that bring texts back: nothing doubled; none lost without a copy; a copy for 3176 of 5202 texts brought back, many more than in use, as the simulated backups are mostly old. A client that instead takes what differs for typed doubles text, loses it and brings deleted text back
+- with editors that bring texts back: nothing doubled; none lost without a copy; a copy for 3176 of 5199 texts brought back, many more than in use, as the simulated backups are mostly old. A client that instead takes what differs for typed doubles text, loses it and brings deleted text back
 - it fails on each broken rule tried: unnumbered edits, no version in `open` or in `applied`, `seen` ignored, any patch passed on, no empty edit, journal after sending, `open` with the editor's text, 1 change per report, no `kept_diff`, a patch over an unreported change; a unit test fails without the wait for patches
 
 ## Limits
@@ -187,4 +191,7 @@ found by the simulation, not by reading
 - an editor that stops reading grows the client's memory
 - once an editor wrote the file itself past a hung daemon, what that daemon had already received may be there twice when it goes on. An editor does so after `:w!`, or after `:w` of a file that is no longer shared as its client died more than 3 times in a minute: it merges its edits with a file that holds them. Telling it to drop them needs a way to reach it
 - without a daemon the files are written only at a save
+- keys typed in VS Code while a killed extension host comes back go to a copy, with the message
+- what VS Code had not backed up when it was killed (it does so 1 s after the last change) is sent from the journal, and goes to a copy, with the message, if the file or the document changed meanwhile
+- a tab of VS Code that the user closed just before quitting, or that 2 activations did not show, may leave a journal for 29 days
 - others' text waits in a buffer for as long as such a command lasts, without a time limit: a minibuffer left open, or a `query-replace` not answered, in Emacs; a command line, an operator that waits, or a selection in visual or select mode, except for changes wholly below it, in Neovim
