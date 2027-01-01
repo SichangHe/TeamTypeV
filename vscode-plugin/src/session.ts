@@ -231,6 +231,9 @@ export class Tab {
             worked = await vscode.workspace.applyEdit(workspaceEdit)
         } catch (error) {
             console.error("TeamTypeV", error)
+            // Thrown with the text in: unanswered, it would be reported as typed, and stand twice.
+            const landed = applying.events[0]
+            worked = landed?.version === version + 1 && landed.content === predicted
         } finally {
             this.applying = undefined
         }

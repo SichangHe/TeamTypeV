@@ -196,5 +196,7 @@ found by the simulation, not by reading
 - without a daemon the files are written only at a save
 - keys typed in VS Code while a killed extension host comes back go to a copy, with the message
 - what VS Code had not backed up when it was killed (it does so 1 s after the last change) is sent from the journal, and goes to a copy, with the message, if the file or the document changed meanwhile
+- for up to 5 s after a rename by VS Code failed, a new file made and opened at its target stays an unshared `file:` tab, without a message
+- a reload or a quit of VS Code within those 5 s does not bring the closed shared tab back; its text is saved
 - a tab of VS Code that the user closed just before quitting, or that 2 activations did not show, may leave a journal for 29 days
 - others' text waits in a buffer for as long as such a command lasts, without a time limit: a minibuffer left open, or a `query-replace` not answered, in Emacs; a command line, an operator that waits, or a selection in visual or select mode, except for changes wholly below it, in Neovim

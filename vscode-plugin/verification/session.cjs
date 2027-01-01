@@ -95,7 +95,7 @@ async function agree(what, folder, documents, parts = []) {
     await until(what, same).catch((error) => {
         const wrong = parts.filter((p) => count(texts()[0], p) !== 1).map((p) => `${p} ${count(texts()[0], p)}`)
         const n = new Set(texts()).size
-        throw new Error(`${error.message}: ${n} texts; times there: ${wrong}; ${JSON.stringify(n > 1 ? texts() : "")}`)
+        throw new Error(`${error.message}: ${n} texts; times there: ${wrong}; ${JSON.stringify(n > 1 ? texts() : texts()[0])}`)
     })
 }
 const silent = (host) => assert.deepEqual([host.errors, host.warnings, host.infos], [[], [], []])
@@ -671,6 +671,17 @@ const cases = {
         assert.ok(await mine.save(), me.errors.join())
         assert.equal(folder.read("a.txt"), "unreported\nalpha\n")
     },
+    async "an apply that fails with the patch in the text does not double it"() {
+        const {folder, me, mine, theirs} = await two("apply-throws")
+        me.afterApply = async () => {
+            me.afterApply = undefined
+            throw new Error("fails after the text")
+        }
+        theirs.type(0, "theirs;")
+        await sleep(1000)
+        theirs.type(0, "after;")
+        await agree("apply-throws", folder, [mine, theirs], ["theirs", "after", "alpha"])
+    },
     async "every shared file of a renamed folder is shared again"() {
         const names = [0, 1, 2, 3].map((i) => `d/f${i}`)
         const folder = new Folder("dir-rename", {"a.txt": "alpha\n"})
@@ -955,7 +966,9 @@ async function main() {
         }
         for (const folder of made.splice(0)) await folder.end().catch(() => {})
     }
-    fs.rmSync(root, {recursive: true, force: true})
+    // A failure may be rare: its daemons' logs, journals and files stay.
+    if (nFailed) console.log(`kept ${root}`)
+    else fs.rmSync(root, {recursive: true, force: true})
     console.log(nFailed ? `session: ${nFailed} failed` : "session: all passed")
     process.exit(nFailed ? 1 : 0)
 }

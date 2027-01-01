@@ -226,6 +226,8 @@ class Host {
                     if (renderer.host !== host) return false
                     if (edits.some(({uri}, i) => host.find(uri).version !== versions[i])) return false
                     for (const {uri, edits: list} of edits) host.find(uri).edit(list)
+                    await host.afterApply?.()
+                    if (renderer.host !== host) return false
                     return true
                 },
                 onDidChangeTextDocument: on("change"),
