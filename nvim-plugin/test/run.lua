@@ -583,9 +583,7 @@ do
     check(not is_failing, "the answer to the second patch fails")
     vim.api.nvim_buf_set_lines(0, 0, 0, false, { "typed" })
     vim.wait(200)
-    local is_sent = vim.iter(sent):any(function(message)
-        return vim.inspect(message.params):find("typed", 1, true) ~= nil
-    end)
+    local is_sent = vim.inspect(sent):find("typed", 1, true) ~= nil
     check(is_sent, "typing is sent after an error in answering a patch: " .. vim.inspect(sent))
     plugin.enable("cut", false)
     vim.cmd("silent! bwipeout!")
