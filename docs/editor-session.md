@@ -145,7 +145,20 @@ The client takes the store's lock, runs the daemon's document actor in its own p
 - a save whose daemon goes away is asked of the next one, or made without one
 - while a daemon that was found has not answered `hello`, the save waits for it: it holds the lock
 - no save holds the lock longer than 25 s: the program ends, whatever blocks it
-- `teamtypev save FILE` does the same for an editor without a session: `{base, text, session?, sent?}` on stdin, with its length
+- `teamtypev save FILE` does the same for an editor without a session ([below](#teamtypev-save))
+
+### `teamtypev save`
+Stdin, with its length: `{base, text, session, sent}`; `sent` is a list of `{session, n, text}`. What the editor gets: however often a run fails or is killed, it may run `save` again, with the same text or a newer one, and each typed character is in the file once.
+- `base`: the text last in common with TeamTypeV. Unchanged until a run exits with 0; then it is that run's `text`, and `sent` is empty
+- `session`: a new random name in each run, for the 1 edit of that run. A name cannot be used again
+- 1 `save` per file at a time: start the next only after the process of the previous one has ended, so that their outcomes come in order
+- `sent`, oldest first: the edits of the editor's own session that have no answer (`text`: the editor's after edit `n`), then `{session, n: 1, text}` of each run since that did not exit with 0. The editor adds a run's entry before it starts it, if it keeps this beyond its own end
+- as long as `sent` is not empty, run `save` even if the text is `base` again
+- until a run exits with 0, the editor does not write the file itself
+- do not reload the file into the editor while `sent` is not empty; if it reloads later, `base` is what it loaded
+- an editor that connects again instead asks `applied` for each session of `sent`, takes the last text that was applied as `base`, and stores `base` and `sent = []` before `open`, which makes the daemon forget what it asked about
+
+How: the run asks `applied` for each session of `sent`, which also bars what is still on its way, and starts from the last text that was applied. The daemon saves what it was asked about before it answers, so that no later daemon opens it either. It asks on a connection of its own, and sends no `close`, as both would make the daemon forget what the next run must learn. Limit: sessions are forgotten after 30 days (when a daemon loads the saved data) or after 10 000 newer ones; a run after that may double what an earlier one brought. Limit: the time grows with the file and with what changed; a release build took 10 s for a run that changes each of 18 000 lines (1 MB), and 17 s for a later one after others changed each of those lines too, of 25 s. Nearly all of it is the history library, about 0.5 ms per changed place.
 
 ## Other cases
 - refused edit: ask `applied`, fold, `open` again, send the difference from `base` to the editor's text as 1 change; refused again: `stopped`

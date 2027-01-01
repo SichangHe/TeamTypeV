@@ -180,6 +180,16 @@ pub struct Applied {
 pub const MAX_AHEAD_BYTES: usize = 64 * 1024;
 
 impl Applied {
+    /// `n` of a session that was asked about before anything of it came. It is known, so that no
+    /// `open` of it is taken later, also by the next daemon; `applied` goes on telling nothing.
+    pub const BARRED: u64 = u64::MAX;
+
+    /// The number of the last edit, if anything of the session came.
+    #[must_use]
+    pub fn last(&self) -> Option<u64> {
+        (self.n != Self::BARRED).then_some(self.n)
+    }
+
     /// The editor got `deltas`, and then its text, once it applied them all, is at `heads`; `None`:
     /// more of the same change is to come.
     pub fn sent(
@@ -202,6 +212,7 @@ impl Applied {
 
     /// The answer to `applied` about a session.
     pub fn answer(applied: Option<&Self>) -> serde_json::Value {
+        let applied = applied.filter(|applied| applied.last().is_some());
         match applied {
             Some(Self {
                 n,
@@ -411,6 +422,13 @@ pub(crate) fn until_released(is_released: impl Fn() -> Result<bool>) -> Result<b
     is_released()
 }
 
+/// Whether the marker of a save is there that another process wrote: it holds the lock, or takes
+/// it, to let go soon. One's own is no reason to wait: whoever has the lock then is not that save.
+fn is_saved_by_another(dir: &Path) -> bool {
+    let writer = std::fs::read_to_string(dir.join(SAVING_FILE));
+    writer.is_ok_and(|writer| writer != std::process::id().to_string())
+}
+
 /// Only one program at a time uses the store in `dir`: the one that has this lock.
 pub fn lock(base_dir: &Path, dir: &Path) -> Result<Arc<Lock>> {
     let lock = File::create(dir.join(LOCK_FILE))?;
@@ -422,7 +440,7 @@ pub fn lock(base_dir: &Path, dir: &Path) -> Result<Arc<Lock>> {
     let mut is_ours = until_released(take)?;
     // An editor's client saves a file: it lets go soon.
     let give_up = Instant::now() + MAX_OFFLINE_SAVE;
-    while !is_ours && dir.join(SAVING_FILE).exists() && Instant::now() < give_up {
+    while !is_ours && is_saved_by_another(dir) && Instant::now() < give_up {
         std::thread::sleep(Duration::from_millis(50));
         is_ours = take()?;
     }
@@ -1219,5 +1237,17 @@ mod tests {
                 .save(&changes(Changes::Added(b"b")))
                 .expect_err("another one");
         }
+    }
+    /// The save that wrote the marker must not wait for a daemon that got the lock first.
+    #[test]
+    fn nobody_waits_for_their_own_save() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let dir = directory.path();
+        let held = File::create(dir.join(LOCK_FILE)).expect("the lock file");
+        held.try_lock().expect("locked");
+        std::fs::write(dir.join(SAVING_FILE), std::process::id().to_string()).expect("the marker");
+        let started = Instant::now();
+        assert!(lock(dir, dir).is_err_and(|error| error.is::<Busy>()));
+        assert!(started.elapsed() < MAX_OFFLINE_SAVE / 2);
     }
 }

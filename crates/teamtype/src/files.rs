@@ -568,8 +568,26 @@ impl Files {
         Applied::answer(self.applied.get(session))
     }
 
+    /// Bars a session of which nothing came from ever being opened. To save before anyone is told
+    /// that nothing came.
+    pub fn bar_session(&mut self, session: &str) {
+        if !self.applied.contains_key(session) {
+            let (n, at, version) = (Applied::BARRED, unix_secs(), None);
+            let barred = Applied { n, at, version };
+            self.applied.insert(session.to_string(), barred);
+            self.changed_sessions.insert(session.to_string());
+        }
+    }
+
+    /// Whether the name of the session is taken.
+    #[must_use]
+    pub fn knows_session(&self, session: &str) -> bool {
+        self.applied.contains_key(session)
+    }
+
+    /// A barred session stays until it is old: its `open` may still come.
     pub fn forget_session(&mut self, session: &str) {
-        if self.applied.remove(session).is_some() {
+        if self.applied(session).is_some() && self.applied.remove(session).is_some() {
             self.changed_sessions.insert(session.to_string());
         }
     }
@@ -578,7 +596,7 @@ impl Files {
     /// was forgotten. An editor may be told once it is [`Saved`].
     #[must_use]
     pub fn applied(&self, session: &str) -> Option<u64> {
-        self.applied.get(session).map(|applied| applied.n)
+        self.applied.get(session).and_then(Applied::last)
     }
 
     /// An editor opened a file that the document does not have: it gets the editor's text. That and

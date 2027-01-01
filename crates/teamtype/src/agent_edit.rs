@@ -383,8 +383,12 @@ async fn is_applied(directory: &Path, uri: &str, session: &str) -> Result<Option
     loop {
         let answer = match (UnixJSONRPCForwarder {}).connect_stream(directory).await {
             Ok(daemon) => ask(daemon).await,
-            Err(_) => Store::open(directory)
-                .map(|(_, saved)| saved.applied.get(session).map(|it| it.n == 1)),
+            Err(_) => Store::open(directory).map(|(_, saved)| {
+                saved
+                    .applied
+                    .get(session)
+                    .and_then(|it| Some(it.last()? == 1))
+            }),
         };
         match answer {
             Err(error) if error.to_string() != TOO_OLD && Instant::now() < deadline => {
