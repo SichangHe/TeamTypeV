@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::mpsc::RecvTimeoutError;
@@ -44,10 +44,24 @@ const RECONNECT_EVERY: Duration = Duration::from_millis(200);
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// For the daemon's answers once the editor is gone.
 const LAST_ANSWERS: Duration = Duration::from_secs(2);
+/// The same for an editor that brings texts back: its journals are kept, and its next client, which
+/// may be started at once, cannot take one that this client still holds.
+const LAST_ANSWERS_IF_KEPT: Duration = Duration::from_millis(300);
 /// The daemon forgets a session after 30 days without an edit of it.
 const STALE_AFTER: Duration = Duration::from_hours(29 * 24);
 
 /// The journals that this client holds, locked while it does.
+///
+/// The rules of a journal file, `.teamtypev/tabs/<tab>`. 2 holders of 1 journal would each send it.
+/// - hold: the one that has the lock on the file that is at the path. A lock got after `open` counts
+///   only if that file is still there ([`locked_at`]), as its holder may have replaced or removed it
+/// - only the holder writes: it appends, or replaces the file
+/// - replace: write and lock the new file, rename it over the path, only then unlock the old one
+/// - remove: unlink, only then unlock
+/// - hand on: to close the file, unchanged, for whoever takes it next
+/// - move: a holder that hands its text to another tab renames the file, and keeps the lock
+/// - a text that is to be sent is in 1 journal, also after a kill at any point
+/// - remove only once the daemon answered the text, a copy of it is written, or the user gave it up
 struct Journals {
     directory: PathBuf,
     open: HashMap<String, File>,
@@ -69,6 +83,22 @@ fn locked(file: File) -> Option<File> {
             None
         }
     }
+}
+
+/// Locks `file`, opened at `path`, if it is still the journal there: the holder replaces or removes
+/// it, and a lock on the one from before holds nothing.
+fn locked_at(file: File, path: &Path) -> Option<File> {
+    let file = locked(file)?;
+    let (ours, there) = (file.metadata().ok()?, fs::metadata(path).ok()?);
+    ((ours.dev(), ours.ino()) == (there.dev(), there.ino())).then_some(file)
+}
+
+fn write_record(file: &mut File, record: &Record) -> Result<()> {
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    // 1 call, so that a kill tears at most the end.
+    file.write_all(&line)?;
+    Ok(())
 }
 
 /// The records up to a torn last one, which nothing that left the client depends on.
@@ -97,8 +127,12 @@ impl Journals {
             return None;
         }
         let path = self.directory.join(tab);
-        let file = OpenOptions::new().read(true).append(true).open(path).ok()?;
-        let mut file = locked(file)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path)
+            .ok()?;
+        let mut file = locked_at(file, &path)?;
         let changed = file.metadata().and_then(|m| m.modified()).ok()?;
         let journal = read_journal(&mut file)?;
         self.open.insert(tab.to_string(), file);
@@ -107,6 +141,20 @@ impl Journals {
 
     fn release(&mut self, tab: &str) {
         self.open.remove(tab);
+    }
+
+    /// Forgets what an ended editor left of a tab, if no client holds it and all of it was sent: `true` then.
+    fn forget_sent(&mut self, tab: &str) -> bool {
+        let Some((journal, _)) = self.take(tab) else {
+            return false;
+        };
+        let is_sent = journal.is_all_sent();
+        if is_sent {
+            self.forget(tab);
+        } else {
+            self.release(tab);
+        }
+        is_sent
     }
 
     /// The tabs that have a journal.
@@ -118,16 +166,17 @@ impl Journals {
 
     fn append(&mut self, tab: &str, record: &Record) -> Result<()> {
         let file = self.open.get_mut(tab).context("The journal is not open")?;
-        let mut line = serde_json::to_vec(record)?;
-        line.push(b'\n');
-        // 1 call, so that a kill tears at most the end.
-        file.write_all(&line)?;
-        Ok(())
+        write_record(file, record)
     }
 
     fn rewrite(&mut self, tab: &str, record: &Record) -> Result<()> {
         anyhow::ensure!(is_tab_name(tab), "{tab:?} cannot name a tab");
         fs::create_dir_all(&self.directory)?;
+        let path = self.directory.join(tab);
+        anyhow::ensure!(
+            self.open.contains_key(tab) || !path.try_exists()?,
+            "Another client writes this journal"
+        );
         let new = self.directory.join(format!("{tab}.new"));
         let _ = fs::remove_file(&new);
         let file = OpenOptions::new()
@@ -135,16 +184,29 @@ impl Journals {
             .create_new(true)
             .mode(0o600)
             .open(&new)?;
-        let file = locked(file).context("Another client writes this journal")?;
+        let mut file = locked(file).context("Another client writes this journal")?;
+        write_record(&mut file, record)?;
+        fs::rename(new, path)?;
+        // Only now: this drops the lock on the file before, which guards the path until here.
         self.open.insert(tab.to_string(), file);
-        self.append(tab, record)?;
-        fs::rename(new, self.directory.join(tab))?;
+        Ok(())
+    }
+
+    fn rename(&mut self, from: &str, tab: &str) -> Result<()> {
+        anyhow::ensure!(is_tab_name(tab), "{tab:?} cannot name a tab");
+        anyhow::ensure!(self.open.contains_key(from), "The journal is not open");
+        fs::rename(self.directory.join(from), self.directory.join(tab))?;
+        if let Some(file) = self.open.remove(from) {
+            self.open.insert(tab.to_string(), file);
+        }
         Ok(())
     }
 
     fn forget(&mut self, tab: &str) {
-        if self.open.remove(tab).is_some() {
+        if self.open.contains_key(tab) {
             let _ = fs::remove_file(self.directory.join(tab));
+            // Only now unlocked: nothing else takes it in between.
+            self.open.remove(tab);
         }
     }
 }
@@ -424,6 +486,12 @@ struct Shell {
     to_plugin: Option<mpsc::UnboundedSender<String>>,
     /// Sends what an editor left: the plugin hears from it only of texts kept as copies.
     is_left: bool,
+    /// The plugin said what it resumes, so what editors left may be sent.
+    has_hello: bool,
+    /// Tabs of ended editors that this plugin brings back: theirs to send.
+    resuming: Vec<String>,
+    /// How long the daemon's answers are waited for once the editor is gone.
+    last_answers: Duration,
     /// Where the daemon's messages come in, and the daemon that runs here while it saves.
     events: mpsc::UnboundedSender<FromDaemon>,
     /// With what ends this program if that daemon does not end in time.
@@ -477,6 +545,7 @@ impl Shell {
             }
             Action::OfflineDone => self.stop_the_daemon(),
             Action::Forget { tab } => self.journals.forget(&tab),
+            Action::Rename { from, tab } => self.journals.rename(&from, &tab)?,
             Action::Daemon { id, message } => {
                 let message = match id {
                     Some(id) => IncomingMessage::Request {
@@ -498,13 +567,21 @@ impl Shell {
                 }
             }
             Action::RetryLater => self.retry_at = Some(Instant::now() + RETRY_AFTER),
-            Action::Trash { uri, text } => self.trash(&uri, &text),
+            Action::Trash { uri, text, tab } => {
+                if !self.trash(&uri, &text) {
+                    // Let go of, it is no longer this client's to remove.
+                    self.journals.release(&tab);
+                    let why = "a copy of its text could not be written".into();
+                    self.step(Event::NoJournal { tab, why })?;
+                }
+            }
             Action::Exit => self.is_done = true,
         }
         Ok(())
     }
 
-    fn trash(&self, uri: &str, text: &str) {
+    /// `false`: there is no copy.
+    fn trash(&self, uri: &str, text: &str) -> bool {
         let path = FileUri::try_from(uri.to_string()).and_then(|uri| {
             crate::path::RelativePath::try_from_absolute(&self.base_dir, &uri.to_absolute_path())
         });
@@ -521,8 +598,12 @@ impl Shell {
                     let _ = to_plugin.send(copied.to_string());
                 }
             }
-            Err(error) => warn!("Text of {uri} could not be shared or kept: {error:#}"),
+            Err(error) => {
+                warn!("Text of {uri} could not be shared or kept: {error:#}");
+                return false;
+            }
         }
+        true
     }
 
     fn run_a_daemon(&mut self) -> Result<()> {
@@ -568,8 +649,10 @@ impl Shell {
         }
     }
 
-    /// A message of the plugin.
-    fn plugin(&mut self, message: &str) -> Result<()> {
+    /// A message of the plugin. `true`: there is now more of what ended editors left to send.
+    fn plugin(&mut self, message: &str) -> Result<bool> {
+        let had_hello = self.has_hello;
+        let mut has_unsent = false;
         let mut value: Value = serde_json::from_str(message)?;
         let id = value.get_mut("id").map(Value::take);
         let message: FromPlugin = match serde_json::from_value(value) {
@@ -581,11 +664,31 @@ impl Shell {
                     let answer = json!({"jsonrpc": "2.0", "id": id, "error": error});
                     let _ = to_plugin.send(answer.to_string());
                 }
-                return Ok(());
+                return Ok(false);
             }
         };
+        if let FromPlugin::Hello { resuming, .. } = &message {
+            self.has_hello = true;
+            self.resuming = resuming.clone().unwrap_or_default();
+            if resuming.is_some() {
+                self.last_answers = LAST_ANSWERS_IF_KEPT;
+            }
+        }
+        // A tab of this client is held, so this finds nothing of it.
+        if let FromPlugin::Close {
+            tab, drop: true, ..
+        } = &message
+            && !self.journals.forget_sent(tab)
+        {
+            self.resuming.retain(|name| name != tab);
+            has_unsent = true;
+        }
         let journal = match &message {
             FromPlugin::Open {
+                restored: Some(tab),
+                ..
+            }
+            | FromPlugin::Open {
                 tab,
                 resume: Some(_),
                 ..
@@ -599,7 +702,8 @@ impl Shell {
             id,
             message,
             journal,
-        })
+        })?;
+        Ok(!had_hello && self.has_hello || has_unsent)
     }
 }
 
@@ -608,9 +712,13 @@ fn send_what_was_left(
     base_dir: &Path,
     name: &str,
     copies: Option<&mpsc::UnboundedSender<String>>,
+    resuming: &[String],
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut tasks = vec![];
-    for (i, tab) in Journals::new(base_dir).all().into_iter().enumerate() {
+    for tab in Journals::new(base_dir).all() {
+        if resuming.contains(&tab) {
+            continue;
+        }
         let mut journals = Journals::new(base_dir);
         let Some((journal, changed)) = journals.take(&tab) else {
             continue;
@@ -620,7 +728,14 @@ fn send_what_was_left(
             continue;
         }
         let is_stale = changed.elapsed().is_ok_and(|age| age > STALE_AFTER);
-        let name = format!("{name}-left{i}");
+        // Kept only for a text that an editor may bring back, and no editor does so for this long.
+        if journal.restores() && journal.is_all_sent() {
+            if is_stale {
+                journals.forget(&tab);
+            }
+            continue;
+        }
+        let name = format!("{name}-left-{tab}");
         let base_dir = base_dir.to_path_buf();
         let copies = copies.cloned();
         tasks.push(tokio::spawn(async move {
@@ -652,6 +767,9 @@ async fn send_left(
         to_daemon: None,
         to_plugin: copies,
         is_left: true,
+        has_hello: true,
+        resuming: vec![],
+        last_answers: LAST_ANSWERS,
         events: events.clone(),
         offline: None,
         retry_at: None,
@@ -702,6 +820,9 @@ pub async fn run(base_dir: &Path) -> Result<()> {
         to_daemon: None,
         to_plugin: Some(to_plugin),
         is_left: false,
+        has_hello: false,
+        resuming: vec![],
+        last_answers: LAST_ANSWERS,
         events,
         offline: None,
         retry_at: None,
@@ -715,18 +836,21 @@ pub async fn run(base_dir: &Path) -> Result<()> {
         tokio::select! {
             message = stdin.next(), if has_tried && deadline.is_none() => {
                 if let Some(Ok(message)) = message {
-                    shell.plugin(&message)?;
+                    if shell.plugin(&message)? && shell.to_daemon.is_some() {
+                        left.extend(send_what_was_left(base_dir, &name, shell.to_plugin.as_ref(), &shell.resuming));
+                    }
                 } else {
-                    deadline = Some(Instant::now() + LAST_ANSWERS);
+                    deadline = Some(Instant::now() + shell.last_answers);
                     shell.step(Event::EditorGone)?;
                 }
             }
             Some(event) = from_daemon.recv() => {
                 has_tried = true;
-                if matches!(event, FromDaemon::Connected(_)) {
-                    left.extend(send_what_was_left(base_dir, &name, shell.to_plugin.as_ref()));
-                }
+                let is_new = matches!(event, FromDaemon::Connected(_));
                 shell.daemon(event)?;
+                if is_new && shell.has_hello {
+                    left.extend(send_what_was_left(base_dir, &name, shell.to_plugin.as_ref(), &shell.resuming));
+                }
             }
             () = sleep_until(shell.retry_at.unwrap_or_else(Instant::now)), if shell.retry_at.is_some() => {
                 shell.retry_at = None;
@@ -745,4 +869,143 @@ pub async fn run(base_dir: &Path) -> Result<()> {
     drop(shell);
     let _ = tokio::time::timeout_at(deadline.max(Instant::now() + RETRY_AFTER), stdout).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// 2 clients that each took it would each send what an editor left, and it would stand twice.
+    #[test]
+    fn a_journal_that_clients_keep_rewriting_has_1_holder_at_a_time() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let record = Record::All(Box::default());
+        Journals::new(directory.path())
+            .rewrite("tab", &record)
+            .expect("a journal");
+        let n_holders = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut journals = Journals::new(directory.path());
+                    for _ in 0..20_000 {
+                        if journals.take("tab").is_none() {
+                            continue;
+                        }
+                        assert_eq!(n_holders.fetch_add(1, Ordering::SeqCst), 0, "2 hold it");
+                        journals.rewrite("tab", &record).expect("rewritten");
+                        n_holders.fetch_sub(1, Ordering::SeqCst);
+                        journals.release("tab");
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_journal_that_its_holder_forgets_is_not_taken_again() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let record = Record::All(Box::default());
+        for _ in 0..2_000 {
+            let mut journals = Journals::new(directory.path());
+            journals.rewrite("tab", &record).expect("a journal");
+            journals.release("tab");
+            let n_takes = AtomicU32::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    scope.spawn(|| {
+                        let mut journals = Journals::new(directory.path());
+                        while !journals.all().is_empty() {
+                            if journals.take("tab").is_some() {
+                                n_takes.fetch_add(1, Ordering::SeqCst);
+                                journals.forget("tab");
+                            }
+                        }
+                    });
+                }
+            });
+            assert_eq!(n_takes.into_inner(), 1);
+        }
+    }
+
+    #[test]
+    fn a_journal_that_another_may_hold_is_not_written_over() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let record = Record::All(Box::default());
+        let mut holder = Journals::new(directory.path());
+        holder.rewrite("tab", &record).expect("a journal");
+        let mut other = Journals::new(directory.path());
+        assert!(other.rewrite("tab", &record).is_err());
+    }
+
+    /// A client whose plugin has said nothing, on a directory with the journal `old` that an
+    /// ended editor left, with text that has no answer.
+    fn shell_with_a_left_journal(base_dir: &Path) -> (Shell, mpsc::UnboundedReceiver<String>) {
+        let uri = format!("file://{}/file.txt", base_dir.display());
+        let saved = json!({"All": {"uri": uri, "pid": 1, "base": "one\n", "log": [],
+            "pending": [], "turn": 0, "seen": 0, "session": null, "folded": 0, "since": 0,
+            "version": null, "opened": true, "closing": false, "restores": true}});
+        let typed = json!({"Typed": {"splice": {"from": 0, "n_deleted": 0, "insert": "typed\n"},
+            "turn": 1}});
+        let mut journals = Journals::new(base_dir);
+        let [saved, typed] = [saved, typed].map(|it| serde_json::from_value(it).expect("a record"));
+        journals.rewrite("old", &saved).expect("a journal");
+        journals.append("old", &typed).expect("its text");
+        let (to_plugin, told) = mpsc::unbounded_channel();
+        let shell = Shell {
+            client: Client::new("c".into()),
+            journals: Journals::new(base_dir),
+            base_dir: base_dir.to_path_buf(),
+            to_daemon: None,
+            to_plugin: Some(to_plugin),
+            is_left: false,
+            has_hello: false,
+            resuming: vec![],
+            last_answers: LAST_ANSWERS,
+            events: mpsc::unbounded_channel().0,
+            offline: None,
+            retry_at: None,
+            is_done: false,
+        };
+        (shell, told)
+    }
+
+    #[test]
+    fn a_left_journal_stays_while_neither_it_nor_a_copy_can_be_written() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let base_dir = directory.path().canonicalize().expect("canonical");
+        let (mut shell, _told) = shell_with_a_left_journal(&base_dir);
+        // Neither the journal's next file nor a copy can be made.
+        fs::create_dir(base_dir.join(CONFIG_DIR).join("tabs/old.new")).expect("in the way");
+        fs::write(base_dir.join(CONFIG_DIR).join("trash"), "").expect("in the way");
+        let (journal, _) = shell.journals.take("old").expect("the journal");
+        let (client, actions) = Client::for_left("left".into(), "old".into(), journal, false);
+        shell.client = client;
+        for action in actions {
+            shell.perform(action).expect("performed");
+        }
+        let left = Journals::new(&base_dir).take("old");
+        assert!(left.is_some_and(|(journal, _)| !journal.is_all_sent()));
+    }
+
+    /// The holder may be one that never sends it: the editor's text must not just go.
+    #[test]
+    fn a_restored_text_whose_journal_another_holds_is_kept_as_a_copy() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let base_dir = directory.path().canonicalize().expect("canonical");
+        let (mut shell, mut told) = shell_with_a_left_journal(&base_dir);
+        let mut holder = Journals::new(&base_dir);
+        let _held = holder.take("old").expect("the journal");
+        let uri = format!("file://{}/file.txt", base_dir.display());
+        let hello = json!({"method": "hello", "params": {"pid": 1, "resuming": ["old"]}});
+        let open = json!({"method": "open", "params": {"tab": "new", "uri": uri,
+            "text": "typed\none\n", "restored": "old"}});
+        for message in [hello, open] {
+            shell.plugin(&message.to_string()).expect("read");
+        }
+        let told: Vec<String> = std::iter::from_fn(|| told.try_recv().ok()).collect();
+        assert!(told.iter().any(|it| it.contains("\"copied\"")), "{told:?}");
+    }
 }

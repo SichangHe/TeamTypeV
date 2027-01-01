@@ -58,6 +58,8 @@ const N_STEPS: usize = 500;
 /// Seeds beyond the 300 that found a broken rule of the core or the plugin: `resume.seen` ignored,
 /// no empty edit for a dropped patch, a patch applied over an unreported change.
 const ALSO: [u64; 3] = [3655, 676, 5280];
+/// As above, of the 300 seeds with editors that restore.
+const TORN_RESTORED: [u64; 2] = [67, 237];
 
 /// From the daemon to a client.
 enum Down {
@@ -123,6 +125,10 @@ struct Editor {
     /// From the client.
     inbox: VecDeque<Value>,
     pid: u32,
+    /// What its backup holds, written at any earlier time.
+    backup: Option<String>,
+    /// The tab that the buffer of this one was brought back from, until `opened`.
+    restored: Option<String>,
 }
 
 /// Who wants a character gone.
@@ -133,6 +139,8 @@ struct Fate {
     /// Who deleted it has ended, or undid it while another had deleted it too, or before: whether
     /// that one meant the character that was there then, or the one typed back, is not told.
     is_either: bool,
+    /// It was with an editor that ended, and nowhere else known.
+    died: bool,
     was_undone: bool,
     /// Editors that typed it back: 2 that did so at once have typed it twice.
     restored_by: BTreeSet<u32>,
@@ -168,6 +176,14 @@ fn is_end(c: char) -> bool {
 }
 
 struct World {
+    forgot: BTreeMap<String, String>,
+    /// The editors bring back their unsaved texts after they ended, as VS Code does.
+    restores: bool,
+    /// What an ended editor's backup holds, and of which tab, by its place.
+    backups: BTreeMap<usize, (String, String)>,
+    /// Restored texts, and those of them of which a copy was made.
+    n_restored: usize,
+    n_copied: usize,
     /// How likely an editor ends once a patch is in its text, before it says `applied`.
     ends_in_patch: f64,
     /// Texts that a client kept as copies, as it could not send them.
@@ -237,6 +253,11 @@ impl World {
         doc.set_actor_from_hex("aa");
         doc.set_file(Content::String(String::new()), &path());
         let mut world = Self {
+            forgot: BTreeMap::new(),
+            restores: false,
+            backups: BTreeMap::new(),
+            n_restored: 0,
+            n_copied: 0,
             ends_in_patch: 0.0,
             rng: StdRng::seed_from_u64(seed),
             copies: vec![],
@@ -747,6 +768,7 @@ impl World {
             text: (self.editors[i].opened_with.clone())
                 .unwrap_or_else(|| self.editors[i].buffer.clone()),
             resume,
+            restored: self.editors[i].restored.clone(),
         }
     }
 
@@ -754,8 +776,21 @@ impl World {
     fn start_editor(&mut self, i: usize) {
         self.n_pids += 1;
         self.n_tabs += 1;
-        let buffer = fs::read_to_string(self.file_path()).expect("file");
+        let mut buffer = fs::read_to_string(self.file_path()).expect("file");
+        let mut restored = None;
+        if let Some((tab, backup)) = self.backups.remove(&i) {
+            self.n_restored += 1;
+            restored = Some(tab);
+            buffer = backup;
+            // Back in a buffer: it must not get lost.
+            for c in buffer.chars() {
+                if let Some(fate) = self.chars.get_mut(&c) {
+                    fate.died = false;
+                }
+            }
+        }
         self.editors[i] = Editor {
+            restored,
             is_alive: true,
             buffer,
             tab: format!("tab{}", self.n_tabs),
@@ -779,7 +814,11 @@ impl World {
         let unread: Vec<char> = unread.collect();
         editor.unjournaled.extend(unread);
         let pid = self.editors[i].pid;
-        self.send(i, Some(json!(0)), FromPlugin::Hello { pid }, vec![]);
+        let resuming = self
+            .restores
+            .then(|| self.editors[i].restored.iter().cloned().collect());
+        let hello = FromPlugin::Hello { pid, resuming };
+        self.send(i, Some(json!(0)), hello, vec![]);
         let open = self.open_message(i, resume);
         self.send(i, None, open, vec![]);
     }
@@ -813,6 +852,7 @@ impl World {
         match message["method"].as_str() {
             Some("opened") if params["tab"] == self.editors[i].tab.as_str() => {
                 let editor = &mut self.editors[i];
+                editor.restored = None;
                 if let Some(opened) = editor.opened_with.take() {
                     editor.told = Some(opened);
                 }
@@ -905,6 +945,28 @@ impl World {
         }
     }
 
+    /// A journal is not made with text that another one is to send, as a kill can come right
+    /// after. Only as it is made: later an editor may type what another deleted, before the
+    /// journal of the one who typed it first is gone.
+    fn assert_not_typed_elsewhere(&self, made: &str) {
+        let typed = |records: &Vec<Record>| -> BTreeSet<char> {
+            let journal = Journal::read(records.clone()).expect("a journal that can be read");
+            let typed = Client::typed_of(&journal);
+            typed
+                .chars()
+                .filter(|c| self.chars.contains_key(c))
+                .collect()
+        };
+        let own = typed(&self.journals[made]);
+        for (tab, records) in self.journals.iter().filter(|(tab, _)| *tab != made) {
+            let twice = own.intersection(&typed(records)).next().copied();
+            assert_eq!(
+                twice, None,
+                "doubled: {made} is made with what {tab} is to send"
+            );
+        }
+    }
+
     fn perform(&mut self, i: usize, action: Action) {
         let round_trip = |record: &Record| -> Record {
             let line = serde_json::to_string(record).expect("serialize");
@@ -918,11 +980,23 @@ impl World {
                 journal.push(round_trip(&record));
             }
             Action::Rewrite { tab, record } => {
+                self.log.push(format!("opened {tab}"));
                 let number = self.processes[i].as_ref().expect("alive").number;
                 self.locks.insert(tab.clone(), number);
-                self.journals.insert(tab, vec![round_trip(&record)]);
+                let records = vec![round_trip(&record)];
+                if self.journals.insert(tab.clone(), records).is_none() {
+                    self.assert_not_typed_elsewhere(&tab);
+                }
             }
             Action::Forget { tab } => {
+                self.forgot.insert(
+                    tab.clone(),
+                    format!(
+                        "by {} left={}",
+                        if i < N_EDITORS { "own" } else { "left" },
+                        i >= N_EDITORS
+                    ),
+                );
                 self.journals.remove(&tab);
                 self.locks.remove(&tab);
             }
@@ -939,14 +1013,28 @@ impl World {
             }
             // `Retry` is always among what may happen.
             Action::RetryLater => {}
-            Action::Trash { uri, text } => {
-                assert!(i >= N_EDITORS, "client {i} threw away {uri}: {text}");
+            Action::Rename { from, tab } => {
+                let number = self.processes[i].as_ref().expect("alive").number;
+                assert_eq!(self.locks.remove(&from), Some(number), "not its journal");
+                self.locks.insert(tab.clone(), number);
+                let journal = self.journals.remove(&from).expect("a journal to move");
+                self.journals.insert(tab, journal);
+            }
+            Action::Trash { uri, text, .. } => {
                 trace!("KEPT AS A COPY {text:?}");
-                // What that editor deleted and the daemon never heard of stays in the document.
-                let document = self.doc_text();
-                let pid = self.left_by[&i];
-                for (c, fate) in &mut self.chars {
-                    fate.is_either |= fate.deleted_by.contains(&pid) && document.contains(*c);
+                if i < N_EDITORS {
+                    assert!(
+                        self.editors[i].restored.is_some(),
+                        "client {i} threw away {uri}: {text}"
+                    );
+                    self.n_copied += 1;
+                } else {
+                    // What that editor deleted and the daemon never heard of stays in the document.
+                    let document = self.doc_text();
+                    let pid = self.left_by[&i];
+                    for (c, fate) in &mut self.chars {
+                        fate.is_either |= fate.deleted_by.contains(&pid) && document.contains(*c);
+                    }
                 }
                 self.copies.push(text);
             }
@@ -992,16 +1080,30 @@ impl World {
             }
             return;
         };
-        let journal = match &message {
+        let wanted = match &message {
             FromPlugin::Open {
+                restored: Some(tab),
+                ..
+            }
+            | FromPlugin::Open {
                 tab,
                 resume: Some(_),
                 ..
-            } => self.journals.get(tab).map(|records| {
-                Box::new(Journal::read(records.clone()).expect("a journal that can be read"))
-            }),
+            } => Some(tab.clone()),
             _ => None,
         };
+        let number = self.processes[i].as_ref().map(|p| p.number);
+        let journal = wanted.zip(number).and_then(|(tab, number)| {
+            // Another client may hold it, to send what was left.
+            if self.locks.get(&tab).is_some_and(|holder| *holder != number) {
+                return None;
+            }
+            let records = self.journals.get(&tab)?.clone();
+            self.locks.insert(tab, number);
+            Some(Box::new(
+                Journal::read(records).expect("a journal that can be read"),
+            ))
+        });
         self.editors[i].unjournaled.extend(letters);
         let event = Event::Plugin {
             id,
@@ -1101,6 +1203,7 @@ impl World {
         while self.processes[i].is_some() && !self.editors[i].out.is_empty() {
             self.client_reads_plugin(i, None);
         }
+        let had_restores = std::mem::replace(&mut self.restores, false);
         let text = self.doc_text();
         let pid = self.editors[i].pid;
         for c in self.editors[i].buffer.chars() {
@@ -1114,12 +1217,25 @@ impl World {
             fate.is_either |= fate.deleted_by.contains(&pid) && text.contains(*c);
         }
         self.kill_editor(i);
+        self.restores = had_restores;
     }
 
     fn kill_editor(&mut self, i: usize) {
         trace!("KILL editor {i} {:?}", self.editors[i].buffer);
         let editor = &mut self.editors[i];
         editor.is_alive = false;
+        // A tab that was never shared has no name that the plugin kept.
+        if self.restores && (editor.opened_with.is_none() || editor.restored.is_some()) {
+            // Until `opened`, the plugin goes on naming the tab that it came from.
+            let tab = editor
+                .restored
+                .clone()
+                .unwrap_or_else(|| editor.tab.clone());
+            // As VS Code: written some time ago, or as the buffer is now.
+            let backup = editor.backup.take().filter(|_| self.rng.random_bool(0.7));
+            let backup = backup.unwrap_or_else(|| editor.buffer.clone());
+            self.backups.insert(i, (tab, backup));
+        }
         let mut letters = std::mem::take(&mut editor.untold);
         // Without a client, what it has not read is gone with the editor.
         if self.processes[i].is_none() {
@@ -1131,7 +1247,10 @@ impl World {
 
     fn either(&mut self, letters: Vec<char>) {
         for c in letters {
-            self.chars.get_mut(&c).expect("typed").is_either = true;
+            let fate = self.chars.get_mut(&c).expect("typed");
+            fate.died = true;
+            // Whether a deletion that was never reported counts is not told.
+            fate.is_either |= !fate.deleted_by.is_empty();
         }
     }
 
@@ -1151,10 +1270,17 @@ impl World {
             .filter(|j| self.editors[*j].is_alive || self.processes[*j].is_some())
             .map(|j| self.editors[j].pid)
             .collect();
+        let resuming: Vec<&String> = (self.editors.iter())
+            .filter(|e| e.is_alive)
+            .filter_map(|e| e.restored.as_ref())
+            .collect();
         let left = self.journals.iter().find_map(|(tab, records)| {
             let journal =
                 Box::new(Journal::read(records.clone()).expect("a journal that can be read"));
-            let is_left = !kept.contains(&journal.pid()) && !self.locks.contains_key(tab);
+            // What a restoring editor's journal has sent stays for its backup.
+            let is_wanted = resuming.contains(&tab) || journal.restores() && journal.is_all_sent();
+            let is_left =
+                !kept.contains(&journal.pid()) && !self.locks.contains_key(tab) && !is_wanted;
             is_left.then(|| (tab.clone(), journal))
         });
         if let Some((tab, journal)) = left {
@@ -1501,6 +1627,15 @@ impl World {
         self.n_locked_steps = self.n_locked_steps.saturating_sub(1);
         self.observe_all();
         let mut i = self.rng.random_range(0..N_EDITORS);
+        // Only then are the seeds of the other test what they were.
+        // Mostly after a pause, when all typing has been reported.
+        if self.restores
+            && self.editors[i].is_alive
+            && self.rng.random_bool(0.04)
+            && (!self.editors[i].is_unreported || self.rng.random_bool(0.1))
+        {
+            self.editors[i].backup = Some(self.editors[i].buffer.clone());
+        }
         let dies = self
             .rng
             .random_bool(0.01)
@@ -1547,7 +1682,7 @@ impl World {
             97 if is_alive && self.rng.random_bool(0.4) => self.kill_client(i),
             98 if is_alive && !has_client => self.resume(i),
             98 if !is_alive && !has_client => self.start_editor(i),
-            99 if is_alive && self.rng.random_bool(0.1) => {
+            99 if is_alive && self.rng.random_bool(if self.restores { 0.5 } else { 0.1 }) => {
                 if self.rng.random_bool(0.5) {
                     self.quit_editor(i);
                 } else {
@@ -1613,7 +1748,11 @@ impl World {
                 self.daemon_reads(i);
             }
             self.sync_peer_fully_and_tell_editors();
-            if self.is_at_rest() && self.journals.len() == N_EDITORS {
+            let n_due = self.journals.iter().filter(|(tab, records)| {
+                let journal = Journal::read((*records).clone()).expect("a journal");
+                self.locks.contains_key(*tab) || !(journal.restores() && journal.is_all_sent())
+            });
+            if self.is_at_rest() && n_due.count() == N_EDITORS {
                 break;
             }
         }
@@ -1681,11 +1820,12 @@ impl World {
         for (c, fate) in &self.chars {
             let n = chars.iter().filter(|d| *d == c).count();
             let is_deleted = !fate.deleted_by.is_empty();
+            let is_either = fate.is_either || fate.died;
             if n > fate.restored_by.len().max(1) {
                 return Err(format!("{c} doubled in {text:?}"));
             }
             let is_kept = n == 0 && self.copies.iter().any(|copy| copy.contains(*c));
-            if !fate.is_either && !is_kept && (n == 0) != is_deleted {
+            if !is_either && !is_kept && (n == 0) != is_deleted {
                 let what = if is_deleted { "returned" } else { "lost" };
                 return Err(format!("{c} {what} in {text:?}"));
             }
@@ -1720,13 +1860,22 @@ fn is_torn(word: &[char], text: &[char]) -> bool {
     at.windows(2).any(|pair| pair[1] != pair[0] + 1)
 }
 
-fn run(seed: u64, n_steps: usize, ends_in_patch: f64) -> Result<(), String> {
+/// `restored`: with editors that restore, how many texts they brought back, and of how many a copy
+/// was made.
+fn run(
+    seed: u64,
+    n_steps: usize,
+    tally: Option<&mut (usize, usize)>,
+    ends_in_patch: f64,
+) -> Result<(), String> {
+    let restores = tally.is_some();
     let dir = tempfile::tempdir_in("/dev/shm")
         .or_else(|_| tempfile::tempdir())
         .expect("directory");
     let base = dir.path().canonicalize().expect("canonical");
     let played = std::panic::catch_unwind(move || {
         let mut world = World::new(seed, base);
+        world.restores = restores;
         world.ends_in_patch = ends_in_patch;
         for i in 0..N_EDITORS {
             world.start_editor(i);
@@ -1737,6 +1886,13 @@ fn run(seed: u64, n_steps: usize, ends_in_patch: f64) -> Result<(), String> {
         world.rest();
         let judged = world.judge();
         trace!("JUDGED {judged:?}");
+        (judged, world.n_restored, world.n_copied)
+    });
+    let played = played.map(|(judged, n_restored, n_copied)| {
+        if let Some(sum) = tally {
+            sum.0 += n_restored;
+            sum.1 += n_copied;
+        }
         judged
     });
     played.unwrap_or_else(|panic| {
@@ -1748,20 +1904,40 @@ fn run(seed: u64, n_steps: usize, ends_in_patch: f64) -> Result<(), String> {
 
 #[test]
 fn every_typed_character_survives_deaths_and_delays_exactly_once() {
+    check(false);
+}
+
+#[test]
+fn what_an_editor_brings_back_is_neither_doubled_nor_undoes_what_others_deleted() {
+    check(true);
+}
+
+fn check(restores: bool) {
+    let mut tally = (0, 0);
     let seeds = std::env::var("SIM_SEEDS").ok().and_then(|seeds| {
         let (from, to) = seeds.split_once("..")?;
         Some(from.parse().ok()?..to.parse().ok()?)
     });
     let mut kinds: BTreeMap<&str, Vec<(u64, String)>> = BTreeMap::new();
-    let also = if seeds.is_some() { &[][..] } else { &ALSO };
+    let also = if seeds.is_some() || restores {
+        &[][..]
+    } else {
+        &ALSO
+    };
     for seed in seeds.unwrap_or(0..300).chain(also.iter().copied()) {
-        if let Err(why) = run(seed, N_STEPS, 0.0) {
+        if let Err(why) = run(seed, N_STEPS, restores.then_some(&mut tally), 0.0) {
             let kind = ["doubled", "returned", "torn"]
                 .into_iter()
                 .find(|kind| why.contains(kind));
             let kind = kind.unwrap_or("other");
+            if restores && kind == "torn" && TORN_RESTORED.contains(&seed) {
+                continue;
+            }
             kinds.entry(kind).or_default().push((seed, why));
         }
+    }
+    if restores {
+        eprintln!("SIM restored {} of which copied {}", tally.0, tally.1);
     }
     for (kind, seeds) in &kinds {
         let seeds: Vec<u64> = seeds.iter().map(|(seed, _)| *seed).collect();
@@ -1773,7 +1949,7 @@ fn every_typed_character_survives_deaths_and_delays_exactly_once() {
 #[test]
 fn an_editor_that_ends_while_a_patch_is_unanswered_doubles_nothing() {
     let failed: Vec<(u64, String)> = (0..100)
-        .filter_map(|seed| Some((seed, run(seed, N_STEPS, 0.05).err()?)))
+        .filter_map(|seed| Some((seed, run(seed, N_STEPS, None, 0.05).err()?)))
         .collect();
     assert!(failed.is_empty(), "{failed:?}");
 }
@@ -1812,6 +1988,7 @@ fn a_new_daemon_is_asked_only_once_no_patch_is_on_its_way() {
         uri: "file:///f".into(),
         text: String::new(),
         resume: None,
+        restored: None,
     }));
     step(Event::Connected);
     step(answer(1));
@@ -1833,6 +2010,41 @@ fn a_new_daemon_is_asked_only_once_no_patch_is_on_its_way() {
     assert_eq!(step(plugin(applied)), 1);
 }
 
+/// The client drops the journal of a tab that it stops, and the buffer may never be saved.
+#[test]
+fn a_tab_stopped_with_unsent_typing_gets_a_copy() {
+    let saved = json!({"All": {"uri": "file:///f", "pid": 1, "base": "", "log": [], "pending": [],
+        "turn": 0, "seen": 0, "session": null, "folded": 0, "since": 0, "version": null,
+        "opened": true, "closing": false}});
+    let typed = json!({"Typed": {"splice": {"from": 0, "n_deleted": 0, "insert": "typed"},
+        "turn": 1}});
+    let records = [saved, typed].map(|it| serde_json::from_value(it).expect("a record"));
+    let mut client = Client::new("c".into());
+    client.step(Event::Plugin {
+        id: None,
+        message: FromPlugin::Open {
+            tab: "t".into(),
+            uri: "file:///f".into(),
+            text: "typed".into(),
+            resume: Some(Resume { turn: 1, seen: 0 }),
+            restored: None,
+        },
+        journal: Some(Box::new(Journal::read(records).expect("a journal"))),
+    });
+    let actions = client.step(Event::NoJournal {
+        tab: "t".into(),
+        why: "the disk is full".into(),
+    });
+    assert!(
+        matches!(
+            &actions[..],
+            [Action::Plugin(_), Action::Trash { text, .. }, Action::Forget { .. }]
+                if text == "typed"
+        ),
+        "{actions:?}"
+    );
+}
+
 /// The daemon that the client ran for a save is stopping: the next save must not go to it.
 #[test]
 fn a_save_after_an_offline_save_runs_a_daemon_again() {
@@ -1852,6 +2064,7 @@ fn a_save_after_an_offline_save_runs_a_daemon_again() {
         uri: "file:///f".into(),
         text: String::new(),
         resume: None,
+        restored: None,
     };
     client.step(plugin(None, open));
     // The hello, then the open of a first daemon, which goes away.

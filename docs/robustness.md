@@ -30,7 +30,7 @@ steps, each a working product
     - a receiver asks when it can send: the editor's writer task, the peer's `SyncActor`; cursors of one person merge until then
     - text for a peer follows from the document; a cursor goes once every change is acknowledged or sent
   - an editor with more than about 64 MB unread is disconnected, and stops nobody else
-    - it still gets all that was queued, then the end of the stream; VS Code then opens the file from the last confirmed text and send the rest again
+    - it still gets all that was queued, then the end of the stream; a `client --session` then opens again as after a lost daemon
   - an orderly stop takes no more edits and first writes every answer, for at most 2 s
   - every message ends with a save; if it fails, nothing that follows from the document goes to an editor, a peer or a file until a retry works
     - retries: every 5 s, and when a user saves
@@ -51,7 +51,7 @@ steps, each a working product
   - replaces `doc`, `pending-writes`, `displaced-*`, `.base`, `removed-*`, `open-files`, the base entries in the shared document, `was_written`
   - an older program must refuse the new store, not start empty beside it
 - 4 one editor session for all editors
-  - in `main`: [the session, and `teamtypev save` for a missing daemon](editor-session.md); Emacs and Neovim use it. Next: VS Code; then Obsidian uses `teamtypev save`
+  - in `main`: [the session, and `teamtypev save` for a missing daemon](editor-session.md); Emacs, Neovim and VS Code use it. Next: Obsidian uses `teamtypev save`
   - `teamtypev client` keeps the tab's text, unanswered edits and reconnecting; for the other editors it only passes bytes on
   - a plugin reports changes, applies a patch only when it has reported nothing newer, and sends its full text when unsure
   - without a daemon, a plugin must not guess what the file already holds: it gives its named edits to a command that opens the store under the daemon's lock, applies them, writes the file and ends
@@ -82,7 +82,7 @@ proofs
 still possible afterwards
 - until edits have names (step 4): an edit that the document has and whose answer never reached the editor is there twice, once the editor reconnects
   - also: a line break deleted so and typed again is lost; a line the daemon tells as deleted and new can bring back what was deleted in it
-    - shown without timing by `vscode-plugin/verification/real-daemon.cjs`
+    - VS Code did so until it moved to `client --session`
   - the daemon is killed after saving it and before sending the answer: about 1 ms (measured), or as long as the editor does not read; at an orderly stop only if it does not read for 2 s
     - with Obsidian on a busy computer, and a new word every few ms: in 26 of 104 kills
   - not if the editor names its edits (`named_edits.rs`): the store has their numbers. Obsidian does, and Emacs through [`client --session`](editor-session.md)

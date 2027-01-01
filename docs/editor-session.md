@@ -38,13 +38,42 @@ Only the session: the daemon, or without one the client. A file that the editor 
 - the user's way out, Neovim's `:w!`, or yes to Emacs's question: `close` with `drop`, then the editor writes, then shares the buffer anew
 - a change that no hook told of (seen before the next one by the tick): report the whole text
 
+## An editor that brings texts back
+VS Code, after a reload, a crash or a quit, shows an unsaved file again as it backed it up. It writes a backup 1 s after the last change, so none while somebody keeps typing: a backup is any age.
+- such a plugin reports changes also before `opened`, so that what it brings back is in a journal; a daemon that never had the file gets them after `open`
+- it always says `resuming`; its tabs' journals stay until it closes the tab, also after it has ended and all is sent; without anything to send, 29 days. A `close {drop}` of a tab that the client does not hold says that nothing brings its text back: its journal is forgotten at once if all of it was sent, else it is sent now, as what an ended editor left (VS Code may not have backed up the last keys before it was killed)
+- it keeps each tab's name by file, as soon as the client has read its `open`; a new tab with the brought text is `open {tab: new, restored: old}`
+- the client first sends what the old journal has that the document lacks; the new tab waits behind it, then starts from the brought text, and gets the rest as patches. Nothing of the brought text is sent as typed: nothing doubles, and nothing that others deleted comes back by it
+- no copy only for the latest text, or an earlier one of which nothing was removed since (its characters are all still there, in order); else, so also for a text that the tab never had (a journal remembers 10 000, at most about 200 KiB), or without its journal (another running client holds it, or what was left went to the trash): a copy goes to `.teamtypev/trash` (`copied`), and the tab shows the shared text
+- a brought text equal to the client's latest: the new tab goes on with the old journal under its name; nothing to merge, nothing to wait for. The journal is renamed, so that it is the only one with that text, also after a kill
+- equal texts, as after typing and removing: which one is meant does not matter, as none is sent. But the backup may be newer than the client's latest, with what was removed typed again and never heard of: so the copy for an earlier text that has what the latest lacks
+- not guessed: typing that the backup has and the client never heard of is only in the copy. It cannot be told from others' text that the client does not know the tab to have
+- its clients send what ended editors left only after `hello`, and not the tabs that they resume
+
+VS Code's plugin
+- after VS Code itself was killed, a document that it brought back is not said to be unsaved at first: a text that differs from the disk counts as brought back
+- `resuming` names every kept tab of the folder: after it was killed, VS Code shows some only later. A tab that 2 activations in a row do not show is kept no longer, and a later client sends what it left
+- a tab shared anew without a brought text has its old journal forgotten
+- "Don't Save" has VS Code read the file again. With a daemon it gets the tab's own text: nothing is taken back. Without one it gets the disk's: the plugin closes the tab with `discard` and shares it anew. A reload, a quit that keeps backups and a change of language mode read nothing, and discard nothing
+- a rename by VS Code, per shared tab of a renamed file or folder, all at once: hold others' patches (`freeze`), save, close the tab, and open the new name directly as `teamtypev:`, as VS Code opens a new document before it says that the rename happened. The plain `file:` tabs that VS Code itself opens for the files of a renamed folder are not shared, and the clean ones are closed. The tab leaves the session only once it is closed. It stays open, shared, with a warning that says what becomes of the old file, if it is not saved (refused, daemon hung, closing cancelled), or was saved only after VS Code, which waits `files.participants.timeout`, had renamed. That warning waits until the rename is done, to name what the new file has
+- VS Code says nothing of a rename that fails, and there is no bound on how long the others it asks may take. So 5 s after the plugin is done, a closed tab of a file that is still there is opened and shared again. If VS Code then says that it renamed after all, that tab is closed as above, and the mark on the new path, which keeps its plain `file:` tab from being shared, holds only once the old file is gone
+- an old file that is there again after the rename, as by "Save" in the dialog of the closing answered late, is said so
+- a revert without a daemon throws the client's record away (`close {drop}`): the reverted text may hold what another program wrote, which the daemon would else get a second time
+- a new tab appears once it is `opened`, waiting at most 3 s, so that nothing is typed into a text that the daemon does not have
+- a file that was never `opened`, as without a daemon, it writes itself at a save, if the disk still has what the tab started from
+- an ending client gets 300 ms: the next window's client cannot take a journal that the old one holds. The client waits no longer either for a daemon's answers, as after the extension host was killed
+
+copies that the plugin cannot avoid, each said in a message that names the file
+- the extension host dies and its window lives: keys typed until it is back are in no journal, and go to a copy. The plugin cannot prove that its document never closed (one that VS Code brought back and was typed into before the extension started looks the same), so the tab shows the shared text
+- another window of the folder may send what a dead window left before that window is back: its new tab then gets a copy that nothing needed
+
 ## Messages
 JSON-RPC with `Content-Length`, as before. Notifications, except `hello` and `save`.
 
 | plugin to client | |
 |---|---|
-| `hello {pid}` | first; answered with the client's `pid` |
-| `open {tab, uri, text, resume?: {turn, seen}}` | |
+| `hello {pid, resuming?: [tab]}` | first; answered with the client's `pid`. `resuming`: this editor [brings texts back](#an-editor-that-brings-texts-back), now these tabs' |
+| `open {tab, uri, text, resume?: {turn, seen}, restored?: tab}` | |
 | `change {tab, region or text, point?}` | `point` (cursor) tells where among equal characters the change was |
 | `applied {tab, seen}` | after each patch that was applied |
 | `save {tab, text}` | an error if the client has another `text`: then report the whole text and save again |
@@ -85,6 +114,7 @@ per tab
   - not synced to disk: it has to outlive the process, not the computer
   - a torn last record is dropped: nothing that depends on it has left
   - rewritten as 1 record once it has grown past the text
+- who may hold, write, replace and remove it, and in which order with its lock: the doc comment of `Journals` in `editor_session_shell.rs`, to be followed by every change there
 
 What an editor that is gone left is sent by a core and a daemon connection of its own: the daemon transforms 1 file of 1 connection, and the client's editor may have the same file open.
 
@@ -98,11 +128,12 @@ The daemon's answer to that `open` crosses them and comes again, transformed, as
 | daemon | the client keeps taking changes; once every patch sent is applied or crossed, and the daemon is back: `applied(session)` = `n`, fold `log` up to change `n+1` into `base`, `open` `base` under a new session, send the rest |
 | client | the plugin resumes. The journal gives the editor's text as of the last change that was recorded; `seen` tells which recorded patches it applied after that; the difference to the plugin's text is exactly what was typed and lost; it is 1 change. Then as after a daemon's death |
 | both | the same; the new client waits for the daemon |
-| editor | the client sends what it has, waits 2 s for the answers, closes. Without a daemon it keeps the journal and ends, unless `discard` |
+| editor | the client sends what it has, waits 2 s for the answers (300 ms if the editor brings texts back), closes. Without a daemon it keeps the journal and ends, unless `discard` |
 | editor and client | what the client had not read is lost with the editor; what it recorded waits for a later client of the folder, which sees that `pid` is gone |
 
 - no journal although `turn` or `seen` is not 0, or counts that the journal cannot explain: `stopped`, never a guess
 - what an ended editor left is sent only if the file and the document still have the text it was typed into; else it goes to `.teamtypev/trash` as a text file (`copied`): the user may have put it in by hand, or checked out another file
+- a patch counts only after the `open` of its session is answered: before, it may be of an earlier tab of the file
 - `applied` = `null`: nothing of the session arrived, or the daemon forgot it (30 days, or 10 000 sessions): from `base`; a left journal that old goes to the trash too
 
 ## Saving without a daemon
@@ -123,7 +154,7 @@ The client takes the store's lock, runs the daemon's document actor in its own p
 - undo: the plugin's; its result is a change like any other
 - 2 editors on 1 file: 2 clients, 2 tabs; the daemon transforms between them, as before
 - `close` without a daemon: the client keeps the tab until its changes are answered; a new tab of the same file waits for it
-- a journal that cannot be written (full disk): `stopped`, with the system's reason
+- a journal that cannot be written (full disk): `stopped`, with the system's reason. A journal goes only once its text is answered, a copy of it is written, or the user gave it up: typing with no answer is copied also when its buffer is `stopped`, and where the copy fails too, the journal stays for a later client, which only the log says
 
 ## Attacks on the design
 | counterexample | answer |
@@ -135,6 +166,7 @@ The client takes the store's lock, runs the daemon's document actor in its own p
 | the client dies between `applied` and the new `open` | the fold and the new name are recorded before `open`; the daemon answers `null` for it: from `base` |
 | the client dies, the old one's patch is still unread in the editor | the plugin ignores the old connection; the patch counts as not applied |
 | another editor's client takes a journal that is about to be resumed | only journals of a `pid` that is gone, and each is locked |
+| 2 clients send the same left journal, which then stands twice: one opened the file, then locked it after its holder had replaced it | a lock counts only on the file that is at the path |
 | the daemon's `open` patch arrives while typed changes are unsent | they are sent with the `open`, so the patch is crossed |
 
 found by the simulation, not by reading
@@ -149,19 +181,27 @@ found by the simulation, not by reading
 2 editors, 1 peer and a program, 500 random steps with kills of each part, 20 000 seeds
 - never: lost text (a copy in the trash counts as kept), unequal texts, a buffer given up, a word there twice, one person's words at 1 place out of order
 - it cannot express an `open` that overtakes the daemon's reading of a changed file: its editors never write the file themselves, and its client opens with its own `base`, not the file's text. That fault is tested at the daemon only; the order check has seen nothing but what undo moves
-- 86 seeds (0.4%): a word torn that stays whole if the same actions, each on what its author saw then, are replayed in Automerge alone, with either side arriving first. A torn word that is torn there too is not counted
+- 88 seeds (0.4%), and 99 with editors that bring texts back: a word torn that stays whole if the same actions, each on what its author saw then, are replayed in Automerge alone, with either side arriving first. A torn word that is torn there too is not counted
   - cause: the editor protocol places by position, with no anchor. `ab⏎`: others add `z ` after the line break and then delete the break, while the editor types `c` at the start of line 2; result `abz c`, Automerge `abcz `
   - closing it needs anchors in the editor protocol, or the client working on the Automerge document
 - what an ended editor deleted may stay, as its text is then only a copy
-- the test runs 300 seeds and 3 more; any failure fails it
+- each of the 2 tests (editors that bring texts back, or do not) runs 300 seeds, the second 3 more; any failure but a known torn word fails it
+- with editors that bring texts back: nothing doubled; none lost without a copy; a copy for 2827 of 5203 texts brought back (20 000 seeds), many more than in use, as the simulated backups are mostly old. A client that instead takes what differs for typed doubles text, loses it and brings deleted text back
 - in 100 more seeds an editor also ends, now and then, once a patch is in its text and before `applied`; one that reports then doubles that text
 - it fails on each broken rule tried: unnumbered edits, no version in `open` or in `applied`, `seen` ignored, any patch passed on, no empty edit, journal after sending, `open` with the editor's text, 1 change per report, no `kept_diff`, a patch over an unreported change; a unit test fails without the wait for patches
 
 ## Limits
+- an `open` without a version, so every first `open` of a tab, brought back or not, is compared as text with the document: what the editor deletes before `opened`, of text that the daemon's patches move meanwhile, can return (19 of 20 000 seeds with editors that bring texts back)
 - typing without a pause delays others' changes, as before
 - the client still handles the whole text per change: its time per key grows with the file (20 keys in 1 MB reach the disk in 0.2 s, release build)
 - a daemon that forgot a session while it had an unanswered edit: that edit may be there twice
 - an editor that stops reading grows the client's memory
 - once an editor wrote the file itself past a hung daemon, what that daemon had already received may be there twice when it goes on. An editor does so after `:w!`, or after `:w` of a file that is no longer shared as its client died more than 3 times in a minute: it merges its edits with a file that holds them. Telling it to drop them needs a way to reach it
 - without a daemon the files are written only at a save
+- keys typed in VS Code while a killed extension host comes back go to a copy, with the message
+- what VS Code had not backed up when it was killed (it does so 1 s after the last change) is sent from the journal, and goes to a copy, with the message, if the file or the document changed meanwhile
+- for up to 5 s after a rename by VS Code failed, a new file made and opened at its target stays an unshared `file:` tab, without a message
+- a reload or a quit of VS Code within those 5 s does not bring the closed shared tab back; its text is saved
+- a restored tab whose old journal another client holds gets a copy and the message also where nothing is lost, as that client may not send it (about 350 of 3180 copies in the simulation)
+- a tab of VS Code that the user closed just before quitting, or that 2 activations did not show, may leave a journal for 29 days
 - others' text waits in a buffer for as long as such a command lasts, without a time limit: a minibuffer left open, or a `query-replace` not answered, in Emacs; a command line, an operator that waits, or a selection in visual or select mode, except for changes wholly below it, in Neovim

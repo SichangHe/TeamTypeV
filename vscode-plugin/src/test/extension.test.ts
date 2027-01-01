@@ -225,7 +225,14 @@ suite("Extension Test Suite", () => {
         this.timeout(30000)
         if (nEmacsStarts) await stopEmacs().catch(() => undefined)
         await Promise.all(children.map(stopChild))
-        if (!process.env.TEAMTYPEV_KEEP_TEST_WORK) fs.rmSync(root, {recursive: true, force: true})
+        // A failure may be rare: the logs, journals and files of a failed run stay.
+        if (hasFailed) console.log(`kept ${root}`)
+        else if (!process.env.TEAMTYPEV_KEEP_TEST_WORK) fs.rmSync(root, {recursive: true, force: true})
+    })
+
+    let hasFailed = false
+    teardown(function () {
+        hasFailed ||= this.currentTest?.state === "failed"
     })
 
     test("edits sync between VS Code and a second daemon", async function () {
@@ -533,5 +540,34 @@ suite("Extension Test Suite", () => {
         await typing
         await editorsAgreeWith("the agent line reaches every editor", /^agent-line$/gm, 1)
         await editorsAgreeWith("lines typed next to the agent reach everyone", /^agent-[ne]-\d+$/gm, 2 * N_ROUNDS)
+    })
+
+    test("renaming a file that others type in opens a shared tab of its new name", async () => {
+        const [before, after] = ["ren.txt", "renamed.txt"].map((name) => path.join(dirA, name))
+        fs.writeFileSync(before, "mine\n")
+        const theirs = path.join(dirB, "ren.txt")
+        await waitFor("the file reaches Neovim's side", () => fs.existsSync(theirs))
+        await nvimExpr(`nvim_command('stopinsert | edit ${theirs}')`)
+        await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(before))
+        const shared = (file: string) => {
+            const uri = vscode.window.activeTextEditor?.document.uri
+            return uri?.scheme === "teamtypev" && uri.fsPath === file
+        }
+        await waitFor("the shared tab", () => shared(before))
+        const typing =
+            "lua local b, n = vim.api.nvim_get_current_buf(), 0 _G.t = vim.uv.new_timer() " +
+            "_G.t:start(0, 30, vim.schedule_wrap(function() n = n + 1 " +
+            "if n > 100 then _G.t:stop() else vim.api.nvim_buf_set_lines(b, -1, -1, true, {'N' .. n}) end end))"
+        await nvimExpr(`nvim_command("${typing}")`)
+        await waitFor("their typing", () => vscode.window.activeTextEditor!.document.getText().includes("N5"))
+        const type = new vscode.WorkspaceEdit()
+        type.insert(vscode.window.activeTextEditor!.document.uri, new vscode.Position(0, 0), "unsaved\n")
+        // Refused, and nothing applied, if their text came in between.
+        for (let i = 0; i < 20 && !(await vscode.workspace.applyEdit(type)); i++) {}
+        const rename = new vscode.WorkspaceEdit()
+        rename.renameFile(vscode.Uri.file(before), vscode.Uri.file(after))
+        assert.ok(await vscode.workspace.applyEdit(rename))
+        await waitFor("the shared tab of the new name", () => shared(after), 15000)
+        assert.ok(vscode.window.activeTextEditor!.document.getText().startsWith("unsaved\nmine\n"))
     })
 })

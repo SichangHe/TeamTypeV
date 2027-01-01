@@ -284,6 +284,8 @@ local function open_tab(client, buf)
         n_failures = 0,
         -- Patches that wait until the user's command ends.
         held = {},
+        -- Others' cursors that are in a text that the buffer does not have yet: drawn once it has.
+        cursors_behind = {},
         reported = vim.list_extend({}, unshared[buf] and unshared[buf].reported or {}),
     }
     tabs[buf] = tab
@@ -569,6 +571,13 @@ local function apply_patch(tab, patch)
     if applied then
         -- Said before anything else is done: whatever fails then, the daemon must not take the patch for typing.
         send(tab, "applied", { seen = tab.seen })
+        if not tab.held[1] then
+            tab.is_behind = false
+            for userid, params in pairs(tab.cursors_behind) do
+                pcall(cursor.set_cursor, params.uri, userid, params.name, params.ranges)
+            end
+            tab.cursors_behind = {}
+        end
     end
     for win, mark in pairs(cursors) do
         local moved, why = pcall(function()
@@ -742,7 +751,12 @@ end
 
 local function on_notification(client, method, params)
     if method == "cursor" then
-        cursor.set_cursor(params.uri, params.userid, params.name, params.ranges)
+        local tab = tabs[vim.uri_to_bufnr(params.uri)]
+        if tab and tab.is_behind then
+            tab.cursors_behind[params.userid] = params
+        else
+            cursor.set_cursor(params.uri, params.userid, params.name, params.ranges)
+        end
     elseif method == "connected" then
         if params.why then
             warn(params.why)
@@ -775,6 +789,7 @@ local function on_notification(client, method, params)
                 if method == "opened" then
                     on_opened(tab)
                 elseif method == "patch" then
+                    tab.is_behind = true
                     table.insert(tab.held, params)
                     apply_held(tab)
                     watch_held(tab)
