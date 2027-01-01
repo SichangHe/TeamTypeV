@@ -186,8 +186,10 @@ found by the simulation, not by reading
   - closing it needs anchors in the editor protocol, or the client working on the Automerge document
 - what an ended editor deleted may stay, as its text is then only a copy
 - each of the 2 tests (editors that bring texts back, or do not) runs 300 seeds, the second 3 more; any failure but a known torn word fails it
-- with editors that bring texts back: nothing doubled; none lost without a copy; a copy for 2827 of 5203 texts brought back (20 000 seeds), many more than in use, as the simulated backups are mostly old. A client that instead takes what differs for typed doubles text, loses it and brings deleted text back
+- with editors that bring texts back: nothing doubled; none lost without a copy; a copy for 3179 of 5202 texts brought back (20 000 seeds), many more than in use, as the simulated backups are mostly old. A client that instead takes what differs for typed doubles text, loses it and brings deleted text back
 - in 100 more seeds an editor also ends, now and then, once a patch is in its text and before `applied`; one that reports then doubles that text
+- a seed fixes the whole run, the clock included, so that a failure can be run again and counts compare; a test runs seeds twice and compares their traces
+- of 20 000 seeds with editors that bring texts back, 19 end with text returned (see Limits) and 101 with a torn word; of those with editors that do not, 89 with a torn word; nothing doubled
 - it fails on each broken rule tried: unnumbered edits, no version in `open` or in `applied`, `seen` ignored, any patch passed on, no empty edit, journal after sending, `open` with the editor's text, 1 change per report, no `kept_diff`, a patch over an unreported change; a unit test fails without the wait for patches
 
 ## Limits

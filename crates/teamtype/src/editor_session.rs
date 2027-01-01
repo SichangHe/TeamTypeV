@@ -10,7 +10,7 @@
 //! One editor session, kept by `teamtypev client`, so that no editor doubles, loses or tears
 //! text when the daemon or the client dies.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
 use serde::{Deserialize, Serialize};
@@ -712,7 +712,8 @@ pub struct Client {
     name: String,
     n_sessions: u64,
     n_requests: u64,
-    requests: HashMap<u64, Request>,
+    /// By their ids, so that those of a daemon that ended are taken up in the order they were made.
+    requests: BTreeMap<u64, Request>,
     /// In the order of their opening: of 2 tabs of a file only the first is connected.
     tabs: Vec<Tab>,
     editor: Process,
@@ -745,7 +746,7 @@ impl Client {
             name,
             n_sessions: 0,
             n_requests: 0,
-            requests: HashMap::new(),
+            requests: BTreeMap::new(),
             tabs: vec![],
             editor: Process::default(),
             daemon: Daemon::Absent,
