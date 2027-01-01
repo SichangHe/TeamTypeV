@@ -72,6 +72,10 @@ their text, and a later client is not to report that it lacks it.")
 (defvar-local teamtypev--seen 0
   "How many patches were applied.")
 
+(defvar-local teamtypev--landing nil
+  "The shared text that a patch makes, while its text may be in the buffer unanswered.
+Nothing is reported meanwhile: the text of others would count as typed.")
+
 (defvar-local teamtypev--tick nil
   "`buffer-chars-modified-tick' as of the text that the client last got.")
 
@@ -470,7 +474,7 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
 
 (defun teamtypev--report (&optional even-unchanged)
   "Give the client what changed in the buffer if it did, or if EVEN-UNCHANGED."
-  (when (and teamtypev--client (not teamtypev--opened-with)
+  (when (and teamtypev--client (not teamtypev--opened-with) (not teamtypev--landing)
              (or even-unchanged (not (eql teamtypev--tick (buffer-chars-modified-tick)))))
     (setq-local teamtypev--turn (1+ teamtypev--turn))
     ;; Those that wait were made before this: the daemon sends them again.
@@ -699,25 +703,40 @@ and the user says to write it anyway.  Only then does Emacs write what TeamTypeV
   (cond
    ((not (eql teamtypev--tick (buffer-chars-modified-tick))) (teamtypev--report))
    ((eql (plist-get params :turn) teamtypev--turn)
-    (if-let ((new (teamtypev--apply-delta (plist-get params :delta))))
+    ;; Left by an error or a throw, the patch is answered all the same. A C-g waits.
+    (let ((inhibit-quit t)
+          new)
+      (unwind-protect (setq new (teamtypev--apply-delta (plist-get params :delta)))
+        (unless new
+          (when (equal teamtypev--landing (teamtypev--buffer-content))
+            (setq new teamtypev--landing)))
+        (setq-local teamtypev--landing nil)
+        (teamtypev--answer-patch new))))))
+
+(defun teamtypev--answer-patch (new)
+  "Say that the buffer has the patch that made NEW, or if NEW is nil ask for it again."
+  (cond
+   ;; Closed meanwhile, as by `kill-emacs'.
+   ((not teamtypev--client))
+   (new
+    (setq-local teamtypev--failures 0)
+    (setq-local teamtypev--seen (1+ teamtypev--seen))
+    (setq-local teamtypev--tick (buffer-chars-modified-tick))
+    (setq-local teamtypev--hooked-tick teamtypev--tick)
+    (setq-local teamtypev--common new)
+    (setq-local teamtypev--reported nil)
+    (teamtypev--send 'applied `(:tab ,teamtypev--tab :seen ,teamtypev--seen))
+    ;; If something else changed the buffer while applying (hooks), tell the client.
+    (unless (equal new (teamtypev--buffer-content))
+      (teamtypev--report t)))
+   (t
+    ;; The daemon sends the patch again after a report.
+    (setq-local teamtypev--failures (1+ teamtypev--failures))
+    (if (< teamtypev--failures 3)
         (progn
-          (setq-local teamtypev--failures 0)
-          (setq-local teamtypev--seen (1+ teamtypev--seen))
-          (setq-local teamtypev--tick (buffer-chars-modified-tick))
-          (setq-local teamtypev--hooked-tick teamtypev--tick)
-          (setq-local teamtypev--common new)
-          (setq-local teamtypev--reported nil)
-          (teamtypev--send 'applied `(:tab ,teamtypev--tab :seen ,teamtypev--seen))
-          ;; If something else changed the buffer while applying (hooks), tell the client.
-          (unless (equal new (teamtypev--buffer-content))
-            (teamtypev--report t)))
-      ;; The daemon sends the patch again after a report.
-      (setq-local teamtypev--failures (1+ teamtypev--failures))
-      (if (< teamtypev--failures 3)
-          (progn
-            (message "TeamTypeV: could not apply a patch, asking for it again")
-            (teamtypev--report t))
-        (teamtypev--stopped "a patch keeps failing"))))))
+          (message "TeamTypeV: could not apply a patch, asking for it again")
+          (teamtypev--report t))
+      (teamtypev--stopped "a patch keeps failing")))))
 
 (defun teamtypev--resolve-delta (text delta)
   "The list of (BEG END REPLACEMENT) in offsets of TEXT for DELTA, sorted by position, or nil.
@@ -931,6 +950,7 @@ The edits refer to the text before any of them, so they are applied from the end
                 (passed nil))
             (condition-case nil
                 (progn
+                  (setq-local teamtypev--landing new)
                   (save-excursion
                     ;; The daemon's positions refer to the whole buffer, whatever is narrowed.
                     (save-restriction

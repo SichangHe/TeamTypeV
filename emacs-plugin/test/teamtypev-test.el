@@ -146,6 +146,26 @@
       (should (equal (buffer-string) "a\nX\n\n"))
       (should (equal (teamtypev-test--methods) '(applied))))))
 
+(ert-deftest teamtypev-text-of-an-unanswered-patch-is-never-reported-as-typed ()
+  ;; The text of the patch is in the buffer, and `applied' is not said yet.
+  (dolist (case `((kill-emacs ,#'teamtypev--quit (close))
+                  (error ,(lambda () (error "Fails")) (applied))
+                  (quit ,(lambda () (signal 'quit nil)) (applied))
+                  (C-g ,(lambda () (setq quit-flag t)) (applied))
+                  (throw ,(lambda () (throw 'out nil)) (applied))))
+    (pcase-let ((`(,name ,meanwhile ,said) case))
+      (teamtypev-test--with-buffer "a\n"
+        (let ((interrupt (lambda (new) (funcall meanwhile) new)))
+          (advice-add 'teamtypev--apply-delta :filter-return interrupt)
+          (unwind-protect
+              (condition-case nil
+                  (catch 'out (teamtypev-test--patch-one 0 0 0 0 0 "THEIRS\n"))
+                ((error quit) nil))
+            (advice-remove 'teamtypev--apply-delta interrupt)))
+        (setq quit-flag nil)
+        (teamtypev--report)
+        (should (equal (cons name (teamtypev-test--methods)) (cons name said)))))))
+
 ;; When others' inserted text ends with a newline and lands exactly at a cursor in column 0,
 ;; the cursor goes after it: it stays with its own line.
 (ert-deftest teamtypev-a-line-of-others-at-a-resting-cursor-goes-before-it ()
