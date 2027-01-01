@@ -287,8 +287,6 @@ pub struct Journal {
     /// belongs. Kept, as applying all of them for each patch costs the square of their number
     /// while the editor is stopped.
     ahead: String,
-    /// Another client holds it: it tells what the editor had, and that client goes on with it.
-    is_held: bool,
 }
 
 impl Journal {
@@ -307,16 +305,6 @@ impl Journal {
         Ok(journal)
     }
 
-    fn new(saved: Saved, text: String, ahead: String) -> Self {
-        let is_held = false;
-        Self {
-            saved,
-            text,
-            ahead,
-            is_held,
-        }
-    }
-
     fn from_saved(saved: Saved) -> Result<Self, Misfit> {
         let mut text = saved.base.clone();
         for entry in &saved.log {
@@ -329,14 +317,7 @@ impl Journal {
         for patch in &saved.pending {
             apply_patch(patch, &mut ahead)?;
         }
-        Ok(Self::new(saved, text, ahead))
-    }
-
-    /// As read while another client holds it.
-    #[must_use]
-    pub fn held(mut self) -> Self {
-        self.is_held = true;
-        self
+        Ok(Self { saved, text, ahead })
     }
 
     #[must_use]
@@ -601,6 +582,12 @@ pub enum Action {
     Forget {
         tab: String,
     },
+    /// The journal of `from` is that of `tab` from now on. Where it cannot be moved, the client
+    /// ends.
+    Rename {
+        from: String,
+        tab: String,
+    },
     /// `id`: of a request.
     Daemon {
         id: Option<u64>,
@@ -611,10 +598,12 @@ pub enum Action {
     /// Run a daemon in this process until [`Action::OfflineDone`], as no other runs: it saves.
     Offline,
     OfflineDone,
-    /// Keep a text that cannot be shared any more, as no editor has it.
+    /// Keep a text that cannot be shared any more, as no editor may have it later. Where that
+    /// fails, the journal of `tab` stays.
     Trash {
         uri: String,
         text: String,
+        tab: String,
     },
     Exit,
 }
@@ -801,13 +790,21 @@ impl Client {
         shared.map(|t| t.journal.uri())
     }
 
+    /// What was typed and has no answer, by the journals of the tabs.
+    #[cfg(test)]
+    pub(crate) fn typed_of(journal: &Journal) -> String {
+        let typed = journal.saved.log.iter().filter_map(|entry| match entry {
+            Entry::Typed(splice) => Some(splice.insert.as_str()),
+            Entry::Patch(_) => None,
+        });
+        typed.collect()
+    }
+
     /// Panics where a kept text is not the one that all of its patches lead to.
     #[cfg(test)]
     pub(crate) fn assert_kept_texts(&self) {
         for tab in &self.tabs {
-            let Journal {
-                saved, text, ahead, ..
-            } = &tab.journal;
+            let Journal { saved, text, ahead } = &tab.journal;
             let mut computed = text.clone();
             for patch in &saved.pending {
                 apply_patch(patch, &mut computed).expect("patches that fit");
@@ -1086,7 +1083,7 @@ impl Client {
                     ..Saved::default()
                 };
                 let ahead = text.clone();
-                self.add(Tab::new(id.to_string(), Journal::new(saved, text, ahead)));
+                self.add(Tab::new(id.to_string(), Journal { saved, text, ahead }));
             }
             (Some(_), _) => self.refuse(id, "what the client kept of this buffer is gone"),
         }
@@ -1108,16 +1105,15 @@ impl Client {
         let journal = match journal {
             // The text is as recorded: the tab goes on under its new name, as after the client's
             // death. So what the daemon lacks of it stays in 1 journal, however often this happens.
-            Some(journal) if !journal.is_held && journal.text == text => {
-                return self.go_on(id, old, journal);
-            }
+            Some(journal) if journal.text == text => return self.go_on(id, old, journal),
             journal => journal,
         };
         if !(journal.as_ref()).is_some_and(|journal| journal.holds_all_of(&text)) {
             let (uri, text) = (uri.clone(), text.clone());
-            self.actions.push(Action::Trash { uri, text });
+            let tab = id.into();
+            self.actions.push(Action::Trash { uri, text, tab });
         }
-        if let Some(mut journal) = journal.filter(|journal| !journal.is_held) {
+        if let Some(mut journal) = journal {
             // What the document may lack of it goes first: the new tab waits behind it.
             journal.saved.restores = false;
             journal.saved.past.clear();
@@ -1140,7 +1136,7 @@ impl Client {
             ..Saved::default()
         };
         let ahead = text.clone();
-        self.add(Tab::new(id.to_string(), Journal::new(saved, text, ahead)));
+        self.add(Tab::new(id.to_string(), Journal { saved, text, ahead }));
     }
 
     fn go_on(&mut self, id: &str, old: &str, mut journal: Journal) {
@@ -1151,9 +1147,10 @@ impl Client {
         (journal.saved.turn, journal.saved.seen) = (0, 0);
         journal.saved.closing = false;
         let is_opened = journal.saved.opened;
+        // The journal moves: 2 of them would each be sent, if this client were killed in between.
+        let (from, tab) = (old.into(), id.into());
+        self.actions.push(Action::Rename { from, tab });
         self.add(Tab::new(id.to_string(), journal));
-        // Only once the new journal is written.
-        self.actions.push(Action::Forget { tab: old.into() });
         if is_opened {
             let params = json!({"tab": id});
             self.actions.push(notification("opened", &params));
@@ -1485,7 +1482,8 @@ impl Client {
             if tab.outside.as_ref() != Some(&journal.text) {
                 let uri = journal.saved.uri.clone();
                 let text = journal.text.clone();
-                self.actions.push(Action::Trash { uri, text });
+                let tab = id.into();
+                self.actions.push(Action::Trash { uri, text, tab });
             }
             self.tabs[i].journal.saved.restores = false;
             return self.remove(i);
@@ -1552,19 +1550,23 @@ impl Client {
         }
     }
 
-    /// Ends the tab and keeps its text where the user finds it: in the buffer, else in the trash.
+    /// Ends the tab and keeps its text where the user finds it: in the buffer, else in the trash,
+    /// and in both where the daemon lacks some of what was typed into a file that it had accepted:
+    /// the journal goes, and a buffer is not a copy that is written.
     fn stop(&mut self, i: usize, why: &str) {
         let tab = &self.tabs[i];
         if tab.owner == Owner::Editor {
             let params = json!({"tab": tab.id, "why": why});
             self.actions.push(notification("stopped", &params));
-        } else {
+        }
+        let is_unsent = tab.journal.saved.opened && tab.journal.n_typed() > 0;
+        if tab.owner != Owner::Editor || is_unsent {
             self.actions.push(Action::Trash {
                 uri: tab.journal.saved.uri.clone(),
                 text: tab.journal.text.clone(),
+                tab: tab.id.clone(),
             });
         }
-        // Its text is in the buffer or in the copy.
         self.tabs[i].journal.saved.restores = false;
         self.remove(i);
     }

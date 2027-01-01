@@ -945,6 +945,18 @@ impl World {
         }
     }
 
+    /// A text that is to be sent is in 1 journal, as a kill can come after any action.
+    fn assert_typed_once(&self) {
+        let mut typed = BTreeSet::new();
+        for (tab, records) in &self.journals {
+            let journal = Journal::read(records.clone()).expect("a journal that can be read");
+            let own: BTreeSet<char> = Client::typed_of(&journal).chars().collect();
+            for c in own.into_iter().filter(|c| self.chars.contains_key(c)) {
+                assert!(typed.insert(c), "doubled: {c:?} is to be sent by {tab} too");
+            }
+        }
+    }
+
     fn perform(&mut self, i: usize, action: Action) {
         let round_trip = |record: &Record| -> Record {
             let line = serde_json::to_string(record).expect("serialize");
@@ -962,6 +974,7 @@ impl World {
                 let number = self.processes[i].as_ref().expect("alive").number;
                 self.locks.insert(tab.clone(), number);
                 self.journals.insert(tab, vec![round_trip(&record)]);
+                self.assert_typed_once();
             }
             Action::Forget { tab } => {
                 self.forgot.insert(
@@ -988,7 +1001,14 @@ impl World {
             }
             // `Retry` is always among what may happen.
             Action::RetryLater => {}
-            Action::Trash { uri, text } => {
+            Action::Rename { from, tab } => {
+                let number = self.processes[i].as_ref().expect("alive").number;
+                assert_eq!(self.locks.remove(&from), Some(number), "not its journal");
+                self.locks.insert(tab.clone(), number);
+                let journal = self.journals.remove(&from).expect("a journal to move");
+                self.journals.insert(tab, journal);
+            }
+            Action::Trash { uri, text, .. } => {
                 trace!("KEPT AS A COPY {text:?}");
                 if i < N_EDITORS {
                     assert!(
@@ -1062,27 +1082,15 @@ impl World {
         };
         let number = self.processes[i].as_ref().map(|p| p.number);
         let journal = wanted.zip(number).and_then(|(tab, number)| {
-            // Another client may hold it, to send what was left: then a restoring one only reads.
-            let is_held = self.locks.get(&tab).is_some_and(|holder| *holder != number);
-            if is_held
-                && !matches!(
-                    message,
-                    FromPlugin::Open {
-                        restored: Some(_),
-                        ..
-                    }
-                )
-            {
+            // Another client may hold it, to send what was left.
+            if self.locks.get(&tab).is_some_and(|holder| *holder != number) {
                 return None;
             }
             let records = self.journals.get(&tab)?.clone();
-            let journal = Journal::read(records).expect("a journal that can be read");
-            Some(Box::new(if is_held {
-                journal.held()
-            } else {
-                self.locks.insert(tab, number);
-                journal
-            }))
+            self.locks.insert(tab, number);
+            Some(Box::new(
+                Journal::read(records).expect("a journal that can be read"),
+            ))
         });
         self.editors[i].unjournaled.extend(letters);
         let event = Event::Plugin {
@@ -1990,32 +1998,39 @@ fn a_new_daemon_is_asked_only_once_no_patch_is_on_its_way() {
     assert_eq!(step(plugin(applied)), 1);
 }
 
-/// What an editor brought back may be in a journal that another client sends just now: nothing is
-/// lost, so no copy is made and nobody is told, and this client sends none of it.
+/// The client drops the journal of a tab that it stops, and the buffer may never be saved.
 #[test]
-fn a_restored_text_in_a_journal_that_another_holds_makes_no_copy() {
+fn a_tab_stopped_with_unsent_typing_gets_a_copy() {
+    let saved = json!({"All": {"uri": "file:///f", "pid": 1, "base": "", "log": [], "pending": [],
+        "turn": 0, "seen": 0, "session": null, "folded": 0, "since": 0, "version": null,
+        "opened": true, "closing": false}});
     let typed = json!({"Typed": {"splice": {"from": 0, "n_deleted": 0, "insert": "typed"},
         "turn": 1}});
-    let typed = serde_json::from_value(typed).expect("a record");
-    let records = [Record::All(Box::default()), Record::Opened, typed];
-    let open = |text: &str| {
-        let journal = Journal::read(records.clone()).expect("a journal").held();
-        Client::new("c".into()).step(Event::Plugin {
-            id: None,
-            message: FromPlugin::Open {
-                tab: "new".into(),
-                uri: String::new(),
-                text: text.into(),
-                resume: None,
-                restored: Some("old".into()),
-            },
-            journal: Some(Box::new(journal)),
-        })
-    };
-    let actions = open("typed");
-    assert!(actions.is_empty(), "{actions:?}");
-    let actions = open("typed more");
-    assert!(matches!(actions[..], [Action::Trash { .. }]), "{actions:?}");
+    let records = [saved, typed].map(|it| serde_json::from_value(it).expect("a record"));
+    let mut client = Client::new("c".into());
+    client.step(Event::Plugin {
+        id: None,
+        message: FromPlugin::Open {
+            tab: "t".into(),
+            uri: "file:///f".into(),
+            text: "typed".into(),
+            resume: Some(Resume { turn: 1, seen: 0 }),
+            restored: None,
+        },
+        journal: Some(Box::new(Journal::read(records).expect("a journal"))),
+    });
+    let actions = client.step(Event::NoJournal {
+        tab: "t".into(),
+        why: "the disk is full".into(),
+    });
+    assert!(
+        matches!(
+            &actions[..],
+            [Action::Plugin(_), Action::Trash { text, .. }, Action::Forget { .. }]
+                if text == "typed"
+        ),
+        "{actions:?}"
+    );
 }
 
 /// The daemon that the client ran for a save is stopping: the next save must not go to it.

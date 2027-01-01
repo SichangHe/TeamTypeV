@@ -108,7 +108,10 @@ pub fn keep_whole(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     let file = folder(base_dir).join(entry_name(now_ms, sequence, path));
-    sandbox::write_file(base_dir, &file, text.as_bytes())?;
+    sandbox::write_file(base_dir, &file, text.as_bytes()).inspect_err(|_| {
+        // A part of the text would pass for the copy.
+        let _ = sandbox::remove_file(base_dir, &file);
+    })?;
     prune(base_dir);
     Ok(file)
 }
@@ -134,6 +137,28 @@ pub fn prune(base_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_that_could_not_be_written_leaves_no_file() {
+        use crate::sandbox::fault::{Action, arm_at_any_point};
+        let directory = tempfile::tempdir().expect("a directory");
+        let base_dir = directory.path().canonicalize().expect("canonical");
+        let path = RelativePath::new("f");
+        // At each step of writing it.
+        for n_before in 0..8 {
+            arm_at_any_point(&base_dir, n_before, Action::Fail);
+            let kept = keep_whole(&base_dir, &path, "typed", 0);
+            let files = std::fs::read_dir(folder(&base_dir)).into_iter().flatten();
+            let texts: Vec<String> = files
+                .filter_map(|file| std::fs::read_to_string(file.ok()?.path()).ok())
+                .collect();
+            assert!(
+                texts.iter().all(|text| text == "typed"),
+                "{n_before}: {texts:?}"
+            );
+            assert!(kept.is_err() || !texts.is_empty(), "{n_before}");
+        }
+    }
 
     #[test]
     fn mass_deletion_needs_size_and_share() {
