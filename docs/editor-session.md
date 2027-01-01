@@ -164,6 +164,7 @@ The client takes the store's lock, runs the daemon's document actor in its own p
 | the client dies between `applied` and the new `open` | the fold and the new name are recorded before `open`; the daemon answers `null` for it: from `base` |
 | the client dies, the old one's patch is still unread in the editor | the plugin ignores the old connection; the patch counts as not applied |
 | another editor's client takes a journal that is about to be resumed | only journals of a `pid` that is gone, and each is locked |
+| 2 clients send the same left journal, which then stands twice: one opened the file, then locked it after its holder had replaced it | a lock counts only on the file that is at the path |
 | the daemon's `open` patch arrives while typed changes are unsent | they are sent with the `open`, so the patch is crossed |
 
 found by the simulation, not by reading

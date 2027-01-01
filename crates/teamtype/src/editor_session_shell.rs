@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::mpsc::RecvTimeoutError;
@@ -74,6 +74,22 @@ fn locked(file: File) -> Option<File> {
     }
 }
 
+/// Locks `file`, opened at `path`, if it is still the journal there: the holder replaces or removes
+/// it, and a lock on the one from before holds nothing.
+fn locked_at(file: File, path: &Path) -> Option<File> {
+    let file = locked(file)?;
+    let (ours, there) = (file.metadata().ok()?, fs::metadata(path).ok()?);
+    ((ours.dev(), ours.ino()) == (there.dev(), there.ino())).then_some(file)
+}
+
+fn write_record(file: &mut File, record: &Record) -> Result<()> {
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    // 1 call, so that a kill tears at most the end.
+    file.write_all(&line)?;
+    Ok(())
+}
+
 /// The records up to a torn last one, which nothing that left the client depends on.
 fn read_journal(file: &mut File) -> Option<Journal> {
     let mut text = vec![];
@@ -100,8 +116,8 @@ impl Journals {
             return None;
         }
         let path = self.directory.join(tab);
-        let file = OpenOptions::new().read(true).append(true).open(path).ok()?;
-        let mut file = locked(file)?;
+        let file = OpenOptions::new().read(true).append(true).open(&path).ok()?;
+        let mut file = locked_at(file, &path)?;
         let changed = file.metadata().and_then(|m| m.modified()).ok()?;
         let journal = read_journal(&mut file)?;
         self.open.insert(tab.to_string(), file);
@@ -135,11 +151,7 @@ impl Journals {
 
     fn append(&mut self, tab: &str, record: &Record) -> Result<()> {
         let file = self.open.get_mut(tab).context("The journal is not open")?;
-        let mut line = serde_json::to_vec(record)?;
-        line.push(b'\n');
-        // 1 call, so that a kill tears at most the end.
-        file.write_all(&line)?;
-        Ok(())
+        write_record(file, record)
     }
 
     fn rewrite(&mut self, tab: &str, record: &Record) -> Result<()> {
@@ -152,16 +164,19 @@ impl Journals {
             .create_new(true)
             .mode(0o600)
             .open(&new)?;
-        let file = locked(file).context("Another client writes this journal")?;
-        self.open.insert(tab.to_string(), file);
-        self.append(tab, record)?;
+        let mut file = locked(file).context("Another client writes this journal")?;
+        write_record(&mut file, record)?;
         fs::rename(new, self.directory.join(tab))?;
+        // Only now: this drops the lock on the file before, which guards the path until here.
+        self.open.insert(tab.to_string(), file);
         Ok(())
     }
 
     fn forget(&mut self, tab: &str) {
-        if self.open.remove(tab).is_some() {
+        if self.open.contains_key(tab) {
             let _ = fs::remove_file(self.directory.join(tab));
+            // Only now unlocked: nothing else takes it in between.
+            self.open.remove(tab);
         }
     }
 }
@@ -811,4 +826,64 @@ pub async fn run(base_dir: &Path) -> Result<()> {
     drop(shell);
     let _ = tokio::time::timeout_at(deadline.max(Instant::now() + RETRY_AFTER), stdout).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor_session::Saved;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// 2 clients that each took it would each send what an editor left, and it would stand twice.
+    #[test]
+    fn a_journal_that_clients_keep_rewriting_has_1_holder_at_a_time() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let record = Record::All(Box::new(Saved::default()));
+        Journals::new(directory.path())
+            .rewrite("tab", &record)
+            .expect("a journal");
+        let n_holders = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut journals = Journals::new(directory.path());
+                    for _ in 0..20_000 {
+                        if journals.take("tab").is_none() {
+                            continue;
+                        }
+                        assert_eq!(n_holders.fetch_add(1, Ordering::SeqCst), 0, "2 hold it");
+                        journals.rewrite("tab", &record).expect("rewritten");
+                        n_holders.fetch_sub(1, Ordering::SeqCst);
+                        journals.release("tab");
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_journal_that_its_holder_forgets_is_not_taken_again() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let record = Record::All(Box::new(Saved::default()));
+        for _ in 0..2_000 {
+            let mut journals = Journals::new(directory.path());
+            journals.rewrite("tab", &record).expect("a journal");
+            journals.release("tab");
+            let n_takes = AtomicU32::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    scope.spawn(|| {
+                        let mut journals = Journals::new(directory.path());
+                        while !journals.all().is_empty() {
+                            if journals.take("tab").is_some() {
+                                n_takes.fetch_add(1, Ordering::SeqCst);
+                                journals.forget("tab");
+                            }
+                        }
+                    });
+                }
+            });
+            assert_eq!(n_takes.into_inner(), 1);
+        }
+    }
 }
