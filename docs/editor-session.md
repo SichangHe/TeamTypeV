@@ -43,7 +43,7 @@ VS Code, after a reload, a crash or a quit, shows an unsaved file again as it ba
 - it always says `resuming`; its tabs' journals stay until it closes the tab, also after it has ended and all is sent; without anything to send, 29 days. A `close {drop}` of a tab that the client does not hold says that nothing brings its text back: its journal is forgotten at once if all of it was sent, else it is sent now, as what an ended editor left (VS Code may not have backed up the last keys before it was killed)
 - it keeps each tab's name by file, as soon as the client has read its `open`; a new tab with the brought text is `open {tab: new, restored: old}`
 - the client first sends what the old journal has that the document lacks; the new tab waits behind it, then starts from the brought text, and gets the rest as patches. Nothing of the brought text is sent as typed: nothing doubles, and nothing that others deleted comes back by it
-- no copy only for the latest text, or an earlier one of which nothing was removed since (its characters are all still there, in order); else, so also for a text that the tab never had (a journal remembers 10 000, at most about 200 KiB), or without its journal (another running client holds it, or what was left went to the trash): a copy goes to `.teamtypev/trash` (`copied`), and the tab shows the shared text
+- no copy only for the latest text, or an earlier one of which nothing was removed since (its characters are all still there, in order); else, so also for a text that the tab never had (a journal remembers 10 000, at most about 200 KiB), or without its journal (what was left went to the trash): a copy goes to `.teamtypev/trash` (`copied`), and the tab shows the shared text
 - a brought text equal to the client's latest: the new tab goes on with the old journal under its name; nothing to merge, nothing to wait for
 - equal texts, as after typing and removing: which one is meant does not matter, as none is sent. But the backup may be newer than the client's latest, with what was removed typed again and never heard of: so the copy for an earlier text that has what the latest lacks
 - not guessed: typing that the backup has and the client never heard of is only in the copy. It cannot be told from others' text that the client does not know the tab to have
@@ -113,6 +113,7 @@ per tab
   - not synced to disk: it has to outlive the process, not the computer
   - a torn last record is dropped: nothing that depends on it has left
   - rewritten as 1 record once it has grown past the text
+- who may hold, write, replace and remove it, and in which order with its lock: the doc comment of `Journals` in `editor_session_shell.rs`, to be followed by every change there
 
 What an editor that is gone left is sent by a core and a daemon connection of its own: the daemon transforms 1 file of 1 connection, and the client's editor may have the same file open.
 

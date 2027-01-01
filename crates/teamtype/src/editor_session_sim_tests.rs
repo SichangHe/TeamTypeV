@@ -1047,15 +1047,27 @@ impl World {
         };
         let number = self.processes[i].as_ref().map(|p| p.number);
         let journal = wanted.zip(number).and_then(|(tab, number)| {
-            // Another client may hold it, to send what was left.
-            if self.locks.get(&tab).is_some_and(|holder| *holder != number) {
+            // Another client may hold it, to send what was left: then a restoring one only reads.
+            let is_held = self.locks.get(&tab).is_some_and(|holder| *holder != number);
+            if is_held
+                && !matches!(
+                    message,
+                    FromPlugin::Open {
+                        restored: Some(_),
+                        ..
+                    }
+                )
+            {
                 return None;
             }
             let records = self.journals.get(&tab)?.clone();
-            self.locks.insert(tab, number);
-            Some(Box::new(
-                Journal::read(records).expect("a journal that can be read"),
-            ))
+            let journal = Journal::read(records).expect("a journal that can be read");
+            Some(Box::new(if is_held {
+                journal.held()
+            } else {
+                self.locks.insert(tab, number);
+                journal
+            }))
         });
         self.editors[i].unjournaled.extend(letters);
         let event = Event::Plugin {
@@ -1947,6 +1959,34 @@ fn a_new_daemon_is_asked_only_once_no_patch_is_on_its_way() {
         seen: 1,
     };
     assert_eq!(step(plugin(applied)), 1);
+}
+
+/// What an editor brought back may be in a journal that another client sends just now: nothing is
+/// lost, so no copy is made and nobody is told, and this client sends none of it.
+#[test]
+fn a_restored_text_in_a_journal_that_another_holds_makes_no_copy() {
+    let typed = json!({"Typed": {"splice": {"from": 0, "n_deleted": 0, "insert": "typed"},
+        "turn": 1}});
+    let typed = serde_json::from_value(typed).expect("a record");
+    let records = [Record::All(Box::default()), Record::Opened, typed];
+    let open = |text: &str| {
+        let journal = Journal::read(records.clone()).expect("a journal").held();
+        Client::new("c".into()).step(Event::Plugin {
+            id: None,
+            message: FromPlugin::Open {
+                tab: "new".into(),
+                uri: String::new(),
+                text: text.into(),
+                resume: None,
+                restored: Some("old".into()),
+            },
+            journal: Some(Box::new(journal)),
+        })
+    };
+    let actions = open("typed");
+    assert!(actions.is_empty(), "{actions:?}");
+    let actions = open("typed more");
+    assert!(matches!(actions[..], [Action::Trash { .. }]), "{actions:?}");
 }
 
 /// The daemon that the client ran for a save is stopping: the next save must not go to it.

@@ -287,6 +287,8 @@ pub struct Journal {
     /// belongs. Kept, as applying all of them for each patch costs the square of their number
     /// while the editor is stopped.
     ahead: String,
+    /// Another client holds it: it tells what the editor had, and that client goes on with it.
+    is_held: bool,
 }
 
 impl Journal {
@@ -305,6 +307,16 @@ impl Journal {
         Ok(journal)
     }
 
+    fn new(saved: Saved, text: String, ahead: String) -> Self {
+        let is_held = false;
+        Self {
+            saved,
+            text,
+            ahead,
+            is_held,
+        }
+    }
+
     fn from_saved(saved: Saved) -> Result<Self, Misfit> {
         let mut text = saved.base.clone();
         for entry in &saved.log {
@@ -317,7 +329,14 @@ impl Journal {
         for patch in &saved.pending {
             apply_patch(patch, &mut ahead)?;
         }
-        Ok(Self { saved, text, ahead })
+        Ok(Self::new(saved, text, ahead))
+    }
+
+    /// As read while another client holds it.
+    #[must_use]
+    pub fn held(mut self) -> Self {
+        self.is_held = true;
+        self
     }
 
     #[must_use]
@@ -786,7 +805,9 @@ impl Client {
     #[cfg(test)]
     pub(crate) fn assert_kept_texts(&self) {
         for tab in &self.tabs {
-            let Journal { saved, text, ahead } = &tab.journal;
+            let Journal {
+                saved, text, ahead, ..
+            } = &tab.journal;
             let mut computed = text.clone();
             for patch in &saved.pending {
                 apply_patch(patch, &mut computed).expect("patches that fit");
@@ -1065,7 +1086,7 @@ impl Client {
                     ..Saved::default()
                 };
                 let ahead = text.clone();
-                self.add(Tab::new(id.to_string(), Journal { saved, text, ahead }));
+                self.add(Tab::new(id.to_string(), Journal::new(saved, text, ahead)));
             }
             (Some(_), _) => self.refuse(id, "what the client kept of this buffer is gone"),
         }
@@ -1087,14 +1108,16 @@ impl Client {
         let journal = match journal {
             // The text is as recorded: the tab goes on under its new name, as after the client's
             // death. So what the daemon lacks of it stays in 1 journal, however often this happens.
-            Some(journal) if journal.text == text => return self.go_on(id, old, journal),
+            Some(journal) if !journal.is_held && journal.text == text => {
+                return self.go_on(id, old, journal);
+            }
             journal => journal,
         };
         if !(journal.as_ref()).is_some_and(|journal| journal.holds_all_of(&text)) {
             let (uri, text) = (uri.clone(), text.clone());
             self.actions.push(Action::Trash { uri, text });
         }
-        if let Some(mut journal) = journal {
+        if let Some(mut journal) = journal.filter(|journal| !journal.is_held) {
             // What the document may lack of it goes first: the new tab waits behind it.
             journal.saved.restores = false;
             journal.saved.past.clear();
@@ -1117,7 +1140,7 @@ impl Client {
             ..Saved::default()
         };
         let ahead = text.clone();
-        self.add(Tab::new(id.to_string(), Journal { saved, text, ahead }));
+        self.add(Tab::new(id.to_string(), Journal::new(saved, text, ahead)));
     }
 
     fn go_on(&mut self, id: &str, old: &str, mut journal: Journal) {

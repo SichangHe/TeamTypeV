@@ -51,6 +51,16 @@ const LAST_ANSWERS_IF_KEPT: Duration = Duration::from_millis(300);
 const STALE_AFTER: Duration = Duration::from_hours(29 * 24);
 
 /// The journals that this client holds, locked while it does.
+///
+/// The rules of a journal file, `.teamtypev/tabs/<tab>`. 2 holders of 1 journal would each send it.
+/// - hold: the one that has the lock on the file that is at the path. A lock got after `open` counts
+///   only if that file is still there ([`locked_at`]), as its holder may have replaced or removed it
+/// - only the holder writes: it appends, or replaces the file
+/// - replace: write and lock the new file, rename it over the path, only then unlock the old one
+/// - remove: unlink, only then unlock
+/// - hand on: to close the file, unchanged, for whoever takes it next
+/// - others may read it without the lock, as it is replaced as a whole and a torn last record is
+///   skipped; they act on nothing in it that the holder does ([`Journal::held`])
 struct Journals {
     directory: PathBuf,
     open: HashMap<String, File>,
@@ -116,12 +126,22 @@ impl Journals {
             return None;
         }
         let path = self.directory.join(tab);
-        let file = OpenOptions::new().read(true).append(true).open(&path).ok()?;
+        let file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path)
+            .ok()?;
         let mut file = locked_at(file, &path)?;
         let changed = file.metadata().and_then(|m| m.modified()).ok()?;
         let journal = read_journal(&mut file)?;
         self.open.insert(tab.to_string(), file);
         Some((journal, changed))
+    }
+
+    /// What the tab's journal says now, without taking it.
+    fn read(&self, tab: &str) -> Option<Journal> {
+        let path = is_tab_name(tab).then(|| self.directory.join(tab))?;
+        read_journal(&mut File::open(path).ok()?)
     }
 
     fn release(&mut self, tab: &str) {
@@ -644,8 +664,10 @@ impl Shell {
             FromPlugin::Open {
                 restored: Some(tab),
                 ..
-            }
-            | FromPlugin::Open {
+            } => (self.journals.take(tab).map(|(journal, _)| journal))
+                .or_else(|| self.journals.read(tab).map(Journal::held))
+                .map(Box::new),
+            FromPlugin::Open {
                 tab,
                 resume: Some(_),
                 ..
@@ -831,14 +853,13 @@ pub async fn run(base_dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor_session::Saved;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     /// 2 clients that each took it would each send what an editor left, and it would stand twice.
     #[test]
     fn a_journal_that_clients_keep_rewriting_has_1_holder_at_a_time() {
         let directory = tempfile::tempdir().expect("a directory");
-        let record = Record::All(Box::new(Saved::default()));
+        let record = Record::All(Box::default());
         Journals::new(directory.path())
             .rewrite("tab", &record)
             .expect("a journal");
@@ -864,7 +885,7 @@ mod tests {
     #[test]
     fn a_journal_that_its_holder_forgets_is_not_taken_again() {
         let directory = tempfile::tempdir().expect("a directory");
-        let record = Record::All(Box::new(Saved::default()));
+        let record = Record::All(Box::default());
         for _ in 0..2_000 {
             let mut journals = Journals::new(directory.path());
             journals.rewrite("tab", &record).expect("a journal");
