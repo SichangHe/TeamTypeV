@@ -49,6 +49,8 @@ const LAST_ANSWERS: Duration = Duration::from_secs(2);
 const LAST_ANSWERS_IF_KEPT: Duration = Duration::from_millis(300);
 /// The daemon forgets a session after 30 days without an edit of it.
 const STALE_AFTER: Duration = Duration::from_hours(29 * 24);
+/// A rewrite takes far less.
+const STALE_NEW_AFTER: Duration = Duration::from_secs(60);
 
 /// The journals that this client holds, locked while it does.
 ///
@@ -85,9 +87,9 @@ fn locked(file: File) -> Option<File> {
     }
 }
 
-/// Locks `file`, opened at `path`, if it is still the journal there: the holder replaces or removes
-/// it, and a lock on the one from before holds nothing.
-fn locked_at(file: File, path: &Path) -> Option<File> {
+/// Locks `file`, opened at `path`, if it is still the file there: a holder replaces or removes it
+/// before it unlocks, and a lock on the one from before holds nothing.
+pub fn locked_at(file: File, path: &Path) -> Option<File> {
     let file = locked(file)?;
     let (ours, there) = (file.metadata().ok()?, fs::metadata(path).ok()?);
     ((ours.dev(), ours.ino()) == (there.dev(), there.ino())).then_some(file)
@@ -139,6 +141,10 @@ impl Journals {
         Some((journal, changed))
     }
 
+    fn has(&self, tab: &str) -> bool {
+        is_tab_name(tab) && self.directory.join(tab).exists()
+    }
+
     fn release(&mut self, tab: &str) {
         self.open.remove(tab);
     }
@@ -155,6 +161,24 @@ impl Journals {
             self.release(tab);
         }
         is_sent
+    }
+
+    /// Removes the next files of journals that clients which were killed in a rewrite left.
+    fn remove_stale_new(&self) {
+        let entries = fs::read_dir(&self.directory).into_iter().flatten();
+        for path in entries.filter_map(|entry| Some(entry.ok()?.path())) {
+            let is_new = path.extension().is_some_and(|it| it == "new");
+            let age = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .map(|at| at.elapsed());
+            // Only an old one: its writer locks it right after it made it.
+            if is_new
+                && age.is_ok_and(|age| age.is_ok_and(|age| age > STALE_NEW_AFTER))
+                && File::open(&path).is_ok_and(|file| locked_at(file, &path).is_some())
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 
     /// The tabs that have a journal.
@@ -583,9 +607,18 @@ impl Shell {
     /// `false`: there is no copy.
     fn trash(&self, uri: &str, text: &str) -> bool {
         let path = FileUri::try_from(uri.to_string()).and_then(|uri| {
-            crate::path::RelativePath::try_from_absolute(&self.base_dir, &uri.to_absolute_path())
+            let file = uri.to_absolute_path();
+            crate::path::RelativePath::try_from_absolute(&self.base_dir, &file).or_else(|error| {
+                // The folder was moved since the journal was written: the copy goes by the name.
+                let name = file.file_name().and_then(|name| name.to_str());
+                name.map(crate::path::RelativePath::new).ok_or(error)
+            })
         });
         let kept = path.and_then(|path| {
+            // A journal that cannot be removed has every later client keep its text again.
+            if let Some(kept) = trash::find(&self.base_dir, &path, text) {
+                return Ok(kept);
+            }
             let n = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
             trash::keep_whole(&self.base_dir, &path, text, n.as_millis().try_into()?)
         });
@@ -655,7 +688,7 @@ impl Shell {
         let mut has_unsent = false;
         let mut value: Value = serde_json::from_str(message)?;
         let id = value.get_mut("id").map(Value::take);
-        let message: FromPlugin = match serde_json::from_value(value) {
+        let mut message: FromPlugin = match serde_json::from_value(value) {
             Ok(message) => message,
             Err(error) => {
                 warn!("The plugin sent what this client does not know: {error}");
@@ -683,7 +716,23 @@ impl Shell {
             self.resuming.retain(|name| name != tab);
             has_unsent = true;
         }
-        let journal = match &message {
+        // A client that ended may have got as far as a journal of `tab`, which the plugin did not
+        // hear of: it is held, to be written over. Where `old` is gone, it was renamed for it.
+        let own = match &mut message {
+            FromPlugin::Open {
+                tab,
+                restored: Some(old),
+                ..
+            } => {
+                let own = self.journals.take(tab);
+                own.filter(|_| !self.journals.has(old)).map(|(journal, _)| {
+                    old.clone_from(tab);
+                    Box::new(journal)
+                })
+            }
+            _ => None,
+        };
+        let journal = own.or_else(|| match &message {
             FromPlugin::Open {
                 restored: Some(tab),
                 ..
@@ -697,7 +746,7 @@ impl Shell {
                 .take(tab)
                 .map(|(journal, _)| Box::new(journal)),
             _ => None,
-        };
+        });
         self.step(Event::Plugin {
             id,
             message,
@@ -715,7 +764,9 @@ fn send_what_was_left(
     resuming: &[String],
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut tasks = vec![];
-    for tab in Journals::new(base_dir).all() {
+    let journals = Journals::new(base_dir);
+    journals.remove_stale_new();
+    for tab in journals.all() {
         if resuming.contains(&tab) {
             continue;
         }
@@ -990,6 +1041,85 @@ mod tests {
         assert!(left.is_some_and(|(journal, _)| !journal.is_all_sent()));
     }
 
+    /// As the client that renamed `old` for `new` left it, when it was killed right after.
+    #[test]
+    fn a_handover_that_a_killed_client_began_goes_on() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let base_dir = directory.path().canonicalize().expect("canonical");
+        let (mut shell, mut told) = shell_with_a_left_journal(&base_dir);
+        let tabs = base_dir.join(CONFIG_DIR).join("tabs");
+        fs::rename(tabs.join("old"), tabs.join("new")).expect("renamed");
+        open_restored(&mut shell, &base_dir);
+        let told: Vec<String> = std::iter::from_fn(|| told.try_recv().ok()).collect();
+        let is_bad = |it: &String| it.contains("\"copied\"") || it.contains("\"stopped\"");
+        assert!(!told.iter().any(is_bad), "{told:?}");
+        assert!(told.iter().any(|it| it.contains("\"opened\"")), "{told:?}");
+    }
+
+    /// A client that was killed as it set the old journal aside had made one for the new tab.
+    #[test]
+    fn a_handover_that_left_2_journals_sends_the_old_one() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let base_dir = directory.path().canonicalize().expect("canonical");
+        let (mut shell, mut told) = shell_with_a_left_journal(&base_dir);
+        let tabs = base_dir.join(CONFIG_DIR).join("tabs");
+        // Its text is not the buffer's, so that the old one is not renamed.
+        fs::copy(tabs.join("old"), tabs.join("new")).expect("copied");
+        let more = json!({"Typed": {"splice": {"from": 0, "n_deleted": 0, "insert": "more "},
+            "turn": 2}});
+        let mut journals = Journals::new(&base_dir);
+        journals.take("old").expect("the journal");
+        let more = serde_json::from_value(more).expect("a record");
+        journals.append("old", &more).expect("its text");
+        drop(journals);
+        open_restored(&mut shell, &base_dir);
+        let told: Vec<String> = std::iter::from_fn(|| told.try_recv().ok()).collect();
+        assert!(
+            !told.iter().any(|it| it.contains("\"stopped\"")),
+            "{told:?}"
+        );
+        assert!(shell.client.disconnected_files().count() > 0);
+        assert!(shell.journals.open.contains_key("old"), "to be sent");
+    }
+
+    #[test]
+    fn a_text_of_a_moved_folder_is_copied_and_only_once() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let base_dir = directory.path().canonicalize().expect("canonical");
+        let (shell, _told) = shell_with_a_left_journal(&base_dir);
+        for _ in 0..2 {
+            assert!(shell.trash("file:///moved/from/file.txt", "typed"));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let trash = base_dir.join(CONFIG_DIR).join("trash");
+        assert_eq!(fs::read_dir(trash).expect("the trash").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn what_a_killed_rewrite_left_goes_once_it_is_old() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let tabs = directory.path().join(CONFIG_DIR).join("tabs");
+        fs::create_dir_all(&tabs).expect("made");
+        let old = File::create(tabs.join("old.new")).expect("made");
+        old.set_modified(SystemTime::now() - 2 * STALE_NEW_AFTER)
+            .expect("aged");
+        File::create(tabs.join("fresh.new")).expect("made");
+        send_what_was_left(directory.path(), "c", None, &[]);
+        assert!(!tabs.join("old.new").exists());
+        assert!(tabs.join("fresh.new").exists(), "its writer may be at it");
+    }
+
+    /// What VS Code sends for a buffer that it brought back.
+    fn open_restored(shell: &mut Shell, base_dir: &Path) {
+        let uri = format!("file://{}/file.txt", base_dir.display());
+        let hello = json!({"method": "hello", "params": {"pid": 1, "resuming": ["new", "old"]}});
+        let open = json!({"method": "open", "params": {"tab": "new", "uri": uri,
+            "text": "typed\none\n", "restored": "old"}});
+        for message in [hello, open] {
+            shell.plugin(&message.to_string()).expect("read");
+        }
+    }
+
     /// The holder may be one that never sends it: the editor's text must not just go.
     #[test]
     fn a_restored_text_whose_journal_another_holds_is_kept_as_a_copy() {
@@ -998,13 +1128,7 @@ mod tests {
         let (mut shell, mut told) = shell_with_a_left_journal(&base_dir);
         let mut holder = Journals::new(&base_dir);
         let _held = holder.take("old").expect("the journal");
-        let uri = format!("file://{}/file.txt", base_dir.display());
-        let hello = json!({"method": "hello", "params": {"pid": 1, "resuming": ["old"]}});
-        let open = json!({"method": "open", "params": {"tab": "new", "uri": uri,
-            "text": "typed\none\n", "restored": "old"}});
-        for message in [hello, open] {
-            shell.plugin(&message.to_string()).expect("read");
-        }
+        open_restored(&mut shell, &base_dir);
         let told: Vec<String> = std::iter::from_fn(|| told.try_recv().ok()).collect();
         assert!(told.iter().any(|it| it.contains("\"copied\"")), "{told:?}");
     }
