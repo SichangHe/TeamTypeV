@@ -30,7 +30,7 @@ local function put_cursors_on_characters(buffer)
         local cursor = vim.api.nvim_win_get_cursor(win)
         local line = vim.api.nvim_buf_get_lines(buffer, cursor[1] - 1, cursor[1], true)[1]
         local column = cursor[2]
-        while (line:byte(column + 1) or 0) >= 0x80 and line:byte(column + 1) < 0xC0 do
+        while column > 0 and (line:byte(column + 1) or 0) >= 0x80 and line:byte(column + 1) < 0xC0 do
             column = column - 1
         end
         -- Only then: setting the cursor forgets the column that `j` and `k` aim for.
