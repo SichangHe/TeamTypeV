@@ -11,6 +11,16 @@ testing
     - after changing its judge, add the corruption it must report to `verification/live/test_chaos.py` (`e307d13d`)
 - live shell and Python tests other than `chaos.py`'s and `whole_product.py` can still judge an old program
     - first `cargo build --profile test`
+- a test that stops a program now and then found text that the program had written after the stop
+    - after SIGSTOP it ran on for up to 0.1 s on a busy GitHub machine, where 9 of 160 runs failed; on a fast one none did
+    - `stop(pid)` of `verification/live/emacs_session.py` waits until every thread has stopped
+- a test that failed once and then passed was a real fault, 3 times (an Emacs cursor, a lock that a starting child held, a buffer not shared again)
+    - do not run it again until it passes: find the order of events that fails, and force it in a test
+    - if it fails only on GitHub: a temporary branch whose only workflow runs the case many times, recording what the programs do
+- a pull request showed no checks, and waiting for them never ended
+    - GitHub starts none while it conflicts with `main`: look at `mergeable` first, and merge `main` into the branch
+- `git stash` in one worktree applied another's old stash
+    - all worktrees share the stashes: copy the file to a scratch folder instead
 
 releasing
 - a push to `main` reaches users at once, though no Nightly ran

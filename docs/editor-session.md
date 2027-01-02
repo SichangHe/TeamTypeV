@@ -234,3 +234,9 @@ found by the simulation, not by reading
 - a restored tab whose old journal another client holds gets a copy and the message also where nothing is lost, as that client may not send it (about 350 of 3180 copies in the simulation)
 - a tab of VS Code that the user closed just before quitting, or that 2 activations did not show, may leave a journal for 29 days
 - others' text waits in a buffer for as long as such a command lasts, without a time limit: a minibuffer left open, or a `query-replace` not answered, in Emacs; a command line, an operator that waits, or a selection in visual or select mode, except for changes wholly below it, in Neovim
+- VS Code's "Save As" from a shared tab writes nothing; its "Show Local" button was not tried. So it was before the session too
+- a window of VS Code reloaded in the middle of a handover may make a copy that is not needed, and a `tabs/` that cannot be written repeats the message of a copy
+- the daemon keeps what an editor has not read: about 97 MB for 50,000 missed edits
+- after a refused resume whose file has text that the buffer lacks, a modified buffer stays unshared until the user reloads it or saves; saving, after the question, replaces others' text. So does `:w!` over a split character
+- Emacs stays unshared after its client ended 4 times in a row; not tried: saving then
+- not tried: latin1 or binary files together with the handling of bytes that are not UTF-8, and what moves marks with a mapping
