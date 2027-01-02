@@ -90,6 +90,18 @@ const cases = {
             assert.equal(editor.document.lineAt(0).text, "typing   ")
             await until("they have the spaces", () => theirs(FILE).startsWith("typing   \n"))
         },
+        "others' text around the cursor splits no character": async () => {
+            const editor = await open("link", FILE)
+            assert.ok(await editor.edit((edit) => edit.insert(new vscode.Position(0, 0), "abcd\n")))
+            await until("they have the line", () => theirs(FILE).startsWith("abcd\n"))
+            editor.selection = new vscode.Selection(0, 2, 0, 2)
+            fs.writeFileSync(path.join(root, "b", FILE), theirs(FILE).replace("abcd", "a\u{1f49a}d"))
+            await until("their character arrives", () => editor.document.lineAt(0).text === "a\u{1f49a}d")
+            await vscode.commands.executeCommand("type", {text: "Z"})
+            const line = () => editor.document.lineAt(0).text
+            assert.ok(["aZ\u{1f49a}d", "a\u{1f49a}Zd"].includes(line()), JSON.stringify(line()))
+            await until("they have the same", () => theirs(FILE) === editor.document.getText(), undefined, () => both(FILE))
+        },
         "undo and redo leave what others typed": async () => {
             const editor = await open("link", FILE)
             const before = editor.document.getText()
