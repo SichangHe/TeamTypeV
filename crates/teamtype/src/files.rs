@@ -712,10 +712,13 @@ impl Files {
         for (path, text) in self.doc.take_lost_texts() {
             self.n_trashed += 1;
             match trash::keep_whole(&self.base_dir, &path, &text, self.n_trashed) {
-                Ok(file) => warn!(
-                    "Someone deleted {path} while it was changed here, so it is gone for everyone. Its whole text is kept in {}",
-                    file.display()
-                ),
+                Ok(file) => {
+                    warn!(
+                        "Someone deleted {path} while it was changed here, so it is gone for everyone. Its whole text is kept in {}",
+                        file.display()
+                    );
+                    trash::prune(&self.base_dir);
+                }
                 Err(error) => warn!(
                     "Someone deleted {path} while it was changed here, so it is gone for everyone. Its text could not be kept in the trash: {error:#}. `teamtypev history` has it"
                 ),

@@ -231,3 +231,63 @@ fn what_was_typed_without_a_daemon_stays_in_the_tab_that_the_editor_brings_back(
         plugin.seen
     );
 }
+
+/// The buffer has more than the journal can be read to: nothing may be taken back from it.
+#[test]
+fn a_journal_with_an_unreadable_line_refuses_a_resume() {
+    let directory = tempfile::tempdir().expect("directory");
+    let base = directory.path().canonicalize().expect("canonical");
+    let file = base.join("f");
+    std::fs::create_dir(base.join(".teamtypev")).expect("made");
+    std::fs::write(&file, "one\n").expect("written");
+    let daemon = program(&base, &["share", "--no-join-code"]);
+    until("daemon", || base.join(".teamtypev/socket").exists());
+    let uri = format!("file://{}", file.display());
+    let journal = base.join(".teamtypev/tabs/t");
+    let n_records = |kind: &str| {
+        let text = std::fs::read_to_string(&journal).unwrap_or_default();
+        text.matches(&format!("{{\"{kind}\"")).count()
+    };
+    let mut plugin = Plugin::new(&base, Some(&[]));
+    plugin.send(&json!({"method": "open", "params": {"tab": "t", "uri": uri, "text": "one\n"}}));
+    plugin.wait("opened");
+    let mut text = "one\n".to_string();
+    let mut type_1 = |plugin: &mut Plugin| {
+        text.push('x');
+        plugin.send(&json!({"method": "change", "params": {"tab": "t", "text": text}}));
+        text.clone()
+    };
+    for _ in 0..3 {
+        let typed = type_1(&mut plugin);
+        until("the letter in the file", || {
+            std::fs::read_to_string(&file).expect("read") == typed
+        });
+    }
+    drop(daemon);
+    type_1(&mut plugin);
+    let typed = type_1(&mut plugin);
+    until("all typed in the journal", || n_records("Typed") == 5);
+    drop(plugin);
+
+    let mut lines: Vec<String> = std::fs::read_to_string(&journal)
+        .expect("the journal")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let second = (lines.iter().enumerate())
+        .filter(|(_, line)| line.starts_with("{\"Typed\""))
+        .nth(1)
+        .expect("5 of them")
+        .0;
+    lines.insert(second + 1, "damaged".into());
+    std::fs::write(&journal, lines.join("\n") + "\n").expect("written");
+
+    let _daemon = program(&base, &["share", "--no-join-code"]);
+    let mut plugin = Plugin::new(&base, Some(&["t"]));
+    plugin.send(
+        &json!({"method": "open", "params": {"tab": "t", "uri": uri, "text": typed,
+        "resume": {"turn": 5, "seen": 0}}}),
+    );
+    plugin.wait("stopped");
+    assert!(plugin.seen.iter().all(|m| m["method"] != "patch"));
+}

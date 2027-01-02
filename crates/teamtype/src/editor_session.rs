@@ -431,12 +431,6 @@ impl Journal {
         Ok(journal)
     }
 
-    /// The record that has all of it, as 1 line.
-    #[must_use]
-    pub fn all(&self) -> Record {
-        Record::All(Box::new(self.saved.clone()))
-    }
-
     fn from_saved(saved: Saved) -> Result<Self, Misfit> {
         let mut text = saved.base.clone();
         for entry in &saved.log {

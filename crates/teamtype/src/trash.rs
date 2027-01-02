@@ -4,8 +4,9 @@
 
 //! A bounded safety net: before an edit removes most of a file, its text is kept in
 //! `.teamtypev/trash`. The history in the document has it too, but a file of its own is found
-//! without any tool. The folder never holds more than [`MAX_ENTRIES`] files or [`MAX_TOTAL_BYTES`]
-//! bytes; the oldest go first.
+//! without any tool. A mass deletion ([`keep`]) and a text that only the trash keeps
+//! ([`keep_whole`], then [`prune`] if wanted) go there; [`prune`] leaves at most [`MAX_ENTRIES`]
+//! files and [`MAX_TOTAL_BYTES`] bytes, deleting the oldest first.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -88,10 +89,13 @@ pub fn keep(base_dir: &Path, path: &RelativePath, text: &str, sequence: u64) {
         return;
     }
     match keep_whole(base_dir, path, text, sequence) {
-        Ok(file) => tracing::info!(
-            "An edit removed most of {path}; its text is in {}.",
-            file.display()
-        ),
+        Ok(file) => {
+            tracing::info!(
+                "An edit removed most of {path}; its text is in {}.",
+                file.display()
+            );
+            prune(base_dir);
+        }
         Err(error) => {
             tracing::warn!("Could not keep the text of {path} in the trash: {error:#}");
         }
@@ -99,7 +103,8 @@ pub fn keep(base_dir: &Path, path: &RelativePath, text: &str, sequence: u64) {
 }
 
 /// The same, whatever the length, also of what is no text. Returns the file that has it, which no
-/// other copy is ever written to, also by another process.
+/// other copy is ever written to, also by another process. Prunes nothing: a caller that deletes
+/// what it copied must not delete an earlier copy with it.
 pub fn keep_whole(
     base_dir: &Path,
     path: &RelativePath,
@@ -132,7 +137,6 @@ fn keep_at(
             // A part of the text would pass for the copy.
             let _ = sandbox::remove_file(base_dir, &file);
         })?;
-    prune(base_dir);
     Ok(file)
 }
 

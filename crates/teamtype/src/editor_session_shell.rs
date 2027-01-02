@@ -142,15 +142,6 @@ fn read_journal(text: &[u8]) -> Option<(Journal, usize)> {
     Some((Journal::read(records.ok()?).ok()?, n_bytes))
 }
 
-/// What the records before the first line that cannot be read say.
-fn readable_part(text: &[u8]) -> Option<Journal> {
-    let lines = text
-        .strip_prefix(FORMAT_LINE)?
-        .split_inclusive(|b| *b == b'\n');
-    let records = lines.map_while(|line| serde_json::from_slice(line.strip_suffix(b"\n")?).ok());
-    Journal::read(records).ok()
-}
-
 impl Journals {
     fn new(base_dir: &Path) -> Self {
         Self {
@@ -190,29 +181,6 @@ impl Journals {
         }
         self.open.insert(tab.to_string(), file);
         Some((journal, changed))
-    }
-
-    /// [`Self::take`] for an editor that still has the buffer. Where the journal cannot be read to
-    /// its end, and once all of it is kept as [`Self::take`] does, it goes on from the part before:
-    /// the buffer has what was typed, and the core refuses a part that is older than the buffer.
-    fn resume(&mut self, tab: &str) -> Option<Journal> {
-        let text = is_tab_name(tab).then(|| fs::read(self.directory.join(tab)));
-        let part = text.and_then(|text| readable_part(&text.ok()?));
-        if let Some((journal, _)) = self.take(tab) {
-            return Some(journal);
-        }
-        // Still there: another's, or no copy could be written.
-        if self.has(tab) {
-            return None;
-        }
-        let journal = part?;
-        match self.rewrite(tab, &journal.all()) {
-            Ok(()) => Some(journal),
-            Err(error) => {
-                warn!("Could not go on with what can be read of a journal: {error:#}");
-                None
-            }
-        }
     }
 
     /// Moves a journal that cannot be read, whose lock the caller has, to the trash, and says so.
@@ -855,15 +823,15 @@ impl Shell {
             FromPlugin::Open {
                 restored: Some(tab),
                 ..
+            }
+            | FromPlugin::Open {
+                tab,
+                resume: Some(_),
+                ..
             } => self
                 .journals
                 .take(tab)
                 .map(|(journal, _)| Box::new(journal)),
-            FromPlugin::Open {
-                tab,
-                resume: Some(_),
-                ..
-            } => self.journals.resume(tab).map(Box::new),
             _ => None,
         });
         self.step(Event::Plugin {
@@ -1093,17 +1061,6 @@ mod tests {
             assert!(told.try_recv().is_err(), "{nothing}");
         }
 
-        // The editor still has its buffer: the journal goes on from before the bad line.
-        fs::write(journals.directory.join("tab"), &unreadable[2]).expect("written");
-        assert!(journals.resume("tab").is_some());
-        let message: Value = serde_json::from_str(&told.try_recv().expect("told")).expect("JSON");
-        let kept = message["params"]["file"].as_str().expect("a file");
-        assert_eq!(fs::read_to_string(kept).expect("a copy"), unreadable[2]);
-        journals.release("tab");
-        assert!(journals.take("tab").is_some(), "readable again");
-        journals.release("tab");
-        assert!(told.try_recv().is_err(), "nothing else is said");
-
         // No copy can be written.
         fs::remove_dir_all(base_dir.join(CONFIG_DIR).join("trash")).expect("removed");
         fs::write(base_dir.join(CONFIG_DIR).join("trash"), "").expect("in the way");
@@ -1112,6 +1069,24 @@ mod tests {
         let message: Value = serde_json::from_str(&told.try_recv().expect("told")).expect("JSON");
         let kept = message["params"]["file"].as_str().expect("a file");
         assert_eq!(fs::read_to_string(kept).expect("it stays"), unreadable[0]);
+    }
+
+    /// A journal goes to the trash as its only copy: more of them than the trash holds all stay.
+    #[test]
+    fn no_copy_of_a_journal_makes_room_for_the_next() {
+        for (n, n_bytes) in [(25, 100), (2, 10_000_000)] {
+            let directory = tempfile::tempdir().expect("a directory");
+            let base_dir = directory.path().canonicalize().expect("canonical");
+            let mut journals = Journals::new(&base_dir);
+            fs::create_dir_all(&journals.directory).expect("made");
+            for i in 0..n {
+                let text = format!("{i}{}\n", "-".repeat(n_bytes));
+                fs::write(journals.directory.join(format!("tab{i}")), text).expect("written");
+                assert!(journals.take(&format!("tab{i}")).is_none());
+            }
+            let trash = base_dir.join(CONFIG_DIR).join("trash");
+            assert_eq!(fs::read_dir(trash).expect("the trash").count(), n);
+        }
     }
 
     /// 2 clients that each took it would each send what an editor left, and it would stand twice.
