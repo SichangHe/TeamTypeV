@@ -32,6 +32,19 @@ local function character_start(line, column)
     return column
 end
 
+-- A cursor stays inside one in insert mode too.
+local function put_cursors_on_characters(buffer)
+    for _, win in ipairs(vim.fn.win_findbuf(buffer)) do
+        local cursor = vim.api.nvim_win_get_cursor(win)
+        local line = vim.api.nvim_buf_get_lines(buffer, cursor[1] - 1, cursor[1], true)[1]
+        local column = character_start(line, cursor[2])
+        -- Only then: setting the cursor forgets the column that `j` and `k` aim for.
+        if column ~= cursor[2] then
+            vim.api.nvim_win_set_cursor(win, { cursor[1], column })
+        end
+    end
+end
+
 -- Marks that `d`a` and the like go to. Neovim keeps the one that `gi` goes to, which `put_cursor_on_character`
 -- makes up for.
 function M.put_marks_on_characters(buffer)
@@ -76,6 +89,9 @@ function M.apply_delta(buffer, delta)
     vim.bo[buffer].readonly = readonly
     if not ok then
         return false, tostring(applied)
+    end
+    if applied then
+        put_cursors_on_characters(buffer)
     end
     return applied, reason
 end

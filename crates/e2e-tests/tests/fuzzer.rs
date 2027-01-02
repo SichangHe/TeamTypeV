@@ -152,6 +152,15 @@ async fn main() -> Result<()> {
         );
     }
 
+    if contents
+        .values()
+        .any(|content| Some(content) != contents.values().next())
+    {
+        for (name, actor) in &actors {
+            println!("{name} logs:\n{}", actor.logs().await);
+        }
+    }
+
     // Check that all contents are identical.
     let first = contents.values().next().expect("No contents found");
     let first_name = contents.keys().next().expect("No content keys found");

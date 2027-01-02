@@ -4,8 +4,8 @@
 - Before a release: [past problems](../past-problems/testing-releasing-running.md)
 - Publishing
     - pushing `main` publishes no program, but `install.sh` and plugins installed from a clone come from it; the Nightly workflow, started by hand, publishes builds: run it with `stage_only`, test the draft's files, then run it with `draft` to publish these
-    - `nightly` was last built from `61c38860` (Dec 29, 2026)
-        - `main` has the new store since `e54bcf67`: a folder it converted is refused by older builds, so everybody who shares must be told before a Nightly has it; an urgent fix until then starts from `61c38860`
+    - `nightly` was last built from `c106b164` (Jan 2, 2027; branch `nightly-cursor`: `61c38860` with 2 cursor fixes)
+        - `main` has the new store since `e54bcf67`: a folder it converted is refused by older builds, so everybody who shares must be told before a Nightly has it; an urgent fix until then starts from `c106b164`
             - only commits whose checks ran on a push get published: on the branch of such a fix, take over the present workflows and `tools/`, and name the branch under `push` in `general.yml`, `whole-product.yml`, `proofs.yml`, `reuse.yml`
     - the Nightly workflow publishes only after `verification/live/whole_product.py` passed with the built Linux program; for the macOS program, nothing does that
     - push over SSH: the usual HTTPS token lacks the `workflow` scope

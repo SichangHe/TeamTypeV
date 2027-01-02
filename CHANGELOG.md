@@ -8,6 +8,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 # Unreleased
 
+- Neovim: typing on after others changed the text around the cursor no longer cuts a character such as an emoji in two, which ended the sharing.
 - A buffer that holds bytes which are not UTF-8 no longer ends the sharing: you are told the line, and it goes on once that is mended.
 - Neovim: marks and `gi` no longer end up inside a character, such as an emoji, that others typed around them.
 - `teamtypev agent-edit` says truly whether its edit is in, also when the daemon or itself is killed, and the same command run again within an hour after such an interruption does not make the edit twice. It needs a daemon of this version.

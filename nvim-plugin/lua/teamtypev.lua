@@ -890,7 +890,8 @@ function start_client(client)
         on_error = function(code, ...)
             print("TeamTypeV connection error: ", code, vim.inspect({ ... }))
         end,
-        on_exit = vim.schedule_wrap(function()
+        on_exit = vim.schedule_wrap(function(code, signal)
+            debug(("the client ended with code %s, signal %s"):format(code, signal))
             if client.rpc == rpc then
                 client_ended(client)
             end

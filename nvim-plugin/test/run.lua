@@ -74,6 +74,16 @@ for i, c in ipairs(apply_cases) do
     check(logical(buf) == c[3], ("apply case %d: expected %q got %q"):format(i, c[3], logical(buf)))
 end
 
+-- A patch that replaces what is under the cursor does not leave it inside a character, where typing
+-- would split that character.
+do
+    local buf = new_buf("abcd\n")
+    vim.api.nvim_win_set_cursor(0, { 1, 2 })
+    check(changetracker.apply_delta(buf, { edit(0, 1, 0, 3, "\u{1F49A}") }), "apply around the cursor")
+    local column = vim.api.nvim_win_get_cursor(0)[2]
+    check(column == 1, "the cursor is at the start of the character, not at byte " .. column)
+end
+
 -- 2. A delta that cannot be applied leaves the buffer alone, reports failure.
 do
     local buf = new_buf("ab\ncd\n")

@@ -1039,6 +1039,9 @@ pub async fn run(base_dir: &Path) -> Result<()> {
     while !shell.is_done {
         tokio::select! {
             message = stdin.next(), if has_tried && deadline.is_none() => {
+                if let Some(Err(error)) = &message {
+                    warn!("Cannot read the plugin, so this client ends: {error:#}");
+                }
                 if let Some(Ok(message)) = message {
                     let message = match message {
                         Ok(message) => message,
