@@ -479,6 +479,24 @@ def bytes_that_are_not_utf_8_wait_until_mended() -> None:
     check(client_pid(nvim) == pid and "keeps ending" not in nvim.messages(), nvim.messages())
 
 
+def refused_resume_deletes_no_text_of_others() -> None:
+    """The client, which did not get what others typed, is killed and its journal is gone: the buffer
+    is not shared again by itself."""
+    folder, nvim, file = shared("refused", {"a.txt": "alpha\n"})
+    pid = client_pid(nvim)
+    os.kill(pid, signal.SIGSTOP)
+    folder.outside("a.txt", lambda old: old + "theirs\n")
+    nvim.type(file, "mine")
+    time.sleep(1)
+    for journal in (folder.path / ".teamtypev/tabs").glob("*"):
+        journal.unlink()
+    os.kill(pid, signal.SIGKILL)
+    until("the warning", lambda: "is no longer shared" in nvim.messages())
+    time.sleep(3)
+    check(folder.read("a.txt") == "alpha\ntheirs\n", folder.read("a.txt"))
+    check(nvim.has(file, "mine") and not nvim.shared(file), nvim.text(file))
+
+
 def broken_buffer_deletes_no_text_of_others(ends: str) -> None:
     """The client or the daemon is killed while the buffer lacks what others typed, and cannot be read."""
     folder, nvim, file = shared(f"unmended-{ends}", {"a.txt": "alpha\n"})
@@ -909,6 +927,7 @@ CASES: list[Callable[[], None]] = [
     an_unused_menu_does_not_hide_others_text,
     others_text_leaves_no_mark_inside_a_character,
     bytes_that_are_not_utf_8_wait_until_mended,
+    refused_resume_deletes_no_text_of_others,
     *[lambda ends=ends: broken_buffer_deletes_no_text_of_others(ends) for ends in ["client", "daemon"]],
     others_text_around_the_cursor_splits_no_character,
 ]

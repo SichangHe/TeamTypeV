@@ -306,19 +306,27 @@ local function open_tab(client, buf)
     send_open(tab, tab.opened_with)
 end
 
-local open_buffer
-
-local function share_again(buf)
-    -- Opening a file that was deleted would create it again.
-    if unshared[buf] and vim.api.nvim_buf_is_loaded(buf) and vim.loop.fs_stat(vim.api.nvim_buf_get_name(buf)) then
-        open_buffer(buf)
-    end
-end
-
 -- Whether writing the buffer over its file loses nothing of another's.
 local function file_is_known(buf, path, common, reported)
     local disk = disk_text(path)
     return disk == nil or disk == common or disk == shared_text(buf) or vim.tbl_contains(reported or {}, disk)
+end
+
+local open_buffer
+
+-- Shares a buffer that is not again by itself, only if its text was made from the file's: else what
+-- the buffer lacks would count as deleted, such as what others typed.
+local function share_again(buf)
+    local gone, path = unshared[buf], vim.api.nvim_buf_get_name(buf)
+    -- Opening a file that was deleted would create it again.
+    if
+        gone
+        and vim.api.nvim_buf_is_loaded(buf)
+        and vim.loop.fs_stat(path)
+        and file_is_known(buf, path, gone.common, gone.reported)
+    then
+        open_buffer(buf)
+    end
 end
 
 local function remove_dead_journals(buf)

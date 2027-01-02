@@ -9,6 +9,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 # Unreleased
 
 - Neovim: typing on after others changed the text around the cursor no longer cuts a character such as an emoji in two, which ended the sharing.
+- Neovim and Emacs: a buffer that stopped being shared is no longer shared again by itself over a file that others changed meanwhile, which deleted what they had typed.
 - A buffer that holds bytes which are not UTF-8 no longer ends the sharing: you are told the line, and it goes on once that is mended.
 - Neovim: marks and `gi` no longer end up inside a character, such as an emoji, that others typed around them.
 - An editor that was stopped or asleep while others made many changes is at the present text in seconds once it goes on. It took minutes, or more memory than there was.

@@ -204,6 +204,24 @@ def raw_bytes_wait_until_mended() -> None:
     both_ways(folder, emacs, "a.txt", "1")
 
 
+def refused_resume_deletes_no_text_of_others() -> None:
+    """The client, which did not get what others typed, is killed and its journal is gone: the buffer
+    is not shared again by itself."""
+    folder, emacs, file = shared("refused", {"a.txt": "alpha\n"})
+    pid = client_pid(emacs, file)
+    os.kill(pid, signal.SIGSTOP)
+    folder.outside("a.txt", lambda old: old + "theirs\n")
+    emacs.type(file, "mine")
+    time.sleep(1)
+    for journal in (folder.path / ".teamtypev/tabs").glob("*"):
+        journal.unlink()
+    os.kill(pid, signal.SIGKILL)
+    until("the warning", lambda: "is no longer shared" in emacs.messages())
+    time.sleep(3)
+    check(folder.read("a.txt") == "alpha\ntheirs\n", folder.read("a.txt"))
+    check(emacs.has(file, "mine") and emacs.within(file, "teamtypev--synced") == "nil", emacs.text(file))
+
+
 def indirect_buffer() -> None:
     folder, emacs, file = shared("indirect", {"a.txt": "* one\nbody\n"})
     _ = emacs.within(file, '(progn (clone-indirect-buffer "ind" nil) t)')
@@ -947,7 +965,7 @@ def client_ended_while_a_patch_waits() -> None:
 
 
 CASES = [
-    revert, raw_bytes_wait_until_mended, indirect_buffer, saved_without_a_daemon, saved_while_the_daemon_is_away,
+    revert, raw_bytes_wait_until_mended, refused_resume_deletes_no_text_of_others, indirect_buffer, saved_without_a_daemon, saved_while_the_daemon_is_away,
     *[lambda how=how, other=other: left(how, other)
       for how, other in [("kill", "none"), ("kill", "same"), ("kill", "rewrite"), ("quit", "none")]],
     deleted_while_the_daemon_is_away, daemon_updated, full_disk, two_emacs, crlf_and_no_utf_8, narrowed_two_windows_and_major_mode, renamed,

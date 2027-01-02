@@ -701,9 +701,11 @@ overwrites what others typed since.")
        (t
         (dolist (buffer (teamtypev--base-buffers))
           (with-current-buffer buffer
-            ;; Opening a file that was deleted would create it again.
+            ;; Opening a file that was deleted would create it again.  By itself, a buffer is shared
+            ;; again only if its text was made from the file's: else what it lacks, such as what others
+            ;; typed, would count as deleted.
             (when (and teamtypev--unshared-because (not teamtypev--client)
-                       buffer-file-name (file-exists-p buffer-file-name))
+                       buffer-file-name (file-exists-p buffer-file-name) (teamtypev--file-is-known))
               (teamtypev--file-opened)))))))
      ((and (string= method "copied") (eq (plist-get params :unreadable) t))
       (display-warning 'teamtypev (format "The client could not read what it had kept of a shared file, which may hold text that was never shared: it is in %s"
