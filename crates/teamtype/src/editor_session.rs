@@ -821,9 +821,9 @@ struct Tab {
     /// The number of `change`s that the editor reported, which its patches must name. The journal
     /// has it only as of the last change that changed anything; a resuming editor tells it.
     turn: u64,
-    /// Since a report that could not be read and until one can: the editor's text is unknown, so no
-    /// patch goes to it.
-    is_unread: bool,
+    /// The line of the first bytes that are not UTF-8, from 1, since a report that could not be
+    /// read and until one can. The editor's text is unknown then: no patch goes to it.
+    unread: Option<usize>,
     /// Until [`Event::Retry`].
     is_waiting: bool,
     owner: Owner,
@@ -847,7 +847,7 @@ impl Tab {
         Self {
             id,
             turn: journal.saved.turn,
-            is_unread: false,
+            unread: None,
             journal,
             link: Link::Off,
             is_waiting: false,
@@ -1183,10 +1183,10 @@ impl Client {
                     self.tabs[i].turn += 1;
                     let turn = self.tabs[i].turn;
                     // A region is of a text that a report which could not be read left unknown.
-                    let was_unread = self.tabs[i].is_unread;
+                    let was_unread = self.tabs[i].unread.is_some();
                     match (text, region) {
                         (Some(text), _) => {
-                            self.tabs[i].is_unread = false;
+                            self.tabs[i].unread = None;
                             self.change(i, &text, point, turn);
                         }
                         (None, Some(region))
@@ -1415,7 +1415,7 @@ impl Client {
 
     /// Says it once, until the text is read again. `line`: the first that cannot be, from 1.
     fn unreadable(&mut self, i: usize, line: usize) {
-        if !std::mem::replace(&mut self.tabs[i].is_unread, true) {
+        if self.tabs[i].unread.replace(line).is_none() {
             let params = json!({"tab": self.tabs[i].id, "line": line});
             self.actions.push(notification("unreadable", &params));
         }
@@ -1538,7 +1538,7 @@ impl Client {
 
     /// `delta` is `patch` as the plugin takes it, made of `n` of the daemon's patches.
     fn forward(&mut self, i: usize, patch: Patch, n: u64, delta: &EditorTextDelta) {
-        let (turn, is_unread) = (self.tabs[i].turn, self.tabs[i].is_unread);
+        let (turn, is_unread) = (self.tabs[i].turn, self.tabs[i].unread.is_some());
         let id = self.tabs[i].id.clone();
         if self.record(i, Record::Forwarded(patch, n)) && !is_unread {
             let message = PatchMessage {

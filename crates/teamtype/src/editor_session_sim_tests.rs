@@ -2616,7 +2616,10 @@ fn nothing_goes_into_a_text_that_is_not_known_until_it_is_reported_whole() {
         from: 0,
         line: 0,
     };
-    assert!(driven.told(line_1).is_empty(), "said once, whatever the line");
+    assert!(
+        driven.told(line_1).is_empty(),
+        "said once, whatever the line"
+    );
     assert_eq!(n_patches(&driven.patch(0, 0, "x")), 0);
     let region = Region {
         from: 0,
