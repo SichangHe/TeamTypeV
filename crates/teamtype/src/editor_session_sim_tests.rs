@@ -2407,12 +2407,14 @@ fn n_patches(actions: &[Action]) -> usize {
 }
 
 fn cursors_of(actions: &[Action]) -> Vec<&str> {
-    let uri = |action| match action {
-        &Action::Plugin(ref message) if message["method"] == "cursor" => {
-            message["params"]["uri"].as_str()
+    fn uri(action: &Action) -> Option<&str> {
+        match action {
+            Action::Plugin(message) if message["method"] == "cursor" => {
+                message["params"]["uri"].as_str()
+            }
+            _ => None,
         }
-        _ => None,
-    };
+    }
     actions.iter().filter_map(uri).collect()
 }
 

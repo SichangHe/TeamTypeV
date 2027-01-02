@@ -238,6 +238,18 @@ pub fn write_file(
     absolute_file_path: &Path,
     content: &[u8],
 ) -> Result<()> {
+    let mut file = open_to_write(absolute_base_dir, absolute_file_path, OFlags::TRUNC)?;
+    mid_point(absolute_base_dir)?;
+    file.write_all(content)?;
+    Ok(())
+}
+
+/// Opens the file, made if missing, after its parent directories are.
+fn open_to_write(
+    absolute_base_dir: &Path,
+    absolute_file_path: &Path,
+    flags: OFlags,
+) -> Result<File> {
     io_point(absolute_base_dir)?;
     let canonical_file_path =
         check_inside_base_dir_and_canonicalize(absolute_base_dir, absolute_file_path)?;
@@ -250,14 +262,23 @@ pub fn write_file(
 
     // `absolute_and_canonicalized` treats a dangling symlink as a missing file, so the final
     // component must not be followed: it could point outside the base directory.
-    let mut file = open_beneath(
+    open_beneath(
         absolute_base_dir,
         &canonical_file_path,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
-    )?;
-    mid_point(absolute_base_dir)?;
-    file.write_all(content)?;
-    Ok(())
+        OFlags::WRONLY | OFlags::CREATE | flags,
+    )
+}
+
+/// Creates the file for writing. `None`: the name is taken, by whatever it is.
+pub fn create_new_file(
+    absolute_base_dir: &Path,
+    absolute_file_path: &Path,
+) -> Result<Option<File>> {
+    match open_to_write(absolute_base_dir, absolute_file_path, OFlags::EXCL) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.downcast_ref() == Some(&rustix::io::Errno::EXIST) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Creates a new empty file, named `prefix` and random characters, in `.teamtypev` (made if

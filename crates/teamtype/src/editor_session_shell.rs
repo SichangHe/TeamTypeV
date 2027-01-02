@@ -142,6 +142,15 @@ fn read_journal(text: &[u8]) -> Option<(Journal, usize)> {
     Some((Journal::read(records.ok()?).ok()?, n_bytes))
 }
 
+/// What the records before the first line that cannot be read say.
+fn readable_part(text: &[u8]) -> Option<Journal> {
+    let lines = text
+        .strip_prefix(FORMAT_LINE)?
+        .split_inclusive(|b| *b == b'\n');
+    let records = lines.map_while(|line| serde_json::from_slice(line.strip_suffix(b"\n")?).ok());
+    Journal::read(records).ok()
+}
+
 impl Journals {
     fn new(base_dir: &Path) -> Self {
         Self {
@@ -166,6 +175,11 @@ impl Journals {
         let changed = file.metadata().and_then(|m| m.modified()).ok()?;
         let mut text = vec![];
         file.read_to_end(&mut text).ok()?;
+        // No record was ever written whole: there is no text to keep or to warn of.
+        if FORMAT_LINE.starts_with(&text) {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
         let Some((journal, n_bytes)) = read_journal(&text) else {
             self.set_aside(tab, &text);
             return None;
@@ -178,14 +192,36 @@ impl Journals {
         Some((journal, changed))
     }
 
+    /// [`Self::take`] for an editor that still has the buffer. Where the journal cannot be read to
+    /// its end, and once all of it is kept as [`Self::take`] does, it goes on from the part before:
+    /// the buffer has what was typed, and the core refuses a part that is older than the buffer.
+    fn resume(&mut self, tab: &str) -> Option<Journal> {
+        let text = is_tab_name(tab).then(|| fs::read(self.directory.join(tab)));
+        let part = text.and_then(|text| readable_part(&text.ok()?));
+        if let Some((journal, _)) = self.take(tab) {
+            return Some(journal);
+        }
+        // Still there: another's, or no copy could be written.
+        if self.has(tab) {
+            return None;
+        }
+        let journal = part?;
+        match self.rewrite(tab, &journal.all()) {
+            Ok(()) => Some(journal),
+            Err(error) => {
+                warn!("Could not go on with what can be read of a journal: {error:#}");
+                None
+            }
+        }
+    }
+
     /// Moves a journal that cannot be read, whose lock the caller has, to the trash, and says so.
-    /// Where no copy can be written, it stays.
+    /// Where no copy can be written, it stays, and the editor is told where.
     fn set_aside(&self, tab: &str, text: &[u8]) {
         let Some(base_dir) = self.directory.parent().and_then(Path::parent) else {
             return;
         };
-        let uri = uri_in_journal(text);
-        let file = (uri.clone())
+        let file = uri_in_journal(text)
             .and_then(|uri| FileUri::try_from(uri).ok())
             .and_then(|uri| {
                 let file = uri.to_absolute_path();
@@ -194,20 +230,25 @@ impl Journals {
         let name = file.unwrap_or_else(|| crate::path::RelativePath::new(tab));
         let n = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
         let n = n.map_or(0, |n| u64::try_from(n.as_millis()).unwrap_or(0));
-        match trash::keep_whole(base_dir, &name, text, n) {
+        let journal = self.directory.join(tab);
+        let kept = match trash::keep_whole(base_dir, &name, text, n) {
             Ok(kept) => {
-                warn!(
-                    "A journal that cannot be read is now {}: it may hold text that was never shared",
-                    kept.display()
-                );
-                let _ = fs::remove_file(self.directory.join(tab));
-                if let Some(to_plugin) = &self.to_plugin {
-                    let params = json!({"file": kept, "unreadable": true});
-                    let copied = json!({"jsonrpc": "2.0", "method": "copied", "params": params});
-                    let _ = to_plugin.send(copied.to_string());
-                }
+                let _ = fs::remove_file(journal);
+                kept
             }
-            Err(error) => warn!("The journal {tab} cannot be read, nor copied: {error:#}"),
+            Err(error) => {
+                warn!("Could not copy a journal that cannot be read: {error:#}");
+                journal
+            }
+        };
+        warn!(
+            "A journal that cannot be read is in {}: it may hold text that was never shared",
+            kept.display()
+        );
+        if let Some(to_plugin) = &self.to_plugin {
+            let params = json!({"file": kept, "unreadable": true});
+            let copied = json!({"jsonrpc": "2.0", "method": "copied", "params": params});
+            let _ = to_plugin.send(copied.to_string());
         }
     }
 
@@ -814,15 +855,15 @@ impl Shell {
             FromPlugin::Open {
                 restored: Some(tab),
                 ..
-            }
-            | FromPlugin::Open {
-                tab,
-                resume: Some(_),
-                ..
             } => self
                 .journals
                 .take(tab)
                 .map(|(journal, _)| Box::new(journal)),
+            FromPlugin::Open {
+                tab,
+                resume: Some(_),
+                ..
+            } => self.journals.resume(tab).map(Box::new),
             _ => None,
         });
         self.step(Event::Plugin {
@@ -1044,6 +1085,33 @@ mod tests {
         let text = fs::read_to_string(journals.directory.join("tab")).expect("there");
         assert_eq!(text, format!("{whole}\"Closing\"\n"));
         assert!(told.try_recv().is_err(), "nothing else is said");
+
+        for nothing in ["", "{\"form", format] {
+            fs::write(journals.directory.join("tab"), nothing).expect("written");
+            assert!(journals.take("tab").is_none(), "{nothing}");
+            assert!(!journals.has("tab"), "{nothing}");
+            assert!(told.try_recv().is_err(), "{nothing}");
+        }
+
+        // The editor still has its buffer: the journal goes on from before the bad line.
+        fs::write(journals.directory.join("tab"), &unreadable[2]).expect("written");
+        assert!(journals.resume("tab").is_some());
+        let message: Value = serde_json::from_str(&told.try_recv().expect("told")).expect("JSON");
+        let kept = message["params"]["file"].as_str().expect("a file");
+        assert_eq!(fs::read_to_string(kept).expect("a copy"), unreadable[2]);
+        journals.release("tab");
+        assert!(journals.take("tab").is_some(), "readable again");
+        journals.release("tab");
+        assert!(told.try_recv().is_err(), "nothing else is said");
+
+        // No copy can be written.
+        fs::remove_dir_all(base_dir.join(CONFIG_DIR).join("trash")).expect("removed");
+        fs::write(base_dir.join(CONFIG_DIR).join("trash"), "").expect("in the way");
+        fs::write(journals.directory.join("tab"), &unreadable[0]).expect("written");
+        assert!(journals.take("tab").is_none());
+        let message: Value = serde_json::from_str(&told.try_recv().expect("told")).expect("JSON");
+        let kept = message["params"]["file"].as_str().expect("a file");
+        assert_eq!(fs::read_to_string(kept).expect("it stays"), unreadable[0]);
     }
 
     /// 2 clients that each took it would each send what an editor left, and it would stand twice.

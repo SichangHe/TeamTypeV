@@ -118,6 +118,9 @@ per tab
   - not synced to disk: it has to outlive the process, not the computer
   - a torn last line is cut off: nothing that depends on it has left
   - the first line is the format, `{"format":1}`. A journal of another format, or with a whole line that cannot be read or does not fit, is moved to `.teamtypev/trash` as it is, and the plugin is told where: nothing after such a line is ever dropped unsaid
+  - where no copy can be written, it stays, and the plugin is told where it is. One with no whole record (empty, or a torn first line) is removed unsaid
+  - an editor that resumes still has its buffer: once the copy is made, the client goes on from the records before the bad line, which `resume` refuses if they are older than the buffer
+  - a copy in the trash is made only under a free name, also between processes
   - rewritten as 1 record once it has grown past the text
 - a next file `<tab>.new` that a client killed in a rewrite left goes after 60 s
 - who may hold, write, replace and remove it, and in which order with its lock: the doc comment of `Journals` in `editor_session_shell.rs`, to be followed by every change there

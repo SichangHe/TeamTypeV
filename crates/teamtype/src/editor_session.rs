@@ -431,6 +431,12 @@ impl Journal {
         Ok(journal)
     }
 
+    /// The record that has all of it, as 1 line.
+    #[must_use]
+    pub fn all(&self) -> Record {
+        Record::All(Box::new(self.saved.clone()))
+    }
+
     fn from_saved(saved: Saved) -> Result<Self, Misfit> {
         let mut text = saved.base.clone();
         for entry in &saved.log {
@@ -1247,7 +1253,10 @@ impl Client {
                 let ahead = text.clone();
                 self.add(Tab::new(id.to_string(), Journal { saved, text, ahead }));
             }
-            (Some(_), _) => self.refuse(id, "what the client kept of this buffer is gone"),
+            (Some(_), _) => self.refuse(
+                id,
+                "what the client kept of this buffer is gone or cannot be read",
+            ),
         }
     }
 
