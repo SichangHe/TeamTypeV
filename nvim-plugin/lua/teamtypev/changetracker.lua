@@ -377,6 +377,24 @@ function M.track_changes(buffer, initial_lines, callback, is_live)
     line_change(0, #prev_lines, #curr_lines)
 end
 
+-- Neovim moves a cursor by bytes when the text around it is set, which can leave it inside a
+-- character. It stays there in insert mode, so what is typed next splits the character: the buffer is
+-- then not UTF-8, and nothing of it can be shared.
+local function put_cursors_on_characters(buffer)
+    for _, win in ipairs(vim.fn.win_findbuf(buffer)) do
+        local cursor = vim.api.nvim_win_get_cursor(win)
+        local line = vim.api.nvim_buf_get_lines(buffer, cursor[1] - 1, cursor[1], true)[1]
+        local column = cursor[2]
+        while column > 0 and (line:byte(column + 1) or 0) >= 0x80 and line:byte(column + 1) < 0xC0 do
+            column = column - 1
+        end
+        -- Only then: setting the cursor forgets the column that `j` and `k` aim for.
+        if column ~= cursor[2] then
+            vim.api.nvim_win_set_cursor(win, { cursor[1], column })
+        end
+    end
+end
+
 -- Apply a delta from the daemon to the buffer without reporting it back as an edit.
 -- Returns true, or false and a reason if the delta could not be applied (the buffer is then unchanged).
 function M.apply_delta(buffer, delta)
@@ -395,6 +413,9 @@ function M.apply_delta(buffer, delta)
     vim.bo[buffer].modifiable = modifiable
     if not ok then
         return false, tostring(applied)
+    end
+    if applied then
+        put_cursors_on_characters(buffer)
     end
     return applied, reason
 end
