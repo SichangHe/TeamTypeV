@@ -230,7 +230,7 @@ function vsCodeRangeToSelection(range: vscode.Range): vscode.Selection {
 
 // Apply given TextEdits to content of the TextDocument, and return the resulting content.
 export function contentAfterEdits(document: vscode.TextDocument, edits: vscode.TextEdit[]): string {
-    let result = document.getText()
+    const content = document.getText()
 
     // Precompute offsets (from the original document) and keep original index
     const editsWithOffsets = edits.map((e, i) => ({
@@ -240,19 +240,22 @@ export function contentAfterEdits(document: vscode.TextDocument, edits: vscode.T
         index: i,
     }))
 
-    // Sort by start offset descendingly.
-    // If they are equal (and thus, falsy), sort by end offset descendingly.
+    // Sort by start offset, then by end offset.
     // Reason: If two edits are "replace character 0-0 with xxx" and "replace character 0-1 with nothing",
     // they don't overlap, but the intended resulting edit should NOT remove the first x of xxx, it should
     // remove a character from the original content.
-    // Equal ranges (two insertions at one point) keep the order given: apply the later first.
-    editsWithOffsets.sort((a, b) => b.start - a.start || b.end - a.end || b.index - a.index)
+    // Equal ranges (two insertions at one point) keep the order given.
+    editsWithOffsets.sort((a, b) => a.start - b.start || a.end - b.end || a.index - b.index)
 
+    // 1 pass, however many edits: a patch that joins what an editor missed has thousands.
+    let result = ""
+    let done = 0
     for (const edit of editsWithOffsets) {
-        result = result.slice(0, edit.start) + edit.newText + result.slice(edit.end)
+        result += content.slice(done, edit.start) + edit.newText
+        done = edit.end
     }
 
-    return result
+    return result + content.slice(done)
 }
 
 function hasLoneCarriageReturn(text: string): boolean {

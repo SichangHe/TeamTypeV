@@ -14,7 +14,7 @@ parts, all at the same time, each in its own folders
 - `editors`: real keys in Neovim and Emacs, other programs and `agent-edit` in the same files; offline typing; daemons stopped and killed
 - `people`, `history`, `git`, `terminal`, `chaos`: the scripts `people.sh`, `history.sh`, `git_forward.sh`, `git_terminal.py`, `chaos.py`
     - `chaos` and `killed` are random: the seed fixes their choices, not the timing
-- `stopped editor`: a Neovim that stops reading must not stop anybody else
+- `stopped editor`: a Neovim that stops reading must not stop anybody else, and gets what it missed joined
 - `moves`: files and folders that other programs move, make or delete reach the other person, though nothing else changes afterwards
 - `killed`: daemons killed at random moments, 25 times, while 2 people type, in Neovim and in an editor that names its edits, also at the same place of 1 line, and shells append to the same files
     - `killed.py --kills 200` in an empty folder with `TEAMTYPEV_BINARY` set: longer

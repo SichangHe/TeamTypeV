@@ -671,6 +671,9 @@ and the user says to write it anyway.  Only then does Emacs write what TeamTypeV
             (when (and teamtypev--unshared-because (not teamtypev--client)
                        buffer-file-name (file-exists-p buffer-file-name))
               (teamtypev--file-opened)))))))
+     ((and (string= method "copied") (eq (plist-get params :unreadable) t))
+      (display-warning 'teamtypev (format "The client could not read what it had kept of a shared file, which may hold text that was never shared: it is in %s"
+                                          (plist-get params :file))))
      ((string= method "copied")
       (let ((file (teamtypev--uri-to-path (plist-get params :uri)))
             (copy (plist-get params :file)))

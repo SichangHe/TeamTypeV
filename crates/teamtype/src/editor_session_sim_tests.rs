@@ -26,6 +26,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use automerge::sync::State as SyncState;
@@ -53,6 +54,10 @@ const N_EDITORS: usize = 2;
 /// Processes that send what ended editors left, after the editors' own.
 const N_LEFT: usize = 2;
 const N_STEPS: usize = 500;
+/// Of the 100 seeds of the silent editor, at most so many may end with a word torn. As many did
+/// when every patch reached the client on its own: 16 of 1000 seeds, against 15 with patches joined.
+const MAX_TORN_AFTER_SILENCE: usize = 3;
+
 /// Of the 300 default seeds, those that are known to end with a word torn that Automerge alone
 /// keeps whole: the editor protocol places by position, with nothing to anchor to
 /// (`docs/editor-session.md`). Any other seed that breaks a rule fails the test.
@@ -206,6 +211,10 @@ struct World {
     /// Clients of editors that ended, sending what those left.
     journals: BTreeMap<String, Vec<Record>>,
     locks: BTreeMap<String, usize>,
+    /// The steps in which editor 0 does nothing, as one that is suspended, while the peer types.
+    silent: Range<usize>,
+    /// Client 0 ends, and one goes on from its journals, after every step in which patches wait.
+    restarts_composing: bool,
     /// For how many steps a daemon that starts or ends still has the store.
     n_locked_steps: usize,
     chars: BTreeMap<char, Fate>,
@@ -297,6 +306,8 @@ impl World {
                 .collect(),
             journals: BTreeMap::new(),
             locks: BTreeMap::new(),
+            silent: 0..0,
+            restarts_composing: false,
             n_locked_steps: 0,
             chars: BTreeMap::new(),
             words: vec![],
@@ -305,7 +316,7 @@ impl World {
                 .take(N_EDITORS + 1)
                 .collect(),
             finished: BTreeSet::new(),
-            next_char: u32::from('一'),
+            next_char: u32::from('🀀'),
             n_connections: 0,
             n_tabs: 0,
             n_clients: 0,
@@ -1017,6 +1028,10 @@ impl World {
                     connection.up.push_back((id, message));
                 }
             }
+            Action::Patch(message) => {
+                let message = serde_json::from_str(&message).expect("JSON");
+                self.perform(i, Action::Plugin(message));
+            }
             Action::Plugin(message) => {
                 if i < N_EDITORS && self.editors[i].is_alive {
                     self.editors[i].inbox.push_back(message);
@@ -1670,6 +1685,14 @@ impl World {
         if (38..85).contains(&choice) && self.rng.random_bool(0.2) {
             i = N_EDITORS + self.rng.random_range(0..N_LEFT);
         }
+        let is_silent = self.silent.contains(&self.log.len());
+        if is_silent {
+            self.type_while_silent();
+            // Its own: what it types, reads and does, and its death.
+            if i == 0 && matches!(choice, 0..38 | 85 | 97..) {
+                return;
+            }
+        }
         match choice {
             0..10 if is_alive => self.type_in_editor(i),
             10..13 if is_alive => self.delete_in_editor(i),
@@ -1716,6 +1739,46 @@ impl World {
         }
     }
 
+    fn restart_if_composing(&mut self) {
+        let is_composing = |p: &Process| p.client.is_composing();
+        if self.restarts_composing && self.processes[0].as_ref().is_some_and(is_composing) {
+            self.kill_client(0);
+            if self.editors[0].is_alive {
+                self.resume(0);
+            }
+        }
+    }
+
+    /// What the peer typed reaches the client of the silent editor, which gets at most 1 patch.
+    fn type_while_silent(&mut self) {
+        if self.daemon.is_up && self.rng.random_bool(0.3) {
+            // At times in several places: then the daemon's patch is of several too.
+            for _ in 0..self.rng.random_range(1..4) {
+                self.type_at_peer();
+            }
+            self.sync_peer_fully_and_tell_editors();
+        }
+        while self.processes[0]
+            .as_ref()
+            .is_some_and(|p| !p.connection.down.is_empty())
+        {
+            self.client_reads_daemon(0, None);
+        }
+        let editor = &self.editors[0];
+        let tab = editor.tab.as_str();
+        // Those of an earlier turn were crossed by a change that was still on its way.
+        let is_patch = |m: &&Value| {
+            m["method"] == "patch"
+                && m["params"]["tab"] == tab
+                && m["params"]["turn"] == editor.turn
+        };
+        let n_waiting = editor.inbox.iter().filter(is_patch).count();
+        assert!(
+            n_waiting <= 1,
+            "{n_waiting} patches wait for a silent editor"
+        );
+    }
+
     fn is_at_rest(&self) -> bool {
         let quiet = |p: &Process| {
             p.connection.id.is_some() && p.connection.up.is_empty() && p.connection.down.is_empty()
@@ -1737,7 +1800,8 @@ impl World {
             self.start_daemon();
         }
         for round in 0.. {
-            assert!(round < 200, "no rest: {:?}", self.stuck());
+            // A client reads 1 message of the daemon per round, and a long run leaves many.
+            assert!(round < 3 * N_STEPS, "no rest: {:?}", self.stuck());
             for i in 0..N_EDITORS {
                 if !self.editors[i].is_alive {
                     while self.processes[i].is_some() {
@@ -1852,13 +1916,6 @@ impl World {
                 return Err(format!("{c} {what} in {text:?}"));
             }
         }
-        let is_twice = |c: &char| self.chars[c].restored_by.len() > 1;
-        for word in self.words.iter().filter(|w| !w.iter().any(is_twice)) {
-            if is_torn(word, &chars) && !self.is_torn_without_session(word, &chars) {
-                let word: String = word.iter().collect();
-                return Err(format!("{word} torn in {text:?}"));
-            }
-        }
         for sentence in &self.sentences {
             // What undo put back may be anywhere beside what others typed at that place meanwhile.
             let at = sentence
@@ -1869,6 +1926,13 @@ impl World {
                 .collect();
             if at.windows(2).any(|pair| pair[1] < pair[0]) {
                 return Err(format!("{sentence:?} out of order in {text:?}"));
+            }
+        }
+        let is_twice = |c: &char| self.chars[c].restored_by.len() > 1;
+        for word in self.words.iter().filter(|w| !w.iter().any(is_twice)) {
+            if is_torn(word, &chars) && !self.is_torn_without_session(word, &chars) {
+                let word: String = word.iter().collect();
+                return Err(format!("{word} torn in {text:?}"));
             }
         }
         Ok(())
@@ -1889,6 +1953,8 @@ fn run(
     n_steps: usize,
     tally: Option<&mut (usize, usize)>,
     ends_in_patch: f64,
+    silent: Range<usize>,
+    restarts_composing: bool,
 ) -> Result<(), String> {
     let restores = tally.is_some();
     let dir = tempfile::tempdir_in("/dev/shm")
@@ -1902,11 +1968,14 @@ fn run(
         let mut world = World::new(seed, base);
         world.restores = restores;
         world.ends_in_patch = ends_in_patch;
+        world.silent = silent;
+        world.restarts_composing = restarts_composing;
         for i in 0..N_EDITORS {
             world.start_editor(i);
         }
         for _ in 0..n_steps {
             world.step();
+            world.restart_if_composing();
         }
         world.rest();
         let judged = world.judge();
@@ -1950,7 +2019,14 @@ fn check(restores: bool) {
         &ALSO
     };
     for seed in seeds.unwrap_or(0..300).chain(also.iter().copied()) {
-        if let Err(why) = run(seed, N_STEPS, restores.then_some(&mut tally), 0.0) {
+        if let Err(why) = run(
+            seed,
+            N_STEPS,
+            restores.then_some(&mut tally),
+            0.0,
+            0..0,
+            false,
+        ) {
             let kind = ["doubled", "returned", "torn"]
                 .into_iter()
                 .find(|kind| why.contains(kind));
@@ -1974,9 +2050,40 @@ fn check(restores: bool) {
 #[test]
 fn an_editor_that_ends_while_a_patch_is_unanswered_doubles_nothing() {
     let failed: Vec<(u64, String)> = (0..100)
-        .filter_map(|seed| Some((seed, run(seed, N_STEPS, None, 0.05).err()?)))
+        .filter_map(|seed| Some((seed, run(seed, N_STEPS, None, 0.05, 0..0, false).err()?)))
         .collect();
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[test]
+fn an_editor_that_is_silent_for_very_long_gets_what_it_missed_as_1_patch() {
+    let (torn, failed): (Vec<_>, Vec<_>) = (0..100)
+        .filter_map(|seed| {
+            Some((
+                seed,
+                run(seed, 3 * N_STEPS, None, 0.0, 100..1200, false).err()?,
+            ))
+        })
+        .partition(|(_, why)| why.contains(" torn in "));
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(torn.len() <= MAX_TORN_AFTER_SILENCE, "{torn:?}");
+}
+
+#[test]
+fn a_client_that_ends_whenever_patches_wait_goes_on_from_its_journal() {
+    let (torn, failed): (Vec<_>, Vec<_>) = (0..600)
+        .filter_map(|seed| {
+            let (n_steps, silent) = if seed < 500 {
+                (N_STEPS, 0..0)
+            } else {
+                (3 * N_STEPS, 100..1200)
+            };
+            Some((seed, run(seed, n_steps, None, 0.0, silent, true).err()?))
+        })
+        .partition(|(_, why)| why.contains(" torn in "));
+    assert!(failed.is_empty(), "{failed:?}");
+    // A known limit of the protocol (`docs/editor-session.md`).
+    assert!(torn.len() <= 5, "{torn:?}");
 }
 
 /// The simulation rarely has a connection end while a patch is on its way to the editor.
@@ -2186,7 +2293,14 @@ fn a_seed_fixes_its_whole_run() {
     let trace_of = |seed, restores: bool| {
         RECORDED.set(Some(vec![]));
         let mut tally = (0, 0);
-        let result = run(seed, N_STEPS, restores.then_some(&mut tally), 0.0);
+        let result = run(
+            seed,
+            N_STEPS,
+            restores.then_some(&mut tally),
+            0.0,
+            0..0,
+            false,
+        );
         let mut trace = RECORDED.take().expect("recorded");
         // Each run has a directory of its own.
         let dir = trace.remove(0);
@@ -2218,4 +2332,193 @@ fn a_seed_fixes_its_whole_run() {
         }
     }
     assert!(differing.is_empty(), "{:#?}", differing.first());
+}
+
+/// A client with 1 shared tab `t` of `file:///f`, driven by hand.
+struct Driven(Client);
+
+impl Driven {
+    fn new(text: &str) -> Self {
+        let mut driven = Self(Client::new("c".into()));
+        driven.plugin(FromPlugin::Open {
+            tab: "t".into(),
+            uri: "file:///f".into(),
+            text: text.into(),
+            resume: None,
+            restored: None,
+        });
+        driven.0.step(Event::Connected);
+        driven.answer(1, json!({"namedEdits": 1}));
+        driven.answer(2, json!({}));
+        driven
+    }
+
+    fn plugin(&mut self, message: FromPlugin) -> Vec<Action> {
+        self.0.step(Event::Plugin {
+            id: None,
+            message,
+            journal: None,
+        })
+    }
+
+    fn answer(&mut self, id: u64, result: Value) -> Vec<Action> {
+        self.0.step(Event::Answer {
+            id,
+            result: Ok(result),
+        })
+    }
+
+    /// Another's `insert` at the start of `line`, made after `revision` edits of the client.
+    fn patch(&mut self, revision: u64, line: usize, insert: &str) -> Vec<Action> {
+        let at = json!({"line": line, "character": 0});
+        let delta = json!([{"range": {"start": at, "end": at}, "replacement": insert}]);
+        self.0.step(Event::Patch {
+            uri: "file:///f".into(),
+            revision,
+            delta: serde_json::from_value(delta).expect("a delta"),
+        })
+    }
+
+    fn applied(&mut self, seen: u64) -> Vec<Action> {
+        self.plugin(FromPlugin::Applied {
+            tab: "t".into(),
+            seen,
+        })
+    }
+
+    fn change(&mut self, text: &str) -> Vec<Action> {
+        self.plugin(FromPlugin::Change {
+            tab: "t".into(),
+            text: Some(text.into()),
+            region: None,
+            point: None,
+        })
+    }
+
+    fn cursor(&mut self, uri: &str) -> Vec<Action> {
+        self.0
+            .step(Event::Cursor(json!({"userid": "u", "uri": uri})))
+    }
+}
+
+fn n_patches(actions: &[Action]) -> usize {
+    let patches = actions.iter().filter(|a| matches!(a, Action::Patch(_)));
+    patches.count()
+}
+
+fn cursors_of(actions: &[Action]) -> Vec<&str> {
+    fn uri(action: &Action) -> Option<&str> {
+        match action {
+            Action::Plugin(message) if message["method"] == "cursor" => {
+                message["params"]["uri"].as_str()
+            }
+            _ => None,
+        }
+    }
+    actions.iter().filter_map(uri).collect()
+}
+
+/// The revision and the delta of each edit sent to the daemon.
+fn edits_of(actions: &[Action]) -> Vec<(usize, Value)> {
+    let edit = |action| match action {
+        &Action::Daemon {
+            message:
+                ToDaemon::Edit {
+                    revision,
+                    ref delta,
+                    ..
+                },
+            ..
+        } => Some((revision, serde_json::to_value(delta).expect("JSON"))),
+        _ => None,
+    };
+    actions.iter().filter_map(edit).collect()
+}
+
+#[test]
+fn joined_patches_count_as_the_daemons_in_the_next_edit_and_open() {
+    let mut driven = Driven::new("");
+    for insert in ["x", "y", "z"] {
+        driven.patch(0, 0, insert);
+    }
+    assert_eq!(n_patches(&driven.applied(1)), 1);
+    driven.applied(2);
+    let edits = edits_of(&driven.change("zyxq"));
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].0, 3, "3 patches of the daemon are in the text");
+
+    let mut driven = Driven::new("");
+    for insert in ["x", "y", "z"] {
+        driven.patch(0, 0, insert);
+    }
+    driven.applied(1);
+    driven.applied(2);
+    driven.0.step(Event::Disconnected);
+    driven.0.step(Event::Connected);
+    let asked = driven.answer(3, json!({"namedEdits": 1}));
+    let id = asked.iter().find_map(|action| match *action {
+        Action::Daemon {
+            id,
+            message: ToDaemon::Applied { .. },
+        } => id,
+        _ => None,
+    });
+    let ahead = vec![json!([]); 3];
+    let answer = json!({"n": 0, "version": {"heads": [], "ahead": ahead}});
+    let opened = driven.answer(id.expect("asked"), answer);
+    let version = opened.iter().find_map(|action| match action {
+        Action::Daemon {
+            message: ToDaemon::Open { version, .. },
+            ..
+        } => version.as_ref(),
+        _ => None,
+    });
+    let n_ahead = version.expect("named").ahead.len();
+    assert_eq!(n_ahead, 0, "all that the daemon sent is in the text");
+}
+
+#[test]
+fn what_waited_before_a_change_is_nothing_after_it() {
+    let mut driven = Driven::new("one\n");
+    driven.patch(0, 0, "aaaa\n");
+    driven.patch(0, 0, "bbbb\n");
+    driven.change("one\nq\n");
+    assert_eq!(n_patches(&driven.applied(0)), 0, "crossed by the change");
+
+    let mut driven = Driven::new("one\n");
+    driven.patch(0, 0, "aaaa\n");
+    driven.patch(0, 0, "bbbb\n");
+    driven.change("one\nq\n");
+    // Where it goes is told by the text after the change, not by what waited.
+    assert_eq!(n_patches(&driven.patch(1, 1, "z")), 1);
+    driven.applied(1);
+    let edits = edits_of(&driven.change("one\nzq\n!"));
+    let end = json!({"line": 2, "character": 0});
+    let typed = json!([{"range": {"start": end, "end": end}, "replacement": "!"}]);
+    assert_eq!(
+        edits,
+        [(1, typed)],
+        "the daemon sends the 2 crossed ones anew"
+    );
+}
+
+#[test]
+fn a_cursor_waits_for_the_text_it_is_in_unless_its_person_has_moved_on() {
+    for is_typed in [false, true] {
+        let mut driven = Driven::new("");
+        driven.patch(0, 0, "x");
+        assert!(cursors_of(&driven.cursor("file:///f")).is_empty(), "held");
+        let after = if is_typed {
+            driven.change("q")
+        } else {
+            driven.applied(1)
+        };
+        assert_eq!(cursors_of(&after), ["file:///f"]);
+    }
+    let mut driven = Driven::new("");
+    driven.patch(0, 0, "x");
+    driven.cursor("file:///f");
+    assert_eq!(cursors_of(&driven.cursor("file:///g")), ["file:///g"]);
+    let after = driven.applied(1);
+    assert!(cursors_of(&after).is_empty(), "the person is in g");
 }

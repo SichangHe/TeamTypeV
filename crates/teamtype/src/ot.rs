@@ -120,7 +120,7 @@ impl OtOp for OperationSeq {
 }
 
 /// One operation that does what `first` and then `second` do.
-fn then(mut first: OperationSeq, second: &OperationSeq) -> Option<OperationSeq> {
+pub(crate) fn then(mut first: OperationSeq, second: &OperationSeq) -> Option<OperationSeq> {
     let mut second = second.clone();
     // As in `transform`: one that is too short leaves the end of the text as it is.
     if first.target_len() < second.base_len() {

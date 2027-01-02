@@ -4,9 +4,11 @@
 
 //! A bounded safety net: before an edit removes most of a file, its text is kept in
 //! `.teamtypev/trash`. The history in the document has it too, but a file of its own is found
-//! without any tool. The folder never holds more than [`MAX_ENTRIES`] files or [`MAX_TOTAL_BYTES`]
-//! bytes; the oldest go first.
+//! without any tool. A mass deletion ([`keep`]) and a text that only the trash keeps
+//! ([`keep_whole`], then [`prune`] if wanted) go there; [`prune`] leaves at most [`MAX_ENTRIES`]
+//! files and [`MAX_TOTAL_BYTES`] bytes, deleting the oldest first.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::{path::RelativePath, sandbox};
@@ -87,32 +89,54 @@ pub fn keep(base_dir: &Path, path: &RelativePath, text: &str, sequence: u64) {
         return;
     }
     match keep_whole(base_dir, path, text, sequence) {
-        Ok(file) => tracing::info!(
-            "An edit removed most of {path}; its text is in {}.",
-            file.display()
-        ),
+        Ok(file) => {
+            tracing::info!(
+                "An edit removed most of {path}; its text is in {}.",
+                file.display()
+            );
+            prune(base_dir);
+        }
         Err(error) => {
             tracing::warn!("Could not keep the text of {path} in the trash: {error:#}");
         }
     }
 }
 
-/// The same, whatever the length of the text. Returns the file that has it.
+/// The same, whatever the length, also of what is no text. Returns the file that has it, which no
+/// other copy is ever written to, also by another process. Prunes nothing: a caller that deletes
+/// what it copied must not delete an earlier copy with it.
 pub fn keep_whole(
     base_dir: &Path,
     path: &RelativePath,
-    text: &str,
+    text: &(impl AsRef<[u8]> + ?Sized),
     sequence: u64,
 ) -> anyhow::Result<PathBuf> {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let file = folder(base_dir).join(entry_name(now_ms, sequence, path));
-    sandbox::write_file(base_dir, &file, text.as_bytes()).inspect_err(|_| {
-        // A part of the text would pass for the copy.
-        let _ = sandbox::remove_file(base_dir, &file);
-    })?;
-    prune(base_dir);
+    keep_at(base_dir, path, text.as_ref(), now_ms, sequence)
+}
+
+fn keep_at(
+    base_dir: &Path,
+    path: &RelativePath,
+    text: &[u8],
+    now_ms: u128,
+    mut sequence: u64,
+) -> anyhow::Result<PathBuf> {
+    let (file, mut made) = loop {
+        let file = folder(base_dir).join(entry_name(now_ms, sequence, path));
+        if let Some(made) = sandbox::create_new_file(base_dir, &file)? {
+            break (file, made);
+        }
+        sequence += 1;
+    };
+    sandbox::mid_point(base_dir)
+        .and_then(|()| Ok(made.write_all(text)?))
+        .inspect_err(|_| {
+            // A part of the text would pass for the copy.
+            let _ = sandbox::remove_file(base_dir, &file);
+        })?;
     Ok(file)
 }
 
@@ -171,6 +195,21 @@ mod tests {
                 "{n_before}: {texts:?}"
             );
             assert!(kept.is_err() || !texts.is_empty(), "{n_before}");
+        }
+    }
+
+    #[test]
+    fn a_copy_never_takes_the_name_of_another() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let base_dir = directory.path().canonicalize().expect("canonical");
+        let path = RelativePath::new("f");
+        // In the same millisecond, with the same number, as 2 processes have them.
+        let kept = ["one", "two"].map(|text| {
+            let file = keep_at(&base_dir, &path, text.as_bytes(), 1, 0).expect("kept");
+            (file, text)
+        });
+        for (file, text) in kept {
+            assert_eq!(std::fs::read_to_string(file).expect("there"), text);
         }
     }
 

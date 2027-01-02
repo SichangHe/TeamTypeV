@@ -54,6 +54,20 @@ def start(command: list[str], log: Path, cwd: Path, env: dict[str, str] | None =
     return process
 
 
+def stop(pid: int) -> None:
+    """The process goes on for a moment after the signal, for example until a write to the disk is done."""
+    os.kill(pid, signal.SIGSTOP)
+
+    def is_stopped() -> bool:
+        try:
+            return all((thread / "stat").read_text().rsplit(")", 1)[1].split()[0] == "T"
+                       for thread in Path(f"/proc/{pid}/task").iterdir())
+        except FileNotFoundError:  # A thread just ended.
+            return False
+
+    until(f"stop of {pid}", is_stopped)
+
+
 def end(process: subprocess.Popen[bytes], how: int = signal.SIGKILL) -> None:
     if process.poll() is None:
         os.killpg(process.pid, how)
@@ -366,6 +380,37 @@ def ended_during_a_patch(how: str) -> None:
     once(other.text(file), "theirs")
 
 
+def edits_of_another(folder: Folder, name: str, n_edits: int) -> None:
+    """Another editor of the daemon types `n_edits` times at the start of `name`, 1 edit each."""
+    uri = f"file://{folder.path / name}"
+    open_params = {"uri": uri, "content": folder.read(name), "daemonWrites": True}
+    place = {"line": 0, "character": 0}
+    edit = {"uri": uri, "revision": 0, "delta": [{"range": {"start": place, "end": place}, "replacement": "x"}]}
+    with socket.socket(socket.AF_UNIX) as other:
+        other.connect(str(folder.path / ".teamtypev/socket"))
+        answers = other.makefile("r")
+        for message in [{"id": 1, "method": "open", "params": open_params},
+                        *[{"method": "edit", "params": edit}] * (n_edits - 1),
+                        {"id": 2, "method": "edit", "params": edit}]:
+            other.sendall((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode())
+            if "id" in message:
+                check(any(json.loads(line).get("id") == message["id"] for line in answers), "no answer")
+
+
+def stopped_while_another_typed() -> None:
+    """What Emacs missed while stopped reaches it joined, not as one change after another."""
+    folder, emacs, file = shared("stopped", {"a.txt": "seed\n"})
+    _ = emacs.within(file, "(progn (setq-local test-n-changes 0) (add-hook 'after-change-functions "
+                           "(lambda (&rest _) (setq test-n-changes (1+ test-n-changes))) nil t) t)")
+    emacs.process.send_signal(signal.SIGSTOP)
+    edits_of_another(folder, "a.txt", 100)
+    time.sleep(1)
+    emacs.process.send_signal(signal.SIGCONT)
+    until("what Emacs missed", lambda: emacs.has(file, "x" * 100 + "seed"))
+    n_changes = int(emacs.within(file, "test-n-changes"))
+    check(n_changes <= 8, f"the text changed {n_changes} times")
+
+
 def crlf_and_no_utf_8() -> None:
     folder, emacs, file = shared("crlf", {"a.txt": "one\r\ntwo\r\n"})
     both = folder.path / "a.txt"
@@ -566,7 +611,7 @@ def saved_while_the_daemon_hangs() -> None:
     """The save fails and nothing is written beside the daemon, which gets the text when it goes on."""
     folder, emacs, file = shared("hangs", {"a.txt": "alpha\n"})
     assert folder.daemon
-    os.killpg(folder.daemon.pid, signal.SIGSTOP)
+    stop(folder.daemon.pid)
     emacs.type(file, "typed\\n")
     folder.outside("a.txt", lambda text: text + "another's\n")
     for limit_s in [22, 6]:
@@ -586,7 +631,7 @@ def saved_while_the_daemon_hangs() -> None:
 def client_hangs() -> None:
     folder, emacs, file = shared("stuck", {"a.txt": "alpha\n"})
     pid = client_pid(emacs, file)
-    os.kill(pid, signal.SIGSTOP)
+    stop(pid)
     emacs.type(file, "typed\\n")
     asked = save_answering(emacs, file, "nil")
     check(asked == "nil" and not modified(emacs, file), f"not saved: {asked} {emacs.messages()}")
@@ -600,7 +645,7 @@ def ended_while_saving(who: str) -> None:
     assert folder.daemon
     # Emacs sees that a client is stopped, so here the daemon keeps the save waiting.
     client = client_pid(emacs, file)
-    os.kill(folder.daemon.pid, signal.SIGSTOP)
+    stop(folder.daemon.pid)
     emacs.type(file, "typed\\n")
     asked: list[str] = []
     saving = threading.Thread(target=lambda: asked.append(save_answering(emacs, file, "nil")))
@@ -663,7 +708,7 @@ def all_saved_while_the_daemon_hangs() -> None:
     assert folder.daemon
     for name in names:
         emacs.open(folder.path / name)
-    os.killpg(folder.daemon.pid, signal.SIGSTOP)
+    stop(folder.daemon.pid)
     for name in names:
         emacs.type(folder.path / name, "typed\\n")
     began = time.monotonic()
@@ -681,7 +726,7 @@ def asked_before_overwriting(how: str) -> None:
     folder, emacs, file = shared(name, {"a.txt": "one\ntwo\n"})
     assert folder.daemon
     if how == "hung":
-        os.killpg(folder.daemon.pid, signal.SIGSTOP)
+        stop(folder.daemon.pid)
     else:
         folder.down()
         (folder.path / ".teamtypev/doc/store").chmod(0o000)
@@ -692,7 +737,7 @@ def asked_before_overwriting(how: str) -> None:
     check(folder.read("a.txt") == "NEWER\none\ntwo\n", f"overwritten: {folder.read('a.txt')!r}")
     _ = save_answering(emacs, file, "t")
     check(folder.read("a.txt") == "one\ntwo\nmine\n", f"not saved when wanted: {folder.read('a.txt')!r}")
-    check("mine" not in folder.journals(), f"to be sent again: {folder.journals()}")
+    until("journal without what is saved", lambda: "mine" not in folder.journals())
 
 
 def write_protected() -> None:
@@ -901,7 +946,7 @@ CASES = [
     deleted_while_the_daemon_is_away, daemon_updated, full_disk, two_emacs, crlf_and_no_utf_8, narrowed_two_windows_and_major_mode, renamed,
     auto_revert_save_and_delete, vc_revert_and_recover_file, one_mebibyte_reports_only_what_changed,
     write_protected,
-    changed_without_a_hook,
+    changed_without_a_hook, stopped_while_another_typed,
     *[lambda how=how: ended_by_a_signal(how) for how in [signal.SIGTERM, signal.SIGHUP]],
     a_save_that_cannot_be_stored_ends, patch_behind_the_answer_to_a_save,
     *[lambda how=how: ended_during_a_patch(how) for how in ["kill", "term"]],
