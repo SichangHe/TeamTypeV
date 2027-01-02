@@ -438,8 +438,10 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
         (set-visited-file-modtime '(1 0))))
     (cond
      (was-shared
-      (display-warning 'teamtypev (format "%s is no longer shared: %s.  Emacs saves it as an ordinary file; sharing is tried again when you save."
-                                          buffer-file-name why)))
+      (display-warning 'teamtypev (format "%s is no longer shared: %s.  %s" buffer-file-name why
+                                          (if (teamtypev--file-is-known)
+                                              "Emacs saves it as an ordinary file; sharing is tried again when you save."
+                                            "The file has text that this buffer lacks: M-x revert-buffer takes it and drops what only the buffer has, while saving replaces it, others' text included."))))
      ((not (equal why teamtypev--unshared-because))
       (message "TeamTypeV: %s is not shared: %s" buffer-file-name why)))
     (setq-local teamtypev--unshared-because why)))
@@ -703,10 +705,13 @@ overwrites what others typed since.")
           (with-current-buffer buffer
             ;; Opening a file that was deleted would create it again.  By itself, a buffer is shared
             ;; again only if its text was made from the file's: else what it lacks, such as what others
-            ;; typed, would count as deleted.
+            ;; typed, would count as deleted.  One without unsaved text takes the file's instead.
             (when (and teamtypev--unshared-because (not teamtypev--client)
-                       buffer-file-name (file-exists-p buffer-file-name) (teamtypev--file-is-known))
-              (teamtypev--file-opened)))))))
+                       buffer-file-name (file-exists-p buffer-file-name))
+              (cond
+               ((teamtypev--file-is-known) (teamtypev--file-opened))
+               ;; `teamtypev--file-opened' runs after it.
+               ((not (buffer-modified-p)) (revert-buffer t t t)))))))))
      ((and (string= method "copied") (eq (plist-get params :unreadable) t))
       (display-warning 'teamtypev (format "The client could not read what it had kept of a shared file, which may hold text that was never shared: it is in %s"
                                           (plist-get params :file))))

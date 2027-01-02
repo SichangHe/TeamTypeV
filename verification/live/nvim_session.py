@@ -484,7 +484,7 @@ def refused_resume_deletes_no_text_of_others() -> None:
     is not shared again by itself."""
     folder, nvim, file = shared("refused", {"a.txt": "alpha\n"})
     pid = client_pid(nvim)
-    os.kill(pid, signal.SIGSTOP)
+    stop(pid)
     folder.outside("a.txt", lambda old: old + "theirs\n")
     nvim.type(file, "mine")
     time.sleep(1)
@@ -495,6 +495,7 @@ def refused_resume_deletes_no_text_of_others() -> None:
     time.sleep(3)
     check(folder.read("a.txt") == "alpha\ntheirs\n", folder.read("a.txt"))
     check(nvim.has(file, "mine") and not nvim.shared(file), nvim.text(file))
+    check(":e! takes it" in nvim.messages(), nvim.messages())
 
 
 def broken_buffer_deletes_no_text_of_others(ends: str) -> None:

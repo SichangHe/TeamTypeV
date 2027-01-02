@@ -223,7 +223,7 @@ def refused_resume_deletes_no_text_of_others() -> None:
     is not shared again by itself."""
     folder, emacs, file = shared("refused", {"a.txt": "alpha\n"})
     pid = client_pid(emacs, file)
-    os.kill(pid, signal.SIGSTOP)
+    stop(pid)
     folder.outside("a.txt", lambda old: old + "theirs\n")
     emacs.type(file, "mine")
     time.sleep(1)
@@ -234,6 +234,27 @@ def refused_resume_deletes_no_text_of_others() -> None:
     time.sleep(3)
     check(folder.read("a.txt") == "alpha\ntheirs\n", folder.read("a.txt"))
     check(emacs.has(file, "mine") and emacs.within(file, "teamtypev--synced") == "nil", emacs.text(file))
+    check("M-x revert-buffer takes it" in emacs.messages(), emacs.messages())
+
+
+def refused_resume_of_a_saved_buffer_takes_the_file() -> None:
+    """A buffer without unsaved text has nothing to lose: it takes the file's and is shared again."""
+    folder, emacs, file = shared("stale", {"a.txt": "alpha\n"})
+    # A buffer that never reported anything is resumed all the same.
+    emacs.type(file, "mine\\n")
+    emacs.save(file)
+    pid = client_pid(emacs, file)
+    stop(pid)
+    folder.outside("a.txt", lambda old: old + "theirs\n")
+    time.sleep(1)
+    for journal in (folder.path / ".teamtypev/tabs").glob("*"):
+        journal.unlink()
+    os.kill(pid, signal.SIGKILL)
+    until("the warning", lambda: "is no longer shared" in emacs.messages())
+    until("theirs in the shared buffer", lambda: emacs.has(file, "theirs")
+          and emacs.within(file, "teamtypev--synced") == "t")
+    both_ways(folder, emacs, "a.txt", "1")
+    once(folder.read("a.txt"), "alpha", "mine\n", "theirs\n")
 
 
 def indirect_buffer() -> None:
@@ -979,7 +1000,7 @@ def client_ended_while_a_patch_waits() -> None:
 
 
 CASES = [
-    revert, raw_bytes_wait_until_mended, refused_resume_deletes_no_text_of_others, indirect_buffer, saved_without_a_daemon, saved_while_the_daemon_is_away,
+    revert, raw_bytes_wait_until_mended, refused_resume_deletes_no_text_of_others, refused_resume_of_a_saved_buffer_takes_the_file, indirect_buffer, saved_without_a_daemon, saved_while_the_daemon_is_away,
     *[lambda how=how, other=other: left(how, other)
       for how, other in [("kill", "none"), ("kill", "same"), ("kill", "rewrite"), ("quit", "none")]],
     deleted_while_the_daemon_is_away, daemon_updated, full_disk, two_emacs, crlf_and_no_utf_8, narrowed_two_windows_and_major_mode, renamed,

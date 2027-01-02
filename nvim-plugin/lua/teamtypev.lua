@@ -225,6 +225,14 @@ local function close(buf, discard, drop)
     end
 end
 
+-- Whether writing the buffer over its file loses nothing of another's.
+local function file_is_known(buf, path, common, reported)
+    local disk = disk_text(path)
+    return disk == nil or disk == common or disk == shared_text(buf) or vim.tbl_contains(reported or {}, disk)
+end
+
+local open_buffer
+
 -- The buffer is an ordinary one again; sharing is tried anew when it is saved.
 local function stopped(tab, why)
     local before = unshared[tab.buf]
@@ -244,12 +252,11 @@ local function stopped(tab, why)
         was_shared = tab.synced or (before and before.was_shared),
     }
     if tab.synced then
-        warn(
-            ("%s is no longer shared: %s. :w writes it as an ordinary file and tries to share it again."):format(
-                tab.path,
-                why
-            )
-        )
+        local known = file_is_known(tab.buf, tab.path, tab.common, tab.reported)
+        local ways = known and ":w writes it as an ordinary file and tries to share it again."
+            or "The file has text that this buffer lacks: :e! takes it and drops what only the buffer has,"
+                .. " while :w, after asking, replaces it, others' text included."
+        warn(("%s is no longer shared: %s. %s"):format(tab.path, why, ways))
     elseif not before or before.why ~= why then
         vim.notify(("TeamTypeV: %s is not shared: %s"):format(tab.path, why), vim.log.levels.INFO)
     end
@@ -305,14 +312,6 @@ local function open_tab(client, buf)
     })
     send_open(tab, tab.opened_with)
 end
-
--- Whether writing the buffer over its file loses nothing of another's.
-local function file_is_known(buf, path, common, reported)
-    local disk = disk_text(path)
-    return disk == nil or disk == common or disk == shared_text(buf) or vim.tbl_contains(reported or {}, disk)
-end
-
-local open_buffer
 
 -- Shares a buffer that is not again by itself, only if its text was made from the file's: else what
 -- the buffer lacks would count as deleted, such as what others typed.
