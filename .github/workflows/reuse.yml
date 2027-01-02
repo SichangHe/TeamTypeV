@@ -8,6 +8,7 @@ on:
   push:
     branches:
       - 'main'
+      - nightly-cursor
   pull_request:
 
 jobs:

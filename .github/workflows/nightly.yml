@@ -6,24 +6,28 @@ name: Nightly
 
 permissions:
   contents: write
+  actions: read # `tools/checks_passed.sh`
 
 on:
-  push:
-    branches:
-      - live-multi-editor
   workflow_dispatch:
     inputs:
       stage_only:
         description: Keep assets in a draft for inspection before publication
         type: boolean
         default: false
+      draft:
+        description: Publish the files of this tested draft (build-…) instead of building
+        type: string
+        default: ''
 
 concurrency:
   group: nightly
-  cancel-in-progress: true
+  # A cancelled run might have published half of its files.
+  cancel-in-progress: false
 
 jobs:
   create-release:
+    if: ${{ !inputs.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -102,28 +106,23 @@ jobs:
 
   check-linux:
     needs: upload-assets
+    if: ${{ !inputs.draft }}
     uses: ./.github/workflows/whole-product.yml
     with:
       release: build-${{ github.run_id }}
 
   publish:
-    if: ${{ !inputs.stage_only }}
+    # With `draft`, the jobs above are all skipped.
+    if: ${{ !failure() && !cancelled() && !inputs.stage_only }}
     needs: [upload-assets, upload-editor-assets, check-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # The tag may go to an earlier commit.
       - name: Move the assets to the nightly release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRAFT: ${{ inputs.draft }}
         run: |
-          build="build-$GITHUB_RUN_ID"
-          mkdir assets
-          gh release download "$build" --dir assets
-          if ! gh release view nightly >/dev/null 2>&1; then
-            gh release create nightly --prerelease --target "$GITHUB_SHA" \
-              --title "Nightly ($GITHUB_REF_NAME)" --notes "Built from $GITHUB_SHA."
-          fi
-          gh release upload nightly assets/* --clobber
-          git push --force origin "$GITHUB_SHA:refs/tags/nightly"
-          gh release edit nightly --notes "Built from $GITHUB_SHA."
-          gh release delete "$build" --cleanup-tag --yes
+          tools/publish_nightly.sh "${DRAFT:-build-$GITHUB_RUN_ID}" ${DRAFT:+tested-draft}

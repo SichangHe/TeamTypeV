@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 name: Proof correspondence
-on: { push: { branches: [main] }, pull_request: {} }
+on: { push: { branches: [main, nightly-cursor] }, pull_request: {} }
 jobs:
   correspondence:   # cheap: python only; fails when repo and proof copies diverge
     runs-on: ubuntu-latest
