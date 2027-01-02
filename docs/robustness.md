@@ -51,6 +51,7 @@ steps, each a working product
   - replaces `doc`, `pending-writes`, `displaced-*`, `.base`, `removed-*`, `open-files`, the base entries in the shared document, `was_written`
   - an older program must refuse the new store, not start empty beside it
 - 4 one editor session for all editors
+  - done but for the release of the Obsidian plugin
   - in `main`: [the session, and `teamtypev save` for a missing daemon](editor-session.md); Emacs, Neovim and VS Code use it. Obsidian keeps its own session and uses `teamtypev save`; that is in the plugin's `main`, not released, and waits for a Nightly with `save`
   - `teamtypev client` keeps the tab's text, unanswered edits and reconnecting; for the other editors it only passes bytes on
   - a plugin reports changes, applies a patch only when it has reported nothing newer, and sends its full text when unsure
@@ -79,12 +80,11 @@ proofs
 - built: recovery from any saved state gives `Clean` with the right base
 
 still possible afterwards
-- until edits have names (step 4): an edit that the document has and whose answer never reached the editor is there twice, once the editor reconnects
+- with an editor that does not name its edits (the plugins before step 4): an edit that the document has and whose answer never reached the editor is there twice, once the editor reconnects
   - also: a line break deleted so and typed again is lost; a line the daemon tells as deleted and new can bring back what was deleted in it
-    - VS Code did so until it moved to `client --session`
   - the daemon is killed after saving it and before sending the answer: about 1 ms (measured), or as long as the editor does not read; at an orderly stop only if it does not read for 2 s
     - with Obsidian on a busy computer, and a new word every few ms: in 26 of 104 kills
-  - not if the editor names its edits (`named_edits.rs`): the store has their numbers. Obsidian does, and Emacs through [`client --session`](editor-session.md)
+  - not if the editor names its edits (`named_edits.rs`): the store has their numbers. Obsidian does, and Emacs, Neovim and VS Code through [`client --session`](editor-session.md)
   - an editor that writes the file itself while no daemon runs does so without those numbers: `teamtypev save` takes them; the released Obsidian plugin does not use it yet
   - the editor is reloaded, or loses its connection, while saving fails
 - an editor that never reports a change
