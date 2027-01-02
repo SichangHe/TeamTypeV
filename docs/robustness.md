@@ -68,7 +68,11 @@ steps, each a working product
     - while the daemon hangs, it waits
     - an older daemon, which cannot name edits, is refused before anything is sent
 - 5 a cursor names the text version it stands in; needs a new peer protocol, so with the next forced one
-- 6 delete the old editor protocol, and models and proofs of deleted code
+- 6 delete code and proofs that nothing needs any more; looked through on Jan 2, 2027, and little is left
+  - the editor protocol stays: `client --session`, `agent-edit`, `teamtypev save` and Obsidian speak it. Only the field `savesFile` can go
+  - the conversion of old folders (`start.rs`) stays while folders from before the store exist; no Nightly has the store yet
+  - `verification/positions` proves an earlier, Ropey-based version of what `position_core.rs` now does, which `verification/inplace` proves as shipped. Deleting a proof needs the human's yes
+  - `concurrency`, `protocol`, `replace_proof` are partly superseded by the proof of `ot_core.rs`; what they alone still show is not known
 
 unexplained: once in 56 runs of the whole-product part `chaos` a line deleted in Neovim returned; replaying a kill between saving and answering did not show it
   - 1 way to it, found by the simulation of step 4: the daemon compared a file that changed while it was down by characters, deleting and typing again a line that stayed, which brought back what a peer deleted in it; not shown to be what `chaos` met
