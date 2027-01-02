@@ -4,6 +4,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use std::fmt::Write as _;
 use std::fs;
 use std::iter::repeat_with;
 use std::path::PathBuf;
@@ -49,6 +50,8 @@ pub fn teamtypev_binary() -> &'static str {
 pub trait Actor: Send {
     async fn apply_random_delta(&mut self);
     async fn content(&self) -> String;
+    /// What tells why it does not have the content that it should.
+    async fn logs(&self) -> String;
     //fn wait_for_sync(&self);
     //async fn set_online(&mut self, online: bool);
 }
@@ -56,6 +59,8 @@ pub trait Actor: Send {
 pub struct Neovim {
     pub nvim: nvim_rs::Neovim<Compat<ChildStdin>>,
     buffer: nvim_rs::Buffer<Compat<ChildStdin>>,
+    /// Where this one logs.
+    state: TempDir,
 }
 
 impl Neovim {
@@ -85,6 +90,10 @@ impl Neovim {
         ));
         // Use binary built for *this* test run, not the system path one
         cmd.env("TEAMTYPEV_BINARY", binary);
+        let state = tempdir().expect("a directory for the logs");
+        // Neovim puts what the client prints into its LSP log, there.
+        cmd.env("XDG_STATE_HOME", state.path());
+        cmd.env("TEAMTYPEV_NVIM_LOGFILE", state.path().join("plugin.log"));
         let (nvim, _, _) = new_child_cmd(&mut cmd, handler).await.unwrap();
 
         // We canonicalize the path here, because on macOS, TempDir gives us paths in /var/, which
@@ -98,7 +107,11 @@ impl Neovim {
 
         let buffer = nvim.get_current_buf().await.unwrap();
 
-        Self { nvim, buffer }
+        Self {
+            nvim,
+            buffer,
+            state,
+        }
     }
 
     /// # Panics
@@ -114,6 +127,11 @@ impl Neovim {
 
 #[async_trait]
 impl Actor for Daemon {
+    /// A daemon logs to this program's output.
+    async fn logs(&self) -> String {
+        String::new()
+    }
+
     async fn apply_random_delta(&mut self) {
         self.document_handle.apply_random_delta().await;
     }
@@ -125,6 +143,9 @@ impl Actor for Daemon {
         string
     }
 }
+
+/// How much of each log [`Actor::logs`] tells.
+const N_LOG_LINES: usize = 100;
 
 #[async_trait]
 impl Actor for Neovim {
@@ -170,6 +191,27 @@ impl Actor for Neovim {
             //.input(&normal_command)
             .await
             .expect("Failed to send input to Neovim");
+    }
+
+    /// Its messages, what its client printed, and what the plugin logged.
+    async fn logs(&self) -> String {
+        let messages = self.nvim.command_output("messages").await;
+        let mut logs = format!("messages:\n{}\n", messages.unwrap_or_default());
+        for name in ["nvim/lsp.log", "plugin.log"] {
+            let log = fs::read(self.state.path().join(name)).unwrap_or_default();
+            let log = String::from_utf8_lossy(&log);
+            let lines: Vec<&str> = log.lines().collect();
+            let n_first = lines.len().min(N_LOG_LINES);
+            let last = &lines[n_first.max(lines.len().saturating_sub(N_LOG_LINES))..];
+            let (first, last) = (lines[..n_first].join("\n"), last.join("\n"));
+            let n = lines.len();
+            // Writing into a `String` does not fail.
+            let _ = writeln!(
+                logs,
+                "{name}, {n} lines, the first:\n{first}\nthe last:\n{last}"
+            );
+        }
+        logs
     }
 
     async fn content(&self) -> String {

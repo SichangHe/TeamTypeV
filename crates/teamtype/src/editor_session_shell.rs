@@ -942,6 +942,9 @@ pub async fn run(base_dir: &Path) -> Result<()> {
     while !shell.is_done {
         tokio::select! {
             message = stdin.next(), if has_tried && deadline.is_none() => {
+                if let Some(Err(error)) = &message {
+                    warn!("Cannot read the plugin, so this client ends: {error:#}");
+                }
                 if let Some(Ok(message)) = message {
                     if shell.plugin(&message)? && shell.to_daemon.is_some() {
                         left.extend(send_what_was_left(base_dir, &name, shell.to_plugin.as_ref(), &shell.resuming));
