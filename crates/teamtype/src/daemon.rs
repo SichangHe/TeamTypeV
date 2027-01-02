@@ -1100,7 +1100,7 @@ impl DocumentActor {
             EditorProtocolMessageFromEditor::Open {
                 session: Some(session),
                 ..
-            } => (self.named_edits).may_open(session, self.files.applied(session).is_some()),
+            } => (self.named_edits).may_open(session, self.files.knows_session(session)),
             EditorProtocolMessageFromEditor::Edit {
                 uri, session, n, ..
             } => match (session, n, self.path_of_uri(uri)) {
@@ -1145,6 +1145,7 @@ impl DocumentActor {
             Some(path) => {
                 let forgotten = self.named_edits.asked(session, path, editor_id);
                 self.forget_sessions(forgotten);
+                self.files.bar_session(session);
                 JSONRPCResponse::RequestSuccess {
                     id,
                     result: if with_version {

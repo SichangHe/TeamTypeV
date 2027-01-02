@@ -51,7 +51,7 @@ steps, each a working product
   - replaces `doc`, `pending-writes`, `displaced-*`, `.base`, `removed-*`, `open-files`, the base entries in the shared document, `was_written`
   - an older program must refuse the new store, not start empty beside it
 - 4 one editor session for all editors
-  - in `main`: [the session, and `teamtypev save` for a missing daemon](editor-session.md); Emacs, Neovim and VS Code use it. Next: Obsidian uses `teamtypev save`
+  - in `main`: [the session, and `teamtypev save` for a missing daemon](editor-session.md); Emacs, Neovim and VS Code use it. Obsidian keeps its own session and uses `teamtypev save`; that is in the plugin's `main`, not released, and waits for a Nightly with `save`
   - `teamtypev client` keeps the tab's text, unanswered edits and reconnecting; for the other editors it only passes bytes on
   - a plugin reports changes, applies a patch only when it has reported nothing newer, and sends its full text when unsure
   - without a daemon, a plugin must not guess what the file already holds: it gives its named edits to a command that opens the store under the daemon's lock, applies them, writes the file and ends
@@ -66,7 +66,6 @@ steps, each a working product
     - from before the edit is sent until its caller is told, a record under `.teamtypev/agent-edits/` names the session, under a hash of (agent, file, old, new), locked while the run lives. The same command run again within 1 h takes an unlocked record: the edit is in, and the text still shows it (holds `new`, and `old` only if `new` does) → it says so and applies nothing; made but changed or undone since → it says so, fails and drops the record, so that the next run applies it; never made → it applies anew; the daemon hangs → it says that this is not known and keeps the record; a session that is forgotten (10,000 newer ones, 30 days, a fresh store) → it says that this is not known, and applies nothing. Of 2 reruns at once, the one that finds the record locked is a new request
     - while the daemon hangs, it waits
     - an older daemon, which cannot name edits, is refused before anything is sent
-  - built, on branch `editor-session`: [the session](editor-session.md) and Emacs
 - 5 a cursor names the text version it stands in; needs a new peer protocol, so with the next forced one
 - 6 delete the old editor protocol, and models and proofs of deleted code
 
@@ -86,7 +85,7 @@ still possible afterwards
   - the daemon is killed after saving it and before sending the answer: about 1 ms (measured), or as long as the editor does not read; at an orderly stop only if it does not read for 2 s
     - with Obsidian on a busy computer, and a new word every few ms: in 26 of 104 kills
   - not if the editor names its edits (`named_edits.rs`): the store has their numbers. Obsidian does, and Emacs through [`client --session`](editor-session.md)
-  - an editor that writes the file itself while no daemon runs does so without those numbers: `teamtypev save` takes them; Obsidian does not use it yet
+  - an editor that writes the file itself while no daemon runs does so without those numbers: `teamtypev save` takes them; the released Obsidian plugin does not use it yet
   - the editor is reloaded, or loses its connection, while saving fails
 - an editor that never reports a change
 - a program that writes a whole file from an old copy
