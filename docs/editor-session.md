@@ -75,6 +75,7 @@ JSON-RPC with `Content-Length`, as before. Notifications, except `hello` and `sa
 | `hello {pid, resuming?: [tab]}` | first; answered with the client's `pid`. `resuming`: this editor [brings texts back](#an-editor-that-brings-texts-back), now these tabs' |
 | `open {tab, uri, text, resume?: {turn, seen}, restored?: tab}` | |
 | `change {tab, region or text, point?}` | `point` (cursor) tells where among equal characters the change was |
+| `unreadable {tab, line}`, `unreadableResume {tab, uri, resume, line}` | for `change` and a resuming `open` whose text an editor cannot send as it is not UTF-8 (Emacs); the client makes the same of one that it cannot read. `line` from 0 |
 | `applied {tab, seen}` | after each patch that was applied |
 | `save {tab, text}` | an error if the client has another `text`: then report the whole text and save again |
 | `cursor {tab, ranges}` | |
@@ -84,8 +85,9 @@ JSON-RPC with `Content-Length`, as before. Notifications, except `hello` and `sa
 |---|---|
 | `opened {tab}` | the daemon shares it |
 | `patch {tab, turn, delta}`, `resend {tab}` | |
-| `stopped {tab, why}` | no longer shared: an ordinary buffer again; say why, try again at the next save |
+| `stopped {tab, why}` | no longer shared: an ordinary buffer again; say why, try again at the next save. By itself, as once a daemon runs, a plugin shares a buffer anew only over a text that it was made from (the file has its text, or one that it had): else what the buffer lacks would count as deleted. In Emacs, one without unsaved text takes the file's first |
 | `connected {up, why?}` | not while a daemon that was found has yet to answer; `why`: the daemon is too old; the tabs wait for the one that replaces it |
+| `unreadable {tab, line}` | a `change`, or an `open` that resumes, held bytes that are not UTF-8, first on this line. Said once, until a `change` with the whole text can be read. An `open` that resumes goes on from the journal's text, never from a newer one of the file, which would count as the user having deleted what others typed |
 | `copied {uri, file}` or `{file, unreadable}` | what an ended editor left was not put into the file; it is in `file`. `unreadable`: a journal that the client could not read is now `file` |
 | `cursor {…}` | as from the daemon; held while a patch is on its way in its tab, and only the newest of each person |
 
@@ -184,6 +186,7 @@ How: the run asks `applied` for each session of `sent`, which also bars what is 
 |---|---|
 | client dies with changes the daemon has not seen, after patches that the editor may or may not have applied | patches are recorded before they are sent, and `seen` says how many of them came before the lost changes |
 | the plugin reports while a patch is on its way | `turn` differs, both sides drop it, the daemon sends it again |
+| a buffer holds bytes that are not UTF-8, so its messages cannot be decoded | the client goes on. Such a `change` ends a turn and says nothing of the text: nothing is sent into the tab until a whole one can be read, and a part of the text is answered with `resend`. Its `save` gets an error; its `open` gets `stopped`, but one that resumes goes on from the journal's text |
 | the plugin changes nothing but drops a patch | an empty edit, so the daemon sends it again |
 | the daemon dies while a patch is on its way to the editor | the client opens only once it knows whether it was applied |
 | the client dies between `applied` and the new `open` | the fold and the new name are recorded before `open`; the daemon answers `null` for it: from `base` |

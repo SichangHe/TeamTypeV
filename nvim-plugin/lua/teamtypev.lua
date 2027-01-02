@@ -225,6 +225,14 @@ local function close(buf, discard, drop)
     end
 end
 
+-- Whether writing the buffer over its file loses nothing of another's.
+local function file_is_known(buf, path, common, reported)
+    local disk = disk_text(path)
+    return disk == nil or disk == common or disk == shared_text(buf) or vim.tbl_contains(reported or {}, disk)
+end
+
+local open_buffer
+
 -- The buffer is an ordinary one again; sharing is tried anew when it is saved.
 local function stopped(tab, why)
     local before = unshared[tab.buf]
@@ -244,12 +252,11 @@ local function stopped(tab, why)
         was_shared = tab.synced or (before and before.was_shared),
     }
     if tab.synced then
-        warn(
-            ("%s is no longer shared: %s. :w writes it as an ordinary file and tries to share it again."):format(
-                tab.path,
-                why
-            )
-        )
+        local known = file_is_known(tab.buf, tab.path, tab.common, tab.reported)
+        local ways = known and ":w writes it as an ordinary file and tries to share it again."
+            or "The file has text that this buffer lacks: :e! takes it and drops what only the buffer has,"
+                .. " while :w, after asking, replaces it, others' text included."
+        warn(("%s is no longer shared: %s. %s"):format(tab.path, why, ways))
     elseif not before or before.why ~= why then
         vim.notify(("TeamTypeV: %s is not shared: %s"):format(tab.path, why), vim.log.levels.INFO)
     end
@@ -306,19 +313,19 @@ local function open_tab(client, buf)
     send_open(tab, tab.opened_with)
 end
 
-local open_buffer
-
+-- Shares a buffer that is not again by itself, only if its text was made from the file's: else what
+-- the buffer lacks would count as deleted, such as what others typed.
 local function share_again(buf)
+    local gone, path = unshared[buf], vim.api.nvim_buf_get_name(buf)
     -- Opening a file that was deleted would create it again.
-    if unshared[buf] and vim.api.nvim_buf_is_loaded(buf) and vim.loop.fs_stat(vim.api.nvim_buf_get_name(buf)) then
+    if
+        gone
+        and vim.api.nvim_buf_is_loaded(buf)
+        and vim.loop.fs_stat(path)
+        and file_is_known(buf, path, gone.common, gone.reported)
+    then
         open_buffer(buf)
     end
-end
-
--- Whether writing the buffer over its file loses nothing of another's.
-local function file_is_known(buf, path, common, reported)
-    local disk = disk_text(path)
-    return disk == nil or disk == common or disk == shared_text(buf) or vim.tbl_contains(reported or {}, disk)
 end
 
 local function remove_dead_journals(buf)
@@ -432,8 +439,14 @@ local function save(buf)
             return not_saved(buf, why)
         end
         if not forced then
-            local kept = is_kept and ". What you typed is kept" or ""
-            return not_saved(buf, why .. kept .. ". :w! writes the file anyway")
+            if why:find("bytes that are not UTF-8", 1, true) then
+                why = why
+                    .. ". Undo, or delete that line, to go on sharing. :w! writes the file anyway,"
+                    .. " over what others typed since"
+            else
+                why = why .. (is_kept and ". What you typed is kept" or "") .. ". :w! writes the file anyway"
+            end
+            return not_saved(buf, why)
         end
         warn(("could not save, so Neovim writes %s itself and shares it anew: %s"):format(path, why))
         close(buf, false, true)
@@ -561,6 +574,7 @@ local function apply_patch(tab, patch)
         vim.o.eventignore = ignored
     end)
     if applied then
+        pcall(changetracker.put_marks_on_characters, buf)
         tab.n_failures, tab.seen = 0, tab.seen + 1
         tab.tick = vim.api.nvim_buf_get_changedtick(buf)
         -- The daemon saved all it was given before it made the patch: nothing older comes again.
@@ -799,6 +813,13 @@ local function on_notification(client, method, params)
                     table.insert(tab.held, params)
                     apply_held(tab)
                     watch_held(tab)
+                elseif method == "unreadable" then
+                    warn(
+                        ("%s: line %d holds bytes that are not UTF-8, so nothing is shared from or into this buffer until that is mended."):format(
+                            tab.path,
+                            params.line
+                        )
+                    )
                 elseif method == "resend" then
                     report(tab, true)
                 elseif method == "stopped" then
@@ -1080,6 +1101,13 @@ local function activate_plugin()
     vim.api.nvim_create_autocmd("BufWritePost", { callback = on_written })
     vim.api.nvim_create_autocmd("BufFilePre", { callback = on_rename_start })
     vim.api.nvim_create_autocmd("BufFilePost", { callback = on_rename_end })
+    vim.api.nvim_create_autocmd("InsertEnter", {
+        callback = function(ev)
+            if tabs[ev.buf] then
+                changetracker.put_cursor_on_character()
+            end
+        end,
+    })
 
     vim.api.nvim_create_autocmd("ModeChanged", {
         pattern = { "\22*:i*", "\19*:i*" },

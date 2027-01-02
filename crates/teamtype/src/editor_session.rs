@@ -629,6 +629,23 @@ pub enum FromPlugin {
         tab: String,
         seen: u64,
     },
+    /// A `change` whose bytes are not UTF-8, so its text is unknown. The shell makes it of what it
+    /// can read; a plugin that cannot send such bytes (Emacs) says it itself. The first such byte is
+    /// on line `line` (from 0) of the text that starts at character `from` of the editor's.
+    Unreadable {
+        tab: String,
+        #[serde(default)]
+        from: usize,
+        line: usize,
+    },
+    /// As [`Self::Unreadable`], for an `open` that resumes: the tab goes on from the journal's text,
+    /// so that what the buffer lacks of others' text never counts as deleted.
+    UnreadableResume {
+        tab: String,
+        uri: String,
+        resume: Resume,
+        line: usize,
+    },
     /// `text`: what the plugin has, which must be what the client has.
     Save {
         tab: String,
@@ -801,6 +818,12 @@ struct Tab {
     id: String,
     journal: Journal,
     link: Link,
+    /// The number of `change`s that the editor reported, which its patches must name. The journal
+    /// has it only as of the last change that changed anything; a resuming editor tells it.
+    turn: u64,
+    /// The line of the first bytes that are not UTF-8, from 1, since a report that could not be
+    /// read and until one can. The editor's text is unknown then: no patch goes to it.
+    unread: Option<usize>,
     /// Until [`Event::Retry`].
     is_waiting: bool,
     owner: Owner,
@@ -823,6 +846,8 @@ impl Tab {
     fn new(id: String, journal: Journal) -> Self {
         Self {
             id,
+            turn: journal.saved.turn,
+            unread: None,
             journal,
             link: Link::Off,
             is_waiting: false,
@@ -1155,12 +1180,43 @@ impl Client {
                 point,
             } => {
                 if let Some(i) = self.index(&tab) {
-                    let turn = self.tabs[i].journal.saved.turn + 1;
+                    self.tabs[i].turn += 1;
+                    let turn = self.tabs[i].turn;
+                    // A region is of a text that a report which could not be read left unknown.
+                    let was_unread = self.tabs[i].unread.is_some();
                     match (text, region) {
-                        (Some(text), _) => self.change(i, &text, point, turn),
-                        (None, Some(region)) if self.change_region(i, &region, turn) => {}
+                        (Some(text), _) => {
+                            self.tabs[i].unread = None;
+                            self.change(i, &text, point, turn);
+                        }
+                        (None, Some(region))
+                            if !was_unread && self.change_region(i, &region, turn) => {}
                         _ => (self.actions).push(notification("resend", &json!({"tab": tab}))),
                     }
+                }
+            }
+            FromPlugin::Unreadable { tab, from, line } => {
+                if let Some(i) = self.index(&tab) {
+                    // A report that cannot be read counts as not made, except that it ends a turn.
+                    self.tabs[i].turn += 1;
+                    let before = self.tabs[i].journal.text.chars().take(from);
+                    let line = before.filter(|c| *c == '\n').count() + line + 1;
+                    self.unreadable(i, line);
+                }
+            }
+            FromPlugin::UnreadableResume {
+                tab,
+                uri,
+                resume,
+                line,
+            } => {
+                // Without a journal there is no text to go on from, and `open` refuses.
+                let text = journal.as_ref().map(|journal| journal.text.clone());
+                let resume = text.is_some().then_some(resume);
+                let resume = resume.unwrap_or(Resume { turn: 1, seen: 0 });
+                self.open(&tab, uri, text.unwrap_or_default(), Some(resume), journal);
+                if let Some(i) = self.index(&tab) {
+                    self.unreadable(i, line + 1);
                 }
             }
             FromPlugin::Applied { tab, seen } => {
@@ -1227,6 +1283,7 @@ impl Client {
                 let turn = journal.saved.turn;
                 self.add(Tab::new(id.to_string(), journal));
                 let i = self.tabs.len() - 1;
+                self.tabs[i].turn = resume.turn;
                 if turn < resume.turn || self.tabs[i].journal.text != text {
                     self.change(i, &text, None, resume.turn);
                 }
@@ -1356,6 +1413,14 @@ impl Client {
         true
     }
 
+    /// Says it once, until the text is read again. `line`: the first that cannot be, from 1.
+    fn unreadable(&mut self, i: usize, line: usize) {
+        if self.tabs[i].unread.replace(line).is_none() {
+            let params = json!({"tab": self.tabs[i].id, "line": line});
+            self.actions.push(notification("unreadable", &params));
+        }
+    }
+
     fn typed(&mut self, i: usize, splices: Vec<Splice>, turn: u64) {
         for splice in splices {
             let Ok(delta) = splice.to_editor_delta(&self.tabs[i].journal.text) else {
@@ -1473,9 +1538,9 @@ impl Client {
 
     /// `delta` is `patch` as the plugin takes it, made of `n` of the daemon's patches.
     fn forward(&mut self, i: usize, patch: Patch, n: u64, delta: &EditorTextDelta) {
-        let turn = self.tabs[i].journal.saved.turn;
+        let (turn, is_unread) = (self.tabs[i].turn, self.tabs[i].unread.is_some());
         let id = self.tabs[i].id.clone();
-        if self.record(i, Record::Forwarded(patch, n)) {
+        if self.record(i, Record::Forwarded(patch, n)) && !is_unread {
             let message = PatchMessage {
                 jsonrpc: "2.0",
                 method: "patch",

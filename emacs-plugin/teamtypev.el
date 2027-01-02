@@ -265,8 +265,34 @@ An indirect buffer has a copy of its base buffer's variables, which are not its 
 (defun teamtypev--send (method params)
   "Send the notification METHOD with PARAMS to the current buffer's client."
   ;; A client that ended takes nothing; `teamtypev--client-lost' tells the next one all.
-  (ignore-errors
-    (jsonrpc-notify (plist-get teamtypev--client :connection) method params)))
+  (condition-case nil
+      (jsonrpc-notify (plist-get teamtypev--client :connection) method params)
+    ;; `json-serialize' takes no text with raw bytes.
+    (wrong-type-argument (teamtypev--unreadable method params))
+    (error nil)))
+
+(defun teamtypev--bad-line (text)
+  "The line of TEXT, from 0, with the first character that is not Unicode, such as a raw byte, or nil."
+  (let ((at (string-match-p "[^\0-\uD7FF\uE000-\U0010FFFF]" text)))
+    (and at (cl-count ?\n text :end at))))
+
+(defun teamtypev--not-utf-8 (line)
+  "Why a buffer whose LINE, from 0, holds raw bytes is not saved or shared."
+  (format "line %d holds bytes that are not UTF-8" (1+ line)))
+
+(defun teamtypev--unreadable (method params)
+  "Tell the client that the text of METHOD and PARAMS could not be sent, as it is not UTF-8."
+  (let ((line (teamtypev--bad-line (teamtypev--buffer-content))))
+    (cond
+     ((not line))
+     ((eq method 'change)
+      (setq-local teamtypev--whole t)
+      (teamtypev--send 'unreadable `(:tab ,teamtypev--tab :line ,line)))
+     ((plist-get params :resume)
+      (setq-local teamtypev--whole t)
+      (teamtypev--send 'unreadableResume `(:tab ,teamtypev--tab :uri ,(plist-get params :uri)
+                                           :resume ,(plist-get params :resume) :line ,line)))
+     (t (teamtypev--stopped (teamtypev--not-utf-8 line))))))
 
 ;;; File Operations
 
@@ -412,8 +438,10 @@ It stays an ordinary buffer, which Emacs saves: it asks first if the file change
         (set-visited-file-modtime '(1 0))))
     (cond
      (was-shared
-      (display-warning 'teamtypev (format "%s is no longer shared: %s.  Emacs saves it as an ordinary file; sharing is tried again when you save."
-                                          buffer-file-name why)))
+      (display-warning 'teamtypev (format "%s is no longer shared: %s.  %s" buffer-file-name why
+                                          (if (teamtypev--file-is-known)
+                                              "Emacs saves it as an ordinary file; sharing is tried again when you save."
+                                            "The file has text that this buffer lacks: M-x revert-buffer takes it and drops what only the buffer has, while saving replaces it, others' text included."))))
      ((not (equal why teamtypev--unshared-because))
       (message "TeamTypeV: %s is not shared: %s" buffer-file-name why)))
     (setq-local teamtypev--unshared-because why)))
@@ -559,8 +587,11 @@ If so, it has recorded all that was reported to it before."
 (defun teamtypev--session-save ()
   "Have the client save.  One that ended, or does not answer, is replaced and asked once more.
 Return nil once saved, else why not, with whether the text is kept."
-  (let ((differences 0)
-        restarted saved failed)
+  (teamtypev--report)
+  (let* ((line (teamtypev--bad-line (teamtypev--buffer-content)))
+         (differences 0)
+         (failed (and line (list (teamtypev--not-utf-8 line))))
+         restarted saved)
     (while (not (or saved failed))
       (let* ((client teamtypev--client)
              (connection (plist-get client :connection))
@@ -612,7 +643,12 @@ and the user says to write it anyway.  Only then does Emacs write what TeamTypeV
       (`(,why . ,kept)
        (unless (yes-or-no-p (format "TeamTypeV did not save %s: %s.%s  Write it anyway? "
                                     (file-name-nondirectory buffer-file-name) why
-                                    (if kept "  What you typed is kept." "")))
+                                    (cond
+                                     ((string-match-p "bytes that are not UTF-8" why)
+                                      "  Undo, or delete that line, to go on sharing; writing it anyway \
+overwrites what others typed since.")
+                                     (kept "  What you typed is kept.")
+                                     (t ""))))
          (user-error "TeamTypeV: %s is not saved: %s" buffer-file-name why))
        (teamtypev--close-file nil t)
        ;; Else Emacs, which minds the file again from here on, asks a second time.
@@ -667,10 +703,15 @@ and the user says to write it anyway.  Only then does Emacs write what TeamTypeV
        (t
         (dolist (buffer (teamtypev--base-buffers))
           (with-current-buffer buffer
-            ;; Opening a file that was deleted would create it again.
+            ;; Opening a file that was deleted would create it again.  By itself, a buffer is shared
+            ;; again only if its text was made from the file's: else what it lacks, such as what others
+            ;; typed, would count as deleted.  One without unsaved text takes the file's instead.
             (when (and teamtypev--unshared-because (not teamtypev--client)
                        buffer-file-name (file-exists-p buffer-file-name))
-              (teamtypev--file-opened)))))))
+              (cond
+               ((teamtypev--file-is-known) (teamtypev--file-opened))
+               ;; `teamtypev--file-opened' runs after it.
+               ((not (buffer-modified-p)) (revert-buffer t t t)))))))))
      ((and (string= method "copied") (eq (plist-get params :unreadable) t))
       (display-warning 'teamtypev (format "The client could not read what it had kept of a shared file, which may hold text that was never shared: it is in %s"
                                           (plist-get params :file))))
@@ -692,6 +733,9 @@ and the user says to write it anyway.  Only then does Emacs write what TeamTypeV
            (when teamtypev--opened-with
              (setq-local teamtypev--opened-with nil)
              (teamtypev--report)))
+          ("unreadable"
+           (display-warning 'teamtypev (format "%s: line %d holds bytes that are not UTF-8, so nothing is shared from or into this buffer until that is mended."
+                                               teamtypev--file (plist-get params :line))))
           ("resend"
            (setq-local teamtypev--whole t)
            (teamtypev--report t))

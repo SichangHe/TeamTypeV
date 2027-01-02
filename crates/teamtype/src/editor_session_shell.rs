@@ -34,7 +34,7 @@ use crate::editor_protocol::{
     EditorProtocolMessageFromEditor as ToDaemon, EditorProtocolMessageToEditor as ToEditor,
     IncomingMessage, JSONRPCId, JSONRPCResponse, OutgoingMessage,
 };
-use crate::editor_session::{Action, Client, Event, FromPlugin, Journal, Record, Splice};
+use crate::editor_session::{Action, Client, Event, FromPlugin, Journal, Record, Resume, Splice};
 use crate::jsonrpc_forwarder::{ContentLengthCodec, JSONRPCForwarder as _, UnixJSONRPCForwarder};
 use crate::path::{AbsolutePath, FileUri};
 use crate::store::{self, Busy, SAVING_FILE, STORE_FILE};
@@ -372,6 +372,53 @@ async fn stop_the_daemon(base_dir: PathBuf, daemon: DocumentActorHandle) {
     let _ = fs::remove_file(base_dir.join(sandbox::STORE_DIR).join(SAVING_FILE));
 }
 
+/// What can be told of a message that is not UTF-8. `serde_json` takes a string as bytes whatever
+/// they are, and does not look into those that are skipped.
+#[derive(Deserialize)]
+struct Unreadable {
+    id: Option<Value>,
+    method: String,
+    params: UnreadableParams,
+}
+
+#[derive(Deserialize)]
+struct UnreadableParams {
+    #[serde(default)]
+    tab: String,
+    #[serde(default)]
+    uri: String,
+    resume: Option<Resume>,
+    text: Option<Bytes>,
+    region: Option<UnreadableRegion>,
+}
+
+#[derive(Deserialize)]
+struct UnreadableRegion {
+    from: usize,
+    text: Bytes,
+}
+
+#[derive(Default)]
+struct Bytes(Vec<u8>);
+
+impl<'de> Deserialize<'de> for Bytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = Bytes;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Bytes, E> {
+                Ok(Bytes(bytes.to_vec()))
+            }
+        }
+        deserializer.deserialize_bytes(Visitor)
+    }
+}
+
 /// What an editor without a session says on the standard input of `teamtypev save`. It may be
 /// said again after any failure or kill, with the same text or a newer one: docs/editor-session.md.
 #[derive(Deserialize)]
@@ -407,6 +454,7 @@ pub async fn save(base_dir: &Path, file: &Path) -> Result<()> {
     let _limit = end_unless_saved();
     let mut stdin = FramedRead::new(tokio::io::stdin(), ContentLengthCodec);
     let input = stdin.next().await.context("the input is cut off")??;
+    let input = input.map_err(|_| anyhow::anyhow!("the input is not UTF-8"))?;
     let saving: Saving = serde_json::from_str(&input).context("cannot read the input")?;
     let uri = AbsolutePath::try_from(std::path::absolute(file)?)?
         .to_file_uri()
@@ -810,6 +858,72 @@ impl Shell {
     }
 
     /// A message of the plugin. `true`: there is now more of what ended editors left to send.
+    /// A message that is not UTF-8, which the plugin made of a text that is not: the client goes
+    /// on, and says which tab and line.
+    fn unreadable(&mut self, message: &[u8]) -> Result<()> {
+        let message: Unreadable = match serde_json::from_slice(message) {
+            Ok(message) => message,
+            Err(error) => {
+                warn!("The plugin sent what cannot be read: {error}");
+                return Ok(());
+            }
+        };
+        let params = message.params;
+        let (from, text) = match (params.text, params.region) {
+            (Some(text), _) => (0, text),
+            (None, Some(region)) => (region.from, region.text),
+            (None, None) => (0, Bytes::default()),
+        };
+        let line = match std::str::from_utf8(&text.0) {
+            Ok(_) => 0,
+            Err(error) => {
+                let before = &text.0[..error.valid_up_to()];
+                before.split(|byte| *byte == b'\n').count() - 1
+            }
+        };
+        let (tab, uri) = (params.tab.clone(), params.uri);
+        let event = match params.resume {
+            _ if message.method == "change" => Some(FromPlugin::Unreadable { tab, from, line }),
+            Some(resume) if message.method == "open" => Some(FromPlugin::UnreadableResume {
+                tab,
+                uri,
+                resume,
+                line,
+            }),
+            _ => None,
+        };
+        if let Some(event) = event {
+            let journal = match &event {
+                FromPlugin::UnreadableResume { tab, .. } => self.journals.take(tab),
+                _ => None,
+            };
+            return self.step(Event::Plugin {
+                id: None,
+                message: event,
+                journal: journal.map(|(journal, _)| Box::new(journal)),
+            });
+        }
+        let why = format!("line {} holds bytes that are not UTF-8", line + 1);
+        let answer = match message.id {
+            Some(id) => {
+                let error = json!({"code": -32700, "message": why});
+                json!({"jsonrpc": "2.0", "id": id, "error": error})
+            }
+            None if message.method == "open" => {
+                let params = json!({"tab": params.tab, "why": why});
+                json!({"jsonrpc": "2.0", "method": "stopped", "params": params})
+            }
+            None => {
+                warn!("Could not read `{}`: {why}", message.method);
+                return Ok(());
+            }
+        };
+        if let Some(to_plugin) = &self.to_plugin {
+            let _ = to_plugin.send(answer.to_string());
+        }
+        Ok(())
+    }
+
     fn plugin(&mut self, message: &str) -> Result<bool> {
         let had_hello = self.has_hello;
         let mut has_unsent = false;
@@ -868,7 +982,8 @@ impl Shell {
                 tab,
                 resume: Some(_),
                 ..
-            } => self
+            }
+            | FromPlugin::UnreadableResume { tab, .. } => self
                 .journals
                 .take(tab)
                 .map(|(journal, _)| Box::new(journal)),
@@ -1020,6 +1135,13 @@ pub async fn run(base_dir: &Path) -> Result<()> {
                     warn!("Cannot read the plugin, so this client ends: {error:#}");
                 }
                 if let Some(Ok(message)) = message {
+                    let message = match message {
+                        Ok(message) => message,
+                        Err(bytes) => {
+                            shell.unreadable(&bytes)?;
+                            continue;
+                        }
+                    };
                     if shell.plugin(&message)? && shell.to_daemon.is_some() {
                         left.extend(send_what_was_left(base_dir, &name, shell.to_plugin.as_ref(), &shell.resuming));
                     }
