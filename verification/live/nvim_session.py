@@ -445,6 +445,20 @@ def client_ended_while_a_patch_waits() -> None:
     check(nvim.text(file) == folder.read("a.txt") == "others\nalpha\n", f"{nvim.text(file)!r}")
 
 
+def others_text_around_the_cursor_splits_no_character() -> None:
+    """Another replaces what is under the cursor of a user in insert mode, who then types on."""
+    folder, nvim, file = shared("split", {"a.txt": "abcd\n"})
+    nvim.keys("gg0lli")
+    time.sleep(0.5)
+    folder.outside("a.txt", lambda _: "a\U0001f49ad\n")
+    until("the character", lambda: "\U0001f49a" in nvim.text(file))
+    nvim.keys("Z<Esc>")
+    until("what is typed", lambda: "Z" in folder.read("a.txt"))
+    agrees(folder, nvim, "a.txt")
+    check("\U0001f49a" in folder.read("a.txt"), folder.read("a.txt"))
+    check("keeps ending" not in nvim.messages(), nvim.messages())
+
+
 def an_unused_menu_does_not_hide_others_text() -> None:
     """A menu that opened while the user types, with nothing chosen, is closed after a while. What the
     user typed just then comes after it, as typed."""
@@ -836,6 +850,7 @@ CASES: list[Callable[[], None]] = [
     only_lines_below_a_selection_come_at_once,
     client_ended_while_a_patch_waits,
     an_unused_menu_does_not_hide_others_text,
+    others_text_around_the_cursor_splits_no_character,
 ]
 
 WAITING: list[Callable[[], None]] = [
