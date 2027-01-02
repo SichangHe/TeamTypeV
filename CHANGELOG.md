@@ -8,6 +8,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 # Unreleased
 
+- A buffer whose resume is refused after a restart of `teamtypev client` is shared again where nothing is lost, also when the new client reached the daemon first.
 - Neovim: typing on after others changed the text around the cursor no longer cuts a character such as an emoji in two, which ended the sharing.
 - Neovim and Emacs: a buffer that stopped being shared is no longer shared again by itself over a file that others changed meanwhile, which deleted what they had typed.
 - A buffer that holds bytes which are not UTF-8 no longer ends the sharing: you are told the line, and it goes on once that is mended.

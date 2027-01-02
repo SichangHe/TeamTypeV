@@ -19,7 +19,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from emacs_session import STARTED, WORK, Folder, check, end, once, run_cases, start, stop, until
+from emacs_session import STARTED, WORK, Folder, check, end, once, resumes_after_connected, run_cases, start, stop, until
 
 LIVE = Path(__file__).resolve().parent
 NVIM = os.environ.get("TEAMTYPEV_NVIM_BINARY") or shutil.which("nvim") or "nvim"
@@ -498,6 +498,30 @@ def refused_resume_deletes_no_text_of_others() -> None:
     check(":e! takes it" in nvim.messages(), nvim.messages())
 
 
+def refused_resume_shares_again(first: str) -> None:
+    """The file has the buffer's text, so the buffer is shared anew by itself, whether the next client
+    says `first` that the resume is refused or that it is connected."""
+    folder = Folder(f"again-{first}", {"a.txt": "alpha\n"})
+    folder.up()
+    nvim = Nvim(f"again-{first}", resumes_after_connected(first) if first == "connected" else None)
+    file = folder.path / "a.txt"
+    nvim.open(file)
+    # A buffer that never reported anything is resumed all the same.
+    nvim.type(file, "mine")
+    check(nvim.command("write") == "", nvim.messages())
+    pid = client_pid(nvim)
+    for journal in (folder.path / ".teamtypev/tabs").glob("*"):
+        journal.unlink()
+    if first == "stopped":
+        folder.down()
+    os.kill(pid, signal.SIGKILL)
+    until("the warning", lambda: "is no longer shared" in nvim.messages())
+    if first == "stopped":
+        folder.up()
+    until("shared again", lambda: nvim.shared(file))
+    both_ways(folder, nvim, "a.txt", "1")
+
+
 def broken_buffer_deletes_no_text_of_others(ends: str) -> None:
     """The client or the daemon is killed while the buffer lacks what others typed, and cannot be read."""
     folder, nvim, file = shared(f"unmended-{ends}", {"a.txt": "alpha\n"})
@@ -929,6 +953,7 @@ CASES: list[Callable[[], None]] = [
     others_text_leaves_no_mark_inside_a_character,
     bytes_that_are_not_utf_8_wait_until_mended,
     refused_resume_deletes_no_text_of_others,
+    *[lambda first=first: refused_resume_shares_again(first) for first in ["stopped", "connected"]],
     *[lambda ends=ends: broken_buffer_deletes_no_text_of_others(ends) for ends in ["client", "daemon"]],
     others_text_around_the_cursor_splits_no_character,
 ]

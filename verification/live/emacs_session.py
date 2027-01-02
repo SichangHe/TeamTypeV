@@ -237,9 +237,46 @@ def refused_resume_deletes_no_text_of_others() -> None:
     check("M-x revert-buffer takes it" in emacs.messages(), emacs.messages())
 
 
-def refused_resume_of_a_saved_buffer_takes_the_file() -> None:
-    """A buffer without unsaved text has nothing to lose: it takes the file's and is shared again."""
-    folder, emacs, file = shared("stale", {"a.txt": "alpha\n"})
+def resumes_after_connected(name: str) -> Path:
+    """Programs whose client gets an `open` that resumes only once it has said that it is connected."""
+    programs = WORK / f"late-resume-{name}"
+    programs.mkdir()
+    real = shutil.which("teamtypev")
+    _ = (programs / "teamtypev").write_text(f"""#!{sys.executable}
+import os, subprocess, sys, threading
+if "client" not in sys.argv:
+    os.execv({real!r}, sys.argv)
+client = subprocess.Popen([{real!r}, *sys.argv[1:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+connected = threading.Event()
+def answer():
+    while said := client.stdout.read1():
+        sys.stdout.buffer.write(said)
+        sys.stdout.buffer.flush()
+        if b'"up":true' in said:
+            connected.set()
+threading.Thread(target=answer).start()
+while header := sys.stdin.buffer.readline():
+    length = int(header.split(b":")[1])
+    _ = sys.stdin.buffer.readline()
+    body = sys.stdin.buffer.read(length)
+    if b'"resume"' in body:
+        _ = connected.wait(10)
+    client.stdin.write(header + b"\\r\\n" + body)
+    client.stdin.flush()
+client.stdin.close()
+""")
+    (programs / "teamtypev").chmod(0o755)
+    return programs
+
+
+def refused_resume_of_a_saved_buffer_takes_the_file(first: str) -> None:
+    """A buffer without unsaved text has nothing to lose: it takes the file's and is shared again,
+    whether the next client says `first` that the resume is refused or that it is connected."""
+    folder = Folder(f"stale-{first}", {"a.txt": "alpha\n"})
+    folder.up()
+    emacs = Emacs(f"stale-{first}", resumes_after_connected(first) if first == "connected" else None)
+    file = folder.path / "a.txt"
+    emacs.open(file)
     # A buffer that never reported anything is resumed all the same.
     emacs.type(file, "mine\\n")
     emacs.save(file)
@@ -249,8 +286,12 @@ def refused_resume_of_a_saved_buffer_takes_the_file() -> None:
     time.sleep(1)
     for journal in (folder.path / ".teamtypev/tabs").glob("*"):
         journal.unlink()
+    if first == "stopped":
+        folder.down()
     os.kill(pid, signal.SIGKILL)
     until("the warning", lambda: "is no longer shared" in emacs.messages())
+    if first == "stopped":
+        folder.up()
     until("theirs in the shared buffer", lambda: emacs.has(file, "theirs")
           and emacs.within(file, "teamtypev--synced") == "t")
     both_ways(folder, emacs, "a.txt", "1")
@@ -1000,7 +1041,9 @@ def client_ended_while_a_patch_waits() -> None:
 
 
 CASES = [
-    revert, raw_bytes_wait_until_mended, refused_resume_deletes_no_text_of_others, refused_resume_of_a_saved_buffer_takes_the_file, indirect_buffer, saved_without_a_daemon, saved_while_the_daemon_is_away,
+    revert, raw_bytes_wait_until_mended, refused_resume_deletes_no_text_of_others, 
+    *[lambda first=first: refused_resume_of_a_saved_buffer_takes_the_file(first) for first in ["stopped", "connected"]],
+    indirect_buffer, saved_without_a_daemon, saved_while_the_daemon_is_away,
     *[lambda how=how, other=other: left(how, other)
       for how, other in [("kill", "none"), ("kill", "same"), ("kill", "rewrite"), ("quit", "none")]],
     deleted_while_the_daemon_is_away, daemon_updated, full_disk, two_emacs, crlf_and_no_utf_8, narrowed_two_windows_and_major_mode, renamed,

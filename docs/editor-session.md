@@ -86,7 +86,7 @@ JSON-RPC with `Content-Length`, as before. Notifications, except `hello` and `sa
 | `opened {tab}` | the daemon shares it |
 | `patch {tab, turn, delta}`, `resend {tab}` | |
 | `stopped {tab, why}` | no longer shared: an ordinary buffer again; say why, try again at the next save. By itself, as once a daemon runs, a plugin shares a buffer anew only over a text that it was made from (the file has its text, or one that it had): else what the buffer lacks would count as deleted. In Emacs, one without unsaved text takes the file's first |
-| `connected {up, why?}` | not while a daemon that was found has yet to answer; `why`: the daemon is too old; the tabs wait for the one that replaces it |
+| `connected {up, why?}` | not while a daemon that was found has yet to answer; `why`: the daemon is too old; the tabs wait for the one that replaces it. Said again after a refused resume if the daemon is there, so that the plugin tries to share it anew |
 | `unreadable {tab, line}` | a `change`, or an `open` that resumes, held bytes that are not UTF-8, first on this line. Said once, until a `change` with the whole text can be read. An `open` that resumes goes on from the journal's text, never from a newer one of the file, which would count as the user having deleted what others typed |
 | `copied {uri, file}` or `{file, unreadable}` | what an ended editor left was not put into the file; it is in `file`. `unreadable`: a journal that the client could not read is now `file` |
 | `cursor {…}` | as from the daemon; held while a patch is on its way in its tab, and only the newest of each person |

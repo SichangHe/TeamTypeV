@@ -1275,7 +1275,7 @@ impl Client {
                     && !saved.closing;
                 saved.pid = pid;
                 if !fits || journal.apply(&Record::Applied(resume.seen)).is_err() {
-                    return self.refuse(id, "the client's record is older than the buffer");
+                    return self.refuse_resume(id, "the client's record is older than the buffer");
                 }
                 // The rest of them the plugin dropped, or never got.
                 journal.drop_pending();
@@ -1304,7 +1304,7 @@ impl Client {
                 let ahead = text.clone();
                 self.add(Tab::new(id.to_string(), Journal { saved, text, ahead }));
             }
-            (Some(_), _) => self.refuse(
+            (Some(_), _) => self.refuse_resume(
                 id,
                 "what the client kept of this buffer is gone or cannot be read",
             ),
@@ -1376,6 +1376,16 @@ impl Client {
         if is_opened {
             let params = json!({"tab": id});
             self.actions.push(notification("opened", &params));
+        }
+    }
+
+    /// A plugin tries on `connected` to share anew what is not shared. A restarted client may have
+    /// said it before it refuses the `open` that resumes, so it says it again after the refusal.
+    fn refuse_resume(&mut self, tab: &str, why: &str) {
+        self.refuse(tab, why);
+        if self.daemon == Daemon::Up {
+            self.actions
+                .push(notification("connected", &json!({"up": true})));
         }
     }
 
