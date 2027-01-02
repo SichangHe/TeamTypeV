@@ -301,8 +301,9 @@ exit 0
     def test_resize_and_interrupt(self):
         helper = self.work / "resize"
         helper.write_text(
-            '#!/bin/sh\nprintf "RESIZE_READY\\n"\n'
-            "trap 'stty size; exit 0' WINCH\nwhile :; do sleep 0.1; done\n"
+            # The trap first: a resize before it would be lost, and the script never end.
+            "#!/bin/sh\ntrap 'stty size; exit 0' WINCH\n"
+            'printf "RESIZE_READY\\n"\nwhile :; do sleep 0.1; done\n'
         )
         helper.chmod(0o755)
         run(
