@@ -26,6 +26,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use automerge::sync::State as SyncState;
@@ -53,6 +54,10 @@ const N_EDITORS: usize = 2;
 /// Processes that send what ended editors left, after the editors' own.
 const N_LEFT: usize = 2;
 const N_STEPS: usize = 500;
+/// Of the 100 seeds of the silent editor, at most so many may end with a word torn. As many did
+/// when every patch reached the client on its own: 16 of 1000 seeds, against 15 with patches joined.
+const MAX_TORN_AFTER_SILENCE: usize = 3;
+
 /// Of the 300 default seeds, those that are known to end with a word torn that Automerge alone
 /// keeps whole: the editor protocol places by position, with nothing to anchor to
 /// (`docs/editor-session.md`). Any other seed that breaks a rule fails the test.
@@ -210,6 +215,10 @@ struct World {
     /// Clients of editors that ended, sending what those left.
     journals: BTreeMap<String, Vec<Record>>,
     locks: BTreeMap<String, usize>,
+    /// The steps in which editor 0 does nothing, as one that is suspended, while the peer types.
+    silent: Range<usize>,
+    /// Client 0 ends, and one goes on from its journals, after every step in which patches wait.
+    restarts_composing: bool,
     /// For how many steps a daemon that starts or ends still has the store.
     n_locked_steps: usize,
     chars: BTreeMap<char, Fate>,
@@ -302,6 +311,8 @@ impl World {
                 .collect(),
             journals: BTreeMap::new(),
             locks: BTreeMap::new(),
+            silent: 0..0,
+            restarts_composing: false,
             n_locked_steps: 0,
             chars: BTreeMap::new(),
             words: vec![],
@@ -310,7 +321,7 @@ impl World {
                 .take(N_EDITORS + 1)
                 .collect(),
             finished: BTreeSet::new(),
-            next_char: u32::from('一'),
+            next_char: u32::from('🀀'),
             n_connections: 0,
             n_tabs: 0,
             n_clients: 0,
@@ -794,6 +805,16 @@ impl World {
     }
 
     fn open_message(&self, i: usize, resume: Option<Resume>) -> FromPlugin {
+        if let Some(resume) = resume
+            && self.editors[i].is_unreadable
+        {
+            return FromPlugin::UnreadableResume {
+                tab: self.editors[i].tab.clone(),
+                uri: self.uri(),
+                resume,
+                line: 0,
+            };
+        }
         FromPlugin::Open {
             tab: self.editors[i].tab.clone(),
             uri: self.uri(),
@@ -864,15 +885,21 @@ impl World {
         if self.editors[i].opened_with.is_some() {
             return self.start_client(i, None);
         }
-        // All that the buffer has is in the text of the `open`.
-        self.editors[i].is_unreported = false;
-        self.editors[i].told = Some(self.editors[i].buffer.clone());
         let resume = Resume {
             turn: self.editors[i].turn,
             seen: self.editors[i].seen,
         };
-        let untold = std::mem::take(&mut self.editors[i].untold);
-        self.editors[i].unjournaled.extend(untold);
+        if self.editors[i].is_unreadable {
+            // The client cannot read the text of the `open`: a later report tells it.
+            self.editors[i].is_unreported = true;
+            self.editors[i].told = None;
+        } else {
+            // All that the buffer has is in the text of the `open`.
+            self.editors[i].is_unreported = false;
+            self.editors[i].told = Some(self.editors[i].buffer.clone());
+            let untold = std::mem::take(&mut self.editors[i].untold);
+            self.editors[i].unjournaled.extend(untold);
+        }
         self.start_client(i, Some(resume));
     }
 
@@ -1038,6 +1065,10 @@ impl World {
                     connection.up.push_back((id, message));
                 }
             }
+            Action::Patch(message) => {
+                let message = serde_json::from_str(&message).expect("JSON");
+                self.perform(i, Action::Plugin(message));
+            }
             Action::Plugin(message) => {
                 if i < N_EDITORS && self.editors[i].is_alive {
                     self.editors[i].inbox.push_back(message);
@@ -1132,7 +1163,8 @@ impl World {
                 tab,
                 resume: Some(_),
                 ..
-            } => Some(tab.clone()),
+            }
+            | FromPlugin::UnreadableResume { tab, .. } => Some(tab.clone()),
             _ => None,
         };
         let number = self.processes[i].as_ref().map(|p| p.number);
@@ -1697,6 +1729,14 @@ impl World {
         if (38..85).contains(&choice) && self.rng.random_bool(0.2) {
             i = N_EDITORS + self.rng.random_range(0..N_LEFT);
         }
+        let is_silent = self.silent.contains(&self.log.len());
+        if is_silent {
+            self.type_while_silent();
+            // Its own: what it types, reads and does, and its death.
+            if i == 0 && matches!(choice, 0..38 | 85 | 97..) {
+                return;
+            }
+        }
         match choice {
             0..10 if is_alive => self.type_in_editor(i),
             10..13 if is_alive => self.delete_in_editor(i),
@@ -1743,6 +1783,46 @@ impl World {
         }
     }
 
+    fn restart_if_composing(&mut self) {
+        let is_composing = |p: &Process| p.client.is_composing();
+        if self.restarts_composing && self.processes[0].as_ref().is_some_and(is_composing) {
+            self.kill_client(0);
+            if self.editors[0].is_alive {
+                self.resume(0);
+            }
+        }
+    }
+
+    /// What the peer typed reaches the client of the silent editor, which gets at most 1 patch.
+    fn type_while_silent(&mut self) {
+        if self.daemon.is_up && self.rng.random_bool(0.3) {
+            // At times in several places: then the daemon's patch is of several too.
+            for _ in 0..self.rng.random_range(1..4) {
+                self.type_at_peer();
+            }
+            self.sync_peer_fully_and_tell_editors();
+        }
+        while self.processes[0]
+            .as_ref()
+            .is_some_and(|p| !p.connection.down.is_empty())
+        {
+            self.client_reads_daemon(0, None);
+        }
+        let editor = &self.editors[0];
+        let tab = editor.tab.as_str();
+        // Those of an earlier turn were crossed by a change that was still on its way.
+        let is_patch = |m: &&Value| {
+            m["method"] == "patch"
+                && m["params"]["tab"] == tab
+                && m["params"]["turn"] == editor.turn
+        };
+        let n_waiting = editor.inbox.iter().filter(is_patch).count();
+        assert!(
+            n_waiting <= 1,
+            "{n_waiting} patches wait for a silent editor"
+        );
+    }
+
     fn is_at_rest(&self) -> bool {
         let quiet = |p: &Process| {
             p.connection.id.is_some() && p.connection.up.is_empty() && p.connection.down.is_empty()
@@ -1764,7 +1844,8 @@ impl World {
             self.start_daemon();
         }
         for round in 0.. {
-            assert!(round < 200, "no rest: {:?}", self.stuck());
+            // A client reads 1 message of the daemon per round, and a long run leaves many.
+            assert!(round < 3 * N_STEPS, "no rest: {:?}", self.stuck());
             for i in 0..N_EDITORS {
                 if !self.editors[i].is_alive {
                     while self.processes[i].is_some() {
@@ -1879,13 +1960,6 @@ impl World {
                 return Err(format!("{c} {what} in {text:?}"));
             }
         }
-        let is_twice = |c: &char| self.chars[c].restored_by.len() > 1;
-        for word in self.words.iter().filter(|w| !w.iter().any(is_twice)) {
-            if is_torn(word, &chars) && !self.is_torn_without_session(word, &chars) {
-                let word: String = word.iter().collect();
-                return Err(format!("{word} torn in {text:?}"));
-            }
-        }
         for sentence in &self.sentences {
             // What undo put back may be anywhere beside what others typed at that place meanwhile.
             let at = sentence
@@ -1896,6 +1970,13 @@ impl World {
                 .collect();
             if at.windows(2).any(|pair| pair[1] < pair[0]) {
                 return Err(format!("{sentence:?} out of order in {text:?}"));
+            }
+        }
+        let is_twice = |c: &char| self.chars[c].restored_by.len() > 1;
+        for word in self.words.iter().filter(|w| !w.iter().any(is_twice)) {
+            if is_torn(word, &chars) && !self.is_torn_without_session(word, &chars) {
+                let word: String = word.iter().collect();
+                return Err(format!("{word} torn in {text:?}"));
             }
         }
         Ok(())
@@ -1916,6 +1997,8 @@ fn run(
     n_steps: usize,
     tally: Option<&mut (usize, usize)>,
     ends_in_patch: f64,
+    silent: Range<usize>,
+    restarts_composing: bool,
     unreadable: f64,
 ) -> Result<(), String> {
     let restores = tally.is_some();
@@ -1930,12 +2013,15 @@ fn run(
         let mut world = World::new(seed, base);
         world.restores = restores;
         world.ends_in_patch = ends_in_patch;
+        world.silent = silent;
+        world.restarts_composing = restarts_composing;
         world.unreadable = unreadable;
         for i in 0..N_EDITORS {
             world.start_editor(i);
         }
         for _ in 0..n_steps {
             world.step();
+            world.restart_if_composing();
         }
         // All is mended in the end.
         world.unreadable = 0.0;
@@ -1981,7 +2067,15 @@ fn check(restores: bool) {
         &ALSO
     };
     for seed in seeds.unwrap_or(0..300).chain(also.iter().copied()) {
-        if let Err(why) = run(seed, N_STEPS, restores.then_some(&mut tally), 0.0, 0.0) {
+        if let Err(why) = run(
+            seed,
+            N_STEPS,
+            restores.then_some(&mut tally),
+            0.0,
+            0..0,
+            false,
+            0.0,
+        ) {
             let kind = ["doubled", "returned", "torn"]
                 .into_iter()
                 .find(|kind| why.contains(kind));
@@ -2005,9 +2099,48 @@ fn check(restores: bool) {
 #[test]
 fn an_editor_that_ends_while_a_patch_is_unanswered_doubles_nothing() {
     let failed: Vec<(u64, String)> = (0..100)
-        .filter_map(|seed| Some((seed, run(seed, N_STEPS, None, 0.05, 0.0).err()?)))
+        .filter_map(|seed| {
+            Some((
+                seed,
+                run(seed, N_STEPS, None, 0.05, 0..0, false, 0.0).err()?,
+            ))
+        })
         .collect();
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[test]
+fn an_editor_that_is_silent_for_very_long_gets_what_it_missed_as_1_patch() {
+    let (torn, failed): (Vec<_>, Vec<_>) = (0..100)
+        .filter_map(|seed| {
+            Some((
+                seed,
+                run(seed, 3 * N_STEPS, None, 0.0, 100..1200, false, 0.0).err()?,
+            ))
+        })
+        .partition(|(_, why)| why.contains(" torn in "));
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(torn.len() <= MAX_TORN_AFTER_SILENCE, "{torn:?}");
+}
+
+#[test]
+fn a_client_that_ends_whenever_patches_wait_goes_on_from_its_journal() {
+    let (torn, failed): (Vec<_>, Vec<_>) = (0..600)
+        .filter_map(|seed| {
+            let (n_steps, silent) = if seed < 500 {
+                (N_STEPS, 0..0)
+            } else {
+                (3 * N_STEPS, 100..1200)
+            };
+            Some((
+                seed,
+                run(seed, n_steps, None, 0.0, silent, true, 0.0).err()?,
+            ))
+        })
+        .partition(|(_, why)| why.contains(" torn in "));
+    assert!(failed.is_empty(), "{failed:?}");
+    // A known limit of the protocol (`docs/editor-session.md`).
+    assert!(torn.len() <= 5, "{torn:?}");
 }
 
 /// The simulation rarely has a connection end while a patch is on its way to the editor.
@@ -2217,7 +2350,15 @@ fn a_seed_fixes_its_whole_run() {
     let trace_of = |seed, restores: bool| {
         RECORDED.set(Some(vec![]));
         let mut tally = (0, 0);
-        let result = run(seed, N_STEPS, restores.then_some(&mut tally), 0.0, 0.0);
+        let result = run(
+            seed,
+            N_STEPS,
+            restores.then_some(&mut tally),
+            0.0,
+            0..0,
+            false,
+            0.0,
+        );
         let mut trace = RECORDED.take().expect("recorded");
         // Each run has a directory of its own.
         let dir = trace.remove(0);
@@ -2251,67 +2392,213 @@ fn a_seed_fixes_its_whole_run() {
     assert!(differing.is_empty(), "{:#?}", differing.first());
 }
 
-/// A client with 1 shared tab `t` of `file:///f`, and what it sends the plugin.
-fn driven(text: &str) -> Client {
-    let mut client = Client::new("c".into());
-    let open = FromPlugin::Open {
-        tab: "t".into(),
-        uri: "file:///f".into(),
-        text: text.into(),
-        resume: None,
-        restored: None,
-    };
-    told(&mut client, open);
-    client.step(Event::Connected);
-    for (id, result) in [(1, json!({"namedEdits": 1})), (2, json!({}))] {
-        let result = Ok(result);
-        client.step(Event::Answer { id, result });
+/// A client with 1 shared tab `t` of `file:///f`, driven by hand.
+struct Driven(Client);
+
+impl Driven {
+    fn new(text: &str) -> Self {
+        let mut driven = Self(Client::new("c".into()));
+        driven.plugin(FromPlugin::Open {
+            tab: "t".into(),
+            uri: "file:///f".into(),
+            text: text.into(),
+            resume: None,
+            restored: None,
+        });
+        driven.0.step(Event::Connected);
+        driven.answer(1, json!({"namedEdits": 1}));
+        driven.answer(2, json!({}));
+        driven
     }
-    client
+
+    fn plugin(&mut self, message: FromPlugin) -> Vec<Action> {
+        self.0.step(Event::Plugin {
+            id: None,
+            message,
+            journal: None,
+        })
+    }
+
+    /// What the plugin is told, but for patches.
+    fn told(&mut self, message: FromPlugin) -> Vec<Value> {
+        let said = |action| match action {
+            Action::Plugin(message) => Some(message),
+            _ => None,
+        };
+        self.plugin(message).into_iter().filter_map(said).collect()
+    }
+
+    fn answer(&mut self, id: u64, result: Value) -> Vec<Action> {
+        self.0.step(Event::Answer {
+            id,
+            result: Ok(result),
+        })
+    }
+
+    /// Another's `insert` at the start of `line`, made after `revision` edits of the client.
+    fn patch(&mut self, revision: u64, line: usize, insert: &str) -> Vec<Action> {
+        let at = json!({"line": line, "character": 0});
+        let delta = json!([{"range": {"start": at, "end": at}, "replacement": insert}]);
+        self.0.step(Event::Patch {
+            uri: "file:///f".into(),
+            revision,
+            delta: serde_json::from_value(delta).expect("a delta"),
+        })
+    }
+
+    fn applied(&mut self, seen: u64) -> Vec<Action> {
+        self.plugin(FromPlugin::Applied {
+            tab: "t".into(),
+            seen,
+        })
+    }
+
+    fn change(&mut self, text: &str) -> Vec<Action> {
+        self.plugin(FromPlugin::Change {
+            tab: "t".into(),
+            text: Some(text.into()),
+            region: None,
+            point: None,
+        })
+    }
+
+    fn cursor(&mut self, uri: &str) -> Vec<Action> {
+        self.0
+            .step(Event::Cursor(json!({"userid": "u", "uri": uri})))
+    }
 }
 
-fn told(client: &mut Client, message: FromPlugin) -> Vec<Value> {
-    let actions = client.step(Event::Plugin {
-        id: None,
-        message,
-        journal: None,
-    });
-    plugin_messages(actions)
+fn n_patches(actions: &[Action]) -> usize {
+    let patches = actions.iter().filter(|a| matches!(a, Action::Patch(_)));
+    patches.count()
 }
 
-fn plugin_messages(actions: Vec<Action>) -> Vec<Value> {
-    let message = |action| match action {
-        Action::Plugin(message) => Some(message),
+fn cursors_of(actions: &[Action]) -> Vec<&str> {
+    fn uri(action: &Action) -> Option<&str> {
+        match action {
+            Action::Plugin(message) if message["method"] == "cursor" => {
+                message["params"]["uri"].as_str()
+            }
+            _ => None,
+        }
+    }
+    actions.iter().filter_map(uri).collect()
+}
+
+/// The revision and the delta of each edit sent to the daemon.
+fn edits_of(actions: &[Action]) -> Vec<(usize, Value)> {
+    let edit = |action| match action {
+        &Action::Daemon {
+            message:
+                ToDaemon::Edit {
+                    revision,
+                    ref delta,
+                    ..
+                },
+            ..
+        } => Some((revision, serde_json::to_value(delta).expect("JSON"))),
         _ => None,
     };
-    actions.into_iter().filter_map(message).collect()
+    actions.iter().filter_map(edit).collect()
 }
 
-/// Another's insertion of `x` at the start, made after `revision` edits of the client.
-fn others_x(client: &mut Client, revision: u64) -> Vec<Value> {
-    let at = json!({"line": 0, "character": 0});
-    let delta = json!([{"range": {"start": at, "end": at}, "replacement": "x"}]);
-    plugin_messages(client.step(Event::Patch {
-        uri: "file:///f".into(),
-        revision,
-        delta: serde_json::from_value(delta).expect("a delta"),
-    }))
-}
-
-fn change(text: &str) -> FromPlugin {
-    FromPlugin::Change {
-        tab: "t".into(),
-        text: Some(text.into()),
-        region: None,
-        point: None,
+#[test]
+fn joined_patches_count_as_the_daemons_in_the_next_edit_and_open() {
+    let mut driven = Driven::new("");
+    for insert in ["x", "y", "z"] {
+        driven.patch(0, 0, insert);
     }
+    assert_eq!(n_patches(&driven.applied(1)), 1);
+    driven.applied(2);
+    let edits = edits_of(&driven.change("zyxq"));
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].0, 3, "3 patches of the daemon are in the text");
+
+    let mut driven = Driven::new("");
+    for insert in ["x", "y", "z"] {
+        driven.patch(0, 0, insert);
+    }
+    driven.applied(1);
+    driven.applied(2);
+    driven.0.step(Event::Disconnected);
+    driven.0.step(Event::Connected);
+    let asked = driven.answer(3, json!({"namedEdits": 1}));
+    let id = asked.iter().find_map(|action| match *action {
+        Action::Daemon {
+            id,
+            message: ToDaemon::Applied { .. },
+        } => id,
+        _ => None,
+    });
+    let ahead = vec![json!([]); 3];
+    let answer = json!({"n": 0, "version": {"heads": [], "ahead": ahead}});
+    let opened = driven.answer(id.expect("asked"), answer);
+    let version = opened.iter().find_map(|action| match action {
+        Action::Daemon {
+            message: ToDaemon::Open { version, .. },
+            ..
+        } => version.as_ref(),
+        _ => None,
+    });
+    let n_ahead = version.expect("named").ahead.len();
+    assert_eq!(n_ahead, 0, "all that the daemon sent is in the text");
 }
 
-fn turns_of_patches(messages: &[Value]) -> Vec<u64> {
-    let patches = messages.iter().filter(|m| m["method"] == "patch");
-    patches
-        .filter_map(|m| m["params"]["turn"].as_u64())
-        .collect()
+#[test]
+fn what_waited_before_a_change_is_nothing_after_it() {
+    let mut driven = Driven::new("one\n");
+    driven.patch(0, 0, "aaaa\n");
+    driven.patch(0, 0, "bbbb\n");
+    driven.change("one\nq\n");
+    assert_eq!(n_patches(&driven.applied(0)), 0, "crossed by the change");
+
+    let mut driven = Driven::new("one\n");
+    driven.patch(0, 0, "aaaa\n");
+    driven.patch(0, 0, "bbbb\n");
+    driven.change("one\nq\n");
+    // Where it goes is told by the text after the change, not by what waited.
+    assert_eq!(n_patches(&driven.patch(1, 1, "z")), 1);
+    driven.applied(1);
+    let edits = edits_of(&driven.change("one\nzq\n!"));
+    let end = json!({"line": 2, "character": 0});
+    let typed = json!([{"range": {"start": end, "end": end}, "replacement": "!"}]);
+    assert_eq!(
+        edits,
+        [(1, typed)],
+        "the daemon sends the 2 crossed ones anew"
+    );
+}
+
+#[test]
+fn a_cursor_waits_for_the_text_it_is_in_unless_its_person_has_moved_on() {
+    for is_typed in [false, true] {
+        let mut driven = Driven::new("");
+        driven.patch(0, 0, "x");
+        assert!(cursors_of(&driven.cursor("file:///f")).is_empty(), "held");
+        let after = if is_typed {
+            driven.change("q")
+        } else {
+            driven.applied(1)
+        };
+        assert_eq!(cursors_of(&after), ["file:///f"]);
+    }
+    let mut driven = Driven::new("");
+    driven.patch(0, 0, "x");
+    driven.cursor("file:///f");
+    assert_eq!(cursors_of(&driven.cursor("file:///g")), ["file:///g"]);
+    let after = driven.applied(1);
+    assert!(cursors_of(&after).is_empty(), "the person is in g");
+}
+
+fn turns_of_patches(actions: &[Action]) -> Vec<u64> {
+    let turn = |action: &Action| match action {
+        Action::Patch(message) => {
+            let message: Value = serde_json::from_str(message).ok()?;
+            message["params"]["turn"].as_u64()
+        }
+        _ => None,
+    };
+    actions.iter().filter_map(turn).collect()
 }
 
 #[test]
@@ -2321,11 +2608,16 @@ fn nothing_goes_into_a_text_that_is_not_known_until_it_is_reported_whole() {
         from: 2,
         line: 1,
     };
-    let mut client = driven("a\nb\n");
-    let said = told(&mut client, unreadable());
+    let mut driven = Driven::new("a\nb\n");
+    let said = driven.told(unreadable());
     assert_eq!(said[0]["params"], json!({"tab": "t", "line": 3}));
-    assert!(told(&mut client, unreadable()).is_empty(), "said once");
-    assert_eq!(turns_of_patches(&others_x(&mut client, 0)), [0; 0]);
+    let line_1 = FromPlugin::Unreadable {
+        tab: "t".into(),
+        from: 0,
+        line: 0,
+    };
+    assert!(driven.told(line_1).is_empty(), "said once, whatever the line");
+    assert_eq!(n_patches(&driven.patch(0, 0, "x")), 0);
     let region = Region {
         from: 0,
         n: 0,
@@ -2338,11 +2630,17 @@ fn nothing_goes_into_a_text_that_is_not_known_until_it_is_reported_whole() {
         region: Some(region),
         point: None,
     };
-    assert_eq!(told(&mut client, only_part)[0]["method"], "resend");
+    assert_eq!(driven.told(only_part)[0]["method"], "resend");
     // Mended as it was: the daemon hears of an edit, and sends anew what did not go. It is for the
     // editor's 4th turn, as the 2 reports that could not be read and the `resend` count.
-    assert_eq!(told(&mut client, change("a\nb\n")), [] as [Value; 0]);
-    assert_eq!(turns_of_patches(&others_x(&mut client, 1)), [4]);
+    let mended = FromPlugin::Change {
+        tab: "t".into(),
+        text: Some("a\nb\n".into()),
+        region: None,
+        point: None,
+    };
+    assert_eq!(driven.told(mended), [] as [Value; 0]);
+    assert_eq!(turns_of_patches(&driven.patch(1, 0, "x")), [4]);
 }
 
 /// A known limit: what is typed over several reports that could not be read comes as 1 change, and a
@@ -2350,7 +2648,12 @@ fn nothing_goes_into_a_text_that_is_not_known_until_it_is_reported_whole() {
 #[test]
 fn reports_that_cannot_be_read_lose_nothing_and_double_nothing() {
     let (torn, other): (Vec<_>, Vec<_>) = (0..600)
-        .filter_map(|seed| Some((seed, run(seed, N_STEPS, None, 0.0, 0.05).err()?)))
+        .filter_map(|seed| {
+            Some((
+                seed,
+                run(seed, N_STEPS, None, 0.0, 0..0, false, 0.05).err()?,
+            ))
+        })
         .partition(|(_, why)| why.contains("torn"));
     assert!(other.is_empty(), "{other:#?}");
     assert!(torn.len() <= 5, "{torn:#?}");

@@ -13,12 +13,14 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
+use operational_transform::{Operation, OperationSeq};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::editor_protocol::{EditorProtocolMessageFromEditor as ToDaemon, Version};
 use dissimilar::Chunk;
 
+use crate::ot::then;
 use crate::types::{EditorTextDelta, EditorTextOp, Position, Range, kept_diff};
 
 /// A journal is rewritten as 1 record once this much and 4 times the text was appended.
@@ -167,8 +169,129 @@ impl Splice {
     }
 }
 
+/// In 1 pass over the text, however many splices.
 fn apply_patch(patch: &Patch, text: &mut String) -> Result<(), Misfit> {
-    patch.iter().rev().try_for_each(|splice| splice.apply(text))
+    let mut patched = String::with_capacity(text.len());
+    let (mut rest, mut at) = (text.as_str(), 0);
+    for splice in patch {
+        let n_kept = splice.from.checked_sub(at).ok_or(Misfit)?;
+        let (kept, from) = rest.split_at(byte_at(rest, n_kept).ok_or(Misfit)?);
+        let n_bytes = byte_at(from, splice.n_deleted).ok_or(Misfit)?;
+        patched.push_str(kept);
+        patched.push_str(&splice.insert);
+        rest = &from[n_bytes..];
+        at = splice.from + splice.n_deleted;
+    }
+    patched.push_str(rest);
+    *text = patched;
+    Ok(())
+}
+
+/// As the plugin takes it, for the text `before` it. In 1 pass over the text.
+fn to_delta(patch: &Patch, before: &str) -> Result<EditorTextDelta, Misfit> {
+    let mut chars = before.chars();
+    let (mut at, mut place) = (0, Position::default());
+    let mut go_to = |wanted: usize| {
+        while at < wanted {
+            if chars.next().ok_or(Misfit)? == '\n' {
+                (place.line, place.character) = (place.line + 1, 0);
+            } else {
+                place.character += 1;
+            }
+            at += 1;
+        }
+        Ok(place.clone())
+    };
+    let op = |splice: &Splice| {
+        Ok(EditorTextOp {
+            range: Range {
+                start: go_to(splice.from)?,
+                end: go_to(splice.from + splice.n_deleted)?,
+            },
+            replacement: splice.insert.clone(),
+        })
+    };
+    let ops: Result<Vec<_>, Misfit> = patch.iter().map(op).collect();
+    Ok(EditorTextDelta(ops?))
+}
+
+/// The daemon's patches for a plugin that has not answered the one before: they go as 1, so that
+/// what waits grows with the text, not with their number. Nothing of it is journaled, as none of
+/// it has left: a change of the plugin crosses it as any patch on its way, and the daemon sends it
+/// again.
+struct Waiting {
+    /// The session and turn for which they were made: after another, they are nothing.
+    session: Option<String>,
+    turn: u64,
+    /// Composed so that each has more patches in it than the next: composing all `n` patches then
+    /// costs about `n log n`, and there are about `log n`.
+    composed: Vec<(OperationSeq, u64)>,
+    /// The text after the patches that were sent, and these.
+    text: String,
+}
+
+impl Waiting {
+    fn push(&mut self, patch: &Patch) -> Result<(), Misfit> {
+        apply_patch(patch, &mut self.text)?;
+        let (mut newest, mut n) = (to_operations(patch), 1);
+        while self.composed.last().is_some_and(|(_, m)| *m <= n) {
+            let (before, m) = self.composed.pop().ok_or(Misfit)?;
+            (newest, n) = (then(before, &newest).ok_or(Misfit)?, n + m);
+        }
+        self.composed.push((newest, n));
+        Ok(())
+    }
+
+    /// All as 1 patch, and how many they are.
+    fn join(self) -> Result<(Patch, u64), Misfit> {
+        let mut composed = self.composed.into_iter();
+        let (mut all, mut n) = composed.next().ok_or(Misfit)?;
+        for (next, m) in composed {
+            (all, n) = (then(all, &next).ok_or(Misfit)?, n + m);
+        }
+        Ok((to_splices(&all), n))
+    }
+}
+
+fn to_operations(patch: &Patch) -> OperationSeq {
+    let mut operations = OperationSeq::default();
+    let mut at = 0;
+    for splice in patch {
+        operations.retain((splice.from - at) as u64);
+        operations.insert(&splice.insert);
+        operations.delete(splice.n_deleted as u64);
+        at = splice.from + splice.n_deleted;
+    }
+    operations
+}
+
+fn to_splices(operations: &OperationSeq) -> Patch {
+    let mut splices = Patch::new();
+    let (mut at, mut is_apart) = (0, true);
+    for operation in operations.ops() {
+        let (n_deleted, insert) = match operation {
+            Operation::Retain(n) => {
+                at += usize::try_from(*n).expect("a place in a text");
+                is_apart = true;
+                continue;
+            }
+            Operation::Insert(text) => (0, text.as_str()),
+            Operation::Delete(n) => (usize::try_from(*n).expect("a place in a text"), ""),
+        };
+        if is_apart {
+            splices.push(Splice {
+                from: at,
+                n_deleted: 0,
+                insert: String::new(),
+            });
+            is_apart = false;
+        }
+        let splice = splices.last_mut().expect("just pushed");
+        splice.insert.push_str(insert);
+        splice.n_deleted += n_deleted;
+        at += n_deleted;
+    }
+    splices
 }
 
 fn to_patch(delta: &EditorTextDelta, text: &str) -> Result<Patch, Misfit> {
@@ -204,7 +327,8 @@ pub struct Misfit;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Entry {
     Typed(Splice),
-    Patch(Patch),
+    /// With the number of the daemon's patches in it.
+    Patch(Patch, u64),
 }
 
 /// What the journal keeps of a tab: what it takes to go on after the client ended.
@@ -217,8 +341,9 @@ pub struct Saved {
     base: String,
     /// What happened after `base`. Never starts with a patch.
     log: VecDeque<Entry>,
-    /// Patches sent to the plugin, neither applied nor crossed yet.
-    pending: VecDeque<Patch>,
+    /// Patches sent to the plugin, neither applied nor crossed yet, each with the number of the
+    /// daemon's patches in it.
+    pending: VecDeque<(Patch, u64)>,
     /// Changes the plugin reported, and patches it applied.
     turn: u64,
     seen: u64,
@@ -226,7 +351,7 @@ pub struct Saved {
     session: Option<String>,
     /// How many edits of `session` are in `base`.
     folded: u64,
-    /// How many patches are in `base` after edit `folded`, or after the `open`.
+    /// How many of the daemon's patches are in `base` after edit `folded`, or after the `open`.
     since: u64,
     /// Of which version of the document `base` is, if the daemon told.
     version: Option<Version>,
@@ -264,7 +389,8 @@ pub enum Record {
         splice: Splice,
         turn: u64,
     },
-    Forwarded(Patch),
+    /// A patch goes to the plugin, made of this many of the daemon's.
+    Forwarded(Patch, u64),
     Applied(u64),
     /// Of which version of the document `base` is.
     Based(Version),
@@ -310,11 +436,11 @@ impl Journal {
         for entry in &saved.log {
             match entry {
                 Entry::Typed(splice) => splice.apply(&mut text)?,
-                Entry::Patch(patch) => apply_patch(patch, &mut text)?,
+                Entry::Patch(patch, _) => apply_patch(patch, &mut text)?,
             }
         }
         let mut ahead = text.clone();
-        for patch in &saved.pending {
+        for (patch, _) in &saved.pending {
             apply_patch(patch, &mut ahead)?;
         }
         Ok(Self { saved, text, ahead })
@@ -349,17 +475,16 @@ impl Journal {
                 self.drop_pending();
                 self.saved.turn = *turn;
             }
-            Record::Forwarded(patch) => {
+            Record::Forwarded(patch, n) => {
                 apply_patch(patch, &mut self.ahead)?;
-                self.saved.pending.push_back(patch.clone());
+                self.saved.pending.push_back((patch.clone(), *n));
             }
             Record::Applied(seen) => {
                 while self.saved.seen < *seen {
-                    let patch = self.saved.pending.pop_front().ok_or(Misfit)?;
-                    for splice in patch.iter().rev() {
-                        self.change_text(splice)?;
-                    }
-                    self.saved.log.push_back(Entry::Patch(patch));
+                    let (patch, n) = self.saved.pending.pop_front().ok_or(Misfit)?;
+                    self.keep_past();
+                    apply_patch(&patch, &mut self.text)?;
+                    self.saved.log.push_back(Entry::Patch(patch, n));
                     self.saved.seen += 1;
                 }
             }
@@ -385,7 +510,7 @@ impl Journal {
             }
         }
         // A patch before the first edit that the document may lack is in the document.
-        while matches!(self.saved.log.front(), Some(Entry::Patch(_))) {
+        while matches!(self.saved.log.front(), Some(Entry::Patch(..))) {
             let entry = self.saved.log.pop_front().ok_or(Misfit)?;
             self.fold(entry)?;
         }
@@ -393,13 +518,18 @@ impl Journal {
     }
 
     fn change_text(&mut self, splice: &Splice) -> Result<(), Misfit> {
+        self.keep_past();
+        splice.apply(&mut self.text)
+    }
+
+    /// The text that the editor has now is about to become an earlier one.
+    fn keep_past(&mut self) {
         if self.saved.restores {
             self.saved.past.push_back(digest(&self.text));
             if self.saved.past.len() > MAX_PAST {
                 self.saved.past.pop_front();
             }
         }
-        splice.apply(&mut self.text)
     }
 
     /// Whether the editor's `restored` text holds nothing that may be typing which never came
@@ -412,7 +542,7 @@ impl Journal {
             .saved
             .pending
             .iter()
-            .any(|patch| apply_patch(patch, &mut latest).is_ok() && latest == restored);
+            .any(|(patch, _)| apply_patch(patch, &mut latest).is_ok() && latest == restored);
         let mut rest = self.text.chars();
         is_latest
             || self.text == restored
@@ -445,8 +575,8 @@ impl Journal {
                 self.saved.since = 0;
                 splice.apply(&mut self.saved.base)
             }
-            Entry::Patch(patch) => {
-                self.saved.since += 1;
+            Entry::Patch(patch, n) => {
+                self.saved.since += n;
                 apply_patch(&patch, &mut self.saved.base)
             }
         }
@@ -500,12 +630,20 @@ pub enum FromPlugin {
         seen: u64,
     },
     /// A `change` whose bytes are not UTF-8, so its text is unknown. The shell makes it of what it
-    /// can read: the first such byte is on line `line` (from 0) of the text that starts at
-    /// character `from` of the editor's.
-    #[serde(skip_deserializing)]
+    /// can read; a plugin that cannot send such bytes (Emacs) says it itself. The first such byte is
+    /// on line `line` (from 0) of the text that starts at character `from` of the editor's.
     Unreadable {
         tab: String,
+        #[serde(default)]
         from: usize,
+        line: usize,
+    },
+    /// As [`Self::Unreadable`], for an `open` that resumes: the tab goes on from the journal's text,
+    /// so that what the buffer lacks of others' text never counts as deleted.
+    UnreadableResume {
+        tab: String,
+        uri: String,
+        resume: Resume,
         line: usize,
     },
     /// `text`: what the plugin has, which must be what the client has.
@@ -614,6 +752,8 @@ pub enum Action {
         text: String,
         tab: String,
     },
+    /// The `patch` notification for the plugin, as it is sent.
+    Patch(String),
     Exit,
 }
 
@@ -655,9 +795,10 @@ enum Link {
     Off,
     /// Waits for the answer to `applied`.
     Asking,
-    /// `open` was sent; `seen` as it was then.
+    /// `open` was sent.
     Live {
-        seen_at_open: u64,
+        /// The daemon's patches that the editor applied since: the revision of its next edit.
+        n_applied: u64,
         /// The daemon answered it: what it sent before that answer is of an earlier tab of the
         /// file.
         is_answered: bool,
@@ -680,9 +821,9 @@ struct Tab {
     /// The number of `change`s that the editor reported, which its patches must name. The journal
     /// has it only as of the last change that changed anything; a resuming editor tells it.
     turn: u64,
-    /// The line of the first bytes that are not UTF-8, from 1, since a report that could not be
-    /// read and until one can. The editor's text is unknown then: no patch goes to it.
-    unread: Option<usize>,
+    /// Since a report that could not be read and until one can: the editor's text is unknown, so no
+    /// patch goes to it.
+    is_unread: bool,
     /// Until [`Event::Retry`].
     is_waiting: bool,
     owner: Owner,
@@ -695,6 +836,10 @@ struct Tab {
     /// The daemon refused an edit; all goes as 1 change. Until an edit is answered.
     is_recovering: bool,
     n_journal_bytes: usize,
+    waiting: Option<Box<Waiting>>,
+    /// The newest cursor of each other person since the plugin was given a patch that it has not
+    /// applied: it could not place them, and they would pile up while it is stopped.
+    cursors: BTreeMap<String, Value>,
 }
 
 impl Tab {
@@ -702,7 +847,7 @@ impl Tab {
         Self {
             id,
             turn: journal.saved.turn,
-            unread: None,
+            is_unread: false,
             journal,
             link: Link::Off,
             is_waiting: false,
@@ -712,6 +857,8 @@ impl Tab {
             saves: vec![],
             is_left: false,
             outside: None,
+            waiting: None,
+            cursors: BTreeMap::new(),
         }
     }
 }
@@ -741,6 +888,22 @@ pub struct Client {
     is_busy: bool,
     is_editor_gone: bool,
     actions: Vec<Action>,
+}
+
+/// Written as it is, not by way of a [`Value`]: a joined patch has tens of thousands of places, and
+/// each would be a tree of maps, about 5 KB.
+#[derive(Serialize)]
+struct PatchMessage<'a> {
+    jsonrpc: &'a str,
+    method: &'a str,
+    params: PatchParams<'a>,
+}
+
+#[derive(Serialize)]
+struct PatchParams<'a> {
+    tab: &'a str,
+    turn: u64,
+    delta: &'a EditorTextDelta,
 }
 
 fn notification(method: &str, params: &Value) -> Action {
@@ -809,11 +972,17 @@ impl Client {
     }
 
     /// What was typed and has no answer, by the journals of the tabs.
+    /// Whether patches of the daemon wait for the editor.
+    #[cfg(test)]
+    pub(crate) fn is_composing(&self) -> bool {
+        self.tabs.iter().any(|tab| tab.waiting.is_some())
+    }
+
     #[cfg(test)]
     pub(crate) fn typed_of(journal: &Journal) -> String {
         let typed = journal.saved.log.iter().filter_map(|entry| match entry {
             Entry::Typed(splice) => Some(splice.insert.as_str()),
-            Entry::Patch(_) => None,
+            Entry::Patch(..) => None,
         });
         typed.collect()
     }
@@ -824,7 +993,7 @@ impl Client {
         for tab in &self.tabs {
             let Journal { saved, text, ahead } = &tab.journal;
             let mut computed = text.clone();
-            for patch in &saved.pending {
+            for (patch, _) in &saved.pending {
                 apply_patch(patch, &mut computed).expect("patches that fit");
             }
             assert_eq!(*ahead, computed, "a stale text ahead of {saved:?}");
@@ -857,7 +1026,7 @@ impl Client {
             } => self.patch(&uri, revision, &delta),
             Event::Cursor(params) => {
                 if !self.is_editor_gone {
-                    self.actions.push(notification("cursor", &params));
+                    self.cursor(params);
                 }
             }
             Event::Retry => {
@@ -925,7 +1094,7 @@ impl Client {
     fn record(&mut self, i: usize, record: Record) -> bool {
         let n_bytes = match &record {
             Record::Typed { splice, .. } => splice.insert.len() + 64,
-            Record::Forwarded(patch) => patch.iter().map(|s| s.insert.len() + 64).sum(),
+            Record::Forwarded(patch, _) => patch.iter().map(|s| s.insert.len() + 64).sum(),
             _ => 32,
         };
         let tab = &mut self.tabs[i];
@@ -1014,10 +1183,10 @@ impl Client {
                     self.tabs[i].turn += 1;
                     let turn = self.tabs[i].turn;
                     // A region is of a text that a report which could not be read left unknown.
-                    let was_unread = self.tabs[i].unread.is_some();
+                    let was_unread = self.tabs[i].is_unread;
                     match (text, region) {
                         (Some(text), _) => {
-                            self.tabs[i].unread = None;
+                            self.tabs[i].is_unread = false;
                             self.change(i, &text, point, turn);
                         }
                         (None, Some(region))
@@ -1026,10 +1195,33 @@ impl Client {
                     }
                 }
             }
-            FromPlugin::Unreadable { tab, from, line } => self.unreadable(&tab, from, line),
+            FromPlugin::Unreadable { tab, from, line } => {
+                if let Some(i) = self.index(&tab) {
+                    // A report that cannot be read counts as not made, except that it ends a turn.
+                    self.tabs[i].turn += 1;
+                    let before = self.tabs[i].journal.text.chars().take(from);
+                    let line = before.filter(|c| *c == '\n').count() + line + 1;
+                    self.unreadable(i, line);
+                }
+            }
+            FromPlugin::UnreadableResume {
+                tab,
+                uri,
+                resume,
+                line,
+            } => {
+                // Without a journal there is no text to go on from, and `open` refuses.
+                let text = journal.as_ref().map(|journal| journal.text.clone());
+                let resume = text.is_some().then_some(resume);
+                let resume = resume.unwrap_or(Resume { turn: 1, seen: 0 });
+                self.open(&tab, uri, text.unwrap_or_default(), Some(resume), journal);
+                if let Some(i) = self.index(&tab) {
+                    self.unreadable(i, line + 1);
+                }
+            }
             FromPlugin::Applied { tab, seen } => {
                 if let Some(i) = self.index(&tab) {
-                    self.record(i, Record::Applied(seen));
+                    self.applied(i, seen);
                 }
             }
             FromPlugin::Save { tab, text } => {
@@ -1112,7 +1304,10 @@ impl Client {
                 let ahead = text.clone();
                 self.add(Tab::new(id.to_string(), Journal { saved, text, ahead }));
             }
-            (Some(_), _) => self.refuse(id, "what the client kept of this buffer is gone"),
+            (Some(_), _) => self.refuse(
+                id,
+                "what the client kept of this buffer is gone or cannot be read",
+            ),
         }
     }
 
@@ -1218,17 +1413,10 @@ impl Client {
         true
     }
 
-    fn unreadable(&mut self, tab: &str, from: usize, line: usize) {
-        let Some(i) = self.index(tab) else {
-            return;
-        };
-        let found = &mut self.tabs[i];
-        // A report that cannot be read counts as not made, except that it ends a turn.
-        found.turn += 1;
-        let before = found.journal.text.chars().take(from);
-        let line = before.filter(|c| *c == '\n').count() + line + 1;
-        if found.unread.replace(line) != Some(line) {
-            let params = json!({"tab": tab, "line": line});
+    /// Says it once, until the text is read again. `line`: the first that cannot be, from 1.
+    fn unreadable(&mut self, i: usize, line: usize) {
+        if !std::mem::replace(&mut self.tabs[i].is_unread, true) {
+            let params = json!({"tab": self.tabs[i].id, "line": line});
             self.actions.push(notification("unreadable", &params));
         }
     }
@@ -1242,11 +1430,12 @@ impl Client {
                 return;
             }
             let tab = &self.tabs[i];
-            if let Link::Live { seen_at_open, .. } = tab.link {
-                let revision = tab.journal.saved.seen - seen_at_open;
-                self.send_edit(i, revision, delta, tab.journal.last_n());
+            if let Link::Live { n_applied, .. } = tab.link {
+                self.send_edit(i, n_applied, delta, tab.journal.last_n());
             }
         }
+        // The change crossed the patches that they were held behind.
+        self.pass_cursors(i);
     }
 
     fn send_edit(&mut self, i: usize, revision: u64, delta: EditorTextDelta, n: u64) {
@@ -1322,15 +1511,108 @@ impl Client {
         {
             return;
         }
-        let fits = to_patch(delta, &tab.journal.ahead);
-        let Ok(patch) = fits else {
+        let (session, turn) = (tab.journal.saved.session.clone(), tab.journal.saved.turn);
+        let waiting = self.tabs[i].waiting.take();
+        let waiting = waiting.filter(|w| w.session == session && w.turn == turn);
+        let tab = &self.tabs[i];
+        let text = waiting.as_ref().map_or(&tab.journal.ahead, |w| &w.text);
+        let Ok(patch) = to_patch(delta, text) else {
             return self.reopen(i);
         };
-        let (turn, is_unread) = (tab.turn, tab.unread.is_some());
-        let id = tab.id.clone();
-        if self.record(i, Record::Forwarded(patch)) && !is_unread {
-            let params = json!({"tab": id, "turn": turn, "delta": delta});
-            self.actions.push(notification("patch", &params));
+        if tab.journal.saved.pending.is_empty() {
+            return self.forward(i, patch, 1, delta);
+        }
+        let mut waiting = waiting.unwrap_or_else(|| {
+            Box::new(Waiting {
+                session,
+                turn,
+                composed: vec![],
+                text: tab.journal.ahead.clone(),
+            })
+        });
+        if waiting.push(&patch).is_err() {
+            return self.reopen(i);
+        }
+        self.tabs[i].waiting = Some(waiting);
+    }
+
+    /// `delta` is `patch` as the plugin takes it, made of `n` of the daemon's patches.
+    fn forward(&mut self, i: usize, patch: Patch, n: u64, delta: &EditorTextDelta) {
+        let (turn, is_unread) = (self.tabs[i].turn, self.tabs[i].is_unread);
+        let id = self.tabs[i].id.clone();
+        if self.record(i, Record::Forwarded(patch, n)) && !is_unread {
+            let message = PatchMessage {
+                jsonrpc: "2.0",
+                method: "patch",
+                params: PatchParams {
+                    tab: &id,
+                    turn,
+                    delta,
+                },
+            };
+            let message = serde_json::to_string(&message).expect("strings and numbers");
+            self.actions.push(Action::Patch(message));
+        }
+    }
+
+    /// The plugin has applied all its patches up to `seen`: it gets what waits.
+    fn applied(&mut self, i: usize, seen: u64) {
+        let saved = &self.tabs[i].journal.saved;
+        let n_newly = usize::try_from(seen.saturating_sub(saved.seen)).unwrap_or(usize::MAX);
+        let newly = saved.pending.iter().take(n_newly);
+        let n_of_daemon: u64 = newly.map(|(_, n)| n).sum();
+        if !self.record(i, Record::Applied(seen)) {
+            return;
+        }
+        let tab = &mut self.tabs[i];
+        if let Link::Live { n_applied, .. } = &mut tab.link {
+            *n_applied += n_of_daemon;
+        }
+        let saved = &tab.journal.saved;
+        if !saved.pending.is_empty() {
+            return;
+        }
+        let is_wanted = !saved.closing && matches!(tab.link, Link::Live { .. });
+        let waiting = tab
+            .waiting
+            .take()
+            .filter(|w| is_wanted && w.session == saved.session && w.turn == saved.turn);
+        if let Some(waiting) = waiting {
+            let Ok((patch, n)) = waiting.join() else {
+                return self.reopen(i);
+            };
+            let Ok(delta) = to_delta(&patch, &self.tabs[i].journal.ahead) else {
+                return self.reopen(i);
+            };
+            self.forward(i, patch, n, &delta);
+        }
+        self.pass_cursors(i);
+    }
+
+    fn pass_cursors(&mut self, i: usize) {
+        if let Some(tab) = self.tabs.get_mut(i) {
+            let cursors = std::mem::take(&mut tab.cursors);
+            let cursors = cursors
+                .values()
+                .map(|params| notification("cursor", params));
+            self.actions.extend(cursors);
+        }
+    }
+
+    /// A cursor in a tab with a patch on its way is held until the plugin has the text it is in.
+    fn cursor(&mut self, params: Value) {
+        let person = params["userid"].to_string();
+        // The one held before is where this person was, in this file or another.
+        for tab in &mut self.tabs {
+            tab.cursors.remove(&person);
+        }
+        let uri = params["uri"].as_str();
+        if let Some(i) = uri.and_then(|uri| self.tab_of(uri))
+            && !self.tabs[i].journal.saved.pending.is_empty()
+        {
+            self.tabs[i].cursors.insert(person, params);
+        } else {
+            self.actions.push(notification("cursor", &params));
         }
     }
 
@@ -1463,7 +1745,7 @@ impl Client {
         }
         let tab = &mut self.tabs[i];
         tab.link = Link::Live {
-            seen_at_open: tab.journal.saved.seen,
+            n_applied: 0,
             is_answered: false,
         };
         let saved = &tab.journal.saved;

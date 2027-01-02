@@ -183,6 +183,27 @@ def revert() -> None:
         both_ways(folder, emacs, "a.txt", i)
 
 
+def raw_bytes_wait_until_mended() -> None:
+    """Emacs cannot send them: it says so, and nothing others typed counts as deleted."""
+    folder, emacs, file = shared("rawbytes", {"a.txt": "alpha\n"})
+    _ = emacs.within(file, "(progn (goto-char 1) (insert (string-to-multibyte (unibyte-string 240 159 146)) 10) t)")
+    until("the warning", lambda: "line 1 holds bytes that are not UTF-8" in emacs.messages())
+    folder.outside("a.txt", lambda old: old + "theirs\n")
+    time.sleep(1)
+    asked = save_answering(emacs, file, "nil")
+    check("overwrites what others typed" in asked, asked)
+    check(folder.read("a.txt") == "alpha\ntheirs\n", folder.read("a.txt"))
+    pid = client_pid(emacs, file)
+    os.kill(pid, signal.SIGKILL)
+    time.sleep(3)
+    check(client_pid(emacs, file) != pid, "no other client")
+    _ = emacs.within(file, "(progn (delete-region 1 (progn (goto-char 1) (forward-line) (point))) t)")
+    until("theirs in the buffer", lambda: emacs.has(file, "theirs"))
+    emacs.save(file)
+    check(folder.read("a.txt") == "alpha\ntheirs\n", folder.read("a.txt"))
+    both_ways(folder, emacs, "a.txt", "1")
+
+
 def indirect_buffer() -> None:
     folder, emacs, file = shared("indirect", {"a.txt": "* one\nbody\n"})
     _ = emacs.within(file, '(progn (clone-indirect-buffer "ind" nil) t)')
@@ -364,6 +385,37 @@ def ended_during_a_patch(how: str) -> None:
     time.sleep(1)
     once(folder.read("a.txt"), "theirs")
     once(other.text(file), "theirs")
+
+
+def edits_of_another(folder: Folder, name: str, n_edits: int) -> None:
+    """Another editor of the daemon types `n_edits` times at the start of `name`, 1 edit each."""
+    uri = f"file://{folder.path / name}"
+    open_params = {"uri": uri, "content": folder.read(name), "daemonWrites": True}
+    place = {"line": 0, "character": 0}
+    edit = {"uri": uri, "revision": 0, "delta": [{"range": {"start": place, "end": place}, "replacement": "x"}]}
+    with socket.socket(socket.AF_UNIX) as other:
+        other.connect(str(folder.path / ".teamtypev/socket"))
+        answers = other.makefile("r")
+        for message in [{"id": 1, "method": "open", "params": open_params},
+                        *[{"method": "edit", "params": edit}] * (n_edits - 1),
+                        {"id": 2, "method": "edit", "params": edit}]:
+            other.sendall((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode())
+            if "id" in message:
+                check(any(json.loads(line).get("id") == message["id"] for line in answers), "no answer")
+
+
+def stopped_while_another_typed() -> None:
+    """What Emacs missed while stopped reaches it joined, not as one change after another."""
+    folder, emacs, file = shared("stopped", {"a.txt": "seed\n"})
+    _ = emacs.within(file, "(progn (setq-local test-n-changes 0) (add-hook 'after-change-functions "
+                           "(lambda (&rest _) (setq test-n-changes (1+ test-n-changes))) nil t) t)")
+    emacs.process.send_signal(signal.SIGSTOP)
+    edits_of_another(folder, "a.txt", 100)
+    time.sleep(1)
+    emacs.process.send_signal(signal.SIGCONT)
+    until("what Emacs missed", lambda: emacs.has(file, "x" * 100 + "seed"))
+    n_changes = int(emacs.within(file, "test-n-changes"))
+    check(n_changes <= 8, f"the text changed {n_changes} times")
 
 
 def crlf_and_no_utf_8() -> None:
@@ -895,13 +947,13 @@ def client_ended_while_a_patch_waits() -> None:
 
 
 CASES = [
-    revert, indirect_buffer, saved_without_a_daemon, saved_while_the_daemon_is_away,
+    revert, raw_bytes_wait_until_mended, indirect_buffer, saved_without_a_daemon, saved_while_the_daemon_is_away,
     *[lambda how=how, other=other: left(how, other)
       for how, other in [("kill", "none"), ("kill", "same"), ("kill", "rewrite"), ("quit", "none")]],
     deleted_while_the_daemon_is_away, daemon_updated, full_disk, two_emacs, crlf_and_no_utf_8, narrowed_two_windows_and_major_mode, renamed,
     auto_revert_save_and_delete, vc_revert_and_recover_file, one_mebibyte_reports_only_what_changed,
     write_protected,
-    changed_without_a_hook,
+    changed_without_a_hook, stopped_while_another_typed,
     *[lambda how=how: ended_by_a_signal(how) for how in [signal.SIGTERM, signal.SIGHUP]],
     a_save_that_cannot_be_stored_ends, patch_behind_the_answer_to_a_save,
     *[lambda how=how: ended_during_a_patch(how) for how in ["kill", "term"]],

@@ -432,8 +432,14 @@ local function save(buf)
             return not_saved(buf, why)
         end
         if not forced then
-            local kept = is_kept and ". What you typed is kept" or ""
-            return not_saved(buf, why .. kept .. ". :w! writes the file anyway")
+            if why:find("bytes that are not UTF-8", 1, true) then
+                why = why
+                    .. ". Undo, or delete that line, to go on sharing. :w! writes the file anyway,"
+                    .. " over what others typed since"
+            else
+                why = why .. (is_kept and ". What you typed is kept" or "") .. ". :w! writes the file anyway"
+            end
+            return not_saved(buf, why)
         end
         warn(("could not save, so Neovim writes %s itself and shares it anew: %s"):format(path, why))
         close(buf, false, true)
@@ -775,6 +781,12 @@ local function on_notification(client, method, params)
                 end
             end
         end
+    elseif method == "copied" and params.unreadable then
+        warn(
+            "The client could not read what it had kept of a shared file, which may hold text that was never shared: "
+                .. "it is in "
+                .. params.file
+        )
     elseif method == "copied" then
         local file = vim.uri_to_fname(params.uri)
         warn(

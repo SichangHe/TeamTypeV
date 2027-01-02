@@ -479,6 +479,29 @@ def bytes_that_are_not_utf_8_wait_until_mended() -> None:
     check(client_pid(nvim) == pid and "keeps ending" not in nvim.messages(), nvim.messages())
 
 
+def broken_buffer_deletes_no_text_of_others(ends: str) -> None:
+    """The client or the daemon is killed while the buffer lacks what others typed, and cannot be read."""
+    folder, nvim, file = shared(f"unmended-{ends}", {"a.txt": "alpha\n"})
+    buffer = nvim.buffer(file)
+    _ = nvim.lua(f"vim.api.nvim_buf_set_lines({buffer}, 0, 0, true, {{'half \\240\\159\\146'}}) return ''")
+    until("the warning", lambda: "bytes that are not UTF-8" in nvim.messages())
+    folder.outside("a.txt", lambda old: old + "theirs\n")
+    time.sleep(1)
+    if ends == "client":
+        pid = client_pid(nvim)
+        os.kill(pid, signal.SIGKILL)
+        until("another client", lambda: client_pid_or_none(nvim) not in (None, pid))
+    else:
+        folder.down()
+        folder.up()
+    time.sleep(2)
+    nvim.keys("u")
+    until("theirs in the buffer", lambda: "theirs" in nvim.text(file), 20)
+    nvim.command("write")
+    check(folder.read("a.txt") == "alpha\ntheirs\n", folder.read("a.txt"))
+    agrees(folder, nvim, "a.txt")
+
+
 def others_text_around_the_cursor_splits_no_character() -> None:
     """Another replaces what is under the cursor of a user in insert mode, who then types on."""
     folder, nvim, file = shared("split", {"a.txt": "abcd\n"})
@@ -886,6 +909,7 @@ CASES: list[Callable[[], None]] = [
     an_unused_menu_does_not_hide_others_text,
     others_text_leaves_no_mark_inside_a_character,
     bytes_that_are_not_utf_8_wait_until_mended,
+    *[lambda ends=ends: broken_buffer_deletes_no_text_of_others(ends) for ends in ["client", "daemon"]],
     others_text_around_the_cursor_splits_no_character,
 ]
 

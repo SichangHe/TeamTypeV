@@ -11,6 +11,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 - Neovim: typing on after others changed the text around the cursor no longer cuts a character such as an emoji in two, which ended the sharing.
 - A buffer that holds bytes which are not UTF-8 no longer ends the sharing: you are told the line, and it goes on once that is mended.
 - Neovim: marks and `gi` no longer end up inside a character, such as an emoji, that others typed around them.
+- An editor that was stopped or asleep while others made many changes is at the present text in seconds once it goes on. It took minutes, or more memory than there was.
 - `teamtypev agent-edit` says truly whether its edit is in, also when the daemon or itself is killed, and the same command run again within an hour after such an interruption does not make the edit twice. It needs a daemon of this version.
 - Text that another program goes on writing to a file which it opened before TeamTypeV wrote it is no longer lost, on Linux. It was if others read the file at the same moment.
 - Emacs asks before a save overwrites what it does not know, and keeps unsaved typing when a signal ends it.
