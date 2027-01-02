@@ -4,6 +4,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use std::fmt::Write as _;
 use std::fs;
 use std::iter::repeat_with;
 use std::path::PathBuf;
@@ -203,9 +204,11 @@ impl Actor for Neovim {
             let n_first = lines.len().min(N_LOG_LINES);
             let last = &lines[n_first.max(lines.len().saturating_sub(N_LOG_LINES))..];
             let (first, last) = (lines[..n_first].join("\n"), last.join("\n"));
-            logs += &format!(
-                "{name}, {} lines, the first:\n{first}\nthe last:\n{last}\n",
-                lines.len()
+            let n = lines.len();
+            // Writing into a `String` does not fail.
+            let _ = writeln!(
+                logs,
+                "{name}, {n} lines, the first:\n{first}\nthe last:\n{last}"
             );
         }
         logs
