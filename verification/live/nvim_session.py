@@ -19,7 +19,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from emacs_session import STARTED, WORK, Folder, check, end, once, run_cases, start, until
+from emacs_session import STARTED, WORK, Folder, check, end, once, run_cases, start, stop, until
 
 LIVE = Path(__file__).resolve().parent
 NVIM = os.environ.get("TEAMTYPEV_NVIM_BINARY") or shutil.which("nvim") or "nvim"
@@ -566,7 +566,7 @@ def daemon_hangs() -> None:
     """The save fails and nothing is written beside the daemon, which gets the text when it goes on."""
     folder, nvim, file = shared("hung", {"a.txt": "alpha\n"})
     assert folder.daemon
-    os.kill(folder.daemon.pid, signal.SIGSTOP)
+    stop(folder.daemon.pid)
     nvim.type(file, "typed")
     folder.outside("a.txt", lambda text: text + "another's\n")
     told = ""
@@ -588,7 +588,7 @@ def daemon_hangs() -> None:
 def client_hangs() -> None:
     folder, nvim, file = shared("stuck", {"a.txt": "alpha\n"})
     pid = client_pid(nvim)
-    os.kill(pid, signal.SIGSTOP)
+    stop(pid)
     nvim.type(file, "typed")
     _ = nvim.command("write", 40)
     check(not nvim.modified(file), f"not saved: {nvim.messages()}")
@@ -601,7 +601,7 @@ def ended_while_saving(who: str) -> None:
     folder, nvim, file = shared(f"ended-{who}", {"a.txt": "alpha\n"})
     assert folder.daemon
     pid = folder.daemon.pid if who == "daemon" else client_pid(nvim)
-    os.kill(pid, signal.SIGSTOP)
+    stop(pid)
     nvim.type(file, "typed")
     nvim.keys(":write<CR>")
     time.sleep(1)
@@ -624,7 +624,7 @@ def quit_with_a_hung_daemon() -> None:
     check(nvim.command("set hidden") == "", nvim.messages())
     for name in names:
         nvim.open(folder.path / name)
-    os.kill(folder.daemon.pid, signal.SIGSTOP)
+    stop(folder.daemon.pid)
     for name in names:
         nvim.type(folder.path / name, "typed")
     began = time.monotonic()
@@ -655,7 +655,7 @@ def no_usable_store() -> None:
     check(":w! writes the file anyway" in told, told)
     check(nvim.command("write!", 40) == "" and not nvim.modified(file), nvim.messages())
     once(folder.read("a.txt"), "alpha", "typed")
-    check("typed" not in folder.journals(), f"to be sent again: {folder.journals()}")
+    until("journal without what is saved", lambda: "typed" not in folder.journals())
     nvim.type(file, "more")
     check(nvim.command("write") == "" and not nvim.modified(file), nvim.messages())
     once(folder.read("a.txt"), "alpha", "typed", "more")
@@ -664,7 +664,7 @@ def no_usable_store() -> None:
 def interrupted_save() -> None:
     folder, nvim, file = shared("interrupted", {"a.txt": "alpha\n"})
     pid = client_pid(nvim)
-    os.kill(pid, signal.SIGSTOP)
+    stop(pid)
     nvim.type(file, "typed")
     nvim.keys(":write<CR>")
     time.sleep(1)
