@@ -592,6 +592,35 @@ do
     vim.wait(200)
     local is_sent = vim.inspect(sent):find("typed", 1, true) ~= nil
     check(is_sent, "typing is sent after an error in answering a patch: " .. vim.inspect(sent))
+    -- A report is made at each keystroke: of a file of 1 MB it takes little more than reading and
+    -- writing out the text. Both are timed here, at their fastest of 10, so that a slow or busy machine
+    -- slows both.
+    local lines = {}
+    for i = 1, 55000 do
+        lines[i] = "some words, é 漢"
+    end
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
+    vim.wait(2000)
+    local report_ns, plain_ns = math.huge, math.huge
+    for i = 1, 10 do
+        sent = {}
+        vim.api.nvim_buf_set_text(0, i, 0, i, 0, { "a" })
+        local start = vim.loop.hrtime()
+        vim.wait(5000, function()
+            return sent[1] ~= nil
+        end, 1)
+        report_ns = math.min(report_ns, vim.loop.hrtime() - start)
+        check(sent[1] and sent[1].method == "change", "typing in 1 MB is reported")
+        start = vim.loop.hrtime()
+        vim.json.encode(table.concat(changetracker.get_all_lines_respecting_eol(0), "\n"))
+        plain_ns = math.min(plain_ns, vim.loop.hrtime() - start)
+    end
+    local took = ("a report of 1 MB takes %.1f ms, reading and writing out its text %.1f ms"):format(
+        report_ns / 1e6,
+        plain_ns / 1e6
+    )
+    print(took)
+    check(report_ns < 4 * plain_ns, took)
     plugin.enable("cut", false)
     vim.cmd("silent! bwipeout!")
     vim.fn.delete(dir, "rf")

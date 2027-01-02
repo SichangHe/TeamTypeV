@@ -86,6 +86,7 @@ JSON-RPC with `Content-Length`, as before. Notifications, except `hello` and `sa
 | `patch {tab, turn, delta}`, `resend {tab}` | |
 | `stopped {tab, why}` | no longer shared: an ordinary buffer again; say why, try again at the next save |
 | `connected {up, why?}` | not while a daemon that was found has yet to answer; `why`: the daemon is too old; the tabs wait for the one that replaces it |
+| `unreadable {tab, line}` | a `change` held bytes that are not UTF-8, first on this line. Said again when the line differs |
 | `copied {uri, file}` | what an ended editor left was not put into the file; it is in `file` |
 | `cursor {…}` | as from the daemon |
 
@@ -175,6 +176,7 @@ How: the run asks `applied` for each session of `sent`, which also bars what is 
 |---|---|
 | client dies with changes the daemon has not seen, after patches that the editor may or may not have applied | patches are recorded before they are sent, and `seen` says how many of them came before the lost changes |
 | the plugin reports while a patch is on its way | `turn` differs, both sides drop it, the daemon sends it again |
+| a buffer holds bytes that are not UTF-8, so its messages cannot be decoded | the client goes on. Such a `change` ends a turn and says nothing of the text: nothing is sent into the tab until a whole one can be read, and a part of the text is answered with `resend`. Its `save` gets an error; its `open` gets `stopped` |
 | the plugin changes nothing but drops a patch | an empty edit, so the daemon sends it again |
 | the daemon dies while a patch is on its way to the editor | the client opens only once it knows whether it was applied |
 | the client dies between `applied` and the new `open` | the fold and the new name are recorded before `open`; the daemon answers `null` for it: from `base` |

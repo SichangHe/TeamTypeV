@@ -445,6 +445,40 @@ def client_ended_while_a_patch_waits() -> None:
     check(nvim.text(file) == folder.read("a.txt") == "others\nalpha\n", f"{nvim.text(file)!r}")
 
 
+def others_text_leaves_no_mark_inside_a_character() -> None:
+    """Another replaces what a mark is in, and where `gi` goes, which the user then goes to."""
+    for name, before, after, made in [
+        ("mark", "0llma0", "0d`a", "\U0001f49ad\n"),
+        ("gi", "0lli<Esc>0", "giZ<Esc>", "aZ\U0001f49ad\n"),
+    ]:
+        folder, nvim, file = shared(name, {"a.txt": "abcd\n"})
+        nvim.keys(before)
+        time.sleep(0.5)
+        folder.outside("a.txt", lambda _: "a\U0001f49ad\n")
+        until("the character", lambda: "\U0001f49a" in nvim.text(file))
+        nvim.keys(after)
+        until(f"{name}: a whole character", lambda: folder.read("a.txt") == made)
+        agrees(folder, nvim, "a.txt")
+        check("not UTF-8" not in nvim.messages(), nvim.messages())
+
+
+def bytes_that_are_not_utf_8_wait_until_mended() -> None:
+    """The client cannot read them: the buffer says so and stays shared."""
+    folder, nvim, file = shared("unmended", {"a.txt": "alpha\n"})
+    pid = client_pid(nvim)
+    buffer = nvim.buffer(file)
+    _ = nvim.lua(f"vim.api.nvim_buf_set_lines({buffer}, 0, 0, true, {{'half \\240\\159\\146'}}) return ''")
+    until("the warning", lambda: "line 1 holds bytes that are not UTF-8" in nvim.messages())
+    folder.outside("a.txt", lambda old: old + "theirs\n")
+    time.sleep(1.5)
+    nvim.command("write")
+    check(folder.read("a.txt") == "alpha\ntheirs\n", folder.read("a.txt"))
+    _ = nvim.lua(f"vim.api.nvim_buf_set_lines({buffer}, 0, 1, true, {{'mended'}}) return ''")
+    until("both changes", lambda: folder.read("a.txt") == "mended\nalpha\ntheirs\n")
+    agrees(folder, nvim, "a.txt")
+    check(client_pid(nvim) == pid and "keeps ending" not in nvim.messages(), nvim.messages())
+
+
 def an_unused_menu_does_not_hide_others_text() -> None:
     """A menu that opened while the user types, with nothing chosen, is closed after a while. What the
     user typed just then comes after it, as typed."""
@@ -836,6 +870,8 @@ CASES: list[Callable[[], None]] = [
     only_lines_below_a_selection_come_at_once,
     client_ended_while_a_patch_waits,
     an_unused_menu_does_not_hide_others_text,
+    others_text_leaves_no_mark_inside_a_character,
+    bytes_that_are_not_utf_8_wait_until_mended,
 ]
 
 WAITING: list[Callable[[], None]] = [

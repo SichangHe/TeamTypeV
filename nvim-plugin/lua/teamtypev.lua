@@ -561,6 +561,7 @@ local function apply_patch(tab, patch)
         vim.o.eventignore = ignored
     end)
     if applied then
+        pcall(changetracker.put_marks_on_characters, buf)
         tab.n_failures, tab.seen = 0, tab.seen + 1
         tab.tick = vim.api.nvim_buf_get_changedtick(buf)
         -- The daemon saved all it was given before it made the patch: nothing older comes again.
@@ -793,6 +794,13 @@ local function on_notification(client, method, params)
                     table.insert(tab.held, params)
                     apply_held(tab)
                     watch_held(tab)
+                elseif method == "unreadable" then
+                    warn(
+                        ("%s: line %d holds bytes that are not UTF-8, so nothing is shared from or into this buffer until that is mended."):format(
+                            tab.path,
+                            params.line
+                        )
+                    )
                 elseif method == "resend" then
                     report(tab, true)
                 elseif method == "stopped" then
@@ -1073,6 +1081,13 @@ local function activate_plugin()
     vim.api.nvim_create_autocmd("BufWritePost", { callback = on_written })
     vim.api.nvim_create_autocmd("BufFilePre", { callback = on_rename_start })
     vim.api.nvim_create_autocmd("BufFilePost", { callback = on_rename_end })
+    vim.api.nvim_create_autocmd("InsertEnter", {
+        callback = function(ev)
+            if tabs[ev.buf] then
+                changetracker.put_cursor_on_character()
+            end
+        end,
+    })
 
     vim.api.nvim_create_autocmd("ModeChanged", {
         pattern = { "\22*:i*", "\19*:i*" },

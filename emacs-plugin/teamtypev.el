@@ -689,6 +689,9 @@ and the user says to write it anyway.  Only then does Emacs write what TeamTypeV
            (when teamtypev--opened-with
              (setq-local teamtypev--opened-with nil)
              (teamtypev--report)))
+          ("unreadable"
+           (display-warning 'teamtypev (format "%s: line %d holds bytes that are not UTF-8, so nothing is shared from or into this buffer until that is mended."
+                                               teamtypev--file (plist-get params :line))))
           ("resend"
            (setq-local teamtypev--whole t)
            (teamtypev--report t))

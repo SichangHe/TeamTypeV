@@ -499,6 +499,15 @@ pub enum FromPlugin {
         tab: String,
         seen: u64,
     },
+    /// A `change` whose bytes are not UTF-8, so its text is unknown. The shell makes it of what it
+    /// can read: the first such byte is on line `line` (from 0) of the text that starts at
+    /// character `from` of the editor's.
+    #[serde(skip_deserializing)]
+    Unreadable {
+        tab: String,
+        from: usize,
+        line: usize,
+    },
     /// `text`: what the plugin has, which must be what the client has.
     Save {
         tab: String,
@@ -668,6 +677,12 @@ struct Tab {
     id: String,
     journal: Journal,
     link: Link,
+    /// The number of `change`s that the editor reported, which its patches must name. The journal
+    /// has it only as of the last change that changed anything; a resuming editor tells it.
+    turn: u64,
+    /// The line of the first bytes that are not UTF-8, from 1, since a report that could not be
+    /// read and until one can. The editor's text is unknown then: no patch goes to it.
+    unread: Option<usize>,
     /// Until [`Event::Retry`].
     is_waiting: bool,
     owner: Owner,
@@ -686,6 +701,8 @@ impl Tab {
     fn new(id: String, journal: Journal) -> Self {
         Self {
             id,
+            turn: journal.saved.turn,
+            unread: None,
             journal,
             link: Link::Off,
             is_waiting: false,
@@ -994,14 +1011,22 @@ impl Client {
                 point,
             } => {
                 if let Some(i) = self.index(&tab) {
-                    let turn = self.tabs[i].journal.saved.turn + 1;
+                    self.tabs[i].turn += 1;
+                    let turn = self.tabs[i].turn;
+                    // A region is of a text that a report which could not be read left unknown.
+                    let was_unread = self.tabs[i].unread.is_some();
                     match (text, region) {
-                        (Some(text), _) => self.change(i, &text, point, turn),
-                        (None, Some(region)) if self.change_region(i, &region, turn) => {}
+                        (Some(text), _) => {
+                            self.tabs[i].unread = None;
+                            self.change(i, &text, point, turn);
+                        }
+                        (None, Some(region))
+                            if !was_unread && self.change_region(i, &region, turn) => {}
                         _ => (self.actions).push(notification("resend", &json!({"tab": tab}))),
                     }
                 }
             }
+            FromPlugin::Unreadable { tab, from, line } => self.unreadable(&tab, from, line),
             FromPlugin::Applied { tab, seen } => {
                 if let Some(i) = self.index(&tab) {
                     self.record(i, Record::Applied(seen));
@@ -1066,6 +1091,7 @@ impl Client {
                 let turn = journal.saved.turn;
                 self.add(Tab::new(id.to_string(), journal));
                 let i = self.tabs.len() - 1;
+                self.tabs[i].turn = resume.turn;
                 if turn < resume.turn || self.tabs[i].journal.text != text {
                     self.change(i, &text, None, resume.turn);
                 }
@@ -1192,6 +1218,21 @@ impl Client {
         true
     }
 
+    fn unreadable(&mut self, tab: &str, from: usize, line: usize) {
+        let Some(i) = self.index(tab) else {
+            return;
+        };
+        let found = &mut self.tabs[i];
+        // A report that cannot be read counts as not made, except that it ends a turn.
+        found.turn += 1;
+        let before = found.journal.text.chars().take(from);
+        let line = before.filter(|c| *c == '\n').count() + line + 1;
+        if found.unread.replace(line) != Some(line) {
+            let params = json!({"tab": tab, "line": line});
+            self.actions.push(notification("unreadable", &params));
+        }
+    }
+
     fn typed(&mut self, i: usize, splices: Vec<Splice>, turn: u64) {
         for splice in splices {
             let Ok(delta) = splice.to_editor_delta(&self.tabs[i].journal.text) else {
@@ -1285,9 +1326,9 @@ impl Client {
         let Ok(patch) = fits else {
             return self.reopen(i);
         };
-        let turn = tab.journal.saved.turn;
+        let (turn, is_unread) = (tab.turn, tab.unread.is_some());
         let id = tab.id.clone();
-        if self.record(i, Record::Forwarded(patch)) {
+        if self.record(i, Record::Forwarded(patch)) && !is_unread {
             let params = json!({"tab": id, "turn": turn, "delta": delta});
             self.actions.push(notification("patch", &params));
         }

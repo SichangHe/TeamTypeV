@@ -108,6 +108,8 @@ struct Editor {
     turn: u64,
     seen: u64,
     is_unreported: bool,
+    /// Its last report could not be read.
+    is_unreadable: bool,
     /// The text of an `open` that the client has not kept yet; nothing is reported until then.
     opened_with: Option<String>,
     /// The text as the client has it, if the plugin knows: it can then report only what changed.
@@ -187,6 +189,8 @@ struct World {
     n_copied: usize,
     /// How likely an editor ends once a patch is in its text, before it says `applied`.
     ends_in_patch: f64,
+    /// How likely a report of an editor cannot be read, as its text is not UTF-8.
+    unreadable: f64,
     /// Texts that a client kept as copies, as it could not send them.
     copies: Vec<String>,
     /// What one person typed on at one place, word after word, by the last of its characters.
@@ -270,6 +274,7 @@ impl World {
             n_restored: 0,
             n_copied: 0,
             ends_in_patch: 0.0,
+            unreadable: 0.0,
             rng: StdRng::seed_from_u64(seed),
             copies: vec![],
             sentences: vec![],
@@ -742,8 +747,16 @@ impl World {
         if editor.opened_with.is_some() {
             return;
         }
-        editor.is_unreported = false;
         editor.turn += 1;
+        if self.unreadable > 0.0 && self.rng.random_bool(self.unreadable) {
+            // Its text is not UTF-8 for now: it reports again once that is mended.
+            editor.is_unreadable = true;
+            let tab = editor.tab.clone();
+            let (from, line) = (0, 0);
+            let message = FromPlugin::Unreadable { tab, from, line };
+            return self.send(i, None, message, vec![]);
+        }
+        editor.is_unreported = false;
         let text = editor.buffer.clone();
         let before: String = text.chars().take(editor.point).collect();
         let line = before.matches('\n').count();
@@ -768,7 +781,15 @@ impl World {
             region,
             point: Some(Position { line, character }),
         };
-        let letters = std::mem::take(&mut editor.untold);
+        // A part after a report that could not be read is asked for again, as the whole: until
+        // then, what it tells of is in this buffer alone.
+        let is_partial = matches!(message, FromPlugin::Change { text: None, .. });
+        editor.is_unreadable &= is_partial;
+        let letters = if editor.is_unreadable {
+            vec![]
+        } else {
+            std::mem::take(&mut editor.untold)
+        };
         self.send(i, None, message, letters);
     }
 
@@ -1259,6 +1280,12 @@ impl World {
             self.backups.insert(i, (tab, backup));
         }
         let mut letters = std::mem::take(&mut editor.untold);
+        // What no client could read ends with the editor, also an undo that brought text back.
+        if std::mem::take(&mut editor.is_unreadable) {
+            for c in &letters {
+                self.chars.get_mut(c).expect("typed").is_either = true;
+            }
+        }
         // Without a client, what it has not read is gone with the editor.
         if self.processes[i].is_none() {
             letters.extend(editor.out.drain(..).flat_map(|(.., letters)| letters));
@@ -1889,6 +1916,7 @@ fn run(
     n_steps: usize,
     tally: Option<&mut (usize, usize)>,
     ends_in_patch: f64,
+    unreadable: f64,
 ) -> Result<(), String> {
     let restores = tally.is_some();
     let dir = tempfile::tempdir_in("/dev/shm")
@@ -1902,12 +1930,15 @@ fn run(
         let mut world = World::new(seed, base);
         world.restores = restores;
         world.ends_in_patch = ends_in_patch;
+        world.unreadable = unreadable;
         for i in 0..N_EDITORS {
             world.start_editor(i);
         }
         for _ in 0..n_steps {
             world.step();
         }
+        // All is mended in the end.
+        world.unreadable = 0.0;
         world.rest();
         let judged = world.judge();
         trace!("JUDGED {judged:?}");
@@ -1950,7 +1981,7 @@ fn check(restores: bool) {
         &ALSO
     };
     for seed in seeds.unwrap_or(0..300).chain(also.iter().copied()) {
-        if let Err(why) = run(seed, N_STEPS, restores.then_some(&mut tally), 0.0) {
+        if let Err(why) = run(seed, N_STEPS, restores.then_some(&mut tally), 0.0, 0.0) {
             let kind = ["doubled", "returned", "torn"]
                 .into_iter()
                 .find(|kind| why.contains(kind));
@@ -1974,7 +2005,7 @@ fn check(restores: bool) {
 #[test]
 fn an_editor_that_ends_while_a_patch_is_unanswered_doubles_nothing() {
     let failed: Vec<(u64, String)> = (0..100)
-        .filter_map(|seed| Some((seed, run(seed, N_STEPS, None, 0.05).err()?)))
+        .filter_map(|seed| Some((seed, run(seed, N_STEPS, None, 0.05, 0.0).err()?)))
         .collect();
     assert!(failed.is_empty(), "{failed:?}");
 }
@@ -2186,7 +2217,7 @@ fn a_seed_fixes_its_whole_run() {
     let trace_of = |seed, restores: bool| {
         RECORDED.set(Some(vec![]));
         let mut tally = (0, 0);
-        let result = run(seed, N_STEPS, restores.then_some(&mut tally), 0.0);
+        let result = run(seed, N_STEPS, restores.then_some(&mut tally), 0.0, 0.0);
         let mut trace = RECORDED.take().expect("recorded");
         // Each run has a directory of its own.
         let dir = trace.remove(0);
@@ -2218,4 +2249,109 @@ fn a_seed_fixes_its_whole_run() {
         }
     }
     assert!(differing.is_empty(), "{:#?}", differing.first());
+}
+
+/// A client with 1 shared tab `t` of `file:///f`, and what it sends the plugin.
+fn driven(text: &str) -> Client {
+    let mut client = Client::new("c".into());
+    let open = FromPlugin::Open {
+        tab: "t".into(),
+        uri: "file:///f".into(),
+        text: text.into(),
+        resume: None,
+        restored: None,
+    };
+    told(&mut client, open);
+    client.step(Event::Connected);
+    for (id, result) in [(1, json!({"namedEdits": 1})), (2, json!({}))] {
+        let result = Ok(result);
+        client.step(Event::Answer { id, result });
+    }
+    client
+}
+
+fn told(client: &mut Client, message: FromPlugin) -> Vec<Value> {
+    let actions = client.step(Event::Plugin {
+        id: None,
+        message,
+        journal: None,
+    });
+    plugin_messages(actions)
+}
+
+fn plugin_messages(actions: Vec<Action>) -> Vec<Value> {
+    let message = |action| match action {
+        Action::Plugin(message) => Some(message),
+        _ => None,
+    };
+    actions.into_iter().filter_map(message).collect()
+}
+
+/// Another's insertion of `x` at the start, made after `revision` edits of the client.
+fn others_x(client: &mut Client, revision: u64) -> Vec<Value> {
+    let at = json!({"line": 0, "character": 0});
+    let delta = json!([{"range": {"start": at, "end": at}, "replacement": "x"}]);
+    plugin_messages(client.step(Event::Patch {
+        uri: "file:///f".into(),
+        revision,
+        delta: serde_json::from_value(delta).expect("a delta"),
+    }))
+}
+
+fn change(text: &str) -> FromPlugin {
+    FromPlugin::Change {
+        tab: "t".into(),
+        text: Some(text.into()),
+        region: None,
+        point: None,
+    }
+}
+
+fn turns_of_patches(messages: &[Value]) -> Vec<u64> {
+    let patches = messages.iter().filter(|m| m["method"] == "patch");
+    patches
+        .filter_map(|m| m["params"]["turn"].as_u64())
+        .collect()
+}
+
+#[test]
+fn nothing_goes_into_a_text_that_is_not_known_until_it_is_reported_whole() {
+    let unreadable = || FromPlugin::Unreadable {
+        tab: "t".into(),
+        from: 2,
+        line: 1,
+    };
+    let mut client = driven("a\nb\n");
+    let said = told(&mut client, unreadable());
+    assert_eq!(said[0]["params"], json!({"tab": "t", "line": 3}));
+    assert!(told(&mut client, unreadable()).is_empty(), "said once");
+    assert_eq!(turns_of_patches(&others_x(&mut client, 0)), [0; 0]);
+    let region = Region {
+        from: 0,
+        n: 0,
+        text: String::new(),
+        length: 4,
+    };
+    let only_part = FromPlugin::Change {
+        tab: "t".into(),
+        text: None,
+        region: Some(region),
+        point: None,
+    };
+    assert_eq!(told(&mut client, only_part)[0]["method"], "resend");
+    // Mended as it was: the daemon hears of an edit, and sends anew what did not go. It is for the
+    // editor's 4th turn, as the 2 reports that could not be read and the `resend` count.
+    assert_eq!(told(&mut client, change("a\nb\n")), [] as [Value; 0]);
+    assert_eq!(turns_of_patches(&others_x(&mut client, 1)), [4]);
+}
+
+/// A known limit: what is typed over several reports that could not be read comes as 1 change, and a
+/// diff of that can tear a word.
+#[test]
+fn reports_that_cannot_be_read_lose_nothing_and_double_nothing() {
+    let (torn, other): (Vec<_>, Vec<_>) = (0..600)
+        .filter_map(|seed| Some((seed, run(seed, N_STEPS, None, 0.0, 0.05).err()?)))
+        .partition(|(_, why)| why.contains("torn"));
+    assert!(other.is_empty(), "{other:#?}");
+    assert!(torn.len() <= 5, "{torn:#?}");
 }

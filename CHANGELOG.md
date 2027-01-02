@@ -8,6 +8,8 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 # Unreleased
 
+- A buffer that holds bytes which are not UTF-8 no longer ends the sharing: you are told the line, and it goes on once that is mended.
+- Neovim: marks and `gi` no longer end up inside a character, such as an emoji, that others typed around them.
 - `teamtypev agent-edit` says truly whether its edit is in, also when the daemon or itself is killed, and the same command run again within an hour after such an interruption does not make the edit twice. It needs a daemon of this version.
 - Text that another program goes on writing to a file which it opened before TeamTypeV wrote it is no longer lost, on Linux. It was if others read the file at the same moment.
 - Emacs asks before a save overwrites what it does not know, and keeps unsaved typing when a signal ends it.

@@ -63,7 +63,7 @@ pub trait JSONRPCForwarder<
             process::exit(0);
         });
 
-        while let Some(Ok(message)) = stdin.next().await {
+        while let Some(Ok(Ok(message))) = stdin.next().await {
             if socket_write.send(message).await.is_err() {
                 // The daemon stopped. Its last answers may still be on their way: the editor would
                 // send an edit again whose answer it misses. The task above passes them on, and
@@ -127,9 +127,10 @@ impl Encoder<String> for ContentLengthCodec {
     }
 }
 
+/// A message, or the bytes of one that is not UTF-8.
 impl Decoder for ContentLengthCodec {
     type Error = anyhow::Error;
-    type Item = String;
+    type Item = Result<String, Vec<u8>>;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         // Find the position of the Content-Length header.
@@ -173,6 +174,9 @@ impl Decoder for ContentLengthCodec {
         // Return the body of the message.
         src.advance(content_start);
         let content = src.split_to(content_length);
-        Ok(Some(str::from_utf8(&content)?.to_string()))
+        let message = String::from_utf8(content.to_vec());
+        Ok(Some(
+            message.map_err(std::string::FromUtf8Error::into_bytes),
+        ))
     }
 }
