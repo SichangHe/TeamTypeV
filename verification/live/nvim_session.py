@@ -459,23 +459,6 @@ def others_text_around_the_cursor_splits_no_character() -> None:
     check("keeps ending" not in nvim.messages(), nvim.messages())
 
 
-def bytes_that_are_not_utf_8_wait_until_mended() -> None:
-    """The client cannot read them: the buffer says so and stays shared."""
-    folder, nvim, file = shared("not-utf-8-typed", {"a.txt": "alpha\n"})
-    pid = client_pid(nvim)
-    buffer = nvim.buffer(file)
-    _ = nvim.lua(f"vim.api.nvim_buf_set_lines({buffer}, 0, 0, true, {{'half \\240\\159\\146'}}) return ''")
-    until("the warning", lambda: "line 1 holds bytes that are not UTF-8" in nvim.messages())
-    folder.outside("a.txt", lambda old: old + "theirs\n")
-    time.sleep(1.5)
-    nvim.command("write")
-    check(folder.read("a.txt") == "alpha\ntheirs\n", folder.read("a.txt"))
-    _ = nvim.lua(f"vim.api.nvim_buf_set_lines({buffer}, 0, 1, true, {{'mended'}}) return ''")
-    until("both changes", lambda: folder.read("a.txt") == "mended\nalpha\ntheirs\n")
-    agrees(folder, nvim, "a.txt")
-    check(client_pid(nvim) == pid and "keeps ending" not in nvim.messages(), nvim.messages())
-
-
 def an_unused_menu_does_not_hide_others_text() -> None:
     """A menu that opened while the user types, with nothing chosen, is closed after a while. What the
     user typed just then comes after it, as typed."""
@@ -587,7 +570,7 @@ def quit_with_a_hung_daemon() -> None:
 
 def no_usable_store() -> None:
     """Neither a daemon nor the saved data: only `:w!` writes."""
-    folder, nvim, file = shared("mending", {"a.txt": "alpha\n"})
+    folder, nvim, file = shared("broken", {"a.txt": "alpha\n"})
     folder.down()
     for part in (folder.path / ".teamtypev/doc").glob("store*"):
         part.unlink()
@@ -868,7 +851,6 @@ CASES: list[Callable[[], None]] = [
     client_ended_while_a_patch_waits,
     an_unused_menu_does_not_hide_others_text,
     others_text_around_the_cursor_splits_no_character,
-    bytes_that_are_not_utf_8_wait_until_mended,
 ]
 
 WAITING: list[Callable[[], None]] = [

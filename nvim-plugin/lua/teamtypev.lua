@@ -116,27 +116,6 @@ local function shared_text(buf)
     return table.concat(lines, "\n")
 end
 
--- The number of the first line that holds bytes which are not UTF-8, or nil: the client cannot read a
--- message with them, and ends. Reads the whole text, about 7 ms per MB.
-local function broken_line(text)
-    local function is_utf_8(part)
-        -- Neovim's encoder lets these through, which UTF-8 never has. NUL would make it take any bytes.
-        return not part:find("[\192\193\245-\255]") and pcall(vim.fn.json_encode, (part:gsub("%z", "")))
-    end
-    if is_utf_8(text) then
-        return nil
-    end
-    for number, line in ipairs(vim.split(text, "\n", { plain = true })) do
-        if not is_utf_8(line) then
-            return number
-        end
-    end
-end
-
-local function why_broken(line)
-    return ("line %d holds bytes that are not UTF-8"):format(line)
-end
-
 -- The text of the file, or nil.
 local function disk_text(path)
     local file = io.open(path, "rb")
@@ -200,32 +179,11 @@ local function report(tab, even_unchanged)
     if tick == tab.tick and not even_unchanged then
         return
     end
-    local text = shared_text(tab.buf)
-    local line = broken_line(text)
-    if line then
-        if tab.broken ~= line then
-            warn(
-                ("%s: %s, so nothing is shared from or into this buffer until that is mended."):format(
-                    tab.path,
-                    why_broken(line)
-                )
-            )
-        end
-        tab.broken, tab.tick = line, tick
-        return
-    end
-    if tab.broken then
-        vim.notify(("TeamTypeV: %s is shared again"):format(tab.path))
-    end
     -- Those that wait were made before this: the daemon sends them again.
-    tab.turn, tab.tick, tab.held, tab.broken = tab.turn + 1, tick, {}, nil
+    tab.turn, tab.tick, tab.held = tab.turn + 1, tick, {}
+    local text = shared_text(tab.buf)
     note_reported(tab, text)
-    if tab.resume_due then
-        tab.resume_due = nil
-        send_open(tab, text, { turn = tab.turn, seen = tab.seen })
-    else
-        send(tab, "change", { text = text, point = point(tab.buf, tab.changed_at) })
-    end
+    send(tab, "change", { text = text, point = point(tab.buf, tab.changed_at) })
     tab.changed_at = nil
 end
 
@@ -300,10 +258,6 @@ end
 -- Why the text of the buffer cannot be the shared one, or nil.
 local function unshareable(buf)
     local encoding = vim.bo[buf].fileencoding
-    local line = broken_line(shared_text(buf))
-    if line then
-        return why_broken(line)
-    end
     if encoding ~= "" and encoding ~= "utf-8" then
         return "only UTF-8 files are shared, and Neovim read it as " .. encoding
     end
@@ -403,9 +357,6 @@ local function save_through_session(tab)
     end
     while is_shared() do
         report(tab)
-        if tab.broken then
-            return nil, why_broken(tab.broken), false, true
-        end
         local rpc = client.rpc
         local answered, err = false, nil
         if rpc then
@@ -572,8 +523,7 @@ local function apply_patch(tab, patch)
         -- The daemon sends the patch again after the report.
         return report(tab)
     end
-    -- A buffer that is not UTF-8 has unreported typing: the patch would not fit.
-    if patch.turn ~= tab.turn or tab.broken then
+    if patch.turn ~= tab.turn then
         return
     end
     if vim.bo[buf].bomb then
@@ -908,9 +858,6 @@ local function client_ended(client)
     for _, tab in ipairs(open) do
         if tab.opened_with then
             send_open(tab, tab.opened_with)
-        elseif tab.broken then
-            -- Said once the buffer is mended.
-            tab.resume_due = true
         else
             -- The text holds all that was not reported.
             tab.tick = vim.api.nvim_buf_get_changedtick(tab.buf)
