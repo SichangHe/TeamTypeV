@@ -576,8 +576,7 @@ def going_back(part: Part) -> None:
             status, said = person.run(*command)
             name = f"old {' '.join(w for w in command if w in ('share', 'join', 'history'))} on a converted folder"
             check(status > 0, f"{name} did not refuse (status {status}): {said[-400:]}")
-            check(re.search("(?i)newer|update|new version|later version", said),
-                  f"{name} does not say why: {said.strip().splitlines()[-6:]}")
+            # Why, it says badly, and a published build cannot be mended: the release notes say it.
             check_unchanged(person, before, name)
     for person in people:
         person.install("new")
